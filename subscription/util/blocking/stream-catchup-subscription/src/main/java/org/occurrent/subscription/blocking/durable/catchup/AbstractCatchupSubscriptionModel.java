@@ -191,6 +191,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             .inheritInheritableThreadLocals(false).factory();
     // The call for one subscription handed over from an action that runs on this thread, see runPerIdCallInOrder
     private static final ThreadLocal<@Nullable HandedPerIdCall> HANDED_PER_ID_CALL = new ThreadLocal<>();
+    // The lifecycle thread of the models whose handed call runs on this thread, see runOnTheLifecycleThreadAndWait
+    private static final ThreadLocal<@Nullable Executor> RUNS_ON_THE_LIFECYCLE_THREAD = new ThreadLocal<>();
     // The threads that run the resumes a start(true) left until after its turn, one for each subscription, so one whose
     // checkpoint storage doesn't answer holds up no other. Platform threads, as HANDED_PER_ID_CALL_THREADS are, since the
     // live delegate can wait inside synchronized
@@ -706,9 +708,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #start(boolean)} or a {@link #stop()}, it returns at once a handle and subscribes on the lifecycle
      * thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. The handle's {@code waitUntilStarted} throws what the
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. The handle's {@code waitUntilStarted} throws what the
      * subscribe threw there, which is also logged at {@code ERROR}.
+     * Called on a thread that runs no action of these children, it isn't ordered behind the calls an action handed over
+     * that haven't run yet, as a {@link #resumeSubscription(String)} is, so it can take effect before them.
      */
     @Override
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
@@ -724,7 +730,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Keeps a replay waiting to run as a stopped model does, and has the live delegate hold a subscription with no
      * replay paused, so nothing is read or delivered until {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}.
      * Called from inside an action after that action handed a call over, it subscribes once that call has run, as
-     * {@link #subscribe(String, SubscriptionFilter, StartAt, Consumer)} does.
+     * {@link #subscribe(String, SubscriptionFilter, StartAt, Consumer)} does, and on a thread that runs no action of
+     * these children it isn't ordered behind the calls an action handed over either.
      */
     @Override
     public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
@@ -1779,7 +1786,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a live call or a replay of this model, it returns at once and changes nothing
      * yet, also when the model runs. Once the action has returned, the lifecycle thread resumes the subscription as
      * described above, after every call the action handed over before it, apart from a call for a single subscription
-     * that hasn't begun or finished within ten seconds, which it doesn't wait for any longer. So {@code stop()} and then
+     * that hasn't begun within ten seconds. The lifecycle thread goes on without that call then, and when the call holds
+     * the claim of this subscription, the resume waits up to ten seconds more for it and then throws. So {@code stop()} and then
      * {@code resumeSubscription(id)} from one action leave the model running and the subscription resumed. A
      * {@link #pauseSubscription(String)}, {@link #resumeSubscription(String, StartAt)}, {@link #cancelSubscription(String)}
      * or subscribe the action makes afterwards takes effect after it too, unless the resume has entered its turn and
@@ -1885,9 +1893,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * When {@code alone} finds that what was read moved before the turn used it, by throwing {@link ReadAgain}, this
      * reads again and runs another turn. When the {@link ReadAgain} started a takeover's replay outside the lock, the next
      * turn reads nothing and returns that replay's handle, also once the replay has handed over and the subscription runs
-     * in the live delegate. When a stop of any of {@code models} took effect after the read began, it reads
-     * again too, so the resume takes effect after that stop, as a resume made once it had returned would, and never
-     * from a position read before it. When a {@code shutdown()} of {@code model} began after it, the turn changes
+     * in the live delegate, unless a stop came as the next sentence describes. When a stop of any of {@code models} took
+     * effect after the read began, or after such a takeover started, it reads again too, so the resume takes effect
+     * after that stop, as a resume made once it had returned would, and never from a position read before it. The turn
+     * after such a stop doesn't return the takeover's handle, and resumes from that fresh read as {@code alone} does. When
+     * a {@code shutdown()} of {@code model} began after it, the turn changes
      * nothing, and the handle answers {@code false} from {@code waitUntilStarted}. {@code alone} returning {@code null}
      * does the same.
      * <p>
@@ -1920,7 +1930,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         try {
             while (true) {
                 // Its replay may have handed over and gone live by the next turn, so that turn returns its handle rather
-                // than resume the live delegate, which then runs the subscription
+                // than resume the live delegate, which then runs the subscription. A stop counted since makes that turn
+                // throw MOVED, whose handle is null, so the turn after it reads again as a resume made after the stop would
                 Subscription replayStarted = startedBeforeReadingAgain;
                 // Read under the lock only by a start made under another start's lock, and marked there as a wait for
                 // one subscription, so a shutdown() waiting for the lock shuts the live delegate down meanwhile
@@ -2223,8 +2234,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once a handle and resumes the
      * subscription on the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. The handle's
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. The handle's
      * {@code waitUntilStarted} throws what the resume threw there, which is also logged at {@code ERROR}.
      * <p>
      * It runs alone. A pause, resume, cancel or subscribe for the
@@ -3262,9 +3275,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once and pauses the subscription on
      * the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. What it throws there is logged at
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. What it throws there is logged at
      * {@code ERROR}.
+     * Called on a thread that runs no action of these children, it isn't ordered behind the calls an action handed over
+     * that haven't run yet, as a {@link #resumeSubscription(String)} is, so it can take effect before them.
      */
     @Override
     public void pauseSubscription(String subscriptionId) {
@@ -3717,7 +3734,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@code persist} is code the caller supplied, so it is asked before the handover lock is taken, since a
      * {@link #stop()} it waits for on another thread parks the replay under that lock. {@link #isSafeToPersistFor} is
      * checked again under the lock, which also records that the store is under way, and the position is stored after
-     * the lock is released, so a pause or a stop doesn't wait for the storage. A cancel marks the replay under the same
+     * the lock is released, so a pause or a stop doesn't wait for the storage. So {@code persist} can answer
+     * {@code true} for an event whose position a cancel, or another replay that took the id over, then keeps from being stored,
+     * and a {@code persist} that counts events or time counts that event all the same. A cancel marks the replay under the same
      * lock, so it either comes before that check and nothing is stored, or after it and waits for the store to return
      * before the stored position is deleted. Only meaningful on the virtual thread {@link #startCatchupAsync} started for
      * this attempt.
@@ -4955,9 +4974,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once and cancels the subscription on
      * the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. What it throws there is logged at
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. What it throws there is logged at
      * {@code ERROR}.
+     * Called on a thread that runs no action of these children, it isn't ordered behind the calls an action handed over
+     * that haven't run yet, as a {@link #resumeSubscription(String)} is, so it can take effect before them.
      */
     @Override
     public void cancelSubscription(String subscriptionId) {
@@ -5657,6 +5680,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * once that shutdown had shut the live delegate down, and a call from the thread that holds the lock. A call
      * made once that shutdown has returned, with no handed call pending, runs {@code body}.
      * <p>
+     * Called on the lifecycle thread outside the lock, such as from the live delegate's {@code shutdown()} that a
+     * {@code shutdown()} made in an action runs there, it throws {@link IllegalStateException} without running
+     * {@code body}, since it would wait for the lifecycle thread to run {@code body} while that thread runs the code
+     * that made the call.
+     * <p>
      * The thread that holds the lock, the lifecycle thread or another one, can run code a caller supplied, such as a
      * {@code StartAt.dynamic} function that a subscribe, a resume or the live delegate asks, or a {@link CatchupListener}
      * told that a replay starts. While it does, a call from any other thread that waits for the lock, or for the
@@ -5670,8 +5698,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *                               the same dispatcher outside the subscriber's action, such as in a
      *                               {@link CatchupListener}, or holds the {@link #claim} for one of their
      *                               subscriptions outside such an action, or when code a caller supplied holds the
-     *                               lock up, or an action that handed a call over doesn't return, as described
-     *                               above. Nothing was changed then.
+     *                               lock up, or an action that handed a call over doesn't return, or the calling thread
+     *                               is the lifecycle thread outside the lock, as described above. Nothing was changed
+     *                               then.
      */
     void runInTurn(Object model, String call, Runnable body) {
         runInTurn(model, call, List.of(), body);
@@ -6021,9 +6050,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Waits for the calls handed to the lifecycle thread before this call to return, so a call for
+     * Waits for the calls handed to the lifecycle thread before this call to return, so a resume of
      * {@code subscriptionId} made after an action of it handed a {@link #stop()} over, and signalled the calling thread,
-     * takes effect after that stop. Of the actions that handed calls over and haven't returned, it waits only for those
+     * takes effect after that stop. Only the resumes call this, so a pause, a cancel or a subscribe from such a thread
+     * isn't ordered behind those calls. Of the actions that handed calls over and haven't returned, it waits only for those
      * whose calls concern {@code subscriptionId}, as {@link HandedCallsOfAnAction} describes, so an action of another
      * subscription that handed over only calls for other subscriptions doesn't hold it up. With {@code subscriptionId} null it waits for every one of
      * them, as a call of the model does. It returns at once when no handed call is pending, when the calling thread holds the model lock, since the lifecycle
@@ -6036,7 +6066,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @throws IllegalStateException when code the caller supplied, such as a {@code StartAt.dynamic} function, runs
      *                               under the model lock for {@link #LIFECYCLE_WAIT} while this waits, or an action that
      *                               handed a call concerning {@code subscriptionId} over doesn't return within it, since
-     *                               that code or that action can be waiting for {@code call}. Nothing was changed then.
+     *                               that code or that action can be waiting for {@code call}, or when the calling
+     *                               thread is the lifecycle thread outside the model lock, as {@link #runInTurn}
+     *                               describes. Nothing was changed then.
      */
     void awaitTheHandedCalls(@Nullable String subscriptionId, String call) {
         if (handedCallsNotReturned.get() == 0 || modelLock.isHeldByCurrentThread() || outermostActionOnTheCallingThread() != null
@@ -6052,8 +6084,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // over before it. concerning is the subscription a per-id call is made for, and null for a call of the model, which
     // waits for every such action. The wait for those actions gives up as actionsHeldUp describes, and until body
     // begins, also while the lifecycle thread waits for the lock for it, the calling thread withdraws it once code a
-    // caller supplied holds it up as heldUpByCallersCode describes. Body never runs then
+    // caller supplied holds it up as heldUpByCallersCode describes. Body never runs then. Called on the lifecycle thread
+    // itself, which gets here only outside the lock, such as from the live delegate's shutdown() that a handed
+    // shutdown() runs without the lock, this throws and body never runs, since body would queue behind the code that
+    // waits for it
     private void runOnTheLifecycleThreadAndWait(String call, @Nullable String concerning, boolean underTheLock, Runnable body) {
+        if (RUNS_ON_THE_LIFECYCLE_THREAD.get() == lifecycleThread) {
+            throw new IllegalStateException("Cannot call " + call + " from the thread that runs the calls handed over from an action outside the model lock, such as from the live delegate's"
+                    + " shutdown() that a shutdown() made in an action runs there, since the call would wait for that thread. Call it from another thread. " + NOTHING_CHANGED);
+        }
         long waitingSince = System.nanoTime();
         if (!theActionsHoldingHandedCallsReturnWithin(concerning, LIFECYCLE_WAIT)) {
             throw actionsHeldUp(call);
@@ -6438,8 +6477,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * handed over by an action or made from another thread behind one, which run nothing once the model is flagged.
      * While code a caller supplied holds the lock up, as {@link #runInTurn} describes, it waits for the lock up to
      * {@link #LIFECYCLE_WAIT} that way, since that code may be waiting for this shutdown, and then throws
-     * {@link IllegalStateException}. By then {@code forgetTheCatchups} has run, and {@code shutDownTheLiveDelegate} has
-     * run without the lock only when a start was in the live delegate's {@code start(..)}, which the exception says.
+     * {@link IllegalStateException}. By then {@code forgetTheCatchups} has run. {@code shutDownTheLiveDelegate} has run
+     * without the lock only when a start was in the live delegate's {@code start(..)}, or when the thread that holds the
+     * lock waited for one subscription as the next paragraph describes, and the exception says which.
      * Before it throws, it starts a thread of its own that runs a {@code shutDownTheLiveDelegate} under the model lock.
      * That thread waits for the lock with no deadline and for nothing else, so it runs once that code has returned, with
      * no further call, also while a call queued on the lifecycle thread waits for the lock that code holds.
@@ -6464,7 +6504,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a replay or of a live call, or on a thread that holds a {@link #claim}, the
      * shutdown doesn't wait. This returns once {@code forgetTheCatchups} has run, and the lifecycle thread the children
      * share shuts the live delegate down as above, once the action has returned, and logs an {@code ERROR} naming
-     * {@code model} for what it throws.
+     * {@code model} for what it throws. A {@code start(..)}, {@code stop()}, {@code stopReplay()},
+     * {@code resumeReplay()} or {@code resumeSubscription(id)} that the live delegate's {@code shutdown()} makes there
+     * without the lock throws {@link IllegalStateException} and changes nothing, as {@link #runInTurn} describes.
      * <p>
      * Called on the thread of a {@code start(..)} of {@code model}, from code that start runs, it takes the lock the start
      * holds at once, so it can't wait for that start. Made from inside the live delegate's {@code start(..)}, it lets
@@ -6488,9 +6530,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // A start that registers in the monitor before this does is ended without the lock, and one that registers after
     // this sees the shutdown under way and doesn't start the live delegate, so neither leaves this waiting for good. On a
-    // thread other than the lifecycle thread, the wait for the lock ends as heldUpByCallersCode describes, and this then
-    // hands the rest of the shutdown to a thread of its own and throws, since that code can be waiting for this shutdown
-    // and no thread calls the live delegate for it without the lock unless a start is in the live delegate's start(..)
+    // thread other than the lifecycle thread, the wait for the lock ends behind code a caller supplied or behind a wait
+    // for one subscription, and this then hands the rest of the shutdown to a thread of its own and throws. The live
+    // delegate is shut down without the lock only while a start is in its start(..) or the thread holding the lock has
+    // waited a poll or more for one subscription
     private void shutDownTheLiveDelegateInTurn(Object model, Runnable shutDownTheLiveDelegate, boolean givesUpBehindCallersCode) {
         LiveDelegateCalls calls = liveDelegateCalls.computeIfAbsent(model, ignored -> new LiveDelegateCalls());
         boolean aStartIsInTheLiveDelegate;
@@ -6621,12 +6664,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private void handToTheLifecycleThread(@Nullable ActionOnThread action, @Nullable String concerning, Runnable body, Consumer<Throwable> whenBodyThrows) {
         handedCallsNotReturned.incrementAndGet();
         Runnable call = () -> {
+            RUNS_ON_THE_LIFECYCLE_THREAD.set(lifecycleThread);
             try {
                 body.run();
             } catch (Throwable e) {
                 // Every Throwable, since one thrown out of here reaches nobody, and a caller waiting for body would wait for good
                 whenBodyThrows.accept(e);
             } finally {
+                RUNS_ON_THE_LIFECYCLE_THREAD.remove();
                 handedCallsNotReturned.decrementAndGet();
             }
         };

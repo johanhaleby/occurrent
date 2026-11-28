@@ -134,8 +134,11 @@ import static java.util.Objects.requireNonNull;
  * After {@link #stop()}, and until the next {@link #start(boolean)}, this node holds no lease and delivers nothing for a
  * competing subscription, also one made while it is stopped, with four exceptions. {@code stop()} pauses a
  * subscription in the wrapped model when that model still runs it, which it can after throwing from its own
- * {@code stop()}. The first exception is a subscription the wrapped model cannot pause, which keeps its lease and stays
- * running, since it still delivers, and {@code stop()} throws. The second is a subscription the user resumes with
+ * {@code stop()}. The first exception is a subscription the wrapped model still runs, and doesn't report as paused,
+ * once {@code stop()} has paused it there. It keeps its lease and stays running, since it still delivers, and
+ * {@code stop()} throws. One the wrapped model reports as both running and paused, as a catch-up model does while a
+ * replay runs for it, keeps its lease until the pause has taken effect there, as described below, and {@code stop()}
+ * doesn't throw for it. The second is a subscription the user resumes with
  * {@link #resumeSubscription(String)}. It competes for its lease and runs once this node wins it, whether that happens
  * straight away or on a later grant. The third is an event that waits for its lease, which this model lets through in
  * the cases listed below. Over a wrapped model that doesn't redeliver, one of them is a resume by the user of another
@@ -152,9 +155,13 @@ import static java.util.Objects.requireNonNull;
  * removal succeeds, or at the latest once the lease has expired.
  * <br>
  * <br>
- * A {@code stop()} made from the action of a catch-up replay keeps that subscription's lease on this node until the
- * catch-up has applied the pause {@code stop()} asked for there, so no other node delivers the subscription while
- * this node is still in the action. That has no time limit of its own, and lasts at least while the action runs. Each
+ * A {@code stop()} that finds a subscription running and paused in the wrapped model once it has paused it there keeps
+ * that subscription's lease on this node until the wrapped model has applied the pause, so no other node delivers the
+ * subscription while this node still can. A catch-up model reads that way while a replay runs for the subscription,
+ * whether {@code stop()} is made from the replay's action or from another thread. Made from the action, it keeps the
+ * lease until the catch-up has applied the pause {@code stop()} asked for there, so no other node delivers the
+ * subscription while this node is still in the action. That has no time limit of its own, and lasts at least while
+ * the action runs. Each
  * try that finds the pause not yet applied tries again after a backoff that starts at 100 milliseconds and doubles up
  * to 2 seconds, and a {@code WARN} is logged every fifth failed try. The first try that finds the pause applied gives
  * the lease up.

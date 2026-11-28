@@ -338,6 +338,28 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // children share one model lock, so the whole stop runs alone against a start or a shutdown of any of them. Called
     // from inside the action of a live call or a replay, it takes effect once the action has returned, as runInTurn
     // describes.
+    /**
+     * Stops the live delegate and parks the replays in flight of every catch-up child this model wired, as
+     * {@link AbstractCatchupSubscriptionModel#stop()} describes for one child. A child that fails to park a replay
+     * doesn't keep the others or the live delegate from stopping. The stop waits once, up to a second in all, for the
+     * events the children's replays already handed to the subscriber's action, before the live delegate stops.
+     * <p>
+     * Called from inside the action of a live call or a replay of these children, it returns at once, before anything
+     * is stopped, so a subscription that runs doesn't read as paused yet when it returns. It takes effect on another
+     * thread once the action has returned, after the calls that action handed over before it, and what it throws there
+     * is logged at {@code ERROR}. Until then the live delegate can go on delivering to the action, and other replays
+     * can go on to their next event. The replay whose action made the call parks once the action has returned and
+     * delivers no further event until a {@code start(true)} or a resume runs it again, also when the call hasn't taken
+     * effect by then. Once a {@code shutdown()} has begun by the time the call gets there, it changes nothing.
+     * <p>
+     * From any other thread it runs alone against a start, a stop or a shutdown of any child, waits for the calls such
+     * actions handed over before it and takes effect after them, or changes nothing when a {@code shutdown()} has begun
+     * by then.
+     *
+     * @throws IllegalStateException as {@link AbstractCatchupSubscriptionModel#stop()} describes, and when the live
+     *                               delegate's {@code shutdown()}, run on the thread that runs the calls handed over
+     *                               from an action, calls it. Nothing was changed then.
+     */
     @Override
     public void stop() {
         anyCatchupModel().runInTurn(this, "stop()", presentCatchupModels().toList(), this::stopTheReplaysAndTheLiveDelegate);
@@ -386,6 +408,23 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // count of cancels started, so each child's check sees a cancel under way while that child reads.
     // Reading the stored positions to decide that is part of starting, so a read that throws stops each child again as
     // a delegate that throws does.
+    /**
+     * Starts the live delegate and, when {@code resumeSubscriptionsAutomatically} is {@code true}, runs the parked
+     * replays of every catch-up child this model wired again, as {@link AbstractCatchupSubscriptionModel#start(boolean)}
+     * describes for one child. The whole start runs alone against a start, a stop or a shutdown of any child.
+     * <p>
+     * Called from inside the action of a live call or a replay of these children, it returns at once, before anything
+     * is started. It takes effect on another thread once the action has returned, after the calls that action handed
+     * over before it, and what it throws there is logged at {@code ERROR}. Once a {@code shutdown()} has begun by the
+     * time it gets there, it reads nothing and changes nothing.
+     * <p>
+     * From any other thread it waits for the calls such actions handed over before it and takes effect after them, or
+     * changes nothing when a {@code shutdown()} has begun by then.
+     *
+     * @throws IllegalStateException as {@link AbstractCatchupSubscriptionModel#start(boolean)} describes, and when the
+     *                               live delegate's {@code shutdown()}, run on the thread that runs the calls handed
+     *                               over from an action, calls it. Nothing was changed then.
+     */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeAlone);
@@ -556,7 +595,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * Called from inside the action of a live call or a replay of this model, it returns at once and changes nothing
      * yet, also when the model runs. Once the action has returned, the lifecycle thread resumes the subscription as
      * described above, after every call the action handed over before it, apart from a call for a single subscription
-     * that hasn't begun or finished within ten seconds, which it doesn't wait for any longer. So {@code stop()} and then
+     * that hasn't begun within ten seconds. The lifecycle thread goes on without that call then, and when the call holds
+     * the claim of this subscription, the resume waits up to ten seconds more for it and then throws. So {@code stop()} and then
      * {@code resumeSubscription(id)} from one action leave the model running and the subscription resumed. A
      * {@link #pauseSubscription(String)}, {@link #resumeSubscription(String, StartAt)}, {@link #cancelSubscription(String)}
      * or subscribe the action makes afterwards takes effect after it too, unless the resume has entered its turn and
@@ -658,8 +698,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once a handle and resumes the
      * subscription on the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. The handle's
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. The handle's
      * {@code waitUntilStarted} throws what the resume threw there, which is also logged at {@code ERROR}.
      * <p>
      * {@link RepositionableSubscriptions#findIn} finds this model only when the wrapped model is repositionable.
@@ -766,9 +808,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once and pauses the subscription on
      * the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. What it throws there is logged at
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. What it throws there is logged at
      * {@code ERROR}.
+     * Called on a thread that runs no action of the catch-up children, it isn't ordered behind the calls an action handed
+     * over that haven't run yet, as a {@link #resumeSubscription(String)} is, so it can take effect before them.
      */
     @Override
     public void pauseSubscription(String subscriptionId) {
@@ -802,9 +848,14 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * Called from inside the action of a live call or a replay of this model after that action handed a call over, such
      * as a {@link #stop()} or a {@link #resumeSubscription(String)}, it returns at once and cancels the subscription on
      * the lifecycle thread, once the action has returned and that call has run.
-     * When that call is one for a single subscription, such as a resume, that hasn't begun or finished within ten
-     * seconds, this runs without waiting for it any longer. What it throws there is logged at
+     * The lifecycle thread waits up to ten seconds for a call for a single subscription handed over before this call,
+     * such as a resume, to begin, and then goes on to this call. Such a call that hadn't entered its turn or taken its
+     * claim by then changes nothing. One that had runs on, and when it holds the claim of the same subscription, this
+     * waits up to ten seconds more for that claim and then throws. What it throws there is logged at
      * {@code ERROR}. A subscribe made there waits the same way, in the catch-up of this model it is routed to.
+     * Called on a thread that runs no action of the catch-up children, it isn't ordered behind the calls an action handed
+     * over that haven't run yet, as a {@link #resumeSubscription(String)} is, so it can take effect before them.
+     * Neither is a subscribe made on such a thread.
      */
     @Override
     public void cancelSubscription(String subscriptionId) {
@@ -837,6 +888,28 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
     }
 
+    /**
+     * Shuts the live delegate down once every catch-up child this model wired is flagged as shutting down and has
+     * forgotten what its catch-ups hold, so a call handed over from an action that hasn't run yet changes nothing.
+     * It runs in turn with a start, a stop or a shutdown of any child. When a start is in the live delegate's own
+     * {@code start(..)}, it also shuts the live delegate down at once, without waiting for that start.
+     * <p>
+     * Called from inside the action of a live call or a replay of these children, or on a thread that holds the claim
+     * of one of their subscriptions, it doesn't wait. It returns once the children are flagged and have forgotten their
+     * catch-ups, and another thread shuts the live delegate down once the action has returned, and logs an
+     * {@code ERROR} for what that throws. So the live delegate can still run when this returns there. A
+     * {@code start(..)}, {@code stop()}, {@code stopReplay()}, {@code resumeReplay()} or
+     * {@code resumeSubscription(id)} that the live delegate's {@code shutdown()} makes on that thread throws
+     * {@link IllegalStateException} and changes nothing.
+     * <p>
+     * From any other thread, while code a caller supplied, such as a {@code StartAt.dynamic} function, holds the model
+     * lock for ten seconds, it hands the rest of the shutdown to a thread of its own and throws
+     * {@link IllegalStateException}, with the children flagged and their catch-ups forgotten. That thread shuts the
+     * live delegate down once the code has returned. While the thread that holds the lock waits for one subscription,
+     * such as a {@code stop()} waiting for a replay whose checkpoint storage doesn't answer, it shuts the live delegate
+     * down once without the lock, and once this and that wait have both run for ten seconds, it hands the rest over
+     * and throws the same way.
+     */
     @PreDestroy
     @Override
     public void shutdown() {
