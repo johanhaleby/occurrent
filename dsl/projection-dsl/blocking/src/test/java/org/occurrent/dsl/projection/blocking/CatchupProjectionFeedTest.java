@@ -181,8 +181,8 @@ class CatchupProjectionFeedTest {
                 .on(Counted.class, (state, event) -> {
                     if (event.eventId().equals("1")) {
                         List<CloudEvent> derived = converter.toCloudEvents(List.of(new Counted("derived-from-1")));
-                        firstWrite.set(catchThrowable(() -> store.write("counter-a-1", WriteCondition.streamVersionEq(0), derived)));
-                        secondWrite.set(catchThrowable(() -> store.write("counter-a-1", WriteCondition.streamVersionEq(0), derived)));
+                        firstWrite.set(catchThrowable(() -> store.write("derived-from-" + event.eventId(), WriteCondition.streamVersionEq(0), derived)));
+                        secondWrite.set(catchThrowable(() -> store.write("derived-from-" + event.eventId(), WriteCondition.streamVersionEq(0), derived)));
                     }
                     return state + 1;
                 })
@@ -203,7 +203,7 @@ class CatchupProjectionFeedTest {
             assertThat(firstWrite.get()).as("first write").isInstanceOf(IllegalStateException.class)
                     .hasMessage(HandoverMessages.acceptedFromAnotherHandover("projection feed"));
             assertThat(secondWrite.get()).as("second write on the same condition").isInstanceOf(WriteConditionNotFulfilledException.class);
-            assertThat(store.read("counter-a-1").events().map(CloudEvent::getId)).as("the derived event is stored once").containsExactly("derived-from-1");
+            assertThat(store.read("derived-from-1").events().map(CloudEvent::getId)).as("the derived event is stored once").containsExactly("derived-from-1");
 
             releaseB.countDown();
             assertThat(catchingUpB).succeedsWithin(Duration.ofSeconds(5));
@@ -258,7 +258,7 @@ class CatchupProjectionFeedTest {
                 .id(event -> "counter-a")
                 .on(Counted.class, (state, event) -> {
                     if (event.eventId().equals("1")) {
-                        thrownByExecute.set(catchThrowable(() -> applicationService.execute("counter-a-1", ExecuteOptions.empty(), events -> List.of(new Counted("derived-from-1")))));
+                        thrownByExecute.set(catchThrowable(() -> applicationService.execute("derived-from-" + event.eventId(), ExecuteOptions.empty(), events -> List.of(new Counted("derived-from-1")))));
                     }
                     return state + 1;
                 })
@@ -274,7 +274,7 @@ class CatchupProjectionFeedTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage(HandoverMessages.acceptedFromAnotherHandover("projection feed"))
                 .hasNoCause();
-        assertThat(store.read("counter-a-1").events().map(CloudEvent::getId)).as("the event execute threw for is stored once").containsExactly("derived-from-1");
+        assertThat(store.read("derived-from-1").events().map(CloudEvent::getId)).as("the event execute threw for is stored once").containsExactly("derived-from-1");
         assertThat(repoB).as("feed B did not fold the refused event").isEmpty();
     }
 
