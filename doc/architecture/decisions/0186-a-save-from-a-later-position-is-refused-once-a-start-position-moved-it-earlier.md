@@ -49,12 +49,13 @@ P_H either.
    with the stored checkpoint first through `storeWriteVersion` and write once more, since nothing else would remove
    the field.
 7. A MongoDB checkpoint storage stores a `lineageOrigin` field with a checkpoint, the operation time of the first
-   position its delivery started from. A write of an operation time over nothing stored sets it to that operation
-   time, and a write of any other checkpoint over nothing stored stores none. The exception is a
-   `ReactorCheckpointStorage` save of the checkpoint its last read of the id returned, which stores the
-   `lineageOrigin` read with it. A first-position race that writes an operation time as its candidate sets it to that
-   operation time. Every other write keeps the stored one. A checkpoint an Occurrent version before 0.35.0 stored has
-   none.
+   position its delivery started from. A write over nothing stored sets it to the operation time it writes, and
+   stores none when the checkpoint it writes isn't an operation time. The exception is a `ReactorCheckpointStorage`
+   save over nothing stored of the checkpoint that storage last read for the id with a `lineageOrigin`, which stores
+   that origin with it. A read that answers nothing, or a checkpoint without one, doesn't change what the storage
+   remembers for the id. It remembers at most 1024 ids, and drops the one it read or saved longest ago first. A
+   first-position race that writes an operation time as its candidate sets it to that operation time. Every other
+   write keeps the stored one. A checkpoint an Occurrent version before 0.35.0 stored has none.
 8. Both `resolveFirstCheckpointRace` methods of the MongoDB storages count a stored resume token or generic checkpoint
    whose `lineageOrigin` is later than the candidate's operation time as a later first position, and write the
    candidate over it. The two-argument one stores `positionMovedEarlier` with it, as for a later operation time. A
@@ -110,9 +111,9 @@ over P_B, and no node delivers the events between P_B and P_H.
 When a cancel on another node deletes the checkpoint between the model's read and the call of item 10, the call writes
 nothing. B then starts at its start checkpoint without a version, as in 0.34.0, and the first checkpoint save of an
 event B delivers stores the version. That save is of a resume token over nothing stored, so it stores no
-`lineageOrigin`, the third case below. The call could store B's start checkpoint with its `lineageOrigin` there, but
-that would store the checkpoint the cancel deleted again. `storeWriteVersion`, which a subscribe at the model default
-calls, writes nothing when nothing is stored either.
+`lineageOrigin`, and the race below stays open for it. The call could store B's start checkpoint with its
+`lineageOrigin` there, but that would store the checkpoint the cancel deleted again. `storeWriteVersion`, which a
+subscribe at the model default calls, writes nothing when nothing is stored either.
 
 An ordinary restart keeps its stored checkpoint, since the `lineageOrigin` of a checkpoint stored before the restart
 is earlier than the live start the restart reads. A `lineageOrigin` that is later than the real first position would
@@ -120,21 +121,26 @@ only deliver events again. One that is earlier would keep a checkpoint that skip
 from an operation time it writes, or from the `lineageOrigin` that `ReactorCheckpointStorage` read with the
 checkpoint it saves.
 
-The race in the second paragraph of the context stays open in three cases. A node on 0.34.0 rewrites the whole
-document without `lineageOrigin`, so the next race compares as in 0.34.0. A node that stores a resume token as its
-first position, such as one that reads no operation time from MongoDB, stores no `lineageOrigin` either. And a resume
-token or generic checkpoint that a node saves over nothing stored has none, apart from the `ReactorCheckpointStorage`
-save item 7 names.
+The race where B's `ifAbsent()` write is refused and the two-argument resolve answers empty for the checkpoint H
+stored stays open for any stored checkpoint that isn't an operation time and has no `lineageOrigin`, since neither
+resolve can order it. B keeps it, and when B starts from it, the events between P_B and the first position of the
+delivery that stored it are skipped. A node on 0.34.0 stores every checkpoint without `lineageOrigin`, since it
+rewrites the whole document. A node on 0.35.0 stores one that way whenever it writes a resume token or a generic
+checkpoint over nothing stored, apart from the `ReactorCheckpointStorage` save item 7 names, and a write over a
+checkpoint stored without one keeps none. One example is a first checkpoint that is a resume token, such as the first
+event save of a subscribe at an explicit `StartAt.now()`, which records no first position.
 
-H saves a resume token over nothing stored when a cancel on a third node deletes the checkpoint while H goes on
-delivering. The blocking `DurableSubscriptionModel` saves the resume token of an event or a quiet position without
-reading storage first, and `ReactorDurableSubscriptionModel` saves the resume token of each event it delivers, which
-isn't the checkpoint its storage last read. When B's `ifAbsent()` write is refused after that save, B keeps H's
-resume token, and no node delivers the events between P_B and P_H. The write back of a resume token after a delete
-takeover in `ReactorDurableSubscriptionModel` stores none either when another read of the id on the same storage
-answered a different checkpoint, or 1024 other ids were read, before the write back. Closing it for a cancel on
-another node needs the model to pass the origin of its delivery with every save of a new checkpoint, a change to the
-`CheckpointStorage` save contract that this decision doesn't make.
+A cancel on a third node that deletes the checkpoint while H goes on delivering puts H's next write over nothing
+stored. When that write isn't of an operation time it stores no `lineageOrigin`, and H's writes after it keep none.
+Examples are the save of an event's resume token, a quiet save, and a `resumeSubscription(id, startAt)` at a resume
+token. The native and Spring storages pass no origin with any write, and `ReactorCheckpointStorage` passes one only
+for a checkpoint it read with one, which the resume token of a new event isn't. When B's `ifAbsent()` write is refused
+after such a write, B keeps H's checkpoint, and no node delivers the events between P_B and P_H. The restart after a
+lost history writes an operation time, so it stores that operation time as the origin. The write back of a resume
+token after a delete takeover in `ReactorDurableSubscriptionModel` stores none either once that storage has read the
+id with a different checkpoint stored with a `lineageOrigin`, or has dropped the read from its memory, before the
+write back. Closing it for a cancel on another node needs the model to pass the origin of its delivery with every
+save of a new checkpoint, a change to the `CheckpointStorage` save contract that this decision doesn't make.
 
 A checkpoint storage that can't compare positions, such as `SpringRedisCheckpointStorage`, would keep the stored
 checkpoint. So the Spring Boot starters store a live start only over the MongoDB storage of the starter, as

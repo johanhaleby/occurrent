@@ -197,7 +197,7 @@ public interface CheckpointStorage {
      * generic checkpoint whose first position is later than {@code candidate} counts as later too, and
      * {@code candidate} replaces it. They answer empty for any other stored resume token or generic checkpoint,
      * including one stored without that operation time, as an older Occurrent version stores every checkpoint. ADR 186
-     * lists when 0.35.0 stores one without it. See ADR 130 and ADR 186.
+     * says when 0.35.0 stores one without it. See ADR 130 and ADR 186.
      * <p>
      * The node that stored the later position may already deliver from it, with its version stored next to it, and
      * this keeps that version. So when {@code candidate} replaces a stored checkpoint, the MongoDB storages also
