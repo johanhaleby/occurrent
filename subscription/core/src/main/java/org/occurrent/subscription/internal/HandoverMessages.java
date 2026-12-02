@@ -188,11 +188,9 @@ public final class HandoverMessages {
      */
     public static String acceptedFromOwnDelivery(String noun) {
         return "A live event was fed to this " + noun + " from inside one of its own deliveries or callbacks while it "
-                + "was not live. It would wait for work this same thread holds up, so it is refused instead. Apply the "
-                + "event's effect in the projection itself when only this " + noun + "'s read model needs it. Otherwise "
-                + "write the event to the event store, and this " + noun + " gets it " + whatWritingToTheStoreTakes(noun)
-                + " A projection that lets this exception escape while it applies a replayed or held event can fail the "
-                + "catch-up for good, and this " + noun + " then refuses every later event.";
+                + "was not live. It would wait for work this same thread holds up, so it is refused instead. A projection "
+                + "that lets this exception escape while it applies a replayed or held event can fail the catch-up for "
+                + "good, and this " + noun + " then refuses every later event. " + WHAT_TO_DO_INSTEAD;
     }
 
     /**
@@ -206,23 +204,20 @@ public final class HandoverMessages {
         return "A live event was fed to this " + noun + " and waited on from inside the handler or a callback of "
                 + "another catch-up feed or subscription while this " + noun + " was not live. A catch-up of the other "
                 + "one can be waiting for this thread, so the two could wait for each other, and the event is refused "
-                + "instead. Write the event to the event store, and this " + noun + " gets it "
-                + whatWritingToTheStoreTakes(noun) + " A handler that lets this exception escape while it applies a "
-                + "replayed or held event can fail that catch-up for good, and its feed or subscription then refuses "
-                + "every later event.";
+                + "instead. A handler that lets this exception escape while it applies a replayed or held event can fail "
+                + "that catch-up for good, and its feed or subscription then refuses every later event. "
+                + WHAT_TO_DO_INSTEAD;
     }
 
-    // Shared by both refusals that send the event to the event store
-    private static String whatWritingToTheStoreTakes(String noun) {
-        return "when its events come from that store, through its replay or the code that passes the store's new events "
-                + "on to it. The code that writes the event runs again each time the event it reacts to is delivered "
-                + "again, so make that write store it once however often the code runs, such as one write of everything "
-                + "the code derives from that event, to a stream named after the code and the event's id, only while "
-                + "that stream is empty. Take a failed condition to mean the event is already written, and after a throw "
-                + "write it again on the same condition, since a write that throws can still have stored it. When this "
-                + "exception came out of a write that stored the event, a subscription on the writing thread passed it "
-                + "on, and this " + noun + " lacks it unless a later replay reads it from the store.";
-    }
+    /**
+     * The documentation section on what to do with an event one of the two refusals above turned away.
+     */
+    static final String REFUSED_EVENT_SECTION =
+            "https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store";
+
+    // Shared by both refusals, which leave what to do with the event to the documentation
+    private static final String WHAT_TO_DO_INSTEAD = "Feeding the event from another thread instead can lose it, since "
+            + "nothing feeds it again when that call throws. See " + REFUSED_EVENT_SECTION + " for what to do instead.";
 
     /**
      * Refuses a live event fed through {@code acceptOrDefer(..)} from inside one of the reactive handover's own

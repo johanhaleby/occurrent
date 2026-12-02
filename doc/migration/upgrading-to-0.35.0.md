@@ -4967,31 +4967,17 @@ submits to an executor and then waits on, waits forever the same way.
 `isReadyForLiveDelivery(..)` on the model or the feed answers `false` for that time too, so a RabbitMQ or Kafka source
 wired with `readinessSource(..)` stays paused until the catch-up holds nothing.
 A projection that calls `acceptAndWait(..)` on its own feed while it applies an event gets an `IllegalStateException`
-for a held event, as it already did during the replay. When only this feed's read model needs the event, apply its
-effect in the projection itself. Otherwise write the event to the event store, as described below.
+for a held event, as it already did during the replay.
 A projection, view or handler of a blocking catch-up feed or subscription that calls `acceptAndWait(..)` on another
 blocking feed gets an `IllegalStateException` while that other feed isn't live. In 0.34.0 the call waited for that
 feed's catch-up, or applied the event at once while the feed delivered what it held, and two catch-ups whose handlers
-fed each other this way could wait for each other forever. The call stays refused, so write the event to the event
-store instead.
-A feed whose events come from that store then gets it, through its replay or through the code that passes the store's
-new events on to it, such as a broker listener. A feed whose events come from somewhere else, such as one that goes
-live with `goLive()` and no catch-up, doesn't get the event from the store, and no call on the feed takes the event
-from that code until the feed is live.
-The code that writes the event runs again each time the event it reacts to is delivered again, by a replay or a broker
-redelivery for example, so the write has to store the event once however often that code runs. With
-`EventStore.write(..)`, one way is to write everything the code derives from that event in one write, to a stream
-named after the code and that event's id, such as `<projection id>-<event id>`, with
-`WriteCondition.streamVersionEq(0)`, and to treat a `WriteConditionNotFulfilledException` as the event already
-written. A write that throws can still have stored the event, so after a throw write it again on the same condition.
-A subscription that runs on the thread that writes, such as a `PushSubscriptionModel` that the in-memory event store
-calls or a synchronous subscription of the application service, gets the same refusal when it passes the written event
-on to a feed that isn't live, and the write throws. When the write stored the event, that wiring has no way to get it to
-the feed. A write again on the same condition reports it already written, and the feed lacks it unless a later replay
-reads it from the store, such as a catch-up under a new id.
+fed each other this way could wait for each other forever. The call stays refused.
 Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that catch-up
-for good, and its feed or subscription then refuses every later event. Don't feed the event from another thread that
-the code doesn't wait for either, since nothing feeds it again when that call throws, and the event is lost.
+for good, and its feed or subscription then refuses every later event. Feeding the event from another thread instead
+can lose it, since nothing feeds it again when that call throws. In 0.34.0 the refusal of a call from the feed's own
+projection said to feed the event from another thread, so change code that followed it.
+[Writing a refused event to the event store](https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store)
+says what to do instead.
 
 A `goLive()` on a `CatchupProjectionFeed`, a `goLive(id)` on a `DomainEventFeed`, and a `catchUp()`, `catchUp(id)` or
 `catchUpAll()` that finds the catch-up marker already written wait until the feed is live when they're called while
