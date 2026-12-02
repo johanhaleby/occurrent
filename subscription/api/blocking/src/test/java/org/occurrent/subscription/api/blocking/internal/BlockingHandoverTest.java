@@ -20,6 +20,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.internal.HandoverMessages;
 
@@ -4885,6 +4886,7 @@ class BlockingHandoverTest {
     // The refusal says an escaped exception fails the catch-up of the handover whose code it escapes from. The other
     // handover, the one that refused, is not failed.
     @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
     void the_another_handover_refusal_escaping_a_replay_fold_fails_that_catch_up_and_leaves_the_refusing_handover_unfailed() {
         List<String> aDelivered = new ArrayList<>();
         List<String> bDelivered = new ArrayList<>();
