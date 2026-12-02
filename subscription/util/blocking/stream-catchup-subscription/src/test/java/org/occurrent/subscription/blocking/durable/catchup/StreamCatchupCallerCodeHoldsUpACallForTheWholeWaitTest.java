@@ -42,10 +42,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel.LIFECYCLE_WAIT;
 
 /**
  * A lifecycle call that waits for the model lock while a {@link CatchupListener} holds it gives up only once the
- * listener has held it up for the whole of {@code LIFECYCLE_WAIT}, 10 s, and not before. It waits that whole time,
+ * listener has held it up for the whole of {@code LIFECYCLE_WAIT} and not before. It waits that whole time,
  * and then throws {@link IllegalStateException}.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -53,9 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
 
     private static final String Z = "z";
-    // Mirrors the wait a lifecycle call makes for the model lock in production
-    private static final Duration LIFECYCLE_WAIT = Duration.ofSeconds(10);
-    private static final Duration BOUND = Duration.ofSeconds(30);
+    private static final Duration BOUND = LIFECYCLE_WAIT.multipliedBy(3);
 
     private final CountDownLatch listenerHoldsTheLock = new CountDownLatch(1);
     private final CountDownLatch listenerMayReturn = new CountDownLatch(1);
