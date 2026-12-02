@@ -795,6 +795,9 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         subscriptionModel = modelOver(templateWithoutBatchCursors(nextChangeStream), configuration());
         waitUntilStarted(subscriptionModel.subscribe("first-to-fall-back", NAME_DEFINED_ONLY, StartAt.now(), event -> Mono.empty()));
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.readsQuietPositions()).as("reads quiet positions").isFalse());
+        // Cancelled so its change stream can't take a getMore failure meant for the subscription under test
+        subscriptionModel.cancelSubscription("first-to-fall-back").block(Duration.ofSeconds(10));
+        assertThat(subscriptionModel.isRunning("first-to-fall-back")).as("first-to-fall-back is running").isFalse();
     }
 
     private record PausedWhileItAnswered(AtomicInteger answers, List<String> delivered, NameDefined written) {
