@@ -314,6 +314,20 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition) {
+        return buildConditionalCheckpointWrite(newCheckpointDocument, condition, null);
+    }
+
+    /**
+     * As {@link #buildConditionalCheckpointWrite(Document, CheckpointWriteCondition)}, except that a write over nothing
+     * stored takes {@code lineageOriginOverNothingStored} as its {@link #LINEAGE_ORIGIN} when it isn't {@code null}.
+     * A write over a stored checkpoint keeps the stored origin either way.
+     *
+     * @param newCheckpointDocument          The document {@link #generateCheckpointDocument(String, Checkpoint)} built for the checkpoint being written
+     * @param condition                      The condition the write is subject to
+     * @param lineageOriginOverNothingStored The origin read with that checkpoint, or {@code null} to take it from the operation time written
+     * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
+     */
+    public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition, @Nullable BsonTimestamp lineageOriginOverNothingStored) {
         WriteDecision decision = switch (condition) {
             // Always allowed, the stored version (if any) carries forward untouched.
             case CheckpointWriteCondition.Any any -> new WriteDecision(Boolean.TRUE, versionCarriedForwardExpr());
@@ -327,7 +341,8 @@ public class MongoCommons {
                 new Document("$literal", newCheckpointDocument),
                 new Document(WRITE_VERSION, decision.versionToWrite()),
                 new Document(LINEAGE_ORIGIN, new Document("$cond", asList(ifAbsentIsAllowedExpr(),
-                        originOfALineageStartingAt(newCheckpointDocument), lineageOriginCarriedForwardExpr())))));
+                        lineageOriginOverNothingStored != null ? lineageOriginOverNothingStored : originOfALineageStartingAt(newCheckpointDocument),
+                        lineageOriginCarriedForwardExpr())))));
 
         Document cond = new Document("$cond", new Document(Map.of(
                 "if", decision.allow(),
