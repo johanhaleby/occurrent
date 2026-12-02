@@ -205,19 +205,25 @@ public final class CatchupProjectionFeed<E> {
      * subscription, can't feed this feed an event with this method while this feed isn't live, since the call is
      * refused as described below. When the projection of this feed has the event and only this feed's read model needs
      * it, apply its effect in the projection itself. Otherwise write the event to the event store. This feed then gets
-     * it when its events come from that store, through its replay and a broker listener. A subscription to the
-     * in-memory event store runs on the thread that writes, so one that passes the written event on to this feed is
-     * refused the same way.
+     * it when its events come from that store, through its replay or through the code that passes the store's new
+     * events on to it, such as a broker listener.
      * A feed whose events come from somewhere else, such as one that goes live with {@link #goLive()} and no catch-up,
      * doesn't get the event from the store, and no call on this feed takes the event from that code until the feed is
      * live.
      * <p>
      * The code that writes the event runs again each time the event it reacts to is delivered again, by a replay or a
-     * broker redelivery for example. So make the write conditional on that event, by writing to a stream named after
-     * its id with {@code WriteCondition.streamVersionEq(0)} for example, and treat a
-     * {@code WriteConditionNotFulfilledException} as the event already written. A write that throws can still have
-     * stored the event, on the in-memory event store when a subscription to it throws for the event, so after a throw
-     * write it again on the same condition.
+     * broker redelivery for example, so the write has to store the event once however often that code runs. With
+     * {@code EventStore.write(..)}, one way is to write everything the code derives from that event in one write, to a
+     * stream named after the code and that event's id, such as {@code <projection id>-<event id>}, with
+     * {@code WriteCondition.streamVersionEq(0)}, and to treat a {@code WriteConditionNotFulfilledException} as the
+     * event already written. A write that throws can still have stored the event, so after a throw write it again on
+     * the same condition.
+     * <p>
+     * A subscription that runs on the thread that writes, such as a {@code PushSubscriptionModel} that the in-memory
+     * event store calls or a synchronous subscription of the application service, gets the same refusal when it passes
+     * the written event on to this feed while this feed isn't live, and the write throws. When the write stored the
+     * event, that wiring has no way to get it to this feed. A write again on the same condition reports it already
+     * written, and this feed lacks it unless a later replay reads it from the store, such as a catch-up under a new id.
      * <p>
      * Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that
      * catch-up for good, and its feed or subscription then refuses every later event. Feeding the event from another

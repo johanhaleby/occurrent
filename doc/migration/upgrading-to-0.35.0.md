@@ -4974,16 +4974,21 @@ blocking feed gets an `IllegalStateException` while that other feed isn't live. 
 feed's catch-up, or applied the event at once while the feed delivered what it held, and two catch-ups whose handlers
 fed each other this way could wait for each other forever. The call stays refused, so write the event to the event
 store instead.
-A feed that the event is written for gets it when its events come from that store, through its replay and a broker
-listener. A subscription to the in-memory event store runs on the thread that writes, so one that passes the written
-event on to the feed is refused the same way. A feed whose events come from somewhere else, such as one that goes live
-with `goLive()` and no catch-up, doesn't get the event from the store, and no call on the feed takes the event from
-that code until the feed is live.
+A feed whose events come from that store then gets it, through its replay or through the code that passes the store's
+new events on to it, such as a broker listener. A feed whose events come from somewhere else, such as one that goes
+live with `goLive()` and no catch-up, doesn't get the event from the store, and no call on the feed takes the event
+from that code until the feed is live.
 The code that writes the event runs again each time the event it reacts to is delivered again, by a replay or a broker
-redelivery for example. So make the write conditional on that event, by writing to a stream named after its id with
-`WriteCondition.streamVersionEq(0)` for example, and treat a `WriteConditionNotFulfilledException` as the event
-already written. A write that throws can still have stored the event, on the in-memory event store when a subscription
-to it throws for the event, so after a throw write it again on the same condition.
+redelivery for example, so the write has to store the event once however often that code runs. With
+`EventStore.write(..)`, one way is to write everything the code derives from that event in one write, to a stream
+named after the code and that event's id, such as `<projection id>-<event id>`, with
+`WriteCondition.streamVersionEq(0)`, and to treat a `WriteConditionNotFulfilledException` as the event already
+written. A write that throws can still have stored the event, so after a throw write it again on the same condition.
+A subscription that runs on the thread that writes, such as a `PushSubscriptionModel` that the in-memory event store
+calls or a synchronous subscription of the application service, gets the same refusal when it passes the written event
+on to a feed that isn't live, and the write throws. When the write stored the event, that wiring has no way to get it to
+the feed. A write again on the same condition reports it already written, and the feed lacks it unless a later replay
+reads it from the store, such as a catch-up under a new id.
 Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that catch-up
 for good, and its feed or subscription then refuses every later event. Don't feed the event from another thread that
 the code doesn't wait for either, since nothing feeds it again when that call throws, and the event is lost.
