@@ -155,9 +155,10 @@ public class NativeMongoCheckpointStorage implements CheckpointStorage {
 
     /**
      * Compares by {@link MongoOperationTimeCheckpoint#operationTime}. A stored resume token or generic checkpoint is
-     * compared by the operation time of the first position it was delivered on from, which every checkpoint stored from
-     * 0.35.0 on keeps, so {@code candidate} replaces one whose first position is later. It answers empty for any other
-     * stored checkpoint, for one an older Occurrent version stored, and for a {@code candidate} that is not a
+     * compared by the operation time of the first position it was delivered on from, when that is stored with it, so
+     * {@code candidate} replaces one whose first position is later. ADR 186 lists when 0.35.0 stores a checkpoint
+     * without it. It answers empty for any other stored checkpoint, for one an older Occurrent version stored, and for a
+     * {@code candidate} that is not a
      * {@link MongoOperationTimeCheckpoint} to begin with. See ADR 130 and ADR 186.
      * <p>
      * When {@code candidate} replaces a stored checkpoint, a mark is stored with it, and a

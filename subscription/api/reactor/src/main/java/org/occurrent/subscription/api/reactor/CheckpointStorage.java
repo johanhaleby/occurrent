@@ -239,11 +239,12 @@ public interface CheckpointStorage {
      * comparison, and one that only appeared afterwards is refused unless reading it back shows the same position
      * {@code candidate} names. A storage overrides this only when it can make that comparison for real.
      * {@code ReactorCheckpointStorage} compares the operation time both a stored and an offered
-     * {@code org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint} hold. Each checkpoint it stores from
-     * 0.35.0 on also keeps the operation time of the first position it was delivered on from, so a stored resume token
-     * or generic checkpoint whose first position is later than {@code candidate} counts as later too, and
-     * {@code candidate} replaces it. It signals empty for any other stored resume token or generic checkpoint, and for
-     * one an older Occurrent version stored, which keeps no such operation time. See ADR 130 and ADR 186.
+     * {@code org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint} hold. From 0.35.0 it also stores the
+     * operation time of the first position a checkpoint was delivered on from, so a stored resume token or generic
+     * checkpoint whose first position is later than {@code candidate} counts as later too, and {@code candidate}
+     * replaces it. It signals empty for any other stored resume token or generic checkpoint, including one stored
+     * without that operation time, as an older Occurrent version stores every checkpoint. ADR 186 lists when 0.35.0
+     * stores one without it. See ADR 130 and ADR 186.
      * <p>
      * When {@code candidate} replaces a stored checkpoint, {@code ReactorCheckpointStorage} also stores a mark with
      * it, and refuses a {@code notOlderThan} save of a resume token or an operation time while the mark is stored, as
