@@ -200,6 +200,14 @@ public final class CatchupProjectionFeed<E> {
      * again, which costs a redelivery rather than the event. Never call this on the thread that is about to call
      * {@link #catchUp()} or {@link #goLive()}. It waits until another thread runs the catch-up, takes the feed live,
      * calls {@link #stopCatchUp()} or interrupts it.
+     * <p>
+     * The projection or a view of this feed, and the projection, view or handler of another blocking catch-up feed or
+     * subscription, can't feed this feed an event with this method while this feed isn't live, since the call is
+     * refused as described below. Code that lets the refusal escape while it applies a replayed event, or one its
+     * catch-up held, can fail that catch-up for good, and its feed or subscription then refuses every later event.
+     * Feeding the event from another thread instead can lose it, since nothing feeds it again when that call throws.
+     * <a href="https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store">Writing
+     * a refused event to the event store</a> says what to do instead.
      *
      * @param event The domain event received from the external source.
      * @throws IllegalStateException if the event was not folded, because the catch-up was stopped before the feed

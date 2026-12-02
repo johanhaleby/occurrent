@@ -27,6 +27,7 @@ import org.occurrent.domain.NameWasChanged;
 import org.occurrent.eventstore.api.DuplicateCloudEventException;
 import org.occurrent.eventstore.api.SortBy;
 import org.occurrent.eventstore.api.WriteCondition;
+import org.occurrent.eventstore.api.WriteConditionNotFulfilledException;
 import org.occurrent.eventstore.api.WriteResult;
 import org.occurrent.eventstore.api.blocking.EventStore;
 import org.occurrent.filter.Filter;
@@ -180,6 +181,47 @@ public class InMemoryEventStoreTest {
 
             // Then
             assertThat(events).containsExactly(event1, event2, event3, event4);
+        }
+    }
+
+    @Nested
+    @DisplayName("write condition")
+    class WriteConditionTest {
+
+        @Test
+        void a_second_write_to_the_same_stream_on_the_condition_that_it_is_empty_throws_write_condition_not_fulfilled_and_leaves_the_stream_with_the_first_event() {
+            // Given
+            InMemoryEventStore inMemoryEventStore = new InMemoryEventStore();
+            LocalDateTime now = LocalDateTime.now();
+            DomainEvent event1 = new NameDefined(UUID.randomUUID().toString(), now, "name", "John Doe");
+            DomainEvent event2 = new NameWasChanged(UUID.randomUUID().toString(), now.plusHours(1), "name", "Jan Doe");
+            conditionallyPersist(inMemoryEventStore, "name", WriteCondition.streamVersionEq(0), Stream.of(event1));
+
+            // When
+            Throwable throwable = catchThrowable(() -> conditionallyPersist(inMemoryEventStore, "name", WriteCondition.streamVersionEq(0), Stream.of(event2)));
+
+            // Then
+            assertThat(throwable).isExactlyInstanceOf(WriteConditionNotFulfilledException.class);
+            assertThat(inMemoryEventStore.read("name").events().map(CloudEvent::getId)).containsExactly(event1.eventId());
+        }
+
+        @Test
+        void a_write_whose_listener_throws_has_stored_the_event_so_writing_it_again_on_the_same_condition_throws_write_condition_not_fulfilled() {
+            // Given
+            RuntimeException listenerFailure = new IllegalStateException("listener boom");
+            InMemoryEventStore inMemoryEventStore = new InMemoryEventStore(events -> {
+                throw listenerFailure;
+            });
+            DomainEvent event = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "John Doe");
+
+            // When
+            Throwable firstWrite = catchThrowable(() -> conditionallyPersist(inMemoryEventStore, "name", WriteCondition.streamVersionEq(0), Stream.of(event)));
+            Throwable secondWrite = catchThrowable(() -> conditionallyPersist(inMemoryEventStore, "name", WriteCondition.streamVersionEq(0), Stream.of(event)));
+
+            // Then
+            assertThat(firstWrite).isSameAs(listenerFailure);
+            assertThat(secondWrite).isExactlyInstanceOf(WriteConditionNotFulfilledException.class);
+            assertThat(inMemoryEventStore.read("name").events().map(CloudEvent::getId)).containsExactly(event.eventId());
         }
     }
 

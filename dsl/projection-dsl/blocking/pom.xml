@@ -139,6 +139,14 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- The transaction executor a GenericApplicationService runs a write and its synchronous subscriptions in, for
+             the test that shows a refused hand-over rolls the derived event back. -->
+        <dependency>
+            <groupId>org.occurrent</groupId>
+            <artifactId>occurrent-application-service-transaction-spring</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.occurrent</groupId>
             <artifactId>occurrent-cloudevent-converter-jackson</artifactId>

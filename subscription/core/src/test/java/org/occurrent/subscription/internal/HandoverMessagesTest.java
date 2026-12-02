@@ -38,11 +38,36 @@ class HandoverMessagesTest {
                 .endsWith("Feed the event from code this subscription does not run.");
     }
 
+    private static final String DOCS_URL = "https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store";
+
     @Test
-    void the_refusal_from_inside_another_handover_names_the_noun_and_says_to_feed_without_waiting_or_from_another_thread_it_does_not_wait_for() {
+    void the_refusal_from_inside_another_handover_says_that_an_escaped_exception_can_fail_the_catch_up_that_feeding_from_another_thread_can_lose_the_event_and_links_the_docs_section_without_the_old_advice() {
         assertThat(HandoverMessages.acceptedFromAnotherHandover("projection feed"))
-                .contains("this projection feed")
-                .endsWith("Feed it without waiting for it, or from another thread that this handler does not wait for.");
+                .contains("A handler that lets this exception escape while it applies a replayed or held event can fail that catch-up for good, and its feed or subscription then refuses every later event.")
+                .contains("Feeding the event from another thread instead can lose it, since nothing feeds it again when that call throws.")
+                .contains(DOCS_URL)
+                .endsWith("See " + DOCS_URL + " for what to do instead.")
+                .doesNotContain("streamVersionEq")
+                .doesNotContain("stream named after")
+                .doesNotContain("already written")
+                .doesNotContain("Apply the event's effect")
+                .doesNotContain("write the event to the event store")
+                .doesNotContain("Write the event to the event store");
+    }
+
+    @Test
+    void the_own_delivery_refusal_says_that_an_escaped_exception_can_fail_the_catch_up_that_feeding_from_another_thread_can_lose_the_event_and_links_the_docs_section_without_the_old_advice() {
+        assertThat(HandoverMessages.acceptedFromOwnDelivery("projection feed"))
+                .contains("A projection that lets this exception escape while it applies a replayed or held event can fail the catch-up for good, and this projection feed then refuses every later event.")
+                .contains("Feeding the event from another thread instead can lose it, since nothing feeds it again when that call throws.")
+                .contains(DOCS_URL)
+                .endsWith("See " + DOCS_URL + " for what to do instead.")
+                .doesNotContain("streamVersionEq")
+                .doesNotContain("stream named after")
+                .doesNotContain("already written")
+                .doesNotContain("Apply the event's effect")
+                .doesNotContain("write the event to the event store")
+                .doesNotContain("Write the event to the event store");
     }
 
     @Test

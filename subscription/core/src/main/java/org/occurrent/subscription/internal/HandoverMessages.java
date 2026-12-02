@@ -188,8 +188,9 @@ public final class HandoverMessages {
      */
     public static String acceptedFromOwnDelivery(String noun) {
         return "A live event was fed to this " + noun + " from inside one of its own deliveries or callbacks while it "
-                + "was not live. It would wait for work this same thread holds up, so it is refused instead. Feed live "
-                + "events from another thread.";
+                + "was not live. It would wait for work this same thread holds up, so it is refused instead. A projection "
+                + "that lets this exception escape while it applies a replayed or held event can fail the catch-up for "
+                + "good, and this " + noun + " then refuses every later event. " + WHAT_TO_DO_INSTEAD;
     }
 
     /**
@@ -203,8 +204,20 @@ public final class HandoverMessages {
         return "A live event was fed to this " + noun + " and waited on from inside the handler or a callback of "
                 + "another catch-up feed or subscription while this " + noun + " was not live. A catch-up of the other "
                 + "one can be waiting for this thread, so the two could wait for each other, and the event is refused "
-                + "instead. Feed it without waiting for it, or from another thread that this handler does not wait for.";
+                + "instead. A handler that lets this exception escape while it applies a replayed or held event can fail "
+                + "that catch-up for good, and its feed or subscription then refuses every later event. "
+                + WHAT_TO_DO_INSTEAD;
     }
+
+    /**
+     * The documentation section on what to do with an event one of the two refusals above turned away.
+     */
+    static final String REFUSED_EVENT_SECTION =
+            "https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store";
+
+    // Shared by both refusals, which leave what to do with the event to the documentation
+    private static final String WHAT_TO_DO_INSTEAD = "Feeding the event from another thread instead can lose it, since "
+            + "nothing feeds it again when that call throws. See " + REFUSED_EVENT_SECTION + " for what to do instead.";
 
     /**
      * Refuses a live event fed through {@code acceptOrDefer(..)} from inside one of the reactive handover's own

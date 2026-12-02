@@ -20,6 +20,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.internal.HandoverMessages;
 
@@ -832,6 +833,72 @@ class BlockingHandoverTest {
                     .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
                     .hasMessage(HandoverMessages.acceptedFromOwnDelivery(NOUN));
             assertThat(delivered).containsExactly("L1", "R1");
+        } finally {
+            releaseL1.countDown();
+            delivering.interrupt();
+            replay.interrupt();
+        }
+    }
+
+    @Test
+    void the_own_delivery_refusal_escaping_the_replay_fold_fails_the_catch_up() {
+        List<String> delivered = new ArrayList<>();
+        AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("R1")) {
+                self.get().accept("L1");
+            }
+            delivered.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        self.set(handover);
+
+        Throwable thrown = catchThrowable(() -> handover.catchUp(source(List.of("R1"), false)));
+
+        assertThat(thrown).as("what catchUp(..) threw")
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .hasMessage(HandoverMessages.acceptedFromOwnDelivery(NOUN));
+        assertThat(handover.refusesPermanently()).as("refuses permanently").isTrue();
+        assertThat(delivered).as("the replayed payload whose fold threw is not recorded as applied").isEmpty();
+    }
+
+    // The same refusal escaping a live delivery does not fail the catch-up. The refusal is the live accept(..)'s own
+    // answer to its caller, and the catch-up it was refused for still goes live.
+    @Test
+    void the_own_delivery_refusal_escaping_a_live_delivery_a_catch_up_waits_for_does_not_fail_the_catch_up() throws Exception {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveringL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("L1")) {
+                deliveringL1.countDown();
+                awaitLatch(releaseL1);
+                self.get().accept("L2");
+            }
+            delivered.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        self.set(handover);
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<Throwable> thrownByLiveAccept = new AtomicReference<>();
+        AtomicReference<Boolean> caughtUp = new AtomicReference<>();
+        Thread delivering = new Thread(() -> thrownByLiveAccept.set(catchThrowable(() -> handover.accept("L1"))), "live-delivery");
+        Thread replay = new Thread(() -> caughtUp.set(handover.catchUp(source(List.of("R1"), false))), "replay");
+        try {
+            delivering.start();
+            awaitLatch(deliveringL1);
+            replay.start();
+            awaitWaiting(replay);
+
+            releaseL1.countDown();
+            delivering.join(5_000);
+            replay.join(5_000);
+
+            assertThat(thrownByLiveAccept.get()).as("what the live accept(..) threw to its caller")
+                    .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                    .hasMessage(HandoverMessages.acceptedFromOwnDelivery(NOUN));
+            assertThat(caughtUp.get()).as("the catch-up went live").isTrue();
+            assertThat(handover.refusesPermanently()).as("refuses permanently").isFalse();
+            assertThat(delivered).containsExactly("R1");
         } finally {
             releaseL1.countDown();
             delivering.interrupt();
@@ -4774,6 +4841,72 @@ class BlockingHandoverTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void the_own_delivery_refusal_escaping_the_fold_of_a_held_event_in_the_drain_fails_the_catch_up() throws Exception {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch replayingR1 = new CountDownLatch(1);
+        CountDownLatch releaseR1 = new CountDownLatch(1);
+        AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("R1")) {
+                replayingR1.countDown();
+                awaitLatch(releaseR1);
+            }
+            if (payload.equals("L1")) {
+                self.get().accept("L2");
+            }
+            delivered.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        self.set(handover);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(source(List.of("R1"), false)));
+            awaitLatch(replayingR1);
+            Future<Boolean> held = executor.submit(() -> handover.acceptReportingDelivery("L1"));
+            assertThat(held).as("L1 is held for the drain rather than waiting for it").succeedsWithin(Duration.ofSeconds(5));
+
+            releaseR1.countDown();
+
+            assertThat(catchUp).as("the catch-up whose drain folds the held L1")
+                    .failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingCause()
+                    .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                    .withMessage(HandoverMessages.acceptedFromOwnDelivery(NOUN));
+            assertThat(handover.refusesPermanently()).as("refuses permanently").isTrue();
+            assertThat(delivered).as("the replayed R1 was applied and the held L1 was not").containsExactly("R1");
+        } finally {
+            releaseR1.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    // The refusal says an escaped exception fails the catch-up of the handover whose code it escapes from. The other
+    // handover, the one that refused, is not failed.
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void the_another_handover_refusal_escaping_a_replay_fold_fails_that_catch_up_and_leaves_the_refusing_handover_unfailed() {
+        List<String> aDelivered = new ArrayList<>();
+        List<String> bDelivered = new ArrayList<>();
+        AtomicReference<BlockingHandover<String, String>> b = new AtomicReference<>();
+        BlockingHandover<String, String> a = BlockingHandover.create(payload -> {
+            if (payload.equals("R1")) {
+                b.get().accept("B1");
+            }
+            aDelivered.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        b.set(handover(bDelivered));
+
+        Throwable thrown = catchThrowable(() -> a.catchUp(source(List.of("R1"), false)));
+
+        assertThat(thrown).as("what A's catchUp(..) threw")
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .hasMessage(HandoverMessages.acceptedFromAnotherHandover(NOUN));
+        assertThat(a.refusesPermanently()).as("A refuses permanently").isTrue();
+        assertThat(b.get().refusesPermanently()).as("B refuses permanently").isFalse();
+        assertThat(bDelivered).as("B1 was refused, so it is not delivered").isEmpty();
     }
 
     // The same wait, from the folds of two replays that are each inside their replay.
