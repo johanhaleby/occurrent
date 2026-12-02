@@ -42,6 +42,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
 import java.net.URI;
 import java.time.Duration;
@@ -83,6 +84,47 @@ class CatchupProjectionFeedTest {
         // A live domain event is folded directly, no CloudEvent involved.
         feed.acceptAndWait(new Counted("3"));
         assertThat(repo.get("counter")).isEqualTo(3);
+    }
+
+    // A subscription to the in-memory store runs on the thread that writes. A projection that writes while it applies a
+    // replayed event therefore runs a subscription handler inside its own catch-up, and one that passes the event on
+    // to another feed that is not live is refused, with the event already stored.
+    @Test
+    void a_write_from_a_replayed_projection_that_a_subscription_passes_on_to_a_feed_that_is_not_live_throws_the_another_handover_refusal_with_the_event_stored() {
+        // Given
+        PushSubscriptionModel pushModel = new PushSubscriptionModel();
+        InMemoryEventStore store = new InMemoryEventStore(pushModel::accept);
+        CloudEventConverter<Counted> converter = countedConverter();
+        store.write("s", converter.toCloudEvents(List.of(new Counted("1"))));
+        ConcurrentHashMap<String, Integer> repoB = new ConcurrentHashMap<>();
+        CatchupProjectionFeed<Counted> feedB = feed("counter-b", store, converter, repoB, null);
+        pushModel.subscribe("pass-on-to-feed-b", event -> {
+            if (event.getId().equals("written-by-the-projection")) {
+                feedB.acceptAndWait(converter.toDomainEvent(event));
+            }
+        });
+        AtomicReference<Throwable> thrownByWrite = new AtomicReference<>();
+        ViewStateRepository<Integer, String> repoA = ViewStateRepository.create(new ConcurrentHashMap<String, Integer>()::get, new ConcurrentHashMap<String, Integer>()::put);
+        Projection<Integer, Counted, String> writingProjection = Projection.<Integer, Counted, String>builder(0)
+                .id(event -> "counter-a")
+                .on(Counted.class, (state, event) -> {
+                    if (event.eventId().equals("1")) {
+                        thrownByWrite.set(catchThrowable(() -> store.write("written", converter.toCloudEvents(List.of(new Counted("written-by-the-projection"))))));
+                    }
+                    return state + 1;
+                })
+                .build();
+        CatchupProjectionFeed<Counted> feedA = CatchupProjectionFeed.create("counter-a", writingProjection, repoA, store, converter, Counted::eventId, null);
+
+        // When
+        feedA.catchUp();
+
+        // Then
+        assertThat(thrownByWrite.get()).as("what the write threw")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(HandoverMessages.acceptedFromAnotherHandover("projection feed"));
+        assertThat(store.read("written").events().map(CloudEvent::getId)).as("the event the write threw for is stored").containsExactly("written-by-the-projection");
+        assertThat(repoB).as("feed B did not fold the refused event").isEmpty();
     }
 
     @Test

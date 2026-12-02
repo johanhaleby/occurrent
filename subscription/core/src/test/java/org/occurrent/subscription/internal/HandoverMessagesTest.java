@@ -39,20 +39,25 @@ class HandoverMessagesTest {
     }
 
     @Test
-    void the_refusal_from_inside_another_handover_names_the_noun_points_at_the_event_store_and_says_an_escaped_exception_fails_the_catch_up_for_good() {
+    void the_refusal_from_inside_another_handover_points_at_the_event_store_asks_for_a_conditional_write_that_is_written_again_after_a_throw_and_warns_that_an_escaped_exception_can_fail_the_catch_up() {
         assertThat(HandoverMessages.acceptedFromAnotherHandover("projection feed"))
-                .contains("this projection feed")
-                .contains("Write the event to the event store")
-                .contains("fails that catch-up for good")
+                .contains("Write the event to the event store, and this projection feed gets it when its events come from that store, through its replay and a broker listener.")
+                .contains("make the write conditional on that event")
+                .contains("take a failed condition to mean the event is already written")
+                .contains("after a throw write it again on the same condition")
+                .contains("A handler that lets this exception escape while it applies a replayed or held event can fail that catch-up for good, and its feed or subscription then refuses every later event.")
                 .doesNotContain("another thread");
     }
 
     @Test
-    void the_own_delivery_refusal_names_the_noun_points_at_the_event_store_and_says_an_escaped_exception_fails_the_catch_up_for_good() {
+    void the_own_delivery_refusal_offers_applying_the_effect_in_the_projection_or_a_conditional_write_to_the_event_store_and_warns_that_an_escaped_exception_can_fail_the_catch_up() {
         assertThat(HandoverMessages.acceptedFromOwnDelivery("projection feed"))
-                .contains("this projection feed")
-                .contains("Write the event to the event store")
-                .contains("fails the catch-up for good")
+                .contains("Apply the event's effect in the projection itself when only this projection feed's read model needs it.")
+                .contains("Otherwise write the event to the event store, and this projection feed gets it when its events come from that store")
+                .contains("make the write conditional on that event")
+                .contains("take a failed condition to mean the event is already written")
+                .contains("after a throw write it again on the same condition")
+                .contains("A projection that lets this exception escape while it applies a replayed or held event can fail the catch-up for good, and this projection feed then refuses every later event.")
                 .doesNotContain("another thread");
     }
 

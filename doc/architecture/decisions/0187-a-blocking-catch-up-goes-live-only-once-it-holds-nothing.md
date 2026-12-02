@@ -32,7 +32,7 @@ the delivery outside it stay as ADR 108 decided.
 bound, until the drain has gone live, stopped or failed.** That is the write path of the in-memory event store. Without the wait,
 writes that keep coming leave the drain something to deliver in every round, and the catch-up never goes live. The
 wait has no bound for this reason. The in-memory push model delivers each write on the writing thread, one registration after the
-other, in `RegisteringSubscribable.routeIsolated(..)`, and 0.34.0 did the same. So a live handler that hangs already
+other, in `RegisteringSubscribable.route(..)`, and 0.34.0 did the same. So a live handler that hangs already
 kept the writer, and every registration after it, waiting. The drain's wait extends that to the events the catch-up
 held, and holds the writers to the pace of the drain, so the catch-up always goes live. Two other designs were
 considered and rejected.
@@ -53,9 +53,15 @@ it delivered, but two replays that fed each other this way did. So a feed's `acc
 view or handler of another blocking feed or catch-up subscription throws while the feed isn't live. Once the feed is
 live, the call applies the event on the calling thread, as before.
 
-The refusal stays, and the code that has the event writes it to the event store instead, so the fed feed gets it the
-way it gets its other events. A handler that lets the refusal escape during its own catch-up fails that catch-up for
-good, since `BlockingHandover` records the failure and refuses every later event. Feeding the event from a thread
+The refusal stays, and the code that has the event writes it to the event store instead. The fed feed gets it when its
+events come from that store, through its replay and a broker listener. A subscription to the in-memory event store
+runs on the thread that writes, so one that passes the written event on to the feed is refused the same way. A feed
+whose events come from somewhere else, such as one that goes live with `goLive()` and no catch-up, doesn't get the
+event from the store, and no call on the feed takes the event from that code until the feed is live. A projection that
+feeds its own feed, for an event only that feed's read model needs, applies the event's effect itself instead.
+Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that catch-up
+for good, since `BlockingHandover` records that failure and refuses every later event. The same refusal escaping a
+live delivery, or a callback that reports a held event as already delivered by the replay, doesn't fail the catch-up. Feeding the event from a thread
 the handler doesn't wait for was rejected as advice. Nothing feeds the event again when that call throws, because the
 fed catch-up was stopped or failed, its buffer was full or the thread was interrupted, and the event is not in the
 store, so no replay brings it back either. The refusal of a call from the handover's own code has
@@ -73,9 +79,12 @@ as in 0.34.0, and now also while the catch-up delivers what it held. That is a g
 on the in-memory event store, and a delivery thread for each subscription is the way to close it.
 
 **A handler that writes an event to the event store during its catch-up writes it again each time a replay delivers
-the event it reacts to**, unless the write is conditional, on an expected stream version for example. Feeding a
-projection feed directly had the opposite problem, since the event never reached the store and a rebuilt read model
-lacked it.
+the event it reacts to**, unless the write is conditional on that event. A write to a stream named after that event's
+id with `WriteCondition.streamVersionEq(0)` is one such write, and its `WriteConditionNotFulfilledException` means the
+event is already written. The in-memory event store calls its subscriptions after it stores the event, so a write can
+throw with the event stored, and the code writes again on the same condition after a throw. The registrations after
+the one that threw don't get that event live, as in 0.34.0. Feeding a projection feed directly had the opposite
+problem, since the event never reached the store and a rebuilt read model lacked it.
 
 **The reactor `ReactiveHandover` is unchanged.** It refuses only the event that finds its buffer full, and the
 catch-up goes on.

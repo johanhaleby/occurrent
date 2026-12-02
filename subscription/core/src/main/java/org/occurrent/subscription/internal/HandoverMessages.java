@@ -188,10 +188,11 @@ public final class HandoverMessages {
      */
     public static String acceptedFromOwnDelivery(String noun) {
         return "A live event was fed to this " + noun + " from inside one of its own deliveries or callbacks while it "
-                + "was not live. It would wait for work this same thread holds up, so it is refused instead. Write the "
-                + "event to the event store, so this " + noun + " gets it the way it gets its other events. A handler "
-                + "that lets this exception escape during the catch-up fails the catch-up for good, and this " + noun
-                + " then refuses every later event.";
+                + "was not live. It would wait for work this same thread holds up, so it is refused instead. Apply the "
+                + "event's effect in the projection itself when only this " + noun + "'s read model needs it. Otherwise "
+                + "write the event to the event store, and this " + noun + " gets it " + whatWritingToTheStoreTakes()
+                + " A projection that lets this exception escape while it applies a replayed or held event can fail the "
+                + "catch-up for good, and this " + noun + " then refuses every later event.";
     }
 
     /**
@@ -205,9 +206,19 @@ public final class HandoverMessages {
         return "A live event was fed to this " + noun + " and waited on from inside the handler or a callback of "
                 + "another catch-up feed or subscription while this " + noun + " was not live. A catch-up of the other "
                 + "one can be waiting for this thread, so the two could wait for each other, and the event is refused "
-                + "instead. Write the event to the event store, so this " + noun + " gets it the way it gets its other "
-                + "events. A handler that lets this exception escape during its own catch-up fails that catch-up for "
-                + "good, and its feed or subscription then refuses every later event.";
+                + "instead. Write the event to the event store, and this " + noun + " gets it "
+                + whatWritingToTheStoreTakes() + " A handler that lets this exception escape while it applies a "
+                + "replayed or held event can fail that catch-up for good, and its feed or subscription then refuses "
+                + "every later event.";
+    }
+
+    // Shared by both refusals that send the event to the event store
+    private static String whatWritingToTheStoreTakes() {
+        return "when its events come from that store, through its replay and a broker listener. The code that writes "
+                + "it runs again each time the event it reacts to is delivered again, so make the write conditional on "
+                + "that event, such as a write to a stream named after its id only while that stream is empty, and take "
+                + "a failed condition to mean the event is already written. A write that throws can still have stored "
+                + "the event, so after a throw write it again on the same condition.";
     }
 
     /**
