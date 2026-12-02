@@ -759,8 +759,9 @@ its delivery started from. An operation time written over nothing stored gets it
 other checkpoint written over nothing stored gets none. The exception is a save in `ReactorCheckpointStorage`, over
 nothing stored, of the checkpoint that storage last read for the id with a `lineageOrigin`. That save stores the
 origin it read. A read that finds nothing, or a checkpoint without one, doesn't change what that storage remembers,
-and it remembers at most 1024 ids, dropping the one it read or saved longest ago. A first-position race that writes an
-operation time as its candidate sets it to that operation time, and every other write keeps the stored one.
+and it remembers at most 1024 ids, dropping first the id whose last save, or last read that found a `lineageOrigin`,
+came longest ago. A first-position race that writes an operation time as its candidate sets it to that operation
+time, and every other write keeps the stored one.
 
 Node H stores its first position and then the resume token of an event it delivered. Node B read an earlier position
 before that and stores it only now. In 0.34.0 the two-argument `resolveFirstCheckpointRace` answered empty for H's
@@ -778,8 +779,8 @@ its stored checkpoint, because its `lineageOrigin` is earlier than the position 
 A resume token or a generic checkpoint that 0.35.0 stores without `lineageOrigin` is compared as in 0.34.0 too, so B
 keeps it, and when B starts from it the events between B's position and the first position of the delivery
 that stored it are skipped. 0.35.0 stores one that way whenever it writes a checkpoint that isn't an operation time
-over nothing stored, apart from the `ReactorCheckpointStorage` save above, and a write over a checkpoint stored
-without one keeps none. For example:
+over nothing stored, apart from the `ReactorCheckpointStorage` save above, and a resume token or generic checkpoint
+written over a checkpoint stored without one keeps none. For example:
 
 - The first checkpoint a node stores is a resume token, such as the first event save of a subscribe at an explicit
   `StartAt.now()`, which records no first position.

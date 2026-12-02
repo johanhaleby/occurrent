@@ -96,9 +96,10 @@ public class MongoCommons {
     /**
      * The operation time the stored checkpoint's line of delivery began at. A write over nothing stored sets it when it
      * writes an operation time, every other conditional write keeps it, and a first-position race resolution that
-     * writes its candidate sets it to the candidate's operation time. The race resolutions count a stored resume token
-     * or generic checkpoint whose origin is later than the candidate as later than the candidate. A document an older
-     * Occurrent version stored has none, and neither has one whose first write wasn't an operation time.
+     * writes an operation time as its candidate sets it to that operation time. The race resolutions count a stored
+     * resume token or generic checkpoint whose origin is later than the candidate as later than the candidate. A
+     * document an older Occurrent version stored has none, and neither has a resume token or generic checkpoint
+     * written over nothing stored without an origin given for it, or written over a checkpoint stored without one.
      */
     public static final String LINEAGE_ORIGIN = "lineageOrigin";
 
