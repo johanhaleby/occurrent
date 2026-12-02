@@ -39,21 +39,22 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A lifecycle call that waits for the model lock while a {@link CatchupListener} holds it gives up only once the
- * listener has held it up for the whole of {@code LIFECYCLE_WAIT}, 10 s, and not before. Up to then it still waits,
- * and after it it throws {@link IllegalStateException}.
+ * listener has held it up for the whole of {@code LIFECYCLE_WAIT}, 10 s, and not before. It waits that whole time,
+ * and then throws {@link IllegalStateException}.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
 class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
 
     private static final String Z = "z";
-    // Clearly past half of LIFECYCLE_WAIT and clearly before all of it
-    private static final Duration STILL_WAITING_AT = Duration.ofMillis(7500);
+    // Mirrors the wait a lifecycle call makes for the model lock in production
+    private static final Duration LIFECYCLE_WAIT = Duration.ofSeconds(10);
     private static final Duration BOUND = Duration.ofSeconds(30);
 
     private final CountDownLatch listenerHoldsTheLock = new CountDownLatch(1);
@@ -80,7 +81,7 @@ class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
     }
 
     @Test
-    void a_stop_from_another_thread_still_waits_for_a_catchup_listener_that_holds_the_lock_past_half_the_wait_and_throws_once_the_whole_wait_has_passed() throws Exception {
+    void a_stop_from_another_thread_waits_for_a_catchup_listener_that_holds_the_lock_for_the_whole_wait_and_throws_once_it_has_passed() throws Exception {
         // Given z held paused with history, and a listener for z that holds the model lock until the test lets it return
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         model.listenForCatchup(Z, new CatchupListener() {
@@ -102,15 +103,22 @@ class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
         assertThat(listenerHoldsTheLock.await(20, TimeUnit.SECONDS)).as("whether the listener of z holds the model lock").isTrue();
 
         // When a stop is made from another thread
+        AtomicLong endedAt = new AtomicLong();
         long madeAt = System.nanoTime();
-        CompletableFuture<Void> stop = CompletableFuture.runAsync(model::stop, daemonExecutor("stop-of-the-model"));
+        CompletableFuture<Void> stop = CompletableFuture.runAsync(() -> {
+            try {
+                model.stop();
+            } finally {
+                endedAt.set(System.nanoTime());
+            }
+        }, daemonExecutor("stop-of-the-model"));
 
-        // Then it still waits past half the wait, and throws once the whole wait has passed
-        TimeUnit.NANOSECONDS.sleep(STILL_WAITING_AT.toNanos() - (System.nanoTime() - madeAt));
-        assertThat(stop.isDone()).as("whether the stop ended " + STILL_WAITING_AT.toMillis() + " ms after it was made, which is before the listener held it up for the whole wait").isFalse();
+        // Then it waits for the whole wait, and throws once it has passed
         assertThat(stop).as("the stop held up by the listener").failsWithin(BOUND)
                 .withThrowableOfType(ExecutionException.class)
                 .havingCause().isInstanceOf(IllegalStateException.class);
+        assertThat(Duration.ofNanos(endedAt.get() - madeAt)).as("how long after it was made the stop ended, which is before the listener held it up for the whole wait if under " + LIFECYCLE_WAIT.toMillis() + " ms")
+                .isGreaterThanOrEqualTo(LIFECYCLE_WAIT);
         assertThat(model.isRunning()).as("whether the model still runs after the stop that gave up").isTrue();
         listenerMayReturn.countDown();
         assertThat(resume).as("the resume of z once the listener returned").succeedsWithin(BOUND);

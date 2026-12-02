@@ -6505,8 +6505,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * shutdown doesn't wait. This returns once {@code forgetTheCatchups} has run, and the lifecycle thread the children
      * share shuts the live delegate down as above, once the action has returned, and logs an {@code ERROR} naming
      * {@code model} for what it throws. A {@code start(..)}, {@code stop()}, {@code stopReplay()},
-     * {@code resumeReplay()} or {@code resumeSubscription(id)} that the live delegate's {@code shutdown()} makes there
-     * without the lock throws {@link IllegalStateException} and changes nothing, as {@link #runInTurn} describes.
+     * {@code resumeReplay()}, {@code resumeSubscription(id)} or {@code resumeSubscription(id, startAt)} that the live
+     * delegate's {@code shutdown()} makes there without the lock throws {@link IllegalStateException} and changes
+     * nothing, as {@link #runInTurn} describes.
      * <p>
      * Called on the thread of a {@code start(..)} of {@code model}, from code that start runs, it takes the lock the start
      * holds at once, so it can't wait for that start. Made from inside the live delegate's {@code start(..)}, it lets

@@ -358,7 +358,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      *
      * @throws IllegalStateException as {@link AbstractCatchupSubscriptionModel#stop()} describes, and when the live
      *                               delegate's {@code shutdown()}, run on the thread that runs the calls handed over
-     *                               from an action, calls it. Nothing was changed then.
+     *                               from an action, calls it without the model lock. That shutdown has no lock only while
+     *                               a start is in the live delegate's own {@code start(..)} or the thread that holds the
+     *                               lock waits for one subscription. Under the lock the call isn't refused for that.
+     *                               Nothing was changed when it throws.
      */
     @Override
     public void stop() {
@@ -423,7 +426,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      *
      * @throws IllegalStateException as {@link AbstractCatchupSubscriptionModel#start(boolean)} describes, and when the
      *                               live delegate's {@code shutdown()}, run on the thread that runs the calls handed
-     *                               over from an action, calls it. Nothing was changed then.
+     *                               over from an action, calls it without the model lock. That shutdown has no lock only
+     *                               while a start is in the live delegate's own {@code start(..)} or the thread that
+     *                               holds the lock waits for one subscription. Under the lock the call isn't refused for
+     *                               that. Nothing was changed when it throws.
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
@@ -898,9 +904,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * of one of their subscriptions, it doesn't wait. It returns once the children are flagged and have forgotten their
      * catch-ups, and another thread shuts the live delegate down once the action has returned, and logs an
      * {@code ERROR} for what that throws. So the live delegate can still run when this returns there. A
-     * {@code start(..)}, {@code stop()}, {@code stopReplay()}, {@code resumeReplay()} or
-     * {@code resumeSubscription(id)} that the live delegate's {@code shutdown()} makes on that thread throws
-     * {@link IllegalStateException} and changes nothing.
+     * {@code start(..)}, {@code stop()}, {@code resumeSubscription(id)} or {@code resumeSubscription(id, startAt)}
+     * that the live delegate's {@code shutdown()} makes on that thread without the model lock throws
+     * {@link IllegalStateException} and changes nothing. The live delegate's {@code shutdown()} has no lock there only
+     * while a start is in the live delegate's own {@code start(..)} or the thread that holds the lock waits for one
+     * subscription, and a call it makes under the lock isn't refused for that.
      * <p>
      * From any other thread, while code a caller supplied, such as a {@code StartAt.dynamic} function, holds the model
      * lock for ten seconds, it hands the rest of the shutdown to a thread of its own and throws
