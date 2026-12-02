@@ -54,8 +54,8 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
     private final ReactiveMongoOperations mongo;
     private final String checkpointCollection;
     private final Retry retry;
-    // Per id, the checkpoint the last read returned and its lineage origin, at most MAX_LINEAGES_READ ids with the
-    // least recently used dropped first
+    // Per id, the checkpoint of the last read that found a lineage origin, and that origin. At most MAX_LINEAGES_READ
+    // ids, the one read or saved longest ago dropped first
     private final Map<String, ReadLineage> lineagesRead = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, ReadLineage> eldest) {
@@ -211,7 +211,7 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
     /**
      * Compares by {@link MongoOperationTimeCheckpoint#operationTime}. A stored resume token or generic checkpoint is
      * compared by the operation time of the first position it was delivered on from, when that is stored with it, so
-     * {@code candidate} replaces one whose first position is later. ADR 186 lists when 0.35.0 stores a checkpoint
+     * {@code candidate} replaces one whose first position is later. ADR 186 says when 0.35.0 stores a checkpoint
      * without it. It signals empty for any other stored checkpoint, for one an older Occurrent version stored, and for a
      * {@code candidate} that is not a
      * {@link MongoOperationTimeCheckpoint} to begin with. See ADR 130 and ADR 186.

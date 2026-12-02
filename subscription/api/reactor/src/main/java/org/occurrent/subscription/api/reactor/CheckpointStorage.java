@@ -243,7 +243,7 @@ public interface CheckpointStorage {
      * operation time of the first position a checkpoint was delivered on from, so a stored resume token or generic
      * checkpoint whose first position is later than {@code candidate} counts as later too, and {@code candidate}
      * replaces it. It signals empty for any other stored resume token or generic checkpoint, including one stored
-     * without that operation time, as an older Occurrent version stores every checkpoint. ADR 186 lists when 0.35.0
+     * without that operation time, as an older Occurrent version stores every checkpoint. ADR 186 says when 0.35.0
      * stores one without it. See ADR 130 and ADR 186.
      * <p>
      * When {@code candidate} replaces a stored checkpoint, {@code ReactorCheckpointStorage} also stores a mark with

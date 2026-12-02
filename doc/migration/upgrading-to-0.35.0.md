@@ -775,10 +775,11 @@ the two-argument `resolveFirstCheckpointRace` on one of them. Compiles unchanged
 
 From 0.35.0 these storages store a `lineageOrigin` field with a checkpoint, the operation time of the first position
 its delivery started from. An operation time written over nothing stored gets itself as its `lineageOrigin`, and any
-other checkpoint written over nothing stored gets none. The exception is a save in `ReactorCheckpointStorage` of the
-checkpoint its last read of the id returned, which stores the `lineageOrigin` read with it. A first-position race
-that writes an operation time as its candidate sets it to that operation time, and every other write keeps the stored
-one.
+other checkpoint written over nothing stored gets none. The exception is a save in `ReactorCheckpointStorage`, over
+nothing stored, of the checkpoint that storage last read for the id with a `lineageOrigin`. That save stores the
+origin it read. A read that finds nothing, or a checkpoint without one, doesn't change what that storage remembers,
+and it remembers at most 1024 ids, dropping the one it read or saved longest ago. A first-position race that writes an
+operation time as its candidate sets it to that operation time, and every other write keeps the stored one.
 
 Node H stores its first position and then the resume token of an event it delivered. Node B read an earlier position
 before that and stores it only now. In 0.34.0 the two-argument `resolveFirstCheckpointRace` answered empty for H's
@@ -793,16 +794,20 @@ A checkpoint that a version before 0.35.0 stored has no `lineageOrigin`, and is 
 checkpoint that a node still on 0.34.0 writes again, since that write doesn't keep the field. An ordinary restart keeps
 its stored checkpoint, because its `lineageOrigin` is earlier than the position the restart reads.
 
-A resume token stored without `lineageOrigin` is compared as in 0.34.0 too, so B keeps it and the events between B's
-position and H's are skipped. 0.35.0 stores one that way in three cases:
+A resume token or a generic checkpoint that 0.35.0 stores without `lineageOrigin` is compared as in 0.34.0 too, so B
+keeps it, and when B starts from it the events between B's position and the first position of the delivery
+that stored it are skipped. 0.35.0 stores one that way whenever it writes a checkpoint that isn't an operation time
+over nothing stored, apart from the `ReactorCheckpointStorage` save above, and a write over a checkpoint stored
+without one keeps none. For example:
 
-- A node stores a resume token as its first position, such as one that reads no operation time from MongoDB.
-- A `cancelSubscription(id)` on another node deletes the checkpoint while H goes on delivering. H's next save of the
-  resume token of an event, or on the blocking `DurableSubscriptionModel` of a quiet position, is then written over
-  nothing stored.
+- The first checkpoint a node stores is a resume token, such as the first event save of a subscribe at an explicit
+  `StartAt.now()`, which records no first position.
+- A `cancelSubscription(id)` on another node deletes the checkpoint while H goes on delivering, and H's next write
+  isn't of an operation time, such as the save of an event, a quiet save, or a `resumeSubscription(id, startAt)` at a
+  resume token.
 - A `ReactorDurableSubscriptionModel` subscribe takes over the checkpoint delete of a cancel and writes the resume
-  token back over nothing stored, after another read of the id on the same `ReactorCheckpointStorage` answered a
-  different checkpoint, or after 1024 other ids were read.
+  token back over nothing stored, after that `ReactorCheckpointStorage` read the id with a different checkpoint stored
+  with a `lineageOrigin`, or dropped the read from what it remembers.
 
 ### What to do
 
