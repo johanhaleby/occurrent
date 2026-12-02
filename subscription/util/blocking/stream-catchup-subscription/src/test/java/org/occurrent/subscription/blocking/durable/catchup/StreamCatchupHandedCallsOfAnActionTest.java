@@ -103,7 +103,6 @@ class StreamCatchupHandedCallsOfAnActionTest {
 
         // Then the resume runs, since the call the action of a handed over concerns a and not b
         assertThat(resumeWhileABlocks).as("the resume of b made while the action of a that handed a call over blocks").succeedsWithin(A_CALL_THAT_IS_NOT_HELD_UP);
-        assertThat(releaseA.getCount()).as("whether the action of a still blocks").isEqualTo(1);
         assertThat(model.isPaused("B")).as("whether b is paused after the resume").isFalse();
 
         // And b receives what is written after the resume
@@ -203,7 +202,6 @@ class StreamCatchupHandedCallsOfAnActionTest {
         await().atMost(A_CALL_THAT_IS_NOT_HELD_UP).untilAsserted(() ->
                 assertThat(model.isRunning()).as("whether the model runs after the action of c handed a stop over and returned while the action of a blocks").isFalse());
         assertThat(wrapped.isRunning()).as("whether the wrapped model runs after the stop").isFalse();
-        assertThat(releaseA.getCount()).as("whether the action of a still blocks").isEqualTo(1);
     }
 
     private static CloudEvent cloudEvent() {

@@ -29,7 +29,6 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
-import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -40,6 +39,7 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,6 +70,7 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
     private final AtomicReference<@Nullable Throwable> thrownByTheAction = new AtomicReference<>();
     private final AtomicReference<@Nullable Subscription> handleOfTheResume = new AtomicReference<>();
     private InMemorySubscriptionModel inMemory;
+    private HookedSubscriptionModel wrapped;
     private InMemoryEventStore eventStore;
     private StreamCatchupSubscriptionModel model;
 
@@ -77,7 +78,8 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
     void create_a_started_model_over_an_in_memory_model() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new StreamCatchupSubscriptionModel(new HookedSubscriptionModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        wrapped = new HookedSubscriptionModel(inMemory);
+        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
     }
 
     @AfterEach
@@ -136,22 +138,28 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
     void a_resume_and_then_a_pause_of_the_same_subscription_from_a_live_action_leave_it_paused_and_the_pause_is_not_refused() throws Exception {
         // Given a running model where x is paused and the action of y is a live action that resumes x and then pauses it
         givenXPaused();
+        List<String> liveCalls = new CopyOnWriteArrayList<>();
+        wrapped.beforeResume = () -> {
+            // Slow, so a check made without waiting for the handed calls finds the resume not yet made
+            pauseFor(Duration.ofSeconds(1));
+            liveCalls.add("resume");
+        };
+        wrapped.beforePause = id -> liveCalls.add("pause:" + id);
         model.subscribe(Y, null, StartAt.now(), actionOf(() -> {
             handleOfTheResume.set(model.resumeSubscription(X));
             model.pauseSubscription(X);
         }));
 
-        // When y receives an event, and the calls the action handed over have run
+        // When y receives an event, and the calls the action handed over for x have begun
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         assertThat(actionReturned.await(10, TimeUnit.SECONDS)).as("whether the action of y returned").isTrue();
-        awaitTheHandedCallsThrough(() -> {
-            model.pauseSubscription(X);
-            return null;
-        }, SubscriptionNotRunningException.class);
+        model.awaitTheHandedCalls(X, "a wait of the test for the calls handed over for x");
 
-        // Then the outcome is that of the resume followed by the pause, which finds x running
+        // Then the resume has reached the live delegate, and the outcome is that of the resume followed by the pause, which finds x running
         assertThat(thrownByTheAction.get()).as("what the action threw, as the pause finds x still paused when it runs at once").isNull();
-        assertThat(model.isPaused(X)).as("whether x is paused after the resume and the pause the action handed over ran").isTrue();
+        assertThat(liveCalls).as("the calls the live delegate got once the calls handed over for x had begun").startsWith("resume");
+        await().atMost(WAIT).untilAsserted(() -> assertThat(liveCalls).as("the calls the live delegate got for the resume and the pause the action handed over").containsExactly("resume", "pause:" + X));
+        await().atMost(WAIT).untilAsserted(() -> assertThat(model.isPaused(X)).as("whether x is paused after the resume and the pause the action handed over ran").isTrue());
         assertThat(model.isRunning(X)).as("whether x runs after the resume and the pause the action handed over ran").isFalse();
     }
 
@@ -216,8 +224,9 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
         assertThat(model.isPaused("z")).as("whether z is paused after the start and the subscribe the action made").isFalse();
     }
 
-    // The call goes through the subscription the handed calls concern, so it takes that subscription's claim behind them. A call
-    // for another subscription is not ordered behind them. The call must not change the state the test then asserts
+    // A resume from another thread waits for the calls handed over that concern its subscription, and then takes that
+    // subscription's claim behind them. A pause, a cancel or a subscribe from another thread is not ordered behind them,
+    // nor is a call for another subscription. The resume must not change the state the test then asserts
     private void awaitTheHandedCallsThrough(Supplier<Subscription> probe, Class<? extends Throwable> expected) {
         assertThat(catchThrowable(() -> {
             Subscription handle = probe.get();
@@ -245,6 +254,14 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
                 actionReturned.countDown();
             }
         };
+    }
+
+    private static void pauseFor(Duration duration) {
+        try {
+            Thread.sleep(duration.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static CloudEvent cloudEvent() {

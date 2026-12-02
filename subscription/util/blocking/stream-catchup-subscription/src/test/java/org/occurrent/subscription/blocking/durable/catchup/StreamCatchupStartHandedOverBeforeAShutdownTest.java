@@ -113,14 +113,16 @@ class StreamCatchupStartHandedOverBeforeAShutdownTest {
         await().atMost(25, TimeUnit.SECONDS).untilAsserted(() -> assertThat(model.shuttingDown).as("whether the shutdown has begun").isTrue());
         storage.counting = true;
 
-        // And the action returns, so the start it handed over runs
+        // And the action returns, so the start it handed over runs, and a probe handed to the lifecycle thread behind it has run or the start has read x
         releaseA.countDown();
-        Thread.sleep(2_000);
+        CompletableFuture<Void> probeBehindTheStart = CompletableFuture.runAsync(() -> model.awaitTheHandedCalls(null, "a probe behind the handed start"), daemonExecutor("probe-behind-the-start"));
+        await().atMost(25, TimeUnit.SECONDS).until(() -> probeBehindTheStart.isDone() || storage.readsOfX.get() > 0);
         releaseTheLiveShutdown.countDown();
         shutdown.handle((ignored, failure) -> null).get(40, TimeUnit.SECONDS);
 
-        // Then the start read no checkpoint for x
+        // Then the start read no checkpoint for x, and the lifecycle thread had got past it
         assertThat(storage.readsOfX.get()).as("the reads of the checkpoint of x from the storage of the live delegate after the shutdown had begun").isZero();
+        assertThat(probeBehindTheStart).as("the probe handed to the lifecycle thread behind the start").succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     private static CloudEvent cloudEvent() {

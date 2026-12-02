@@ -32,6 +32,7 @@ import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.application.converter.typemapper.ReflectionCloudEventTypeMapper;
 import org.occurrent.application.service.blocking.ApplicationService;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -65,6 +66,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -98,6 +100,7 @@ class ContextCloseWhileACallerFunctionOfAHandedSubscribeRunsMongoTest {
     private final AtomicBoolean handedOverZ = new AtomicBoolean();
     private final AtomicInteger deliveriesToY = new AtomicInteger();
     private final AtomicReference<@Nullable Throwable> thrownByTheAction = new AtomicReference<>();
+    private final AtomicReference<@Nullable Subscription> handleOfZ = new AtomicReference<>();
 
     @Test
     void the_close_completes_while_the_function_of_a_handed_subscribe_is_still_running_and_stops_the_nested_models_and_the_late_subscribe_of_z_changes_nothing() throws Exception {
@@ -124,14 +127,15 @@ class ContextCloseWhileACallerFunctionOfAHandedSubscribeRunsMongoTest {
                 if (handedOverZ.compareAndSet(false, true)) {
                     try {
                         catchup.resumeSubscription(X);
-                        catchup.subscribePaused(Z, null, function, ignored -> {
-                        });
+                        handleOfZ.set(catchup.subscribePaused(Z, null, function, ignored -> {
+                        }));
                     } catch (Throwable e) {
                         thrownByTheAction.set(e);
                     }
                 }
             });
             await().atMost(ofSeconds(30)).pollInterval(ofMillis(50)).until(() -> mongo.isRunning(Y));
+            assertThat(mongo.subscriptionIds()).as("the subscriptions the Mongo model holds before the close").contains(Y);
             write(context, "first");
             assertThat(functionAsked.await(30, TimeUnit.SECONDS)).as("whether the handed subscribe asked the function on its own thread").isTrue();
             assertThat(thrownByTheAction.get()).as("what the action of y threw").isNull();
@@ -159,10 +163,11 @@ class ContextCloseWhileACallerFunctionOfAHandedSubscribeRunsMongoTest {
                 await().during(ofSeconds(2)).atMost(ofSeconds(10)).untilAsserted(() -> assertThat(deliveriesToY.get()).as("the events delivered to y after the close").isEqualTo(before));
             }
 
-            // And once the function returns, the late subscribe of z changes nothing, so z isn't running in the Mongo model
+            // And once the function returns, the late subscribe of z changed nothing, so the Mongo model holds no z, paused or running, which isPaused and isRunning hide once it is shut down
             functionMayReturn.countDown();
+            catchThrowable(() -> handleOfZ.get().waitUntilStarted(ofSeconds(15)));
             await().during(ofSeconds(2)).atMost(ofSeconds(15)).untilAsserted(() -> {
-                assertThat(mongo.isRunning(Z)).as("whether z runs in the Mongo model once the function returned").isFalse();
+                assertThat(mongo.subscriptionIds()).as("the subscriptions the Mongo model holds once the function returned").doesNotContain(Z);
                 assertThat(mongo.isRunning()).as("whether the Mongo model runs once the function returned").isFalse();
                 assertThat(catchup.isRunning()).as("whether the catch-up model runs once the function returned").isFalse();
             });
