@@ -53,9 +53,9 @@ P_H either.
    stores none when the checkpoint it writes isn't an operation time. The exception is a `ReactorCheckpointStorage`
    save over nothing stored of the checkpoint that storage last read for the id with a `lineageOrigin`, which stores
    that origin with it. A read that answers nothing, or a checkpoint without one, doesn't change what the storage
-   remembers for the id. It remembers at most 1024 ids, and drops the one it read or saved longest ago first. A
-   first-position race that writes an operation time as its candidate sets it to that operation time. Every other
-   write keeps the stored one. A checkpoint an Occurrent version before 0.35.0 stored has none.
+   remembers for the id. It remembers at most 1024 ids, and drops first the id whose last save, or last read that
+   found a `lineageOrigin`, came longest ago. A first-position race that writes an operation time as its candidate
+   sets it to that operation time. Every other write keeps the stored one. A checkpoint an Occurrent version before 0.35.0 stored has none.
 8. Both `resolveFirstCheckpointRace` methods of the MongoDB storages count a stored resume token or generic checkpoint
    whose `lineageOrigin` is later than the candidate's operation time as a later first position, and write the
    candidate over it. The two-argument one stores `positionMovedEarlier` with it, as for a later operation time. A
@@ -126,9 +126,10 @@ stored stays open for any stored checkpoint that isn't an operation time and has
 resolve can order it. B keeps it, and when B starts from it, the events between P_B and the first position of the
 delivery that stored it are skipped. A node on 0.34.0 stores every checkpoint without `lineageOrigin`, since it
 rewrites the whole document. A node on 0.35.0 stores one that way whenever it writes a resume token or a generic
-checkpoint over nothing stored, apart from the `ReactorCheckpointStorage` save item 7 names, and a write over a
-checkpoint stored without one keeps none. One example is a first checkpoint that is a resume token, such as the first
-event save of a subscribe at an explicit `StartAt.now()`, which records no first position.
+checkpoint over nothing stored, apart from the `ReactorCheckpointStorage` save item 7 names, and a resume token or
+generic checkpoint written over a checkpoint stored without one keeps none. One example is a first checkpoint that
+is a resume token, such as the first event save of a subscribe at an explicit `StartAt.now()`, which records no first
+position.
 
 A cancel on a third node that deletes the checkpoint while H goes on delivering puts H's next write over nothing
 stored. When that write isn't of an operation time it stores no `lineageOrigin`, and H's writes after it keep none.

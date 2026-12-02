@@ -55,7 +55,7 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
     private final String checkpointCollection;
     private final Retry retry;
     // Per id, the checkpoint of the last read that found a lineage origin, and that origin. At most MAX_LINEAGES_READ
-    // ids, the one read or saved longest ago dropped first
+    // ids, dropping first the one whose last save, or last read that found an origin, came longest ago
     private final Map<String, ReadLineage> lineagesRead = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, ReadLineage> eldest) {
