@@ -34,14 +34,14 @@ import kotlin.reflect.KClass
  * only when the configured [CloudEventTypeMapper] (or [CloudEventConverter]) writes them with the type it returns.
  *
  * Java callers use the `Class`-based [type] and [types]. Kotlin callers can use the reified [type] / [types] (the base
- * event type is inferred from the builder), or the [KClass] forms. The tag- and combinator-oriented methods ([tags],
- * [tagsAnyOf], [all], [anyOf]) are thin passthroughs to [DcbCriteria].
+ * event type is inferred from the builder), or the [KClass] forms. On a builder without a boundary, the tag- and
+ * combinator-oriented methods ([tags], [tagsAnyOf], [all], [anyOf]) are thin passthroughs to [DcbCriteria].
  *
  * A builder can be seeded with a boundary [DcbCriterion] (via [DcbDomainEventQueries.criteria]/[DcbSubscriptions.criteria]
  * or a constructor). Then [type]/[types]/[tags] refine that boundary (setting their own dimension, keeping the others),
  * which reuses a shared tag boundary and adds query-specific event types. [tagsAnyOf] keeps the whole boundary and adds
- * one of the supplied tags to each alternative, as [DcbCriterion.tagsAnyOf] does. The combinators [all] and [anyOf] contradict a
- * single boundary and throw when the builder is seeded.
+ * one of the supplied tags to each alternative, as [DcbCriterion.tagsAnyOf] does. The combinators [all] and [anyOf]
+ * contradict a single boundary and throw when the builder is seeded.
  *
  * @param E the base domain event type
  */

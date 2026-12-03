@@ -5,8 +5,14 @@ Date: 2026-12-03
 ## Status
 
 Accepted. Amends [ADR 66](0066-kotlin-first-dcb-criteria-construction.md), because a `DcbCriteriaBuilder` seeded with
-a boundary no longer refuses `tagsAnyOf`. Amends [ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the
-type of a decider's read boundary. #1224 and #1273, for 0.35.0.
+a boundary no longer refuses `tagsAnyOf`. #1224 and #1273, for 0.35.0.
+
+#1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`. The rest of this record is
+decided for #1273 and not built yet. #1615 builds `DecisionBoundary`. The layer after #1615 builds
+`DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary` and the OpenRewrite recipe, and
+the consequences below that name them apply from that layer on. That layer also amends
+[ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary and adds a
+pointer to this record to ADR 52's Status.
 
 ## Context
 
@@ -37,10 +43,10 @@ or the student.
 ## Decision
 
 **`DcbCriterion.tagsAnyOf(first, rest...)` and `tagsAnyOf(Collection<Tag>)` keep the criterion and add one of the
-tags to each alternative.** `types(A, B).tags(tenant).tagsAnyOf(course, student)` is
-`anyOf(types(A, B).tags(tenant, course), types(A, B).tags(tenant, student))`. Types and excluded types are kept in
-every alternative. One tag gives the single criterion `tags(existing + that tag)` gives, and a tag supplied twice gives
-one alternative. The result is the same `Items` a hand-written `anyOf` builds, so the matcher, the MongoDB query, the
+tags to each alternative.** `DcbCriteria.types("A", "B").tags(tenant).tagsAnyOf(course, student)` is
+`DcbCriteria.anyOf(DcbCriteria.types("A", "B").tags(tenant, course), DcbCriteria.types("A", "B").tags(tenant, student))`.
+Types and excluded types are kept in every alternative. One tag gives the single criterion `tags(existing + that tag)`
+gives, and a tag supplied twice gives one alternative. The result is the same `Items` a hand-written `anyOf` builds, so the matcher, the MongoDB query, the
 conflict markers and `DcbSnapshotKeys.canonicalKey` see nothing new, and the model stays the OR of items ADR 32
 decided.
 
@@ -127,8 +133,8 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 
 ## Consequences
 
-- A decider names event classes and the service turns them into the type strings it writes, so changing the type
-  mapper no longer makes a boundary match nothing.
+- Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into the type
+  strings it writes, so changing the type mapper doesn't make a class-based boundary match nothing.
 - `DcbCriteria`, `DcbSnapshotKeys.canonicalKey`, the marker versions and the consistency tokens don't change. A decider
   that keeps its `DcbCriteria` gets the same criteria and the same snapshot key. A decider whose boundary moves to
   classes usually gets a different `DcbCriteria`, so a new snapshot key and one full read before the next snapshot, which is
@@ -137,9 +143,9 @@ twice, and a typed decider and a raw one couldn't be composed without converting
   its invariant needs, with no error. A tags-only boundary can't make that mistake. The javadoc says so.
 - `tagsAnyOf` pairs every tag with all of the criterion's types. A boundary that needs one type by course and another by
   student needs two criteria or two selectors, and the javadoc says so.
-- A hand-written decorator around `DcbApplicationService` has to forward `getCloudEventType` for a class-based
-  boundary. One that doesn't makes such a boundary fail with `UnsupportedOperationException`. Boundaries built from
-  `DcbCriteria` never call it.
+- Once `DcbApplicationService` has `getCloudEventType`, a hand-written decorator around it has to forward that method
+  for a class-based boundary. One that doesn't makes such a boundary fail with `UnsupportedOperationException`.
+  Boundaries built from `DcbCriteria` never call it.
 - The queries and the subscriptions keep `DcbCriteriaBuilder`. Both use the same expansion helper and the same
   `tagsAnyOf`, so the two APIs give the same criteria for the same meaning. Accepting a `DecisionBoundary` in them is an
   additive overload for later.
