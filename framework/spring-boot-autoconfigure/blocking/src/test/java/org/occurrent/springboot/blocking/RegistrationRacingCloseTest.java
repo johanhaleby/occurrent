@@ -591,7 +591,9 @@ class RegistrationRacingCloseTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, OrderEvent::eventId);
+            DomainEventFeed<OrderEvent> feed = new DomainEventFeed<>(reader, converter, OrderEvent::eventId);
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

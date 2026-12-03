@@ -250,7 +250,9 @@ class PushFeedRegistrationClaimTest {
     static class SharedFeedFixture extends CatchupSupport {
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel pushModel = new PushSubscriptionModel();
+            pushModel.liveFeedReady();
+            return pushModel;
         }
     }
 
@@ -290,12 +292,16 @@ class PushFeedRegistrationClaimTest {
     static class EqualFeedsFixture extends CatchupSupport {
         @Bean
         PushSubscriptionModel firstFeed() {
-            return new AlwaysEqualPushSubscriptionModel();
+            PushSubscriptionModel feed = new AlwaysEqualPushSubscriptionModel();
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean
         PushSubscriptionModel secondFeed() {
-            return new AlwaysEqualPushSubscriptionModel();
+            PushSubscriptionModel feed = new AlwaysEqualPushSubscriptionModel();
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

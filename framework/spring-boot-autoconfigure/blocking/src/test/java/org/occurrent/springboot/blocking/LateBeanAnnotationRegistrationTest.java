@@ -810,7 +810,9 @@ class LateBeanAnnotationRegistrationTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean
@@ -1631,7 +1633,9 @@ class LateBeanAnnotationRegistrationTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, event -> "k");
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean
@@ -1653,7 +1657,9 @@ class LateBeanAnnotationRegistrationTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, event -> "k");
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

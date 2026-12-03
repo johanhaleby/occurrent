@@ -134,7 +134,9 @@ class CatchupThenPushMarkerRedisTest {
     }
 
     private CatchupThenPushSubscriptionModel start(List<String> delivered) throws InterruptedException {
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(eventStore, new PushSubscriptionModel(), marker);
+        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(eventStore, liveFeed, marker);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
         // The marker is written before the replay entry is removed, so a finished catch-up means the marker is stored.
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);

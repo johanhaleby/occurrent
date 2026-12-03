@@ -412,7 +412,9 @@ class HiddenStaticFactoryRegistrationTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean
@@ -453,12 +455,16 @@ class HiddenStaticFactoryRegistrationTest {
 
         @Bean("base-feed")
         PushSubscriptionModel basePushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel pushModel = new PushSubscriptionModel();
+            pushModel.liveFeedReady();
+            return pushModel;
         }
 
         @Bean("hiding-feed")
         PushSubscriptionModel hidingPushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel pushModel = new PushSubscriptionModel();
+            pushModel.liveFeedReady();
+            return pushModel;
         }
 
         @Bean

@@ -226,6 +226,10 @@ class SagaReleaseOnPushModelsTest {
         private final InMemoryEventStore eventStore = new InMemoryEventStore(liveFeed::accept);
         private final CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(eventStore, liveFeed, null);
 
+        {
+            liveFeed.liveFeedReady();
+        }
+
         private CloudEvent write(OrderEvent event) {
             eventStore.write(ORDER, converter.toCloudEvents(List.of(event)));
             return eventStore.read(ORDER).eventList().getLast();

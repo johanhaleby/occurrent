@@ -55,7 +55,9 @@ class CatchupThenPushReadinessTest {
                 .withSource(URI.create("urn:occurrent:test"))
                 .withType("Historical")
                 .build()));
-        CatchupThenPushSubscriptionModel unrelatedWrapper = new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), null);
+        PushSubscriptionModel unrelatedLiveFeed = new PushSubscriptionModel();
+        unrelatedLiveFeed.liveFeedReady();
+        CatchupThenPushSubscriptionModel unrelatedWrapper = new CatchupThenPushSubscriptionModel(store, unrelatedLiveFeed, null);
         unrelatedWrapper.subscribe("proj", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
             replayEntered.countDown();
             awaitLatch(releaseReplay);
@@ -86,7 +88,9 @@ class CatchupThenPushReadinessTest {
         // have confused for liveFeed's own, ready immediately since it has nothing to catch up on. If a "no
         // identity match yet" poll were ever memoized as this bean's own answer, ready would stay wrongly cached
         // even once the real wrapper's own entry lands in the registry.
-        CatchupThenPushSubscriptionModel otherWrapper = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), new PushSubscriptionModel(), null);
+        PushSubscriptionModel otherLiveFeed = new PushSubscriptionModel();
+        otherLiveFeed.liveFeedReady();
+        CatchupThenPushSubscriptionModel otherWrapper = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), otherLiveFeed, null);
         otherWrapper.subscribe("proj", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
         }).waitUntilStarted(Duration.ofSeconds(5));
         assertThat(otherWrapper.isReadyForLiveDelivery("proj")).isTrue();
@@ -111,6 +115,7 @@ class CatchupThenPushReadinessTest {
                 .withType("Historical")
                 .build()));
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel wrapper = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
         wrapper.subscribe("proj", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
             replayEntered.countDown();

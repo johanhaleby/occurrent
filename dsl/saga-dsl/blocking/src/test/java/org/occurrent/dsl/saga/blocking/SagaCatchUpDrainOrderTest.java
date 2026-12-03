@@ -101,6 +101,7 @@ class SagaCatchUpDrainOrderTest {
         // Given
         int buffered = SagaExecutionSupport.DEFAULT_REORDER_WINDOW + 44;
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         InMemoryEventStore eventStore = new InMemoryEventStore(liveFeed::accept);
         eventStore.write(ORDER, converter.toCloudEvents(List.of(new OrderPlaced("placed", ORDER))));
         CountDownLatch replaying = new CountDownLatch(1);

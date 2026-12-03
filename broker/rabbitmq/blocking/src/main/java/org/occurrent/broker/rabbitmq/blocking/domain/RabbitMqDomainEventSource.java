@@ -375,6 +375,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     queue, consumeChannel.getClass().getName());
         }
         scheduler.scheduleWithFixedDelay(this::reconcileConsumption, 0, pollInterval.toMillis(), TimeUnit.MILLISECONDS);
+        // Last, so a declare or a bind that threw never tells the feed its queue is in place
+        feed.liveFeedReady();
     }
 
     // Coarse lifecycle control, per the class javadoc. Consumes only once a projection is registered and ready for
@@ -1280,8 +1282,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
 
         // A step that fails is added to the failure build() is already throwing as suppressed instead of replacing it.
-        // The scheduler has no thread yet when start() fails, since scheduleWithFixedDelay(...) is the last thing it
-        // does, but shutting it down stays defensive against that ordering changing.
+        // The scheduler has no thread yet when start() fails, since nothing after scheduleWithFixedDelay(...) in it can throw,
+        // but shutting it down stays defensive against that ordering changing.
         private void unwind(RuntimeException failure, Channel channel, @Nullable RabbitMqDeliveryFailureAction failureAction,
                             @Nullable RabbitMqDomainEventSource<E> source) {
             RabbitMqTeardown teardown = new RabbitMqTeardown(failure).run(() -> closeQuietly(channel));
