@@ -72,8 +72,8 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * when {@link RoutingOutcome#mayAcknowledge()} answers true for the outcome.
  * {@link RoutingOutcome.Disposition#HOLD} seeks back and paces the record rather than sending it through a failure
  * policy, see below, and {@link RoutingOutcome.Disposition#STOP} stops this source for good, also below.
- * {@link RoutingOutcome#NOT_DELIVERABLE}, a refusal the model decided before dispatch without promising it is
- * permanent, goes through the failure policy like an exception. For those failures this source's configured
+ * {@link RoutingOutcome#NOT_DELIVERABLE}, a refusal the model does not promise is permanent, goes through the
+ * failure policy like an exception. For those failures this source's configured
  * {@link DeliveryFailurePolicy} applies, {@link DeliveryFailurePolicy#REDELIVER} (the default) seeks the consumer
  * back to this record's offset,
  * {@link DeliveryFailurePolicy#PARK} republishes to a parking destination and only once that publish is confirmed
@@ -161,10 +161,12 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * <p>
  * <strong>A permanently failed catch-up stops this source, it does not commit or redeliver into it.</strong> A
  * {@link CatchupThenPushSubscriptionModel} wrapping {@code model} whose replay has permanently failed refuses every
- * later live event before attempting any dispatch, and promises that refusing is permanent, which
- * {@code acceptOrDefer(...)} returns as {@link RoutingOutcome#REFUSED}. That outcome is returned for nothing
- * else, so this source decides on it alone. A handler that reached into some other permanently failed engine throws
- * instead, and goes through {@link DeliveryFailurePolicy} like any other handler failure.
+ * later live event before attempting any dispatch, and an event whose handler throws a {@link RuntimeException}
+ * after that failure. {@code acceptOrDefer(...)} returns either refusal as {@link RoutingOutcome#REFUSED}, unless
+ * the subscription was cancelled or the model shut down while the call ran. No other refusal returns that outcome,
+ * so this source decides on it alone. A handler whose own catch-up is fine and that reached into some other
+ * permanently failed engine throws instead, and goes through {@link DeliveryFailurePolicy} like any other handler
+ * failure.
  * <p>
  * On {@link RoutingOutcome#REFUSED} this source logs at error once and stops the poll loop for good, leaving the
  * triggering record's offset uncommitted so it is refetched by the next consumer in this group once the wrapper's
@@ -600,7 +602,7 @@ public final class KafkaCloudEventSource implements AutoCloseable {
                 yield false;
             }
             case FAIL -> {
-                // NOT_DELIVERABLE, a refusal the model decided before dispatch without promising it is permanent
+                // NOT_DELIVERABLE, a refusal the model does not promise is permanent
                 log.debug("A record on topic \"{}\" partition {} offset {} could not be delivered. Routing it " +
                         "through the configured delivery failure policy.",
                         record.topic(), record.partition(), record.offset());

@@ -33,8 +33,13 @@ import org.occurrent.subscription.RoutingOutcome;
  * propagates with the observer never told. Every other event reaches this call once, whether or not a handler ends
  * up running. {@code outcome} is {@link RoutingOutcome#DELIVERED}
  * only when the model is running, a currently registered, unpaused subscription's filter accepted the event, and
- * the registration's action genuinely ran rather than refusing the event before attempting it, independent of
- * whether that action then succeeds or throws a {@link RuntimeException} or an {@link AssertionError}. It is
+ * the registration's action ran and neither refused the event before attempting it nor declined it by returning
+ * {@code false}, independent of whether that action then succeeds or throws a {@link RuntimeException} or an
+ * {@link AssertionError}. An action that declined the event that way reports {@link RoutingOutcome#DEFERRED}
+ * instead, which the paragraph on {@code acceptOrDefer(...)} below describes. Behind a
+ * {@link CatchupThenPushSubscriptionModel} whose catch-up has failed for good, the outcome for a handler that throws
+ * a {@link RuntimeException} is {@link RoutingOutcome#REFUSED} instead, or {@link RoutingOutcome#NOT_DELIVERABLE}
+ * when the subscription was cancelled or the model shut down while the handler ran. It is
  * {@link RoutingOutcome#FILTERED} when that same subscription evaluated the event and declined it, and
  * {@link RoutingOutcome#UNAVAILABLE} when there was no running, unpaused subscription for the event to reach at
  * all, whether because nothing is registered, the model is stopped, or the subscription is paused.
@@ -42,11 +47,12 @@ import org.occurrent.subscription.RoutingOutcome;
  * A broker listener acknowledges on the outcome {@link PushSubscriptionModel#acceptOrDefer(CloudEvent)}
  * returns, never on what this observer is told for {@code accept(...)}. Behind a
  * {@link CatchupThenPushSubscriptionModel}, {@code accept(...)} reports {@link RoutingOutcome#DELIVERED} for an
- * event that model has only buffered, and an action that threw is reported {@link RoutingOutcome#DELIVERED} too.
+ * event that model has only buffered, and an action that threw is reported {@link RoutingOutcome#DELIVERED} too,
+ * unless it threw a {@link RuntimeException} after the catch-up had failed for good.
  * {@link RoutingOutcome}'s values are kept apart rather than collapsed back into a single flag. Read that enum for
  * what each of them asks a caller to do next, since offering the event again, applying a failure policy and
- * stopping for good are three different answers. The outcome shares the same filter evaluation the actual
- * dispatch decision is made from, so the two can never disagree, and no lifecycle transition landing between the
+ * stopping for good are three different answers. The outcome shares the same filter evaluation the decision to
+ * call the action is made from, so the two can never disagree, and no lifecycle transition landing between the
  * evaluation and this call can change which outcome is reported.
  * <p>
  * <strong>A broker source feeding this model from outside the process, rather than the in-memory event store's

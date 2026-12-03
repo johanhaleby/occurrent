@@ -174,9 +174,12 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      *     <li>{@link RoutingOutcome#DEFERRED} when a {@link CatchupThenPushSubscriptionModel} in front has not gone
      *     live, because its replay is still running, say, or starts a replay before its handler has started on the
      *     event, since this never waits for a replay. The handler never ran then. It is also reported after the
-     *     handler ran, when a replay holds back an event the handler wrote while handling the event, and that model
-     *     records this event as applied once the written events are applied, so a later delivery does not run the
-     *     handler again. Either way, have the broker deliver it again later, as
+     *     handler ran, when a replay holds back an event the handler wrote while handling the event. That model adds
+     *     this event's id and source to an in-memory set it keeps for that handover once the written events are
+     *     applied, and skips a later delivery whose id and source are in the set. The set holds the last
+     *     {@code dedupCacheSize} entries added and drops the oldest first, so a delivery after that many later events
+     *     were added, after a restart, or to a new handover runs the handler again, and a handler with side effects
+     *     has to tolerate that. Either way, have the broker deliver it again later, as
      *     {@link RoutingOutcome.Disposition#HOLD} describes.</li>
      *     <li>{@link RoutingOutcome#UNAVAILABLE} when no subscription is registered, this model is stopped, or the
      *     subscription is paused. Stopping a {@link CatchupThenPushSubscriptionModel} in front stops this model too,
