@@ -34,8 +34,9 @@ import static java.util.Objects.requireNonNull;
  * stored under only when the getter returns the type the converter's conversion writes. A
  * {@code GenericCloudEventConverter} built with its two-argument constructor doesn't promise that, because its getter
  * is the simple class name whatever its conversion writes. Give such a converter the getter with its three-argument
- * constructor. A class selector's type predicate is the string the getter returns at resolution with surrounding
- * whitespace stripped, so that selector doesn't match an event stored under another string.
+ * constructor. A class selector's type predicate is exactly the string the getter returns at resolution, so that
+ * selector doesn't match an event stored under another string. A getter result with surrounding whitespace, or a blank
+ * one, is refused with an {@link IllegalArgumentException} that names the event class and the string.
  * <p>
  * A boundary is one of these:
  * <ul>
@@ -65,7 +66,8 @@ public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, D
      * The {@link DcbCriteria} this boundary describes, with each event class replaced by the CloudEvent type
      * {@code typeGetter} gives for it. A sealed type or an enum is expanded the way {@link DcbCriteriaBuilder#type(Class)}
      * expands it, and a type whose concrete types can't all be found is refused with an
-     * {@link IllegalArgumentException}. The result is the {@link DcbCriteria} written by hand for the same events, so
+     * {@link IllegalArgumentException}. So is a type for which {@code typeGetter} gives a blank string or one with
+     * surrounding whitespace, since the criteria would hold another string than the getter gave. The result is the {@link DcbCriteria} written by hand for the same events, so
      * {@code DcbSnapshotKeys.canonicalKey} gives both the same key.
      */
     DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter);

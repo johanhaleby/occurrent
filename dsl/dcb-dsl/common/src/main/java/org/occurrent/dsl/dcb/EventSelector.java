@@ -89,7 +89,7 @@ public record EventSelector<E>(Set<Class<? extends E>> types, Set<Tag> tags, Set
             Tag[] alternatives = anyOfTags.toArray(Tag[]::new);
             return DcbCriteria.tagsAnyOf(alternatives[0], Arrays.copyOfRange(alternatives, 1, alternatives.length));
         }
-        Set<String> cloudEventTypes = types.isEmpty() ? Set.of() : new LinkedHashSet<>(DeclaredEventTypes.cloudEventTypesOf(types, typeGetter));
+        Set<String> cloudEventTypes = types.isEmpty() ? Set.of() : new LinkedHashSet<>(DeclaredEventTypes.exactCloudEventTypesOf(types, typeGetter));
         DcbCriterion criterion = new DcbCriterion(cloudEventTypes, tags);
         return anyOfTags.isEmpty() ? criterion : criterion.tagsAnyOf(anyOfTags);
     }
