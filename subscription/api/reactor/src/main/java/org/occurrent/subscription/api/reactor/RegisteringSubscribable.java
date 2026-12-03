@@ -101,6 +101,11 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@code bufferIfNotLive} is {@code false} and report that refusal accurately. Mirrors the blocking
      * {@code RegisteringSubscribable.RoutingAction}.
      * <p>
+     * Dispatch, in this class, means handing the event to the handler behind the action. Calling the action is not
+     * dispatch, since the action may refuse the event, or decline it, before it gets that far, so a
+     * {@link Refusal} is decided before dispatch, apart from the case it names where the handler already ran for the
+     * event.
+     * <p>
      * Public so a same-package-but-not-a-subclass caller reached through a {@code protected} pass-through, the
      * shape {@code org.occurrent.subscription.push.reactor.PushSubscriptionModel} exposes to
      * {@code CatchupThenPushSubscriptionModel} for exactly this, can still name the type. The registration entry
@@ -576,7 +581,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
 
     /**
      * For a subclass declared {@link Consumers#ONE}: evaluate its at-most-one registration's eligibility exactly
-     * once, dispatch that registration's action if the matcher accepted, then tell {@code matchObserver} the
+     * once, call that registration's action if the matcher accepted, then tell {@code matchObserver} the
      * {@link RoutingOutcome}, deciding between {@link RoutingOutcome#DELIVERED} and {@link RoutingOutcome#DEFERRED}
      * from what the action itself reports rather than assuming delivery ahead of it.
      * <p>
@@ -593,10 +598,11 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link RoutingOutcome#FILTERED}, since a filter that failed to answer did not decline the event, and that
      * throwing matcher's exception still propagates once {@code matchObserver} has been told. A matcher that fails
      * any other way, an undeclared checked exception or an {@link Error} other than an {@link AssertionError},
-     * propagates without {@code matchObserver} being told at all. Whatever {@code matchObserver} itself then throws while
+     * propagates without {@code matchObserver} being told at all. What {@code matchObserver} itself then throws while
      * being told, a checked exception included, is suppressed onto the matcher's original exception rather than
-     * replacing it, so a badly behaved {@code matchObserver} can never change which exception, or whose, a caller
-     * sees for a matcher that threw.
+     * replacing it, except when it throws that same instance, which attaches nothing. A badly behaved
+     * {@code matchObserver} can therefore never change which exception, or whose, a caller sees for a matcher that
+     * threw.
      * <p>
      * A matched registration's {@link RoutingAction} erroring with anything but a {@link RoutingAction.Refusal} is
      * still reported {@link RoutingOutcome#DELIVERED}, since the action was genuinely invoked,
@@ -614,8 +620,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
      * <p>
      * Restricted to {@link Consumers#ONE} because sharing one evaluation across more than one registration would
-     * mean deciding every registration's eligibility before dispatching any of them, changing which registration's
-     * error a caller sees first. With at most one registration that reordering cannot happen, which is what makes
+     * mean deciding every registration's eligibility before offering the event to any of them, changing which
+     * registration's error a caller sees first. With at most one registration that reordering cannot happen, which is what makes
      * this safe where restructuring {@link #route(CloudEvent)} itself would not be. That check runs eagerly, not
      * deferred, since it is a caller error rather than model state.
      *
@@ -625,9 +631,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * @param matchObserver   Told this event's {@link RoutingOutcome} at most once, after its registration's action
      *                        (if any) has run, whether that action completed, declined, or errored. The paragraphs
      *                        above name the three failures it is not told about at all, two from the matcher and
-     *                        one from the action. Whatever it throws is suppressed onto the failure this method is
+     *                        one from the action. What it throws is suppressed onto the failure this method is
      *                        already propagating, a matcher that threw, an action that errored or a refusal, and
-     *                        propagates on its own when there is no such failure.
+     *                        propagates on its own when there is no such failure. When it throws the very instance
+     *                        that failure is, nothing is attached, since a throwable cannot suppress itself.
      *                        {@link RoutingOutcome#DELIVERED} arrives both ways.
      * @return A {@link Mono} that completes when the action, if any ran, has completed.
      */
@@ -707,9 +714,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                                 if (error instanceof Error && !(error instanceof AssertionError)) {
                                     return Mono.<Boolean>error(error);
                                 }
-                                // A RoutingAction.Refusal is decided before any dispatch was attempted
-                                // (ReactiveHandover's catch-up failure, say), never a delivery, so this reports
-                                // whichever of NOT_DELIVERABLE or REFUSED refusal.outcome() decided, never
+                                // A RoutingAction.Refusal is decided before the event was dispatched
+                                // (ReactiveHandover's catch-up failure, say), apart from the case it names, and is never
+                                // a delivery, so this reports whichever of NOT_DELIVERABLE or REFUSED
+                                // refusal.outcome() decided, never
                                 // DELIVERED, and the wrapped cause is what propagates, unchanged. Any other error
                                 // means the action was invoked, which is what DELIVERED has always meant; whether the
                                 // eventual fold succeeds or errors is a separate signal (RoutingOutcome's own javadoc

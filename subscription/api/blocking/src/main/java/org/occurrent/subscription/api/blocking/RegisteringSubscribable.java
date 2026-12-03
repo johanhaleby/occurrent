@@ -100,6 +100,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * this method runs rather than guessed beforehand, so a caller wrapping a catch-up-then-live engine can refuse
      * without buffering when {@code bufferIfNotLive} is {@code false} and report that refusal accurately.
      * <p>
+     * Dispatch, in this class, means handing the event to the handler behind the action. Calling the action is not
+     * dispatch, since the action may refuse the event, or decline it, before it gets that far, so a
+     * {@link Refusal} is decided before dispatch.
+     * <p>
      * Public so a same-package-but-not-a-subclass caller reached through a {@code protected} pass-through, the
      * shape {@link org.occurrent.subscription.push.blocking.PushSubscriptionModel} exposes to
      * {@code CatchupThenPushSubscriptionModel} for exactly this, can still name the type. The registration entry
@@ -564,7 +568,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
 
     /**
      * For a subclass declared {@link Consumers#ONE}: evaluate its at-most-one registration's eligibility exactly
-     * once, dispatch that registration's action if the matcher accepted, then tell {@code matchObserver} the
+     * once, call that registration's action if the matcher accepted, then tell {@code matchObserver} the
      * {@link RoutingOutcome}, deciding between {@link RoutingOutcome#DELIVERED} and {@link RoutingOutcome#DEFERRED}
      * from what the action itself reports rather than assuming delivery ahead of it.
      * <p>
@@ -582,10 +586,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * throwing matcher's exception still propagates to the caller once {@code matchObserver} has been told. A
      * matcher that fails any other way, an undeclared checked exception or an {@link Error} other than an
      * {@link AssertionError}, propagates without {@code matchObserver} being told at all, exactly as an action
-     * failing those two ways does. Whatever {@code matchObserver} itself then throws while being told,
+     * failing those two ways does. What {@code matchObserver} itself then throws while being told,
      * a checked exception included, is suppressed onto the matcher's original exception rather than replacing it,
-     * so a badly behaved {@code matchObserver} can never change which exception, or whose, a caller sees for a
-     * matcher that threw.
+     * except when it throws that same instance, which attaches nothing. A badly behaved {@code matchObserver} can
+     * therefore never change which exception, or whose, a caller sees for a matcher that threw.
      * <p>
      * A matched registration's {@link RoutingAction} throwing a {@link RuntimeException} other than a
      * {@link RoutingAction.Refusal}, or an {@link AssertionError}, is still reported
@@ -593,8 +597,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * invoked, which is what {@link RoutingOutcome#DELIVERED} has always meant regardless of what the action does
      * with the event afterward, and that exception then still propagates to the caller once {@code matchObserver}
      * has been told. An action that fails any other way, an undeclared checked exception or an {@link Error} other
-     * than an {@link AssertionError}, propagates without {@code matchObserver} being told at all. An engine-level
-     * refusal a {@link RoutingAction} makes deliberately, by
+     * than an {@link AssertionError}, propagates without {@code matchObserver} being told at all. An action that
+     * declines the event deliberately, by
      * returning {@code false} rather than throwing, is a different thing entirely and is what decides
      * {@link RoutingOutcome#DEFERRED} instead.
      * <p>
@@ -605,8 +609,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
      * <p>
      * Restricted to {@link Consumers#ONE} because sharing one evaluation across more than one registration would
-     * mean deciding every registration's eligibility before dispatching any of them, changing which registration's
-     * exception a caller sees first. With at most one registration that reordering cannot happen, which is what
+     * mean deciding every registration's eligibility before offering the event to any of them, changing which
+     * registration's exception a caller sees first. With at most one registration that reordering cannot happen, which is what
      * makes this safe where restructuring {@link #route(CloudEvent)} itself would not be.
      *
      * @param cloudEvent      The event to route.
@@ -615,9 +619,11 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * @param matchObserver   Told this event's {@link RoutingOutcome} at most once, after its registration's
      *                        action (if any) has run, whether that action returned or threw. The paragraphs above
      *                        name the four failures it is not told about at all, two from the matcher and the same
-     *                        two from the action. Whatever it throws is suppressed onto the exception this method
+     *                        two from the action. What it throws is suppressed onto the exception this method
      *                        is already propagating, a matcher that threw, an action that threw or a refusal, and
-     *                        propagates on its own when there is no such exception.
+     *                        propagates on its own when there is no such exception. When it throws the very
+     *                        instance that exception is, nothing is attached, since a throwable cannot suppress
+     *                        itself.
      *                        {@link RoutingOutcome#DELIVERED} arrives both ways.
      */
     protected final void routeReportingMatch(CloudEvent cloudEvent, boolean bufferIfNotLive, BiConsumer<CloudEvent, RoutingOutcome> matchObserver) {
