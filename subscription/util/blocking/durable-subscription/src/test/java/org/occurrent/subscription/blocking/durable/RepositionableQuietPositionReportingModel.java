@@ -19,6 +19,7 @@ package org.occurrent.subscription.blocking.durable;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
@@ -36,6 +37,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * delivers nothing again, as a MongoDB model does.
  * From {@link #keepingTheDefaultRestartsAt()} it answers {@code restartsAt} through the default of
  * {@link RepositionableSubscriptions}, which is false, and still resumes at the checkpoint it is given.
+ * From {@link #refusingTheResumeOfARunningSubscription()} a resume at a position of a subscription that is not paused
+ * throws {@link SubscriptionAlreadyRunningException}, and {@code start(true)} resumes every paused subscription from
+ * its own position, as the MongoDB models do.
  * A pause returns at once, as the pause of a wrapped model does that stops waiting for a handler that is still running.
  */
 final class RepositionableQuietPositionReportingModel extends QuietPositionReportingModel implements RepositionableSubscriptions {
@@ -45,22 +49,36 @@ final class RepositionableQuietPositionReportingModel extends QuietPositionRepor
     final AtomicInteger plainResumes = new AtomicInteger();
     private final boolean continuesFromItsOwnPositionForAGlobalCheckpoint;
     private final boolean keepsTheDefaultRestartsAt;
+    private final boolean refusesTheResumeOfARunningSubscription;
 
     RepositionableQuietPositionReportingModel() {
-        this(false, false);
+        this(false, false, false);
     }
 
-    private RepositionableQuietPositionReportingModel(boolean continuesFromItsOwnPositionForAGlobalCheckpoint, boolean keepsTheDefaultRestartsAt) {
+    private RepositionableQuietPositionReportingModel(boolean continuesFromItsOwnPositionForAGlobalCheckpoint, boolean keepsTheDefaultRestartsAt, boolean refusesTheResumeOfARunningSubscription) {
         this.continuesFromItsOwnPositionForAGlobalCheckpoint = continuesFromItsOwnPositionForAGlobalCheckpoint;
         this.keepsTheDefaultRestartsAt = keepsTheDefaultRestartsAt;
+        this.refusesTheResumeOfARunningSubscription = refusesTheResumeOfARunningSubscription;
     }
 
     static RepositionableQuietPositionReportingModel continuingFromItsOwnPositionForAGlobalCheckpoint() {
-        return new RepositionableQuietPositionReportingModel(true, false);
+        return new RepositionableQuietPositionReportingModel(true, false, false);
     }
 
     static RepositionableQuietPositionReportingModel keepingTheDefaultRestartsAt() {
-        return new RepositionableQuietPositionReportingModel(false, true);
+        return new RepositionableQuietPositionReportingModel(false, true, false);
+    }
+
+    static RepositionableQuietPositionReportingModel refusingTheResumeOfARunningSubscription() {
+        return new RepositionableQuietPositionReportingModel(false, false, true);
+    }
+
+    // Runs each paused subscription again from its own position, with nothing redelivered
+    @Override
+    public void start(boolean resumeSubscriptionsAutomatically) {
+        if (refusesTheResumeOfARunningSubscription && resumeSubscriptionsAutomatically) {
+            paused.clear();
+        }
     }
 
     @Override
@@ -92,6 +110,9 @@ final class RepositionableQuietPositionReportingModel extends QuietPositionRepor
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+        if (refusesTheResumeOfARunningSubscription && !paused.contains(subscriptionId)) {
+            throw new SubscriptionAlreadyRunningException(subscriptionId);
+        }
         paused.remove(subscriptionId);
         resumedAt.add(((StartAt.StartAtCheckpoint) startAt).checkpoint);
         return subscription(subscriptionId);

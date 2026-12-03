@@ -260,24 +260,37 @@ final class CheckpointRegistration {
         stored(position);
     }
 
-    // Called holding deliveryLock and saveLock by a resume at the checkpoint stored, with the read of it. Another node
-    // can have stored it while the subscription was paused, so it is what this registration compares with from now on,
-    // whatever the wrapped model does with it. It covers the deliveries read before the resume, while it stays stored,
-    // only when the wrapped model restarts there, since one that goes on from its own position delivers none of those
-    // again
-    void resumedAtStored(Checkpoint stored, boolean restartsThere) {
+    // Called holding deliveryLock and saveLock by a resume at the checkpoint stored, with the read of it, before the
+    // wrapped model is asked to resume there. Another node can have stored it while the subscription was paused, so it
+    // is what this registration compares with from now on, whatever the wrapped model does with it. Answers the count
+    // of resumes with this resume counted
+    long resumedAtStored(Checkpoint stored) {
         repositioning();
-        if (restartsThere) {
-            repositionMayBeStored(stored, stored);
-        } else if (!storedKnown || !stored.asString().equals(storedPosition)) {
-            // Maybe stored by another node, so no quiet position is saved over it before a delivery stores its checkpoint
+        if (!storedKnown || !stored.asString().equals(storedPosition)) {
+            // Maybe stored by another node, so no quiet position is saved over it before a delivery stores its
+            // checkpoint or the wrapped model restarts there
             storedBeforeAnyDelivery = false;
         }
         stored(stored);
+        return repositions;
     }
 
-    // Called holding saveLock, once the write of a resume at a position threw, and by a resume at the checkpoint stored
-    // that the wrapped model restarts at. The position counts as the resume's if a read finds it stored
+    // Called holding deliveryLock and saveLock once the wrapped model has restarted at the checkpoint stored that a
+    // resume noted when resumedAtStored answered repositionsWhenNoted. That checkpoint then covers the deliveries read
+    // before the resume while it stays stored. Not called when the wrapped model refused the resume, since a start of
+    // its own can have gone on from its own position meanwhile, which delivers none of those again. Does nothing once
+    // another resume or restart has moved the count since
+    void restartedAtStored(Checkpoint stored, long repositionsWhenNoted) {
+        if (repositions == repositionsWhenNoted) {
+            String position = stored.asString();
+            repositionOfPrevious = repositionAt(position);
+            latestReposition = new Reposition(repositions, position);
+            decide();
+        }
+    }
+
+    // Called holding saveLock, once the write of a resume at a position has returned or thrown. The position counts as
+    // the resume's if a read finds it stored
     void repositionMayBeStored(Checkpoint position, @Nullable Checkpoint previous) {
         repositionOfPrevious = previous == null ? Reposition.NONE : repositionAt(previous.asString());
         latestReposition = new Reposition(repositions, position.asString());
