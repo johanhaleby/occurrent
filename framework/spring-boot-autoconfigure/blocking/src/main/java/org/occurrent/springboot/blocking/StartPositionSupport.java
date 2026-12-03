@@ -32,6 +32,7 @@ import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
 import org.occurrent.springboot.common.OccurrentProperties;
 import org.occurrent.springboot.common.StartupWorkaround;
 import org.occurrent.springboot.common.SubscriptionResumePoints;
+import org.occurrent.springboot.common.internal.AsynchronousSubscribables;
 import org.occurrent.springboot.common.internal.LiveStartCheckpoints;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DcbStartAt;
@@ -40,6 +41,9 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.RegisteringSubscribable;
+import org.occurrent.subscription.api.blocking.Subscribable;
+import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.api.blocking.internal.StartPositionPin;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -80,8 +84,9 @@ import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME;
  * It also holds the start boundary of the application context, the live start the event store reports when its bean
  * is created. A first start that goes straight to live begins there, so an event written while the application starts
  * reaches it. A bean built after startup begins at a boundary read when it is created. Over a checkpoint storage the
- * store starter doesn't know to compare with the boundary, the start is the one it was in 0.34.0, except NOW under
- * SAME_AS_START_AT, which stores nothing and still begins at the boundary.
+ * store starter doesn't know to compare with the boundary, or on a subscription model without a
+ * {@link DurableSubscriptionModel}, the start is the one it was in 0.34.0, except NOW under SAME_AS_START_AT, which
+ * stores nothing and still begins at the boundary.
  */
 class StartPositionSupport {
 
@@ -258,8 +263,8 @@ class StartPositionSupport {
     // boundary instead of wherever the feed has reached when the model subscribes (issue 979). NOW under
     // SAME_AS_START_AT stores nothing and starts the live model at the boundary. Every other one pins the boundary as
     // the first checkpoint and starts at the checkpoint the pin settled, see startAtTheSettledCheckpoint. Without a
-    // boundary, with a stored checkpoint the pin kept, or over a storage the store starter doesn't know to compare with
-    // the boundary, the start is the one it was before.
+    // boundary, with a stored checkpoint the pin kept, over a storage the store starter doesn't know to compare with
+    // the boundary, or on a model without a DurableSubscriptionModel, the start is the one it was before.
     private StartAt liveOnlyStart(String subscriptionId, boolean now, ResumeBehavior resumeBehavior) {
         @Nullable Checkpoint boundary = startBoundaryFor(subscriptionId);
         if (boundary != null) {
@@ -347,10 +352,15 @@ class StartPositionSupport {
     // Nothing is pinned over a storage the store starter doesn't know to compare with the boundary, since it would keep
     // a checkpoint another node stored after the boundary was read. The subscription then starts as in 0.34.0, and its
     // durable model reads storage before it reads the position it records.
+    //
+    // Nothing is pinned either unless the subscription runs on a DurableSubscriptionModel, the model the pin is a first
+    // checkpoint for. Another model can refuse the start, as CatchupThenPushSubscriptionModel refuses every start but
+    // its default, and can read any checkpoint stored under the id as its own, so a pin it never took would make its
+    // next start skip the history.
     private @Nullable Checkpoint pinOverNothingStored(String subscriptionId, Checkpoint boundary) {
         @Nullable CheckpointStorage checkpointStorage = applicationContext.getBeanProvider(CheckpointStorage.class).getIfUnique();
         @Nullable LiveStartCheckpoints checkpoints = applicationContext.getBeanProvider(LiveStartCheckpoints.class).getIfUnique();
-        if (checkpointStorage == null || checkpoints == null || !checkpoints.ordersCheckpointsIn(checkpointStorage)) {
+        if (checkpointStorage == null || checkpoints == null || !checkpoints.ordersCheckpointsIn(checkpointStorage) || !runsOnADurableModel()) {
             return null;
         }
         boolean checkpointAlreadyExisted = checkpointStorage.exists(subscriptionId);
@@ -362,6 +372,29 @@ class StartPositionSupport {
             return settled;
         }
         return null;
+    }
+
+    // Resolved the way the starter's subscription DSLs resolve the model they subscribe through. A model that isn't
+    // unique, or a proxy without a single target, counts as no durable model
+    private boolean runsOnADurableModel() {
+        @Nullable Object model;
+        try {
+            model = AsynchronousSubscribables.resolve(applicationContext, Subscribable.class, RegisteringSubscribable.class);
+        } catch (NoSuchBeanDefinitionException e) {
+            return false;
+        }
+        while (model != null) {
+            if (AopUtils.isAopProxy(model)) {
+                model = AopProxyUtils.getSingletonTarget(model);
+            } else if (model instanceof DurableSubscriptionModel) {
+                return true;
+            } else if (model instanceof SubscriptionModelWrapper wrapper) {
+                model = wrapper.getWrappedSubscriptionModel();
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     // Refused before the pin writes anything, where the first checkpoint could only be written unconditionally. The
