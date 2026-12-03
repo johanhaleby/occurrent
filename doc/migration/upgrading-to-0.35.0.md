@@ -5267,18 +5267,50 @@ code compiles unchanged, there is no OpenRewrite recipe, and nothing stored chan
 `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` accepted no retry strategy in 0.34.0, so the
 first failing call to MongoDB, for example during a failover, reached the caller. In 0.35.0 each retries a call that fails
 with a failure that can pass on its own, such as a lost connection, a server selection timeout or a primary that stepped down.
-A refused command or a failed login is not retried.
+A refused command or a failed login is not retried, and neither is a `MongoOperationTimeoutException`, which the driver throws
+when the `timeoutMS` you set on the client runs out.
 
-The snapshot stores try a call up to 10 times with a backoff from 100 milliseconds to 2 seconds, about 11 seconds in all.
+The snapshot stores try a call up to 10 times and wait between attempts with a backoff from 100 milliseconds up to 2 seconds.
+The blocking store waits 11.1 seconds in all, and the reactive store adds random jitter to each wait, so its total differs
+from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds unless you set
+another. A call made while MongoDB can't be reached then fails after about 5 minutes, where 0.34.0 failed after about 30 seconds.
+
 `PositionBackfill` retries until MongoDB answers, because it is a one-off job that should survive a failover.
+A connection string with a host nobody answers on or a replica set name no member has looks the same as a server that is
+down, so a backfill started with it retries, with a warning about every 32 seconds, until you stop it.
 A retried call in `PositionBackfill` can reserve a position that it then does not use, so the positions can have gaps. It never reuses one.
 
 ### Who is affected
 
-Code that built one of the three with the old constructor and relied on the first failure reaching it, for example a
-command that fails fast while MongoDB is down. A save to a snapshot store can now take up to about 11 seconds to fail.
+- Code that built one of the three with the old constructor and relied on the first failure reaching it, for example a
+  command that fails fast while MongoDB is down.
+- Applications on `occurrent-mongodb-spring-boot-starter` or `occurrent-mongodb-reactive-spring-boot-starter` with a
+  `@Snapshot` that names no store while the application declares no `SnapshotStore` bean. The starter builds that store with
+  the default retry.
+- Scripts that run `PositionBackfill` and expect it to exit with an error when MongoDB can't be reached.
 
 ### What to do
 
-Pass your own strategy to the new constructor. `RetryStrategy.none()` gives the 0.34.0 behaviour, and the reactive store takes a
-`reactor.util.retry.Retry`. Nothing else changes, and nothing stored changes.
+Pass your own strategy to the new constructor. `RetryStrategy.none()` gives the 0.34.0 behaviour to the blocking store and
+`PositionBackfill`:
+
+```java
+new SpringMongoSnapshotStore<>(mongoOperations, State.class, "snapshots", RetryStrategy.none());
+```
+
+For the reactive store, pass `Retry.max(0).filter(error -> false)`. A plain `Retry.max(0)` also fails on the first attempt,
+but with Reactor's `RetryExhaustedException` wrapping the exception the call failed with:
+
+```java
+new ReactiveSpringMongoSnapshotStore<>(mongoOperations, State.class, "snapshots", Retry.max(0).filter(error -> false));
+```
+
+With a Spring Boot starter, declare the store as a bean of your own, built with the constructor above, and name it with
+`storeName` on the `@Snapshot`. Use the collection the starter used, `occurrent-snapshot-` followed by the snapshot id,
+to keep the snapshots stored so far. You can also declare your own `DefaultSnapshotStoreProvider` bean, or
+`DefaultReactiveSnapshotStoreProvider` for the reactive starter, which replaces the starter's for every `@Snapshot` that
+names no store.
+
+To make `PositionBackfill` give up, pass a strategy with a limit, for example
+`RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)`. Nothing else
+changes, and nothing stored changes.
