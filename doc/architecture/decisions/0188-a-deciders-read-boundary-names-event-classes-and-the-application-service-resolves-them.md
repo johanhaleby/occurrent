@@ -109,8 +109,8 @@ Every path that runs a decider holds a `DcbApplicationService`, so one method re
 the type strings that converter's `getCloudEventType` returns. They are the strings the service writes only when that
 getter returns the type the converter's conversion writes. A `GenericCloudEventConverter` built with the two-argument
 constructor doesn't promise that, since its getter is the simple class name whatever its conversion writes, and the
-three-argument constructor is where its user gives the getter. The strings are also the ones the converter returns
-at resolution, with surrounding whitespace stripped, which the consequences below spell out. A
+three-argument constructor is where its user gives the getter. They are exactly the strings the converter returns
+at resolution. A result with surrounding whitespace is refused, which the consequences below spell out. A
 `CloudEventTypeMapper` is optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users
 without class-based boundaries.
 
@@ -138,9 +138,12 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 ## Consequences
 
 - Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into type
-  strings through its converter, so the boundary follows the type mapper. The type a class selector resolves to is the
-  string the converter's getter returns at resolution with surrounding whitespace stripped, so that selector doesn't
-  match an event stored under another string. This ADR doesn't decide how to rename a persisted type.
+  strings through its converter, so the boundary follows the type mapper. The type a class selector resolves to is
+  exactly the string the converter's getter returns at resolution, so that selector doesn't match an event stored under
+  another string. A getter result with surrounding whitespace, or a blank one, is refused with an
+  `IllegalArgumentException` that names the event class and the string. `DcbCriterion` strips the type strings it is
+  given, and a stripped `OrderPlaced` doesn't match an event a converter stored as `OrderPlaced `. This ADR doesn't
+  decide how to rename a persisted type.
 - `DcbCriteria`, `DcbSnapshotKeys.canonicalKey`, the marker versions and the consistency tokens don't change. A decider
   that keeps its `DcbCriteria` gets the same criteria and the same snapshot key. A decider whose boundary moves to
   classes usually gets a different `DcbCriteria`, so a new snapshot key and one full read before the next snapshot, which is
