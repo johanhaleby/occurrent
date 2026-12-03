@@ -1349,7 +1349,10 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      * store it once the resumed subscription has started saving the checkpoint of one of its own events or a quiet
      * position, or has stored the position it restarts from after its history was lost. Neither does a quiet position
      * read before the pause. So the stored checkpoint doesn't move back. A quiet position read after a resume to the
-     * stored checkpoint is saved as before when {@code restartsAt} answers {@code true} for it. The MongoDB models
+     * stored checkpoint is saved as before when the subscription was paused, {@code restartsAt} answers {@code true}
+     * for it and the wrapped model has resumed there. When the wrapped model throws instead, for example
+     * {@link SubscriptionAlreadyRunningException} after its own start ran the subscription again from its own position,
+     * a quiet position is saved only once the stored checkpoint is at or after the latest event. The MongoDB models
      * answer {@code false} for a checkpoint their change stream can't open at, such as a catch-up's position, and go on
      * from their own position, so a quiet position is then saved only once the stored checkpoint is at or after the
      * latest event, for example after a later event stored its checkpoint. A subscription that has delivered no event
@@ -1468,14 +1471,21 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 boolean paused = getWrappedSubscriptionModel().isPaused(subscriptionId);
                 // Not waited for either, since a save holds its saveLock through its storage call. Checked again while
                 // they are held, since a save is numbered before it lets its saveLock go
-                AtomicBoolean noted = new AtomicBoolean();
+                AtomicReference<long @Nullable []> noted = new AtomicReference<>();
                 underLocksIfFree(deliveryThenSaveLocksOf(read.writing), () -> {
                     if (!movedSincePrepared(subscriptionId, read)) {
-                        resumedAtStored(read.writing, resumeAt, paused, repositionable);
-                        noted.set(true);
+                        noted.set(resumedAtStored(read.writing, resumeAt));
                     }
                 });
-                return noted.get() ? Optional.of(repositionable.resumeSubscription(subscriptionId, StartAt.checkpoint(resumeAt))) : Optional.empty();
+                long[] counts = noted.get();
+                if (counts == null) {
+                    return Optional.empty();
+                }
+                Subscription resumed = repositionable.resumeSubscription(subscriptionId, StartAt.checkpoint(resumeAt));
+                // Skipped while a delivery or save of the id holds the locks, as above. The stored checkpoint then
+                // doesn't cover the deliveries read before the resume
+                underLocksIfFree(deliveryThenSaveLocksOf(read.writing), () -> restartedAtStored(read.writing, resumeAt, counts, paused, repositionable));
+                return Optional.of(resumed);
             } finally {
                 idLock.lock.unlock();
             }
@@ -1514,20 +1524,26 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 // isn't paused here too, since a resume that doesn't go through this model, such as the wrapped model's
                 // own start, can come after that check, and a pause on another thread before the wrapped model resumes.
                 // A save read before the count moved is then refused, which delivers an event again on a restart but
-                // skips none
+                // skips none. The stored checkpoint covers the deliveries read before only once the wrapped model has
+                // restarted there, so after a wrapped model's own start that the resume then fails on, no quiet
+                // position is saved past an event whose checkpoint wasn't stored
                 boolean paused = getWrappedSubscriptionModel().isPaused(subscriptionId);
                 List<CheckpointRegistration> writing = registrationsWritingFor(subscriptionId);
                 AtomicReference<@Nullable Checkpoint> resumeAt = new AtomicReference<>();
+                AtomicReference<long @Nullable []> noted = new AtomicReference<>();
                 underLocks(deliveryThenSaveLocksOf(writing), () -> {
                     Checkpoint checkpoint = readAndStampToResumeAt(subscriptionId, registration, before).checkpoint();
                     if (checkpoint != null) {
-                        resumedAtStored(writing, checkpoint, paused, repositionable.get());
+                        noted.set(resumedAtStored(writing, checkpoint));
                         resumeAt.set(checkpoint);
                     }
                 });
                 Checkpoint stored = resumeAt.get();
                 if (stored != null) {
-                    return repositionable.get().resumeSubscription(subscriptionId, StartAt.checkpoint(stored));
+                    Subscription resumed = repositionable.get().resumeSubscription(subscriptionId, StartAt.checkpoint(stored));
+                    long[] counts = Objects.requireNonNull(noted.get());
+                    underLocks(deliveryThenSaveLocksOf(writing), () -> restartedAtStored(writing, stored, counts, paused, repositionable.get()));
+                    return resumed;
                 }
             }
         }
@@ -1572,17 +1588,32 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     private record ReadToResume(@Nullable Checkpoint checkpoint, @Nullable Numbered stamp) {
     }
 
-    // A resume at the stored checkpoint, with no checkpoint to write. A handler the pause stopped waiting for, or a
-    // quiet position handed out before, would store a checkpoint of the run this replaces over it, so their saves are
-    // refused whatever restartsAt answers. Another node can have stored the checkpoint while the subscription was
-    // paused, so a quiet save compares with it rather than with what this node stored last. The stored checkpoint
-    // covers the deliveries read before only when the subscription was paused. One that runs again by now, after a
-    // resume that didn't go through this model, gets SubscriptionAlreadyRunningException from the MongoDB models, which
-    // then deliver none of them again. Callers hold the locks of deliveryThenSaveLocksOf(writing)
-    private static void resumedAtStored(List<CheckpointRegistration> writing, Checkpoint checkpoint, boolean paused, RepositionableSubscriptions repositionable) {
-        boolean restartsThere = paused && repositionable.restartsAt(checkpoint);
-        writing.forEach(writer -> writer.resumedAtStored(checkpoint, restartsThere));
+    // A resume at the stored checkpoint, with no checkpoint to write, before the wrapped model is asked to resume there.
+    // A handler the pause stopped waiting for, or a quiet position handed out before, would store a checkpoint of the
+    // run this replaces over it, so their saves are refused whatever restartsAt answers. Another node can have stored
+    // the checkpoint while the subscription was paused, so a quiet save compares with it rather than with what this
+    // node stored last. Answers the count each registration in writing moved to, for restartedAtStored. Callers hold
+    // the locks of deliveryThenSaveLocksOf(writing)
+    private static long[] resumedAtStored(List<CheckpointRegistration> writing, Checkpoint checkpoint) {
+        long[] noted = new long[writing.size()];
+        for (int i = 0; i < noted.length; i++) {
+            noted[i] = writing.get(i).resumedAtStored(checkpoint);
+        }
         writing.forEach(CheckpointRegistration::decideQuietTicks);
+        return noted;
+    }
+
+    // Once the wrapped model has resumed at the stored checkpoint. That checkpoint covers the deliveries read before
+    // the resume only when the subscription was paused before the read and the wrapped model restarts there. A
+    // subscription the wrapped model's own start runs again meanwhile goes on from its own position, and the MongoDB
+    // models then refuse the resume with SubscriptionAlreadyRunningException and deliver none of them again, so a
+    // refused resume never gets here. Callers hold the locks of deliveryThenSaveLocksOf(writing)
+    private static void restartedAtStored(List<CheckpointRegistration> writing, Checkpoint checkpoint, long[] noted, boolean paused, RepositionableSubscriptions repositionable) {
+        if (paused && repositionable.restartsAt(checkpoint)) {
+            for (int i = 0; i < noted.length; i++) {
+                writing.get(i).restartedAtStored(checkpoint, noted[i]);
+            }
+        }
     }
 
     private Numbered wroteTo(String subscriptionId) {

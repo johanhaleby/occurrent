@@ -670,6 +670,40 @@ class CheckpointRegistrationTest {
         }
 
         @Test
+        void a_resume_the_wrapped_model_refused_does_not_let_a_quiet_save_cover_a_delivery_whose_checkpoint_was_declined() {
+            // Given an event whose checkpoint the persist predicate declined
+            deliverStored("e");
+            Delivery declined = registration.delivering(event());
+            end(declined, null);
+            asked.clear();
+
+            // When the resume noted the checkpoint stored and the wrapped model then refused to restart there
+            plainResumeAt("c", false);
+            quietTick("q1", Write.RETURNS);
+
+            // Then
+            assertThat(asked).containsExactly("tick off");
+            assertThat(stored).isEqualTo("c");
+        }
+
+        @Test
+        void a_resume_the_wrapped_model_restarted_at_the_stored_checkpoint_lets_a_quiet_save_cover_a_delivery_whose_checkpoint_was_declined() {
+            // Given an event whose checkpoint the persist predicate declined
+            deliverStored("e");
+            Delivery declined = registration.delivering(event());
+            end(declined, null);
+            asked.clear();
+
+            // When the resume noted the checkpoint stored and the wrapped model then restarted there
+            plainResumeAt("c", true);
+            quietTick("q1", Write.RETURNS);
+
+            // Then
+            assertThat(asked).containsExactly("save q1");
+            assertThat(stored).isEqualTo("q1");
+        }
+
+        @Test
         void a_checkpoint_stored_by_another_node_keeps_quiet_ticks_off_for_a_subscription_whose_start_position_is_stored_and_that_delivered_nothing() {
             // Given
             stored = "s";
@@ -1406,14 +1440,19 @@ class CheckpointRegistrationTest {
         registration.decideQuietTicks();
     }
 
-    // What a plain resume at the checkpoint stored does under both locks, when the checkpoint is what the storage holds
+    // What a plain resume at the checkpoint stored does under both locks, when the checkpoint is what the storage holds.
+    // A wrapped model that restarts there succeeded, so the stored checkpoint covers the deliveries read before. One
+    // that doesn't restart there, or refused the resume, never credits that
     private void plainResumeAt(String checkpoint, boolean restartsThere) {
         stored = checkpoint;
         registration.deliveryLock.lock();
         try {
             registration.saveLock.lock();
             try {
-                registration.resumedAtStored(at(checkpoint), restartsThere);
+                long noted = registration.resumedAtStored(at(checkpoint));
+                if (restartsThere) {
+                    registration.restartedAtStored(at(checkpoint), noted);
+                }
             } finally {
                 registration.saveLock.unlock();
             }
