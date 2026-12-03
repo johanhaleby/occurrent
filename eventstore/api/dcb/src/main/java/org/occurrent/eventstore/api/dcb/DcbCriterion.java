@@ -141,7 +141,7 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
                 .collect(toUnmodifiableSet());
     }
 
-    // A stored type is matched exactly, so a criterion with a stripped copy of a padded type would never read it
+    // A stored type is matched exactly, so a criterion with a stripped copy of a padded type would never read it. WrittenEventTypes in application-service-common applies the same test to the types a converter writes
     private static void refuseBlankOrPadded(Set<String> values, String name) {
         for (String value : values) {
             if (value.isBlank()) {

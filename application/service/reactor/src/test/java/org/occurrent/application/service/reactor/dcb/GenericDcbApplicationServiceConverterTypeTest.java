@@ -120,6 +120,37 @@ class GenericDcbApplicationServiceConverterTypeTest {
     }
 
     @Test
+    void refuses_to_append_when_the_converter_writes_a_type_with_whitespace_around_it_and_writes_nothing() {
+        var applicationService = serviceWith(new FixedTypeConverter("OrderPlaced "));
+        AtomicInteger decisions = new AtomicInteger();
+
+        StepVerifier.create(applicationService.execute(DcbCriteria.tags(TAG), events -> {
+                    decisions.incrementAndGet();
+                    return List.of(new OrderPlaced("1"));
+                }))
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("\"OrderPlaced \"")
+                        .hasMessageContaining("whitespace around it")
+                        .hasMessageContaining("Nothing was written"))
+                .verify();
+
+        assertThat(decisions).hasValue(1);
+        assertThat(requireNonNull(eventStore.read(DcbCriteria.all()).block()).events()).isEmpty();
+    }
+
+    @Test
+    void appends_when_the_converter_writes_a_type_without_whitespace_around_it() {
+        var applicationService = serviceWith(new FixedTypeConverter("OrderPlaced"));
+
+        StepVerifier.create(applicationService.execute(DcbCriteria.tags(TAG), events -> List.of(new OrderPlaced("1"))))
+                .assertNext(result -> assertThat(result.eventCount()).isEqualTo(1))
+                .verifyComplete();
+
+        assertThat(requireNonNull(eventStore.read(DcbCriteria.all()).block()).events()).extracting(CloudEvent::getType).containsExactly("OrderPlaced");
+    }
+
+    @Test
     void refuses_to_append_when_the_converter_returns_another_number_of_cloud_events_than_domain_events_and_writes_nothing() {
         var applicationService = serviceWith(new TypeConverter(false) {
             @Override
@@ -172,6 +203,35 @@ class GenericDcbApplicationServiceConverterTypeTest {
         @Override
         public String getCloudEventType(Class<? extends OrderPlaced> type) {
             return givesSimpleName ? type.getSimpleName() : type.getName();
+        }
+    }
+
+    // Writes the given type and gives the same type from getCloudEventType
+    private static class FixedTypeConverter implements CloudEventConverter<OrderPlaced> {
+        private final String type;
+
+        FixedTypeConverter(String type) {
+            this.type = type;
+        }
+
+        @Override
+        public CloudEvent toCloudEvent(OrderPlaced event) {
+            return CloudEventBuilder.v1()
+                    .withId(UUID.randomUUID().toString())
+                    .withSource(URI.create("urn:test"))
+                    .withType(type)
+                    .withData(event.orderId().getBytes(UTF_8))
+                    .build();
+        }
+
+        @Override
+        public OrderPlaced toDomainEvent(CloudEvent cloudEvent) {
+            return new OrderPlaced(new String(cloudEvent.getData().toBytes(), UTF_8));
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends OrderPlaced> type) {
+            return this.type;
         }
     }
 }

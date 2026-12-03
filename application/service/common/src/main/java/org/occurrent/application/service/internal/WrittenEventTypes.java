@@ -23,9 +23,10 @@ import java.util.Objects;
 import java.util.function.Function;
 
 /**
- * Checks that a converter writes each domain event under the CloudEvent type it gives for the event's class. A DCB
- * criterion built from a class reads the type the converter gives for that class, so an event written under another
- * type is missed by every such read, and the decision and the append condition both run without it.
+ * Checks, before a DCB append writes anything, that a converter writes each domain event under the CloudEvent type it
+ * gives for the event's class, and that no written type has whitespace around it. A DCB criterion built from a class
+ * reads the type the converter gives for that class, so an event written under another type is missed by every such
+ * read. A criterion refuses a type with whitespace around it, so no criterion can name an event written with one.
  */
 public final class WrittenEventTypes {
 
@@ -36,8 +37,9 @@ public final class WrittenEventTypes {
      * @param domainEvents     The domain events the converter was given
      * @param cloudEvents      The CloudEvents the converter returned for them, in the same order
      * @param cloudEventTypeOf The CloudEvent type the converter gives for the class of a domain event
-     * @throws IllegalStateException when the converter returned a different number of CloudEvents, or wrote a
-     *                               CloudEvent under another type than the one it gives for its domain event's class
+     * @throws IllegalStateException when the converter returned a different number of CloudEvents, wrote a
+     *                               CloudEvent under another type than the one it gives for its domain event's class,
+     *                               or wrote a type with whitespace around it
      */
     public static <E> void requireTypesTheConverterGives(List<E> domainEvents, List<CloudEvent> cloudEvents, Function<E, String> cloudEventTypeOf) {
         Objects.requireNonNull(domainEvents, "domainEvents cannot be null");
@@ -58,6 +60,13 @@ public final class WrittenEventTypes {
                         + "Make getCloudEventType return the type toCloudEvent writes. With a GenericCloudEventConverter, pass the CloudEventTypeGetter "
                         + "that toCloudEvent uses to its three-argument constructor.")
                         .formatted(domainEvent.getClass().getName(), converted, simpleName, given, simpleName));
+            }
+            // Mirrors DcbCriterion.refuseBlankOrPadded, which is private and refuses the same string, so keep the two together
+            if (converted != null && !converted.equals(converted.strip())) {
+                throw new IllegalStateException(("The CloudEventConverter converted %s to the CloudEvent type \"%s\", which has whitespace around it. "
+                        + "A DCB criterion matches an event's type exactly and refuses such a type, so no criterion could read the event. Nothing was written. "
+                        + "Make toCloudEvent and getCloudEventType return the type without the whitespace.")
+                        .formatted(domainEvent.getClass().getName(), converted));
             }
         }
     }
