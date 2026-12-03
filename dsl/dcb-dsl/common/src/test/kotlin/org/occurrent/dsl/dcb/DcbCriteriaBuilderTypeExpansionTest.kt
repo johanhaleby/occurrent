@@ -201,6 +201,24 @@ class DcbCriteriaBuilderTypeExpansionTest {
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining("cannot overlap")
     }
+
+    @Test
+    fun type_resolves_a_type_string_with_surrounding_whitespace_to_the_stripped_type() {
+        // Given: DcbCriterion strips the type strings it is given, and the builder has always passed them on as
+        // they are. Only DecisionBoundary refuses such a string, so the builder must keep resolving it.
+        val builder = DcbCriteriaBuilder(paddedNameConverter<OrderEvent>())
+
+        val criterion = builder.type(OrderPlaced::class.java)
+
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced")))
+    }
+}
+
+/** Maps every type to its simple name followed by a space, which DcbCriterion strips. */
+private fun <E : Any> paddedNameConverter(): CloudEventConverter<E> = object : CloudEventConverter<E> {
+    override fun toCloudEvent(domainEvent: E): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+    override fun toDomainEvent(cloudEvent: CloudEvent): E = throw UnsupportedOperationException("not needed for these tests")
+    override fun getCloudEventType(type: Class<out E>): String = type.simpleName + " "
 }
 
 /** Maps every type to its simple name, only used to reach the expanded/refused-type paths above, never round-tripped. */

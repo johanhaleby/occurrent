@@ -58,6 +58,12 @@
         </dependency>
         <!-- Test -->
         <dependency>
+            <groupId>org.occurrent</groupId>
+            <artifactId>occurrent-dcb-dsl-common</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-engine</artifactId>
             <scope>test</scope>
