@@ -90,6 +90,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     final List<Checkpoint> restartedFromThePresent = new CopyOnWriteArrayList<>();
     final List<Checkpoint> resumeProbes = new CopyOnWriteArrayList<>();
     final AtomicInteger resumeCalls = new AtomicInteger();
+    // One entry per resume refused as already running, whether the delegate ran the subscription at that moment
+    final List<Boolean> resumesRefusedAsRunning = new CopyOnWriteArrayList<>();
     final AtomicInteger takeOversAsked = new AtomicInteger();
 
     LiveStartLosingSubscriptionModel(InMemorySubscriptionModel delegate, boolean restartSubscriptionsOnHistoryLost, boolean opensOnTheCallingThread, Runnable writtenInTheGap) {
@@ -201,6 +203,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         if (held == null && (opening.containsKey(subscriptionId) || isRunning(subscriptionId))) {
             // SubscriptionModelLifeCycle.resumeSubscription has a model throw this for a subscription that already runs.
             // A resume whose open hasn't finished counts as running.
+            resumesRefusedAsRunning.add(delegate.isRunning(subscriptionId));
             throw new SubscriptionAlreadyRunningException(subscriptionId);
         } else if (held == null) {
             throw new IllegalStateException("Subscription " + subscriptionId + " is not paused");

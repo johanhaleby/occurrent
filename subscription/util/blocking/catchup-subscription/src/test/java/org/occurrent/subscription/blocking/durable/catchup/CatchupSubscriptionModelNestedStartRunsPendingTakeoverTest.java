@@ -173,7 +173,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         CompletableFuture<Boolean> resumeHeldUntilTheTakeoverWentLive = new CompletableFuture<>();
         storage.beforeEachRead = () -> {
             if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume") && !resumeHeldUntilTheTakeoverWentLive.isDone()) {
-                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> !liveModel.openedAt.isEmpty()));
+                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isRunning(ID)));
             }
         };
         armed.set(true);
@@ -186,6 +186,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThat(resumeHeldUntilTheTakeoverWentLive).as("whether the takeover went live while the resume after the outer start's turn was held")
                 .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(true);
         assertThatBothStartsReturnedWithoutThrowing();
+        assertThat(liveModel.resumesRefusedAsRunning).as("whether the outer start's resume was refused while the live delegate ran the subscription").containsExactly(true);
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
