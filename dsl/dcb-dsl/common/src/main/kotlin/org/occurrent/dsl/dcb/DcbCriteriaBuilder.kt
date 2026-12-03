@@ -39,8 +39,9 @@ import kotlin.reflect.KClass
  *
  * A builder can be seeded with a boundary [DcbCriterion] (via [DcbDomainEventQueries.criteria]/[DcbSubscriptions.criteria]
  * or a constructor). Then [type]/[types]/[tags] refine that boundary (setting their own dimension, keeping the others),
- * which reuses a shared tag boundary and adds query-specific event types. The combinators [all]/[anyOf]/[tagsAnyOf]
- * contradict a single boundary and throw when the builder is seeded.
+ * which reuses a shared tag boundary and adds query-specific event types. [tagsAnyOf] keeps the whole boundary and adds
+ * one of the supplied tags to each alternative, as [DcbCriterion.tagsAnyOf] does. The combinators [all] and [anyOf] contradict a
+ * single boundary and throw when the builder is seeded.
  *
  * @param E the base domain event type
  */
@@ -114,11 +115,13 @@ class DcbCriteriaBuilder<E : Any> private constructor(
     fun tags(first: Tag, vararg rest: Tag): DcbCriterion =
         if (boundary != null) boundary.tags(first, *rest) else DcbCriteria.tags(first, *rest)
 
-    /** A criteria matching events that carry any one of the supplied DCB tags. Not valid on a boundary-seeded builder. */
-    fun tagsAnyOf(first: Tag, vararg rest: Tag): DcbCriteria {
-        requireNoBoundary("tagsAnyOf")
-        return DcbCriteria.tagsAnyOf(first, *rest)
-    }
+    /**
+     * A criteria matching events that have any one of the supplied DCB tags. On a builder seeded with a boundary, each
+     * alternative also matches the boundary, keeping its types, tags and excluded types, as [DcbCriterion.tagsAnyOf]
+     * describes.
+     */
+    fun tagsAnyOf(first: Tag, vararg rest: Tag): DcbCriteria =
+        if (boundary != null) boundary.tagsAnyOf(first, *rest) else DcbCriteria.tagsAnyOf(first, *rest)
 
     /** A criteria matching every DCB event. Not valid on a boundary-seeded builder. */
     fun all(): DcbCriteria {
