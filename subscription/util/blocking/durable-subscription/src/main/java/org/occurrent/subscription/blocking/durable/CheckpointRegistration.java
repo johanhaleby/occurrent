@@ -117,8 +117,9 @@ final class CheckpointRegistration {
     private boolean cancelled;
     // Counts the resumes at a position, the resumes at the checkpoint stored, the put-backs after a resume at a
     // position failed and the restarts after a lost history, each of which sets where the subscription reads from
-    // next. Moved once the write has returned or thrown, still holding the saveLock the write is made under, or with
-    // the read of a resume at the checkpoint stored, and never back, so a count taken before one never comes round
+    // next. Moved once the write has returned or thrown, still holding the saveLock the write is made under, with the
+    // read of a plain resume at the checkpoint stored, or by a resume from what was prepared once it finds no write of
+    // the id since that read, under the same locks, and never back, so a count taken before one never comes round
     // again. A save that started before one and checks it under saveLock is refused, and a save already under way
     // finishes first. An evaluation of the start position takes the count without the lock and then reads what is
     // stored, so it either took the count before the move and is refused, or reads after the write
