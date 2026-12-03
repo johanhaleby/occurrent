@@ -7,8 +7,8 @@ Date: 2026-12-03
 Accepted. Amends [ADR 66](0066-kotlin-first-dcb-criteria-construction.md), because a `DcbCriteriaBuilder` seeded with
 a boundary no longer refuses `tagsAnyOf`. #1224 and #1273, for 0.35.0.
 
-#1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`. The rest of this record is
-decided for #1273 and not built yet. #1615 builds `DecisionBoundary`. The layer after #1615 builds
+#1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`, and #1615 builds
+`DecisionBoundary`. The rest of this record is decided for #1273 and not built yet. The layer after #1615 builds
 `DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary` and the OpenRewrite recipe, and
 the consequences below that name them apply from that layer on. That layer also amends
 [ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary and adds a
@@ -112,8 +112,9 @@ either. The caller names the base type, `DecisionBoundary.<DomainEvent>events(..
 factories write `DecisionBoundary.taggedWith<DomainEvent>(..)`, and `decisionBoundary<DomainEvent> { }` needs neither.
 Making the selector's narrowing methods generic would remove the need only with an unchecked cast, which also lets a
 `CourseDefined` selector be typed as a selector of `String`. The layer that changes
-`DcbDecider` should take a `Function<C, DecisionBoundary<? extends E>>`, which accepts a chain that starts from
-classes without the type named. A chain that starts from tags still needs it.
+`DcbDecider` can take a `Function<C, DecisionBoundary<? extends E>>`, and that layer decides whether it does. With it,
+a lambda whose chain starts from classes compiles without the type named. It doesn't fix a chain that starts from tags,
+which still needs it. The decision below is `DecisionBoundary<E>`.
 
 **The application service resolves the boundary with the `CloudEventConverter` it writes events with.**
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws
