@@ -1,0 +1,177 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.dsl.dcb;
+
+import org.occurrent.application.converter.typemapper.CloudEventTypeGetter;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.Tag;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+import static java.util.Objects.requireNonNull;
+
+/**
+ * The events a decider reads for a command, described with event classes and DCB tags instead of CloudEvent type
+ * strings. A {@code DecisionBoundary} holds no converter. The application service that runs the decider turns it into
+ * a {@link DcbCriteria} with {@link #toCriteria(CloudEventTypeGetter)}, using the same converter it writes the events
+ * with, so the boundary always names the type strings the events are stored under.
+ * <p>
+ * A boundary is one of these:
+ * <ul>
+ *     <li>an {@link EventSelector}, from {@link #events(Class, Class[])}, {@link #taggedWith(Tag, Tag...)} or
+ *     {@link #taggedWithAnyOf(Tag, Tag...)}, which matches events of any of its classes that have all of its tags</li>
+ *     <li>{@link #anyOf(DecisionBoundary, DecisionBoundary[])}, which matches an event that any of its alternatives
+ *     matches</li>
+ *     <li>{@link #of(DcbCriteria)}, a {@link DcbCriteria} written by hand, for example with type strings or excluded
+ *     types</li>
+ *     <li>{@link #all()}, every DCB event</li>
+ * </ul>
+ * <pre>{@code
+ * DecisionBoundary<DomainEvent> boundary = DecisionBoundary.anyOf(
+ *         DecisionBoundary.events(StudentEnrolledInCourse.class, StudentUnenrolledFromCourse.class).taggedWithAnyOf(course, student),
+ *         DecisionBoundary.events(CourseDefined.class, CourseCancelled.class).taggedWith(course),
+ *         DecisionBoundary.taggedWith(student));
+ * }</pre>
+ * A boundary that misses a type the decider's {@code evolve} handles reads less than the decider needs, and the append
+ * condition doesn't check for a concurrent write of that type either. Nothing reports that mistake. A boundary of tags
+ * alone can't make it.
+ *
+ * @param <E> the domain event type
+ */
+public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, DecisionBoundary.AnyOf, DecisionBoundary.Criteria, EventSelector {
+
+    /**
+     * The {@link DcbCriteria} this boundary describes, with each event class replaced by the CloudEvent type
+     * {@code typeGetter} gives for it. A sealed type or an enum is expanded the way {@link DcbCriteriaBuilder#type(Class)}
+     * expands it, and a type whose concrete types can't all be found is refused with an
+     * {@link IllegalArgumentException}. The result is the {@link DcbCriteria} written by hand for the same events, so
+     * {@code DcbSnapshotKeys.canonicalKey} gives both the same key.
+     */
+    DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter);
+
+    /**
+     * A boundary matching every DCB event. As an append condition it's a whole-store lock, see {@link DcbCriteria#all()}.
+     */
+    static <E> DecisionBoundary<E> all() {
+        return new MatchAll<>();
+    }
+
+    /**
+     * A boundary that is the {@code criteria} written by hand, resolved to exactly that {@link DcbCriteria}.
+     */
+    static <E> DecisionBoundary<E> of(DcbCriteria criteria) {
+        return new Criteria<>(criteria);
+    }
+
+    /**
+     * A boundary matching events whose class is any of the supplied classes, or any of the concrete types a sealed
+     * type or an enum among them expands into. Narrow it with {@link EventSelector#taggedWith(Tag, Tag...)} and
+     * {@link EventSelector#taggedWithAnyOf(Tag, Tag...)}.
+     */
+    @SafeVarargs
+    static <E> EventSelector<E> events(Class<? extends E> first, Class<? extends E>... rest) {
+        return EventSelector.ofTypes(first, rest);
+    }
+
+    /**
+     * A boundary matching events of any type that have all the supplied tags.
+     */
+    static <E> EventSelector<E> taggedWith(Tag first, Tag... rest) {
+        return EventSelector.ofTags(first, rest);
+    }
+
+    /**
+     * A boundary matching events of any type that have any one of the supplied tags.
+     */
+    static <E> EventSelector<E> taggedWithAnyOf(Tag first, Tag... rest) {
+        return EventSelector.ofAnyOfTags(first, rest);
+    }
+
+    /**
+     * A boundary matching an event that any of the supplied boundaries matches. The boundaries may be of subtypes of
+     * {@code E}, so a selector of {@code CourseEvent} and one of {@code StudentEvent} combine into a
+     * {@code DecisionBoundary<DomainEvent>}.
+     */
+    @SafeVarargs
+    static <E> DecisionBoundary<E> anyOf(DecisionBoundary<? extends E> first, DecisionBoundary<? extends E>... rest) {
+        requireNonNull(first, "First boundary cannot be null");
+        requireNonNull(rest, "Additional boundaries cannot be null");
+        List<DecisionBoundary<? extends E>> alternatives = new ArrayList<>(rest.length + 1);
+        alternatives.add(first);
+        alternatives.addAll(List.of(rest));
+        return new AnyOf<>(alternatives);
+    }
+
+    /**
+     * A boundary matching an event that any of the supplied boundaries matches.
+     */
+    static <E> DecisionBoundary<E> anyOf(Collection<? extends DecisionBoundary<? extends E>> alternatives) {
+        return new AnyOf<>(List.copyOf(requireNonNull(alternatives, "Boundaries cannot be null")));
+    }
+
+    /**
+     * Every DCB event. Built with {@link DecisionBoundary#all()}.
+     */
+    record MatchAll<E>() implements DecisionBoundary<E> {
+        @Override
+        public DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter) {
+            requireNonNull(typeGetter, "typeGetter cannot be null");
+            return DcbCriteria.all();
+        }
+    }
+
+    /**
+     * An event that any of the {@code alternatives} matches. Built with {@link DecisionBoundary#anyOf}.
+     */
+    record AnyOf<E>(List<DecisionBoundary<? extends E>> alternatives) implements DecisionBoundary<E> {
+        public AnyOf {
+            requireNonNull(alternatives, "Boundaries cannot be null");
+            alternatives.forEach(alternative -> requireNonNull(alternative, "Boundary cannot be null"));
+            alternatives = List.copyOf(alternatives);
+            if (alternatives.isEmpty()) {
+                throw new IllegalArgumentException("anyOf needs at least one boundary. To read every event, use DecisionBoundary.all().");
+            }
+        }
+
+        @Override
+        public DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter) {
+            requireNonNull(typeGetter, "typeGetter cannot be null");
+            List<DcbCriteria> criteria = new ArrayList<>(alternatives.size());
+            for (DecisionBoundary<? extends E> alternative : alternatives) {
+                criteria.add(alternative.toCriteria(typeGetter));
+            }
+            return DcbCriteria.anyOf(criteria);
+        }
+    }
+
+    /**
+     * A {@link DcbCriteria} written by hand. Built with {@link DecisionBoundary#of(DcbCriteria)}.
+     */
+    record Criteria<E>(DcbCriteria criteria) implements DecisionBoundary<E> {
+        public Criteria {
+            requireNonNull(criteria, "Criteria cannot be null");
+        }
+
+        @Override
+        public DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter) {
+            requireNonNull(typeGetter, "typeGetter cannot be null");
+            return criteria;
+        }
+    }
+}
