@@ -97,6 +97,7 @@ class RecordingMaterializedViewAbandonedReplayNonLieTest {
         MaterializedView<Ticked> recording = Projections.recordingAppliedAppends(coalescing, PROJECTION_ID, appliedAppendStore);
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 PROJECTION_ID, recording, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, marker);
+        feed.liveFeedReady();
 
         // Captured rather than left to escape the thread uncaught: JUnit never sees an exception a background
         // thread throws, so without this a genuine regression that crashes the replay would leave the state and

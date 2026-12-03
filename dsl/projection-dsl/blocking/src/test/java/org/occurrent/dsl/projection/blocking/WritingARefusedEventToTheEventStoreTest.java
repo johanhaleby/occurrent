@@ -198,6 +198,7 @@ class WritingARefusedEventToTheEventStoreTest {
                 .build();
         CatchupProjectionFeed<Counted> feedB = CatchupProjectionFeed.create("counter-b", holdingProjection,
                 ViewStateRepository.create(repoB::get, repoB::put), store, converter, Counted::eventId, new InMemoryCheckpointStorage());
+        feedB.liveFeedReady();
         CountDownLatch subscriptionCalledFeedB = new CountDownLatch(1);
         CountDownLatch subscriptionReturnedFromFeedB = new CountDownLatch(1);
         AtomicReference<Throwable> thrownByAcceptAndWait = new AtomicReference<>();
@@ -411,7 +412,9 @@ class WritingARefusedEventToTheEventStoreTest {
                     return state + 1;
                 })
                 .build();
-        return CatchupProjectionFeed.create(feedId, projection, ViewStateRepository.create(repo::get, repo::put), store, converter, Counted::eventId, null);
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(feedId, projection, ViewStateRepository.create(repo::get, repo::put), store, converter, Counted::eventId, null);
+        feed.liveFeedReady();
+        return feed;
     }
 
     private static void awaitOrFail(CountDownLatch latch) {
