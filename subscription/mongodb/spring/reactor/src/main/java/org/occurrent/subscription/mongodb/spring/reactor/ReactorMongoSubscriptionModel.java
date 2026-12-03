@@ -811,10 +811,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     /**
      * Completes empty when the server prohibits the {@code hostInfo} command, which is what a shared Atlas
      * cluster does. See {@link CheckpointAwareSubscriptionModel#globalCheckpoint()} for what an empty completion
-     * means to a caller. A transient failure, such as a lost connection, a timeout or a primary that stepped down, is
-     * asked again with the backoff that {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets,
-     * until MongoDB answers or the subscriber cancels. Every failed attempt is logged at warn level. Any other failure
-     * fails the {@code Mono} at once.
+     * means to a caller. A transient failure, such as a lost connection, a server selection timeout or a primary that
+     * stepped down, is asked again with the backoff that
+     * {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets, until MongoDB answers or the
+     * subscriber cancels. A shutdown of this model doesn't end it. Every failed attempt is logged at warn level. Any
+     * other failure, such as a {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client, fails
+     * the {@code Mono} at once.
      */
     @Override
     public Mono<Checkpoint> globalCheckpoint() {

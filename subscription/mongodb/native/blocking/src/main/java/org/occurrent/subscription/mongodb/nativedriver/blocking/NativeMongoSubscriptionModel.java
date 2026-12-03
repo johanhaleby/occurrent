@@ -408,9 +408,12 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     /**
      * Asks the server for its operation time with {@code hostInfo}, and answers {@code null} when the server refuses
      * that command, as a shared Atlas cluster does. A transient failure, such as a lost connection, is retried with the
-     * model's {@code RetryStrategy} and thrown when that strategy gives up or doesn't retry, or when the model shuts
-     * down. Any other failure is thrown at once. Every failed attempt is logged at warn level, or at debug level once
-     * the model shuts down.
+     * model's {@code RetryStrategy} and thrown when that strategy gives up or doesn't retry, when the model shuts down,
+     * or when the calling thread is interrupted. The default strategy has no limit on attempts, and neither a
+     * {@code stop()} nor a cancelled subscription ends the retry, so during an outage this call waits until MongoDB
+     * answers. A catch-up calls {@link #globalCheckpoint(BooleanSupplier)} instead, whose {@code stillWanted} also ends
+     * it. Any other failure is thrown at once. Every failed attempt is logged at warn level, or at debug level once the
+     * model shuts down.
      */
     @Override
     @Nullable
