@@ -24,7 +24,6 @@ import com.mongodb.client.MongoDatabase;
 import io.cloudevents.CloudEvent;
 import jakarta.annotation.PreDestroy;
 import org.bson.BsonDocument;
-import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
@@ -45,7 +44,6 @@ import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscription
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.MongoFilterSpecification;
-import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
 import org.occurrent.subscription.mongodb.internal.DcbSubscriptionFilterConverter;
 import org.occurrent.subscription.mongodb.internal.DocumentAdapter;
@@ -64,7 +62,6 @@ import java.util.stream.Stream;
 
 import static com.mongodb.client.model.Aggregates.match;
 import static java.util.Objects.requireNonNull;
-import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFindGlobalCheckpointErrorMessage;
 
 /**
  * This is a subscription that uses the "native" MongoDB Java driver (sync) to listen to changes from the event store.
@@ -124,7 +121,7 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     private final ExecutorService cloudEventDispatcher;
     private final MongoDatabase database;
     private final ChangeStreamSubscriptions subscriptions;
-    // The stillWanted of a two-argument canResumeFrom running on this thread, for the one-argument canResumeFrom it calls
+    // The stillWanted of a two-argument canResumeFrom or globalCheckpoint running on this thread, for the one-argument method it calls
     private final ThreadLocal<BooleanSupplier> stillWantedOfTheCall = new ThreadLocal<>();
 
     /**
@@ -408,20 +405,35 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
         subscriptions.shutdown();
     }
 
+    /**
+     * Asks the server for its operation time with {@code hostInfo}, and answers {@code null} when the server refuses
+     * that command, as a shared Atlas cluster does. A transient failure, such as a lost connection, is retried with the
+     * model's {@code RetryStrategy} and thrown when that strategy gives up or doesn't retry, when the model shuts down,
+     * or when the calling thread is interrupted. The default strategy has no limit on attempts, and neither a
+     * {@code stop()} nor a cancelled subscription ends the retry, so during an outage this call waits until MongoDB
+     * answers, whether or not the client sets {@code timeoutMS}. A server selection timeout whose message names wrong
+     * credentials or a certificate the client refuses is thrown at once. A catch-up's replay over an event store that
+     * reports no live start calls {@link #globalCheckpoint(BooleanSupplier)} instead, whose {@code stillWanted} also ends it. Any other failure is
+     * thrown at once. Every failed attempt is logged at warn level, or at debug level once the
+     * model shuts down.
+     */
     @Override
     @Nullable
     public Checkpoint globalCheckpoint() {
-        BsonTimestamp currentOperationTime;
-        try {
-            // Increment by 1 to avoid clashing with an existing event, preventing duplicates in rare replay cases.
-            currentOperationTime = MongoCommons.getServerOperationTime(database.runCommand(new Document("hostInfo", 1)), 1);
-        } catch (MongoCommandException e) {
-            log.warn(cannotFindGlobalCheckpointErrorMessage(e));
-            // Happens when the server prohibits "hostInfo" (e.g. shared Atlas clusters). Null is the contract's
-            // answer for a problem this model cannot resolve.
-            return null;
-        }
-        return new MongoOperationTimeCheckpoint(currentOperationTime);
+        BooleanSupplier stillWanted = stillWantedOfTheCall.get();
+        return subscriptions.globalCheckpoint(stillWanted == null ? () -> true : stillWanted, () -> database.runCommand(new Document("hostInfo", 1)),
+                e -> e instanceof MongoCommandException commandException ? commandException : null);
+    }
+
+    /**
+     * {@link #globalCheckpoint()}, except that a transient failure is also thrown, instead of retried, once
+     * {@code stillWanted} answers {@code false}. A catch-up's replay over an event store that reports no live start calls this
+     * overload from its replay thread. It calls {@link #globalCheckpoint()}, so a subclass that overrides only that method is still called, and
+     * {@code stillWanted} ends the retry when the override calls {@code super.globalCheckpoint()} on the same thread.
+     */
+    @Override
+    public @Nullable Checkpoint globalCheckpoint(BooleanSupplier stillWanted) {
+        return withStillWanted(stillWanted, this::globalCheckpoint);
     }
 
     /**
@@ -446,10 +458,14 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      */
     @Override
     public boolean canResumeFrom(Checkpoint checkpoint, BooleanSupplier stillWanted) {
+        return withStillWanted(stillWanted, () -> canResumeFrom(checkpoint));
+    }
+
+    private <T extends @Nullable Object> T withStillWanted(BooleanSupplier stillWanted, Supplier<T> call) {
         BooleanSupplier outer = stillWantedOfTheCall.get();
         stillWantedOfTheCall.set(stillWanted);
         try {
-            return canResumeFrom(checkpoint);
+            return call.get();
         } finally {
             if (outer == null) {
                 stillWantedOfTheCall.remove();
@@ -458,7 +474,6 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
             }
         }
     }
-
 
     // Takes the monitor itself while it pauses, and waits for the running actions without it
     @Override

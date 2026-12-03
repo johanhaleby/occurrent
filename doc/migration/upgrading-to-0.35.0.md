@@ -358,6 +358,10 @@ other sections compile fine and behave differently, so read them first.
 - [The reactive `executeAndReturnState` emits a non-null state](#the-reactive-executeandreturnstate-emits-a-non-null-state).
   The emitted state is declared non-null. Breaks the build only for a Kotlin `Mono<State?>` written by hand.
 
+- [The snapshot stores and PositionBackfill retry a failing MongoDB call](#the-snapshot-stores-and-positionbackfill-retry-a-failing-mongodb-call).
+  `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
+  default, where 0.34.0 failed on the first one. Compiles unchanged.
+
 ### The rewrite recipe
 
 Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and then move the dependency to 0.35.0.
@@ -5267,6 +5271,81 @@ change what one reports, declare your own `HealthContributor` bean named `compet
 to code of your own. The
 code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes. See
 [ADR 183](../architecture/decisions/0183-a-competing-consumer-reports-its-status-and-the-mongodb-starter-turns-it-into-health.md).
+
+## The snapshot stores and PositionBackfill retry a failing MongoDB call
+
+`SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` accepted no retry strategy in 0.34.0, so the
+first failing call to MongoDB, for example during a failover, reached the caller. In 0.35.0 each retries, by default, a call that fails
+with a failure that can pass on its own, such as a lost connection, a server selection timeout or a primary that stepped down.
+The snapshot stores retry a read and a delete but not a save. MongoDB can apply a save and still answer with an error, and a
+save sent again would bring back a snapshot that a delete in between, such as a reset's, removed.
+
+A refused command or a failed login is not retried, and neither is a `MongoOperationTimeoutException`, which the driver throws
+when the `timeoutMS` you set on the client runs out. On a client that sets `timeoutMS`, 0 included, the driver throws one for
+every server selection timeout too, so on such a client a server selection timeout is not retried. A `timeoutMS` of 0 sets no
+limit on the whole call, but server selection still stops after `serverSelectionTimeoutMS`, 30 seconds unless you set another.
+
+The snapshot stores try a read or a delete up to 10 times and wait between attempts with a backoff from 100 milliseconds up to 2 seconds.
+The blocking store waits 11.1 seconds in all, and the reactive store adds random jitter to each wait, so its total differs
+from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds unless you set
+another. On a client without `timeoutMS`, a read or a delete made while MongoDB can't be reached then fails after about 5 minutes,
+where 0.34.0 failed after about 30 seconds. On a client that sets `timeoutMS`, it fails at the first server selection timeout.
+
+On a client without `timeoutMS`, a `PositionBackfill` with the default strategy retries until MongoDB answers, because it is a one-off job that should
+survive a failover. A connection string with a host nobody answers on or a replica set name no member has looks the same as
+a server that is down, so a backfill started with it retries, with a warning about every 32 seconds, until you stop it.
+On a client that sets `timeoutMS`, the first server selection timeout ends a run with the default strategy, and running it again resumes from its checkpoint.
+A retried call in `PositionBackfill` can reserve a position that it then does not use, so the positions can have gaps. It never reuses one.
+
+### Who is affected
+
+- Code that built one of the three with the old constructor and relied on the first failure reaching it, for example a
+  command that fails fast while MongoDB is down.
+- Applications on `occurrent-mongodb-spring-boot-starter` or `occurrent-mongodb-reactive-spring-boot-starter` with a
+  `@Snapshot` that names no store while the application declares no `SnapshotStore` bean. The starter builds that store with
+  the default retry.
+- Scripts that run `PositionBackfill` and expect it to exit with an error when MongoDB can't be reached.
+
+### What to do
+
+Pass your own strategy to the new constructor. `RetryStrategy.none()` gives the 0.34.0 behaviour to the blocking store and
+`PositionBackfill`:
+
+```java
+new SpringMongoSnapshotStore<>(mongoOperations, State.class, "snapshots", RetryStrategy.none());
+```
+
+For the reactive store, pass `Retry.max(0).filter(error -> false)`. A plain `Retry.max(0)` also fails on the first attempt,
+but with Reactor's `RetryExhaustedException` wrapping the exception the call failed with:
+
+```java
+new ReactiveSpringMongoSnapshotStore<>(mongoOperations, State.class, "snapshots", Retry.max(0).filter(error -> false));
+```
+
+With a Spring Boot starter, declare your own `DefaultSnapshotStoreProvider` bean, or `DefaultReactiveSnapshotStoreProvider`
+for the reactive starter. It replaces the starter's for every `@Snapshot` that names no store, and it builds the store with
+the constructor above in the collection the starter used, `occurrent-snapshot-` followed by the snapshot id, so the snapshots
+stored so far stay where they are:
+
+```java
+@Bean
+DefaultSnapshotStoreProvider snapshotStoreProvider(MongoOperations mongoOperations) {
+    return new DefaultSnapshotStoreProvider() {
+        @Override
+        public <S> SnapshotStore<S> createDefaultSnapshotStore(String snapshotId, Class<S> stateType) {
+            return new SpringMongoSnapshotStore<>(mongoOperations, stateType, "occurrent-snapshot-" + snapshotId, RetryStrategy.none());
+        }
+    };
+}
+```
+
+Don't declare a single `SnapshotStore` bean instead. Every `@Snapshot` that names no store then uses that bean, and with two
+such beans each of them fails at startup. If you do declare one, name it with `storeName` on every `@Snapshot`.
+
+`PositionBackfill.main` takes no retry strategy and always uses the default, which has no limit. To make a backfill give up,
+a script needs its own entry point that uses the four-argument constructor with a strategy that has a limit, for example
+`RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)`. Nothing else
+changes, and nothing stored changes.
 
 ## A DCB append whose converter writes another type than `getCloudEventType` returns is refused
 

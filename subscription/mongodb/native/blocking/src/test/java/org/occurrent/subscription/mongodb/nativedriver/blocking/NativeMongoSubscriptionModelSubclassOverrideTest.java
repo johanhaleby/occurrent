@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +102,32 @@ class NativeMongoSubscriptionModelSubclassOverrideTest {
         // Then
         assertThat(canResume).as("answer").isFalse();
         assertThat(asked).as("checkpoints the override was asked about").containsExactly(checkpoint);
+    }
+
+    @Test
+    void a_two_argument_globalCheckpoint_calls_a_subclass_that_overrides_only_the_no_argument_method_and_returns_its_answer() {
+        // Given
+        AtomicInteger asked = new AtomicInteger();
+        // A call that reached MongoDB instead of the override fails fast, because nothing answers on this port
+        client = MongoClients.create("mongodb://localhost:1/?serverSelectionTimeoutMS=200");
+        executor = Executors.newCachedThreadPool();
+        Checkpoint fromOverride = new StringBasedCheckpoint("from the override");
+        model = new NativeMongoSubscriptionModel(client.getDatabase("unused"), "events", TimeRepresentation.RFC_3339_STRING, executor, RetryStrategy.none()) {
+            @Override
+            public Checkpoint globalCheckpoint() {
+                asked.incrementAndGet();
+                return fromOverride;
+            }
+        };
+
+        // When
+        AtomicReference<Checkpoint> checkpoint = new AtomicReference<>();
+        Throwable thrown = catchThrowable(() -> checkpoint.set(model.globalCheckpoint(() -> true)));
+
+        // Then
+        assertThat(thrown).as("thrown").isNull();
+        assertThat(checkpoint.get()).as("answer").isSameAs(fromOverride);
+        assertThat(asked).as("times the override was asked").hasValue(1);
     }
 
     @Test
