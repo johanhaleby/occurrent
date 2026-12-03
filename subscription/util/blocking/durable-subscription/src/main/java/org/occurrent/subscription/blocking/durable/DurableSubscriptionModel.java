@@ -965,8 +965,17 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         if (writeVersion.isEmpty()) {
             return stored;
         }
-        return registration.writeUnlessCancelled(() -> storage.storeWriteVersion(subscriptionId, writeVersion.getAsLong()).orElse(stored),
+        return registration.writeUnlessCancelled(() -> storeWriteVersion(subscriptionId, writeVersion.getAsLong()).orElse(stored),
                 stoppedRefusal);
+    }
+
+    // Numbered as every other write of the id, so a prepared resume whose read began before it returned sees it
+    private Optional<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
+        try {
+            return storage.storeWriteVersion(subscriptionId, writeVersion);
+        } finally {
+            wroteTo(subscriptionId);
+        }
     }
 
     // Thrown and caught inside withThisNodesWriteVersionStoredUnlessStopped only, so it needs no message or stack trace
