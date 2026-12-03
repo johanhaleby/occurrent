@@ -97,4 +97,26 @@ class StartupSubscribesTest {
 
         assertThat(ran).as("[order and count of runs]").containsExactly("outer begins", "inner", "outer ends");
     }
+
+    @Test
+    void a_start_registered_before_start_is_told_it_was_held_back() {
+        StartupSubscribes startupSubscribes = new StartupSubscribes();
+        List<Boolean> heldBack = new ArrayList<>();
+        startupSubscribes.runTellingWhetherHeldBack(heldBack::add);
+
+        startupSubscribes.start();
+
+        assertThat(heldBack).as("[held back flag of a start registered before start()]").containsExactly(true);
+    }
+
+    @Test
+    void a_start_registered_after_start_is_told_it_was_not_held_back() {
+        StartupSubscribes startupSubscribes = new StartupSubscribes();
+        startupSubscribes.start();
+        List<Boolean> heldBack = new ArrayList<>();
+
+        startupSubscribes.runTellingWhetherHeldBack(heldBack::add);
+
+        assertThat(heldBack).as("[held back flag of a start registered after start()]").containsExactly(false);
+    }
 }

@@ -34,13 +34,22 @@ public final class StartupSubscribes {
      * Runs {@code start} now when {@link #start()} has run, otherwise from {@link #start()}.
      */
     public void run(Runnable start) {
+        runTellingWhetherHeldBack(heldBack -> start.run());
+    }
+
+    /**
+     * Like {@link #run(Runnable)}, and tells {@code start} whether it was held back. A start that was held back runs from
+     * {@link #start()}, on the thread refreshing the application context, so nothing that runs after that refresh has
+     * happened yet.
+     */
+    public void runTellingWhetherHeldBack(Start start) {
         synchronized (heldBack) {
             if (!started) {
-                heldBack.add(start);
+                heldBack.add(() -> start.run(true));
                 return;
             }
         }
-        start.run();
+        start.run(false);
     }
 
     /**
@@ -55,5 +64,13 @@ public final class StartupSubscribes {
             heldBack.clear();
         }
         toRun.forEach(Runnable::run);
+    }
+
+    /**
+     * A start that is told whether it was held back.
+     */
+    @FunctionalInterface
+    public interface Start {
+        void run(boolean heldBack);
     }
 }

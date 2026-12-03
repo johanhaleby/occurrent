@@ -36,8 +36,9 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * the source in a {@code @Bean} method that isn't {@code @Lazy}, which Spring runs during that refresh. A source built after the
  * refresh, in an {@code ApplicationRunner} or an {@code ApplicationReadyEvent} listener for example, needs
  * {@code startupMode = BACKGROUND}, or {@code occurrent.subscription.mode=manual} with
- * {@code ManualStartPushSources.start(id)} called after the build. Otherwise the waiting catch-up keeps the refresh
- * from finishing, so the code that builds the source never runs and the application never starts. Build the source
+ * {@code ManualStartPushSources.start(id)} called after the build. Otherwise the waiting catch-up would keep the
+ * refresh from finishing, and the code that builds the source would never run, so the startup fails instead with an
+ * {@code IllegalStateException} that names the projection or saga. Build the source
  * before a subscription on the model with no catch-up in front starts. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates
  * the queue and its bindings before the source is built. The Topology paragraph of {@link RabbitMqCloudEventSource}
