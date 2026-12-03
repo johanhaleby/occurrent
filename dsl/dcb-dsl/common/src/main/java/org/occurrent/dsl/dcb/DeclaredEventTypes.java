@@ -46,6 +46,28 @@ final class DeclaredEventTypes {
                 .toList();
     }
 
+    /**
+     * Like {@link #cloudEventTypesOf}, for {@link DecisionBoundary}, and a getter result that {@code DcbCriterion} would
+     * change is refused with an {@link IllegalArgumentException} naming the event class and the string. {@code DcbCriterion}
+     * strips the type strings it is given, so a getter result with surrounding whitespace would give a criterion that
+     * holds another string than the one the converter stores, and the boundary would miss the events it names.
+     */
+    static <E> List<String> exactCloudEventTypesOf(Set<Class<? extends E>> declaredTypes, CloudEventTypeGetter<? super E> typeGetter) {
+        requireNonNull(typeGetter, "typeGetter cannot be null");
+        return EventTypeExpansion.<E>expand(declaredTypes, DeclaredEventTypes::cannotBuildCriterionOn).stream()
+                .map(type -> {
+                    String cloudEventType = typeGetter.getCloudEventType(type);
+                    if (cloudEventType == null || cloudEventType.isBlank() || !cloudEventType.equals(cloudEventType.strip())) {
+                        throw new IllegalArgumentException("The type getter gave \"" + cloudEventType + "\" for " + type.getName() + ", which a DecisionBoundary refuses " +
+                                "because it is blank or has surrounding whitespace. A criterion strips the type strings it is given, so it would match " +
+                                "events stored under \"" + (cloudEventType == null ? null : cloudEventType.strip()) + "\" and miss the ones the converter stores under \"" + cloudEventType + "\". " +
+                                "Make the getter return the type without surrounding whitespace, in the conversion as well, or build the DcbCriterion yourself and use DecisionBoundary.of(..).");
+                    }
+                    return cloudEventType;
+                })
+                .toList();
+    }
+
     private static IllegalArgumentException cannotBuildCriterionOn(Class<?> eventType) {
         if (eventType.isArray()) {
             return new IllegalArgumentException(eventType.getTypeName() + " cannot be a declared event type, since this expansion does not support an array. " +
