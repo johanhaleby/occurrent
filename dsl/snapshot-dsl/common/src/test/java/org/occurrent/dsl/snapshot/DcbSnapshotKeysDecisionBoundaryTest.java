@@ -119,6 +119,15 @@ class DcbSnapshotKeysDecisionBoundaryTest {
         assertThat(DcbSnapshotKeys.canonicalKey(withStudent.toCriteria(typeGetter))).isNotEqualTo(DcbSnapshotKeys.canonicalKey(withTenant.toCriteria(typeGetter)));
     }
 
+    @Test
+    void several_event_classes_have_another_key_than_an_any_of_with_one_criterion_per_type() {
+        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class, Cancelled.class);
+
+        DcbCriteria onePerType = DcbCriteria.anyOf(DcbCriteria.type("Ordered"), DcbCriteria.type("Cancelled"));
+
+        assertThat(DcbSnapshotKeys.canonicalKey(boundary.toCriteria(typeGetter))).isNotEqualTo(DcbSnapshotKeys.canonicalKey(onePerType));
+    }
+
     private void assertSameKey(DecisionBoundary<ShopEvent> boundary, DcbCriteria handWritten) {
         assertThat(DcbSnapshotKeys.canonicalKey(boundary.toCriteria(typeGetter))).isEqualTo(DcbSnapshotKeys.canonicalKey(handWritten));
     }
