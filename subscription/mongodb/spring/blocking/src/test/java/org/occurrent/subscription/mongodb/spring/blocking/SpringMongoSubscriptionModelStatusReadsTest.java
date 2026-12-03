@@ -118,17 +118,21 @@ class SpringMongoSubscriptionModelStatusReadsTest {
             }).waitUntilStarted(Duration.ofSeconds(10));
             AtomicBoolean cyclesAreDone = new AtomicBoolean();
             AtomicLong samples = new AtomicLong();
+            AtomicLong lifecycleCallsReturned = new AtomicLong();
             Future<Long> samplesFoundNeither = threads.submit(() -> {
                 long neither = 0;
                 while (!cyclesAreDone.get()) {
-                    // A pause moves running to paused and a resume moves paused to running, and the two reads are not
+                    // A pause moves running to paused and a resume moves paused to running, and the reads are not
                     // atomic, so one order can't be right for both. Reading running, paused and running again finds
-                    // neither only when a resume lands between the first two reads and a pause between the last two,
-                    // and the main thread hands the resumed run to the executor and takes the model's monitor in between
+                    // neither when a resume runs between the first two reads and a pause between the last two, which
+                    // is legal since the resume has returned by then. So a sample counts only when no pause or resume
+                    // returned meanwhile. At most one pause or resume then changed the state during the three reads,
+                    // and with a single change one of them answers true
+                    long cyclesBefore = lifecycleCallsReturned.get();
                     boolean runningBefore = model.isRunning(subscriptionId);
                     boolean paused = model.isPaused(subscriptionId);
                     boolean runningAfter = model.isRunning(subscriptionId);
-                    if (!runningBefore && !paused && !runningAfter) {
+                    if (!runningBefore && !paused && !runningAfter && lifecycleCallsReturned.get() == cyclesBefore) {
                         neither++;
                     }
                     samples.incrementAndGet();
@@ -140,7 +144,9 @@ class SpringMongoSubscriptionModelStatusReadsTest {
             try {
                 for (int i = 0; i < 100; i++) {
                     model.pauseSubscription(subscriptionId);
+                    lifecycleCallsReturned.incrementAndGet();
                     model.resumeSubscription(subscriptionId);
+                    lifecycleCallsReturned.incrementAndGet();
                 }
             } finally {
                 cyclesAreDone.set(true);
