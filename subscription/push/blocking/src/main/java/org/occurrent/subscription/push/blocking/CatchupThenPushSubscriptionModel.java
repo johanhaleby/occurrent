@@ -564,10 +564,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 // ended, while isRunning(id) answers true for the registration that is now refusing.
                 // Logged because under startupMode = BACKGROUND nobody waits, and the failure would otherwise reach
                 // no one.
-                log.error("Catch-up failed for subscription {}. Its registration on the live feed is kept and now "
-                        + "refuses every event, so the source redelivers rather than losing them. Cancel the "
-                        + "subscription and subscribe again once the cause is fixed. "
-                        + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT, subscriptionId, e);
+                // A cancelSubscription(id) that ended the wait for liveFeedReady() while the live buffer filled up
+                // gets here with the registration already removed, as does a shutdown() that stopped waiting for this
+                // replay, so the log says that rather than that it is kept.
+                if (handoversBySubscriptionId.get(subscriptionId) == handover) {
+                    log.error("Catch-up failed for subscription {}. Its registration on the live feed is kept and now "
+                            + "refuses every event, so the source redelivers rather than losing them. Cancel the "
+                            + "subscription and subscribe again once the cause is fixed. "
+                            + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT, subscriptionId, e);
+                } else {
+                    log.error("Catch-up failed for subscription {} after cancelSubscription(id) or shutdown() had "
+                            + "already removed its registration from the live feed.", subscriptionId, e);
+                }
                 // Dropped before the replay entry, so a start(true) racing this never sees a launcher with no replay
                 // running and relaunches a catch-up that failed. By identity, never by key alone, so this replay's
                 // own completion can never evict a newer launcher a cancelSubscription(id) plus subscribe(id, ...)
