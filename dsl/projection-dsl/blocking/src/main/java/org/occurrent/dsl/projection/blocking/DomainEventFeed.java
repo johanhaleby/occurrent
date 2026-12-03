@@ -548,9 +548,10 @@ public final class DomainEventFeed<E> {
      * It doesn't read the store until {@link #liveFeedReady()} has been called, and until then waits on the calling
      * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
      * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop.
-     * When the thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
-     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
-     * failure and leaves the thread interrupted, so a later call replays the history.
+     * A failure the feed records while it waits, from a {@link #goLive(String)} for example, ends the wait too, and
+     * the call throws it. When the thread is interrupted while it waits, or is already interrupted when the wait
+     * starts, it throws an {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays
+     * nothing, records no failure and leaves the thread interrupted, so a later call replays the history.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -575,8 +576,8 @@ public final class DomainEventFeed<E> {
     /**
      * Run the one-time catch-up of the projection registered under {@code id}. Use this over {@link #catchUpAll()}
      * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently. It waits
-     * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop or an interrupt ends that wait the same
-     * way.
+     * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop, a failure or an interrupt ends that wait
+     * the same way.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
      * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for

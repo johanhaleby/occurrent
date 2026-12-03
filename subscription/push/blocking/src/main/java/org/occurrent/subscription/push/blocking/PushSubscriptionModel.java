@@ -135,6 +135,9 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * {@code KafkaCloudEventSource} whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it
      * skips the records published before its first poll. Until this call the catch-up logs a warning
      * every 10 seconds that names this method, and a stop, a cancel or a shutdown ends the wait without a replay.
+     * Meanwhile {@link #accept(CloudEvent)} buffers the events for that catch-up. Once the buffer holds the
+     * {@code maxBufferedEvents} that catch-up was built with, 100,000 by default, the next event fails the catch-up for
+     * good, and {@link #accept(CloudEvent)} throws for that event and every later one the subscription would receive.
      */
     public void liveFeedReady() {
         liveFeedFence.open();

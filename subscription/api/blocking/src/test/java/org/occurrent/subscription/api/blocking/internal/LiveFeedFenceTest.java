@@ -109,4 +109,35 @@ class LiveFeedFenceTest {
             waiter.join(Duration.ofSeconds(10));
         }
     }
+
+    @Test
+    void a_closed_fence_makes_await_open_call_on_still_waiting_once_every_warn_interval_until_it_opens() throws InterruptedException {
+        // Given
+        AtomicInteger warnings = new AtomicInteger();
+
+        // When
+        boolean result = fence.awaitOpen(() -> true, Duration.ofMillis(100), () -> {
+            if (warnings.incrementAndGet() == 3) {
+                fence.open();
+            }
+        });
+
+        // Then
+        assertThat(result).as("awaitOpen() result once the fence opened").isTrue();
+        assertThat(warnings.get()).as("times on still waiting was called before the fence opened").isEqualTo(3);
+    }
+
+    @Test
+    void a_fence_that_is_open_makes_await_open_return_without_calling_on_still_waiting() throws InterruptedException {
+        // Given
+        AtomicInteger warnings = new AtomicInteger();
+        fence.open();
+
+        // When
+        boolean result = fence.awaitOpen(() -> true, Duration.ZERO, warnings::incrementAndGet);
+
+        // Then
+        assertThat(result).as("awaitOpen() result").isTrue();
+        assertThat(warnings.get()).as("times on still waiting was called").isZero();
+    }
 }

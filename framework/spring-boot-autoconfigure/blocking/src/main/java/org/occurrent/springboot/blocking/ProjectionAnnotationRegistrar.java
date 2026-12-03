@@ -59,6 +59,7 @@ import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
@@ -95,6 +96,9 @@ class ProjectionAnnotationRegistrar {
     // Long enough for a replay to notice the stop at its next event, short enough that a parked fold cannot hold a
     // closing context open.
     private static final Duration SHUTDOWN_CATCHUP_TIMEOUT = Duration.ofSeconds(5);
+    // How often close() stops a catch-up again while it waits for it. A wait for liveFeedReady() checks for a stop
+    // this often too, so a catch-up asked for after close()'s first stop ends within twice this.
+    private static final Duration RESTOP_INTERVAL = Duration.ofMillis(LiveFeedFence.CHECK_INTERVAL_MILLIS);
     // How often a background domain-feed catch-up that failed on an interrupt is retried, and how long it waits before
     // the first retry. Each retry waits twice as long as the one before it. The same values as
     // CatchupThenPushSubscriptionModel uses.
@@ -200,20 +204,29 @@ class ProjectionAnnotationRegistrar {
         }
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
+        waitForEach:
         for (BackgroundCatchUp background : draining) {
-            long remaining = deadline - System.nanoTime();
-            if (remaining <= 0) {
-                break;
-            }
-            try {
-                background.task().get(remaining, TimeUnit.NANOSECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (CancellationException | TimeoutException | ExecutionException e) {
-                // A failure was already recorded and logged where it happened, and a shutdown has nowhere useful to
-                // put either that or a timeout. A cancellation is a registration that refused itself after this drain
-                // had taken its entry, which is the outcome this loop wanted anyway. Keep unwinding the rest.
+            while (true) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    break waitForEach;
+                }
+                try {
+                    background.task().get(Math.min(remaining, RESTOP_INTERVAL.toNanos()), TimeUnit.NANOSECONDS);
+                    break;
+                } catch (TimeoutException e) {
+                    // A catch-up asked for after the stop above ignores that stop, and would wait for liveFeedReady()
+                    // for good, so it is stopped again until it ends
+                    background.stop().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break waitForEach;
+                } catch (CancellationException | ExecutionException e) {
+                    // A failure was already recorded and logged where it happened, and a shutdown has nowhere useful
+                    // to put it. A cancellation is a registration that refused itself after this drain had taken its
+                    // entry, which is the outcome this loop wanted anyway. Keep unwinding the rest.
+                    break;
+                }
             }
         }
     }

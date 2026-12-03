@@ -68,7 +68,10 @@ import java.util.stream.Stream;
  * it waits, this model logs a warning every 10 seconds that names the call, and
  * {@link #isReadyForLiveDelivery(String)} answers {@code false}. A {@link #stop()}, a
  * {@link #cancelSubscription(String)} or a {@link #shutdown()} ends the wait without a replay or a marker, and a
- * replay launched again after that waits again. See ADR 189.
+ * replay launched again after that waits again. The subscription is on the live feed while it waits, so events fed
+ * through {@link PushSubscriptionModel#accept(Iterable)} meanwhile are buffered, and one that finds the buffer full
+ * fails the catch-up the way it does during a replay, as below. An interrupt while it waits is retried and given up
+ * like a replay that fails on an interrupt. See ADR 189.
  * <p>
  * Contract (the "broker owns live-resume" model, see ADR 62):
  * <ul>
@@ -476,22 +479,36 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             long furthestRead = -1;
             // Before the replay's first read, so the head it records is read only once the broker queue is bound.
             // An event published before the bind would otherwise reach neither the replay nor the queue (ADR 189).
-            try {
-                if (!awaitLiveFeedReady(subscriptionId, self.get())) {
-                    return leaveStoppedReplay(subscriptionId, self.get());
+            while (true) {
+                try {
+                    if (!awaitLiveFeedReady(subscriptionId, handover, self.get()) && !handover.refusesPermanently()) {
+                        return leaveStoppedReplay(subscriptionId, self.get());
+                    }
+                    break;
+                } catch (InterruptedException e) {
+                    // Nothing in this model interrupts a replay thread, so this came from outside. Retried and given up
+                    // like a replay that fails on an interrupt, and a wait reads nothing, so it never counts as
+                    // getting further. The interrupt is put back on every outcome but a retry.
+                    interruptedFailures++;
+                    AfterInterruptedFailure outcome = afterInterruptedFailure(subscriptionId, self.get(), ownLaunch.get(),
+                            interruptedFailures, e);
+                    if (outcome != AfterInterruptedFailure.RETRY) {
+                        Thread.currentThread().interrupt();
+                    }
+                    switch (outcome) {
+                        case RETRY -> {
+                        }
+                        case LEFT -> {
+                            return false;
+                        }
+                        case GIVEN_UP -> throw new IllegalStateException("The catch-up of subscription " + subscriptionId
+                                + " was interrupted while it waited for liveFeedReady() and replayed nothing.", e);
+                    }
                 }
-            } catch (InterruptedException e) {
-                // Nothing in this model interrupts a replay thread, so this came from outside. The launcher is kept
-                // and the replay is not launched again here, so resumeSubscription or start(true) launches it.
-                synchronized (CatchupThenPushSubscriptionModel.this) {
-                    forget(subscriptionId, self.get());
-                }
-                log.warn("The catch-up of subscription {} was interrupted while it waited for liveFeedReady() and "
-                        + "replayed nothing. resumeSubscription or start(true) launches it again.", subscriptionId);
-                Thread.currentThread().interrupt();
-                return false;
             }
             try {
+                // A live buffer that filled up while this waited fails the catch-up here, the way it fails a replay
+                handover.throwIfRefusesPermanently();
                 while (true) {
                     readByAttempt.set(0);
                     try {
@@ -602,10 +619,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     }
 
     // Waits on the replay's own thread and without the monitor, so a stop(), a start(..), a cancelSubscription(id) or
-    // a shutdown() is never held up by it. False once one of them has taken the replay from this attempt, which this
-    // notices within LiveFeedFence.CHECK_INTERVAL_MILLIS.
-    private boolean awaitLiveFeedReady(String subscriptionId, @Nullable Future<Boolean> replay) throws InterruptedException {
-        return liveFeed.liveFeedFence().awaitOpen(() -> shouldKeepReplaying(subscriptionId, replay), LiveFeedFence.WARNING_INTERVAL,
+    // a shutdown() is never held up by it. False once one of them has taken the replay from this attempt, or once the
+    // handover refuses for good, which happens when accept(..) fills its live buffer meanwhile. Either is noticed
+    // within LiveFeedFence.CHECK_INTERVAL_MILLIS.
+    private boolean awaitLiveFeedReady(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover,
+                                       @Nullable Future<Boolean> replay) throws InterruptedException {
+        return liveFeed.liveFeedFence().awaitOpen(
+                () -> shouldKeepReplaying(subscriptionId, replay) && !handover.refusesPermanently(), LiveFeedFence.WARNING_INTERVAL,
                 () -> log.warn("The catch-up of subscription {} is still waiting for liveFeedReady() on the "
                         + "PushSubscriptionModel it wraps, and replays nothing until it is called. The RabbitMQ and "
                         + "Kafka sources call it when they are built. A feeder written by hand calls it once whatever "
