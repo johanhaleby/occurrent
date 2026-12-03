@@ -16,35 +16,41 @@
 
 package org.occurrent.springboot.common.internal;
 
-import java.util.ArrayList;
-import java.util.List;
+import org.jspecify.annotations.Nullable;
+
+import java.util.ArrayDeque;
+import java.util.Queue;
 
 /**
  * Holds back the asynchronous subscriptions the startup scan registers until {@link #start()}, so no delivery runs, and
  * no handler writes through the application service, before every synchronous handler has registered. A subscription
- * registered after {@link #start()} starts at once.
+ * registered on the thread running {@link #start()}, while it runs, is held back too. A subscription registered on
+ * another thread meanwhile, or after {@link #start()} has returned, starts at once.
  */
 public final class StartupSubscribes {
 
-    // Read and changed only while holding its own lock, like started
-    private final List<Runnable> heldBack = new ArrayList<>();
+    // Read and changed only while holding its own lock, like started and draining
+    private final Queue<Runnable> heldBack = new ArrayDeque<>();
     private boolean started;
+    private @Nullable Thread draining;
 
     /**
-     * Runs {@code start} now when {@link #start()} has run, otherwise from {@link #start()}.
+     * Runs {@code start} now, or from {@link #start()} when it's held back, see
+     * {@link #runTellingWhetherHeldBack(Start)}.
      */
     public void run(Runnable start) {
         runTellingWhetherHeldBack(heldBack -> start.run());
     }
 
     /**
-     * Like {@link #run(Runnable)}, and tells {@code start} whether it was held back. A start that was held back runs from
-     * {@link #start()}, on the thread refreshing the application context, so nothing that runs after that refresh has
-     * happened yet.
+     * Like {@link #run(Runnable)}, and tells {@code start} whether it was held back. A start is held back when it comes
+     * before {@link #start()}, or while {@link #start()} runs and on the thread running it. A start that was held back
+     * runs from {@link #start()}, on the thread refreshing the application context, so nothing that runs after that
+     * refresh has happened yet.
      */
     public void runTellingWhetherHeldBack(Start start) {
         synchronized (heldBack) {
-            if (!started) {
+            if (!started || draining == Thread.currentThread()) {
                 heldBack.add(() -> start.run(true));
                 return;
             }
@@ -53,17 +59,36 @@ public final class StartupSubscribes {
     }
 
     /**
-     * Runs what was held back, in the order it came, on the calling thread. A subscription one of them registers, from a
-     * bean its replay builds, starts at once.
+     * Runs what was held back, in the order it came, on the calling thread. That includes a start one of them
+     * registers on this thread, from a bean its replay builds, which runs after the ones already waiting. A second call
+     * runs nothing.
      */
     public void start() {
-        List<Runnable> toRun;
         synchronized (heldBack) {
+            if (started) {
+                return;
+            }
             started = true;
-            toRun = List.copyOf(heldBack);
-            heldBack.clear();
+            draining = Thread.currentThread();
         }
-        toRun.forEach(Runnable::run);
+        try {
+            Runnable next;
+            while ((next = nextHeldBack()) != null) {
+                next.run();
+            }
+        } finally {
+            // A start that threw ends the drain, and what is left would never run
+            synchronized (heldBack) {
+                draining = null;
+                heldBack.clear();
+            }
+        }
+    }
+
+    private @Nullable Runnable nextHeldBack() {
+        synchronized (heldBack) {
+            return heldBack.poll();
+        }
     }
 
     /**

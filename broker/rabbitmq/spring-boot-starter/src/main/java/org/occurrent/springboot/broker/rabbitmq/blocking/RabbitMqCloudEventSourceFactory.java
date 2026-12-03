@@ -32,13 +32,14 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * <p>
  * A catch-up in front of the model doesn't read the event store until {@code build()} on the returned builder has
  * declared the queue and its bindings. A {@code @Projection} or {@code @Saga} with {@code source = PUSH} waits for
- * its catch-up while the application context refreshes, unless its {@code startupMode} is {@code BACKGROUND}. So build
- * the source in a {@code @Bean} method that isn't {@code @Lazy}, which Spring runs during that refresh. A source built after the
- * refresh, in an {@code ApplicationRunner} or an {@code ApplicationReadyEvent} listener for example, needs
+ * its catch-up while the application context refreshes, unless its {@code startupMode} is {@code BACKGROUND}, and
+ * {@code build()} has to have run by the time the context has created its singletons. So call it in a {@code @Bean}
+ * method that isn't {@code @Lazy}, before that method returns. A source built later, in an {@code ApplicationRunner},
+ * an {@code ApplicationReadyEvent} listener or on a thread the {@code @Bean} method doesn't wait for, needs
  * {@code startupMode = BACKGROUND}, or {@code occurrent.subscription.mode=manual} with
- * {@code ManualStartPushSources.start(id)} called after the build. Otherwise the waiting catch-up would keep the
- * refresh from finishing, and the code that builds the source would never run, so the startup fails instead with an
- * {@code IllegalStateException} that names the projection or saga. Build the source
+ * {@code ManualStartPushSources.start(id)} called after the build. Without one of those, a source that isn't built by
+ * the time the context has created its singletons fails the startup with an {@code IllegalStateException} that names
+ * the projection or saga. Build the source
  * before a subscription on the model with no catch-up in front starts. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates
  * the queue and its bindings before the source is built. The Topology paragraph of {@link RabbitMqCloudEventSource}

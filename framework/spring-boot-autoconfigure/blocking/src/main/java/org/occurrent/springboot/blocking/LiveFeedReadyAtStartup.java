@@ -24,16 +24,18 @@ final class LiveFeedReadyAtStartup {
     private LiveFeedReadyAtStartup() {
     }
 
-    // Asked only on the run StartupSubscribes held back, which starts after the context has created every singleton,
-    // on the thread refreshing it. A source a @Bean method builds is in place by then, and one built after the refresh
+    // Asked once, on a start StartupSubscribes held back, which runs on the thread refreshing the context once it has
+    // created its singletons. liveFeedReady() has to have been called by then, and a source built after the refresh
     // can't be built while this thread waits.
     static void requireReady(String annotation, String id, boolean liveFeedReady) {
         if (!liveFeedReady) {
             throw new IllegalStateException(("%s '%s' can't start, because its catch-up waits for liveFeedReady() while the application context "
-                    + "refreshes, and nothing has called it. A RabbitMQ or Kafka source calls it when it's built, and a source built after the "
-                    + "refresh, in an ApplicationRunner or an ApplicationReadyEvent listener for example, can't be built until the refresh is done. "
-                    + "Build the source in a @Bean method that isn't @Lazy, set startupMode = BACKGROUND, or set occurrent.subscription.mode=manual "
-                    + "and call ManualStartPushSources.start(\"%s\") after the source is built.").formatted(annotation, id, id));
+                    + "refreshes, and nothing had called it by the time the context created its singletons. A RabbitMQ or Kafka source built in "
+                    + "a @Bean method that isn't @Lazy calls it before that method returns, and a feeder of your own has to do the same. A source "
+                    + "built after the refresh, in an ApplicationRunner or an ApplicationReadyEvent listener for example, can't be built until "
+                    + "the refresh is done. For such a source, or a feeder that calls liveFeedReady() later from another thread, set "
+                    + "startupMode = BACKGROUND, or set occurrent.subscription.mode=manual and call ManualStartPushSources.start(\"%s\") after "
+                    + "liveFeedReady() has been called.").formatted(annotation, id, id));
         }
     }
 }

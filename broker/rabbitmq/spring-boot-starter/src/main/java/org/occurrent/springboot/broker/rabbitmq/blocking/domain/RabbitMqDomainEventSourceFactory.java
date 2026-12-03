@@ -28,15 +28,17 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
  * {@code catchUp} and {@code catchUpAll} on the feed don't read the event store until {@code build()} on the returned
  * builder has declared the queue and its bindings, and they wait on the calling thread until then. A
  * {@code @Projection} with {@code source = PUSH} on the feed waits for its catch-up while the
- * application context refreshes, unless its {@code startupMode} is {@code BACKGROUND}. So build the source in a
- * {@code @Bean} method that isn't {@code @Lazy}, which Spring runs during that refresh. A source built after the
- * refresh, in an {@code ApplicationRunner} or an {@code ApplicationReadyEvent} listener for example, needs
+ * application context refreshes, unless its {@code startupMode} is {@code BACKGROUND}, and {@code build()} has to
+ * have run by the time the context has created its singletons. So call it in a {@code @Bean} method that isn't
+ * {@code @Lazy}, before that method returns. A source built later, in an {@code ApplicationRunner}, an
+ * {@code ApplicationReadyEvent} listener or on a thread the {@code @Bean} method doesn't wait for, needs
  * {@code startupMode = BACKGROUND}, or {@code occurrent.subscription.mode=manual} with
- * {@code ManualStartPushSources.start(id)} called after the build. Otherwise the waiting catch-up would keep the
- * refresh from finishing, and the code that builds the source would never run, so the startup fails instead with an
- * {@code IllegalStateException} that names the projection. Build the source before {@code goLive} is called on the feed. With {@code occurrent.broker.rabbitmq.source.declare-topology} set to
- * {@code false}, whoever owns the topology creates the queue and its bindings before the source is built. The Topology
- * paragraph of {@code RabbitMqCloudEventSource} says what is lost otherwise.
+ * {@code ManualStartPushSources.start(id)} called after the build. Without one of those, a source that isn't built by
+ * the time the context has created its singletons fails the startup with an {@code IllegalStateException} that names
+ * the projection. Build the source before {@code goLive} is called on the feed. With
+ * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates the
+ * queue and its bindings before the source is built. The Topology paragraph of {@code RabbitMqCloudEventSource} says
+ * what is lost otherwise.
  * <p>
  * <strong>The returned builder's {@link RabbitMqDomainEventSource#close()} is the caller's to call once the
  * consumer is done with it.</strong> The source this builds is not a Spring bean, so nothing in the application

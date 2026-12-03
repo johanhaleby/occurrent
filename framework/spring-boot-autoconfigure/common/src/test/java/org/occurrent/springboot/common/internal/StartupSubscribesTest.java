@@ -21,6 +21,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -83,7 +87,7 @@ class StartupSubscribesTest {
     }
 
     @Test
-    void a_start_registered_by_a_held_back_start_runs_at_once_and_nothing_runs_twice() {
+    void a_start_registered_by_a_held_back_start_runs_after_it_ends_and_after_the_starts_already_waiting_and_nothing_runs_twice() {
         StartupSubscribes startupSubscribes = new StartupSubscribes();
         List<String> ran = new ArrayList<>();
         startupSubscribes.run(() -> {
@@ -91,11 +95,65 @@ class StartupSubscribesTest {
             startupSubscribes.run(() -> ran.add("inner"));
             ran.add("outer ends");
         });
+        startupSubscribes.run(() -> ran.add("already waiting"));
 
         startupSubscribes.start();
         startupSubscribes.start();
 
-        assertThat(ran).as("[order and count of runs]").containsExactly("outer begins", "inner", "outer ends");
+        assertThat(ran).as("[order and count of runs]").containsExactly("outer begins", "outer ends", "already waiting", "inner");
+    }
+
+    @Test
+    void a_start_registered_by_a_held_back_start_is_told_it_was_held_back() {
+        StartupSubscribes startupSubscribes = new StartupSubscribes();
+        List<String> told = new ArrayList<>();
+        startupSubscribes.runTellingWhetherHeldBack(outerHeldBack -> {
+            told.add("outer " + outerHeldBack);
+            startupSubscribes.runTellingWhetherHeldBack(innerHeldBack -> told.add("inner " + innerHeldBack));
+        });
+
+        startupSubscribes.start();
+
+        assertThat(told).as("[held back flags of the outer and the nested start]").containsExactly("outer true", "inner true");
+    }
+
+    @Test
+    void a_start_registered_from_another_thread_while_a_held_back_start_runs_runs_at_once_on_that_thread_and_is_told_it_was_not_held_back() throws Exception {
+        StartupSubscribes startupSubscribes = new StartupSubscribes();
+        List<String> ran = new CopyOnWriteArrayList<>();
+        AtomicReference<Thread> otherThread = new AtomicReference<>();
+        AtomicReference<Thread> ranOn = new AtomicReference<>();
+        AtomicReference<Boolean> told = new AtomicReference<>();
+        CountDownLatch otherRan = new CountDownLatch(1);
+        startupSubscribes.run(() -> {
+            ran.add("outer begins");
+            Thread thread = new Thread(() -> startupSubscribes.runTellingWhetherHeldBack(heldBack -> {
+                ranOn.set(Thread.currentThread());
+                told.set(heldBack);
+                ran.add("other");
+                otherRan.countDown();
+            }));
+            otherThread.set(thread);
+            thread.start();
+            await(otherRan);
+            ran.add("outer ends");
+        });
+
+        startupSubscribes.start();
+        otherThread.get().join();
+
+        assertThat(ran).as("[the start from the other thread ran before the outer one ended]").containsExactly("outer begins", "other", "outer ends");
+        assertThat(ranOn.get()).as("[thread the start from the other thread ran on]").isSameAs(otherThread.get());
+        assertThat(told.get()).as("[held back flag of the start from the other thread]").isFalse();
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).as("[latch opened within the timeout]").isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test
