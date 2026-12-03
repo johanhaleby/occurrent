@@ -85,10 +85,10 @@ class StreamCatchupListenerCancelAsTheReplayRunsAgainTest {
 
         // When x is subscribed from the beginning of time, and its listener cancels it when it is told that the replay runs again and then throws
         StreamCatchupSubscriptionModel model = givenAModelOverWhoseListenerOfXCancelsAndThrowsOnTheSecondTell(liveModel);
-        subscribeX(model);
+        CompletableFuture<Void> subscribed = subscribeX(model);
 
         // Then the cancel returned, the first replay delivered the history, and no replay of x is held or run
-        assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned();
+        assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned(subscribed);
         assertThatXIsGoneAndGetsNothingAfterTheFirstReplay(model);
 
         // And a later start that resumes subscriptions runs no replay of x
@@ -104,10 +104,10 @@ class StreamCatchupListenerCancelAsTheReplayRunsAgainTest {
 
         // When x is subscribed from the beginning of time, and its listener cancels it when it is told that the replay runs again and then throws
         StreamCatchupSubscriptionModel model = givenAModelOverWhoseListenerOfXCancelsAndThrowsOnTheSecondTell(liveModel);
-        subscribeX(model);
+        CompletableFuture<Void> subscribed = subscribeX(model);
 
         // Then the cancel returned, the first replay delivered the history, and no replay of x is held or run
-        assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned();
+        assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned(subscribed);
         assertThatXIsGoneAndGetsNothingAfterTheFirstReplay(model);
 
         // And a later start that resumes subscriptions runs no replay of x
@@ -126,10 +126,10 @@ class StreamCatchupListenerCancelAsTheReplayRunsAgainTest {
             public void catchupStarted(Object episode) {
                 if (catchupStarts.incrementAndGet() == 2) {
                     try {
+                        // Waits for the subscribe of x to return, since a cancel on the replay's thread throws while the subscribe of x still holds the claim of x
                         if (subscribeReturned.await(BOUND_SECONDS, TimeUnit.SECONDS)) {
                             Throwable outcome = null;
                             try {
-                                // A cancel on the replay's thread throws while the subscribe of x still holds the claim of x
                                 made.cancelSubscription(X);
                             } catch (Throwable e) {
                                 outcome = e;
@@ -153,17 +153,20 @@ class StreamCatchupListenerCancelAsTheReplayRunsAgainTest {
         return made;
     }
 
-    private void subscribeX(StreamCatchupSubscriptionModel model) {
-        try {
-            model.subscribe(X, StartAtTime.beginningOfTime(), event -> idsDeliveredToX.add(event.getId()));
-        } finally {
-            subscribeReturned.countDown();
-        }
+    private CompletableFuture<Void> subscribeX(StreamCatchupSubscriptionModel model) {
+        return CompletableFuture.runAsync(() -> {
+            try {
+                model.subscribe(X, StartAtTime.beginningOfTime(), event -> idsDeliveredToX.add(event.getId()));
+            } finally {
+                subscribeReturned.countDown();
+            }
+        }, daemonExecutor("subscribe-of-x"));
     }
 
-    private void assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned() {
+    private void assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned(CompletableFuture<Void> subscribed) {
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(catchupStarts).as("the times the listener of x was told that a replay starts").hasValue(2));
-        assertThat(cancelOutcome).as("whether the listener of x got to cancel x, which it does once the subscribe of x has returned").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS).as("what the cancel of x made by the listener threw").isNull();
+        assertThat(subscribed).as("whether the subscribe of x returned").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(cancelOutcome).as("whether the cancel of x that the listener of x makes once the subscribe of x has returned, returned").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS).as("what the cancel of x made by the listener threw").isNull();
     }
 
     private void assertThatXIsGoneAndGetsNothingAfterTheFirstReplay(StreamCatchupSubscriptionModel model) {
