@@ -5431,10 +5431,16 @@ since that type is its default id. Pass a subscription id there.
   `getCloudEventType` returns another type for a concrete class. A filter derived from the supertype no longer reads
   those events. Make `getCloudEventType` return the type you write for each concrete class.
 - Events already stored under the type of a declared interface or abstract class, by a mapping that once wrote the
-  root's type and now writes one type per concrete class, are no longer read by a derived filter. Name that type in
-  the filter or the DCB criterion yourself, for example `DcbCriteria.type("OrderEvent")`, to keep reading them.
+  root's type and now writes one type per concrete class, are no longer read by a derived filter. To keep reading them,
+  build the filter or the DCB criterion yourself from the root's type and every concrete type, for example
+  `DcbCriteria.types("OrderEvent", "OrderPlaced", "PaymentReserved")`. Naming the root's type alone would drop the events
+  stored under the concrete types. No annotation takes a CloudEvent type string, so an annotated subscription can't do
+  this. Subscribe through the subscription model with `DcbSubscriptionFilter.filter(..)` or
+  `StreamSubscriptionFilter.filter(..)` instead.
 - `excludeTypes(..)` of a sealed root no longer excludes events stored under the root's own type, so a command whose
-  filter excluded them now reads them.
+  filter excluded them now reads them. To keep excluding them, pass
+  `ExecuteFilter.from(StreamReadFilter.type(Condition.not(Condition.in("OrderEvent", "OrderPlaced", "PaymentReserved"))))`
+  in place of `excludeTypes(..)`.
 
 Making `getCloudEventType` return another type changes the default id of a Kotlin `subscribe<E>()`. The section on
 [a DCB append whose converter writes another type than `getCloudEventType` returns](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused)
