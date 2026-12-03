@@ -628,7 +628,7 @@ When two nodes record a first position at the same moment, what happens depends 
 
 | Stored by the other node | 0.35.0 |
 | --- | --- |
-| A newer version than this node's | The call writes nothing, and `subscribe` throws `CheckpointWriteConditionNotFulfilledException`, since the node that stored that version holds a newer lease. Under `CompetingConsumerSubscriptionModel`, `subscribe` returns instead, and the subscription waits until this node gets the lease. 0.34.0 handled this like any other lost race, without looking at the version. |
+| A newer version than this node's | The call writes nothing, and `subscribe` throws `CheckpointWriteConditionNotFulfilledException`, since the node that stored that version holds a newer lease. Under `CompetingConsumerSubscriptionModel`, `subscribe` returns instead, and the subscription waits until this node gets the lease, unless the wrapped model still holds the subscription because cancelling it there failed. `subscribe` then throws the refusal, with the failed cancel added to it. 0.34.0 handled this like any other lost race, without looking at the version. |
 | The position this node read, with the same version, an older one or none | This node's version is stored with it, and the subscription starts from it. |
 | Another operation time on the MongoDB storages, with the same version, an older one or none | The earlier of the two positions is stored with this node's version, and the subscription starts from it. |
 | Any other checkpoint, with the same version, an older one or none | The call writes nothing, and `subscribe` throws `StartPositionAlreadyPinnedException`, as in 0.34.0. On the Redis and in-memory storages this is every other stored checkpoint. On the MongoDB storages it is one stored for a delivered event, a generic checkpoint, and a legacy one stored under `subscriptionPosition`. |
@@ -654,15 +654,15 @@ without a version, and on the MongoDB storages a checkpoint an older Occurrent v
 over the position the new lease holder started from. When the new holder stopped before its first save, the next one resumed
 after the events in between and never delivered them. When the storage holds a newer version, `subscribe` throws
 `CheckpointWriteConditionNotFulfilledException`, and under `CompetingConsumerSubscriptionModel` it returns and the
-subscription waits for the lease, as for a first position above.
+subscription waits for the lease, unless the wrapped model still holds it, as for a first position above.
 
 ### What to do
 
 If you catch `StartPositionAlreadyPinnedException` from `subscribe` to alert or to subscribe again, a lost race
 against a node with a newer version throws `CheckpointWriteConditionNotFulfilledException` instead. So does a
 subscribe from a stored checkpoint whose version is newer than this node's. Under
-`CompetingConsumerSubscriptionModel` the new exception doesn't reach `subscribe`, since the subscription waits for the
-lease.
+`CompetingConsumerSubscriptionModel` the new exception reaches `subscribe` only when the wrapped model still holds the
+subscription because cancelling it there failed. Otherwise the subscription waits for the lease.
 
 A storage of your own that doesn't override the three-argument `resolveFirstCheckpointRace`, or answers it empty,
 gets the `ifAbsent()` write and no version, as in 0.34.0. Until the next checkpoint write stores the version, a node
