@@ -315,9 +315,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     try {
                         return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
                     } catch (BlockingHandover.PreDispatchRefusalException e) {
-                        if (!e.thrownBy(handover)) {
-                            // A different handover refused, which this handler reached by calling into it. This
-                            // registration ran, so its own outcome is DELIVERED and the exception propagates as
+                        if (!e.refusedCallTo(handover)) {
+                            // Refused a call made from the handler or a catch-up listener, into a different
+                            // handover or back into this handover.
+                            // This registration ran, so its own outcome is DELIVERED and the exception propagates as
                             // any other handler failure would.
                             throw e;
                         }

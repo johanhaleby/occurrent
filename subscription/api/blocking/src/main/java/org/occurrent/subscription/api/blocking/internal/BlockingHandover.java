@@ -216,10 +216,14 @@ public final class BlockingHandover<T, K> {
      * payloads was reported handled, so the caller offers it again.
      * Distinct from any other {@link IllegalStateException} either method can throw, in particular one a delivered
      * payload's own handler throws, so a caller that needs to tell those apart can catch this type specifically
-     * instead of classifying every {@link IllegalStateException} alike.
+     * instead of classifying every {@link IllegalStateException} alike. A handler can still let one of these escape
+     * from a call it made itself, and {@link #refusedCallTo(BlockingHandover)} tells that apart from a refusal of the
+     * caller's own call.
      */
     public static final class PreDispatchRefusalException extends IllegalStateException {
         private final BlockingHandover<?, ?> owner;
+        // Set where it comes out of a handler or a Source callback, and read further up the same thread's stack
+        private boolean leftOwnCode;
 
         PreDispatchRefusalException(BlockingHandover<?, ?> owner, String message) {
             super(message);
@@ -233,13 +237,28 @@ public final class BlockingHandover<T, K> {
 
         /**
          * Whether {@code handover} is the engine that threw this. A handler that reenters a second handover lets
-         * that one's refusal escape unwrapped through the first, so a caller that means "my own engine refused"
-         * has to compare identity rather than catch the type.
+         * that one's refusal escape unwrapped through the first, so catching the type does not say which engine
+         * refused. A handler can also feed a payload back into its own engine and let that refusal escape, so a
+         * caller that means "my own engine refused my call" uses {@link #refusedCallTo(BlockingHandover)} instead.
          *
          * @param handover The engine to compare against.
          */
         public boolean thrownBy(BlockingHandover<?, ?> handover) {
             return owner == handover;
+        }
+
+        /**
+         * Whether {@code handover} refused the call this came out of, before it ran a handler for that call's
+         * payload. {@code false} when another handover threw it. Also {@code false} once it has come out of a
+         * handler or a {@link Source} callback that a call into this or any other handover ran, since that code ran
+         * and the refusal is then that code's failure. So for a handler that feeds a payload back into
+         * {@code handover} and lets the refusal escape, this answers {@code false} where
+         * {@link #thrownBy(BlockingHandover)} answers {@code true}.
+         *
+         * @param handover The engine to compare against.
+         */
+        public boolean refusedCallTo(BlockingHandover<?, ?> handover) {
+            return owner == handover && !leftOwnCode;
         }
     }
 
@@ -1502,6 +1521,10 @@ public final class BlockingHandover<T, K> {
             enterOwnCall();
             try {
                 replayedBy.alreadyDeliveredByReplay(payload);
+            } catch (PreDispatchRefusalException e) {
+                // The call was answered before the callback ran, so this refused a call the callback made
+                e.leftOwnCode = true;
+                throw e;
             } finally {
                 exitOwnCall();
             }
@@ -1909,6 +1932,10 @@ public final class BlockingHandover<T, K> {
             try {
                 deliver.accept(payload);
                 succeeded = true;
+            } catch (PreDispatchRefusalException e) {
+                // The handler ran, so this refused a call the handler made, not the call that ran the handler
+                e.leftOwnCode = true;
+                throw e;
             } finally {
                 exitOwnCall();
             }
