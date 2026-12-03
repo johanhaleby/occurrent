@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.typemapper.CloudEventTypeGetter;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbCriterion;
 import org.occurrent.eventstore.api.dcb.Tag;
 
 import java.util.List;
@@ -75,6 +76,17 @@ class DecisionBoundaryTest {
         DecisionBoundary<ShopEvent> boundary = DecisionBoundary.<ShopEvent>events(Ordered.class, Cancelled.class).taggedWith(course);
 
         assertThat(boundary.toCriteria(typeGetter)).isEqualTo(DcbCriteria.types("Ordered", "Cancelled").tags(course));
+    }
+
+    @Test
+    void several_event_classes_without_tags_resolve_to_one_criterion_holding_all_their_types() {
+        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class, Cancelled.class);
+
+        DcbCriteria criteria = boundary.toCriteria(typeGetter);
+
+        assertThat(criteria).isNotInstanceOf(DcbCriteria.Items.class).isInstanceOfSatisfying(DcbCriterion.class, criterion ->
+                assertThat(criterion.types()).containsExactlyInAnyOrder("Ordered", "Cancelled"));
+        assertThat(criteria).isNotEqualTo(DcbCriteria.anyOf(DcbCriteria.type("Ordered"), DcbCriteria.type("Cancelled")));
     }
 
     @Test

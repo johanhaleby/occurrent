@@ -67,8 +67,10 @@ public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, D
      * {@code typeGetter} gives for it. A sealed type or an enum is expanded the way {@link DcbCriteriaBuilder#type(Class)}
      * expands it, and a type whose concrete types can't all be found is refused with an
      * {@link IllegalArgumentException}. So is a type for which {@code typeGetter} gives a blank string or one with
-     * surrounding whitespace, since the criteria would hold another string than the getter gave. The result is the {@link DcbCriteria} written by hand for the same events, so
-     * {@code DcbSnapshotKeys.canonicalKey} gives both the same key.
+     * surrounding whitespace, since the criteria would hold another string than the getter gave. One call of
+     * {@link #events(Class, Class[])} without {@code taggedWithAnyOf} gives one criterion that holds the type strings of
+     * all its classes. {@code DcbSnapshotKeys.canonicalKey} follows the structure of the criteria, so criteria written
+     * another way, such as an {@code anyOf} with one criterion per type, get another key.
      */
     DcbCriteria toCriteria(CloudEventTypeGetter<? super E> typeGetter);
 
