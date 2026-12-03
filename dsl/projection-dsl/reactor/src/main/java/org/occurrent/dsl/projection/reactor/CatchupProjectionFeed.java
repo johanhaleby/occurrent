@@ -54,7 +54,7 @@ import java.util.function.Function;
  * The catch-up folds the replayed events first, then the events a replayed fold, {@code replayStarted()} or
  * {@code replayCompleted()} fed, and only then can store the catch-up marker. Live events that arrive meanwhile
  * wait in a bounded unicast sink and are folded after that, de-duplicated by an event id extracted from the
- * <em>domain</em> event. Two events the event-id function gives the same id are treated as one.
+ * <em>domain</em> event.
  * <p>
  * Contract (see ADR 62): catch-up is Occurrent's job, live-resume is the broker's. The {@link Mono} from
  * {@link #acceptAndWait(Object)} called by a listener completes only after the fold has run, and so has the fold of
