@@ -5369,6 +5369,10 @@ your writer uses to the three-argument constructor, for example `Class::getName`
 `getClass().getName()`. Events already stored under the type your writer used keep matching, since the getter now
 returns that type. There is no OpenRewrite recipe, since the fix depends on what your converter writes.
 
+A converter that writes a blank type, or one with whitespace around it, already agrees with its getter, and the append still
+throws. Make `toCloudEvent` and `getCloudEventType` return a type that isn't blank and has no whitespace around it.
+[The next section](#a-dcb-criterion-refuses-a-type-with-whitespace-around-it) says what happens to the events already stored.
+
 ## A DCB criterion refuses a type with whitespace around it
 
 `DcbCriterion` stripped whitespace from around each type and excluded type, while every store compares an event's type
@@ -5380,8 +5384,9 @@ still stripped as before.
 ### What to do
 
 Remove the whitespace from the type you pass in, or from the converter or type mapper that returns it. Events already
-stored with a padded type were never read by a criterion, and are read only once the criterion and the stored type
-agree.
+stored with a padded or blank type were never read by a criterion that names a type, and still aren't. A criterion with
+tags only reads them as before. A criterion that names a type reads them only once the stored type is rewritten to one
+that isn't blank and has no whitespace around it.
 
 ## A derived event type filter no longer names a declared interface or abstract class
 
