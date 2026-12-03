@@ -60,9 +60,10 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * stepped down, is retried with the {@link RetryStrategy} the backfill was given, so a momentary outage does not end a
  * run that may have hours of collection left. With a strategy built by {@link RetryStrategy#retry()} or
  * {@link RetryStrategy#none()}, any other error ends the run at once, and running it again resumes from the checkpoint.
- * A strategy you implement yourself decides on its own which errors to retry. On a client that sets {@code timeoutMS},
- * 0 included, a server selection timeout is a {@code MongoOperationTimeoutException}, which such a strategy does not
- * retry, so the first one ends the run. A retried reservation of positions can leave a block of positions unused when the first attempt
+ * On a client that sets {@code timeoutMS}, 0 included, a server selection timeout is a
+ * {@code MongoOperationTimeoutException}, which a strategy built by {@link RetryStrategy#retry()} or
+ * {@link RetryStrategy#none()} does not retry, so the first one ends the run. A strategy you implement yourself decides
+ * on its own which errors to retry. A retried reservation of positions can leave a block of positions unused when the first attempt
  * reached the server and only its reply was lost, so there can be a gap but no position is given twice.
  * <p>
  * Typical usage for a one-off migration run:
