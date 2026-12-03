@@ -589,7 +589,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
         @Test
         void removes_the_subscription_entry_when_history_is_lost_mid_subscription_and_not_configured_to_restart() {
             // Given: unlike collectionThatFailsOnce, the failure happens once the cursor is already registered in
-            // runningSubscriptions, proving the entry isn't leaked once the subscription gives up.
+            // the held subscriptions, proving the entry isn't leaked once the subscription gives up.
             MongoCollection<Document> throwingCollection = collectionThatFailsDuringIteration(changeStreamHistoryLostException());
             subscriptionModel = new NativeMongoSubscriptionModel(database, throwingCollection, TimeRepresentation.RFC_3339_STRING, subscriptionExecutor,
                     NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(exponentialBackoff(Duration.of(20, MILLIS), Duration.of(200, MILLIS), 2)));
@@ -1680,7 +1680,10 @@ public class NativeMongoSubscriptionModelResilienceTest {
 
         private Object runOf(String subscriptionId) throws Exception {
             Object subscriptions = fieldOf(subscriptionModel, "subscriptions");
-            return ((java.util.Map<?, ?>) fieldOf(subscriptions, "runningSubscriptions")).get(subscriptionId);
+            Object held = ((java.util.Map<?, ?>) fieldOf(subscriptions, "held")).get(subscriptionId);
+            java.lang.reflect.Method run = held.getClass().getDeclaredMethod("run");
+            run.setAccessible(true);
+            return run.invoke(held);
         }
 
         private static Object fieldOf(Object target, String name) throws Exception {

@@ -1863,31 +1863,31 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         }
     }
 
-    // The thread that removes a run held paused from the running subscriptions is held right after it did
+    // The thread that moves a run from running to held paused is held right after it did
     private static final class HoldsTheLeaveOfAHeldRun extends ConcurrentHashMap<String, Object> {
         final CountDownLatch held = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         private final AtomicBoolean first = new AtomicBoolean(true);
 
         @Override
-        public boolean remove(Object key, Object value) {
-            boolean removed = super.remove(key, value);
-            if (removed && first.getAndSet(false)) {
+        public boolean replace(String key, Object oldValue, Object newValue) {
+            boolean replaced = super.replace(key, oldValue, newValue);
+            if (replaced && first.getAndSet(false)) {
                 held.countDown();
                 awaitUnlessInterrupted(release, Duration.ofSeconds(10));
             }
-            return removed;
+            return replaced;
         }
     }
 
-    // The map of the running subscriptions can't be reached from a public method, so it is replaced through the private fields
+    // The map of the held subscriptions can't be reached from a public method, so it is replaced through the private fields
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void replaceRunningSubscriptionsOf(NativeMongoSubscriptionModel model, ConcurrentHashMap replacement) {
         try {
             Field subscriptionsField = NativeMongoSubscriptionModel.class.getDeclaredField("subscriptions");
             subscriptionsField.setAccessible(true);
             Object subscriptions = subscriptionsField.get(model);
-            Field runningField = subscriptions.getClass().getDeclaredField("runningSubscriptions");
+            Field runningField = subscriptions.getClass().getDeclaredField("held");
             runningField.setAccessible(true);
             replacement.putAll((Map) runningField.get(subscriptions));
             runningField.set(subscriptions, replacement);
