@@ -5435,8 +5435,9 @@ since that type is its default id. Pass a subscription id there.
   build the filter or the DCB criterion yourself from the root's type and every concrete type, for example
   `DcbCriteria.types("OrderEvent", "OrderPlaced", "PaymentReserved")`. Naming the root's type alone would drop the events
   stored under the concrete types. No annotation takes a CloudEvent type string, so an annotated subscription can't do
-  this. Subscribe through the subscription model with `DcbSubscriptionFilter.filter(..)` or
-  `StreamSubscriptionFilter.filter(..)` instead.
+  this. A programmatic subscription can, with the same filter kind as the annotation it replaces:
+  `AgnosticSubscriptionFilter` for `@Subscription`, `StreamSubscriptionFilter` for `@StreamSubscription` and
+  `DcbSubscriptionFilter` for `@DcbSubscription`.
 - `excludeTypes(..)` of a sealed root no longer excludes events stored under the root's own type, so a command whose
   filter excluded them now reads them. To keep excluding them, pass
   `ExecuteFilter.from(StreamReadFilter.type(Condition.not(Condition.in("OrderEvent", "OrderPlaced", "PaymentReserved"))))`
