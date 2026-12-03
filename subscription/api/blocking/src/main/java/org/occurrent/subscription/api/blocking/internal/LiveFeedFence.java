@@ -56,13 +56,14 @@ public final class LiveFeedFence {
     }
 
     /**
-     * Waits until the fence is open. Asks {@code keepWaiting} before the first wait and then every
-     * {@value #CHECK_INTERVAL_MILLIS} ms, and calls {@code onStillWaiting} once every {@code warnInterval} for as long
-     * as it waits.
+     * Waits until the fence is open. Asks {@code keepWaiting} before the first wait, then every
+     * {@value #CHECK_INTERVAL_MILLIS} ms, and once more after the fence has opened, and calls {@code onStillWaiting}
+     * once every {@code warnInterval} for as long as it waits.
      *
-     * @return {@code true} once the fence is open, or {@code false} as soon as {@code keepWaiting} answers
-     * {@code false} while it is still closed.
-     * @throws InterruptedException if the thread is interrupted while it waits.
+     * @return {@code true} once the fence is open and {@code keepWaiting} still answers {@code true} after that, or
+     * {@code false} as soon as {@code keepWaiting} answers {@code false}, so a stop that comes while the fence opens
+     * is not lost.
+     * @throws InterruptedException if the thread is interrupted, before or while it waits on a closed fence.
      */
     public boolean awaitOpen(BooleanSupplier keepWaiting, Duration warnInterval, Runnable onStillWaiting) throws InterruptedException {
         long warnIntervalNanos = warnInterval.toNanos();
@@ -72,13 +73,14 @@ public final class LiveFeedFence {
                 return false;
             }
             if (opened.await(CHECK_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)) {
-                return true;
+                break;
             }
             if (System.nanoTime() - nextWarningAt >= 0) {
                 onStillWaiting.run();
                 nextWarningAt += warnIntervalNanos;
             }
         }
-        return true;
+        // Asked after the fence opened, since a stop made while this thread was parked is seen only here
+        return keepWaiting.getAsBoolean();
     }
 }
