@@ -3403,7 +3403,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // give up on the claim or the handover lock before it parks it, and the replay then owes the park for as long as
         // relaunchesBegun still reads the same, so it parks the next time it checks whether to go on, also when a
         // start(false) or a resume of another subscription let replays run again meanwhile. A start(true) moves
-        // relaunchesBegun, and a resume of the subscription clears this under the handover lock
+        // relaunchesBegun, and a resume of the subscription clears this under the handover lock. registerOrPark sets
+        // it too, when a stop missed the attempt while its CatchupListener ran
         private volatile long parkOwedSince = NO_PARK_OWED;
         // Set on this attempt's own thread when its action hands over a stop() or a stopReplay() of the owner, so the
         // replay parks at its next check also before that call has run. Cleared by that call once it has set
@@ -3458,8 +3459,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return replay.cancelled || parked;
         }
 
-        // Whether a stop gave up before it parked this attempt's replay, and no start(true) and no resume of the
-        // subscription came since, or the action handed over a stop that hasn't run yet
+        // Whether a stop gave up before it parked this attempt's replay or missed it, and no start(true) and no resume
+        // of the subscription came since, or the action handed over a stop that hasn't run yet
         private boolean owesAPark() {
             return parkAskedInItsAction || parkOwedSince == owner.relaunchesBegun;
         }
@@ -5578,7 +5579,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Each replay is parked under its {@link #claim}. A failure to claim one, or to take its handover lock, is thrown
      * once the others are parked, and that replay parks itself once it next asks whether to go on. It stays parked
      * until {@link #relaunchParkedReplays()} or {@link #resumeSubscription(String)} runs it, as one this parked does,
-     * also when a {@code start(false)} or {@link #resumeReplay()} came in between. A replay that had already begun to
+     * also when a {@code start(false)} or {@link #resumeReplay()} came in between. So does a replay whose
+     * {@link CatchupListener} is still being told that it starts as this looks for the replays to park, which this
+     * can't find until the listener returns. A replay that had already begun to
      * hand its subscription over to the live delegate's {@code subscribe(..)} when this began isn't parked, since the
      * live delegate gets the subscription, but this waits for that handover under the claim and the handover lock in
      * the same way, so the subscription runs in the live delegate by the time this returns.
@@ -5642,8 +5645,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private void parkTheCurrentAttempts(List<ActionInFlight> admitted, Set<String> waitedForAbove) {
-        List<Map.Entry<String, CatchupAttempt>> listed = List.copyOf(currentAttempt.entrySet());
+        List<Map.Entry<String, CatchupAttempt>> listed;
+        // Listed under the lock that counts the list, so an attempt registerOrPark puts in currentAttempt either is
+        // listed or finds the count moved, see oweTheParkOfAStopThatMissed
         synchronized (lifecycleLock) {
+            listed = List.copyOf(currentAttempt.entrySet());
             attemptListings++;
             relaunchesBegunAtTheLastListing = relaunchesBegun;
         }
@@ -7147,9 +7153,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * waitUntilStarted on its handle returns false. With {@code owed} set, the resume a start owes, see
      * {@link OwedResume}, the replay doesn't run either once the listener took that resume off by a pause of the
      * subscription on this thread. It is parked then, so the subscription stays paused and a resume runs the replay.
+     * <p>
+     * A stop on another thread while the listener runs doesn't find the attempt, which is registered only once the
+     * listener returns. The attempt then owes that stop's park, as one the stop found and gave up on does, so its
+     * replay parks before it lets an event through, and a {@code start(false)} after the stop leaves it parked. A
+     * {@code start(true)} or a resume of the subscription runs it.
      */
     private @Nullable CatchupAttempt registerOrPark(String subscriptionId, ReplayState replay, CompletableFuture<Void> earlierAttemptsDone, boolean holdPaused,
                                                     @Nullable OwedResume owed) {
+        // Read before stopped, so a stop that reads false there and lists currentAttempt before the put below counts
+        // after this
+        long listingsBefore = attemptListings();
         earlierAttemptsDone = CompletableFuture.allOf(earlierAttemptsDone, endedReplaysReturned(subscriptionId, replay));
         ParkedReplay superseded = parkedReplays.remove(subscriptionId);
         if (superseded != null && superseded.replay() != replay) {
@@ -7203,7 +7217,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         runningCatchupSubscriptions.put(subscriptionId, true);
         currentAttempt.put(subscriptionId, attempt);
+        // After the put, so a stop whose list missed this attempt counts before this
+        oweTheParkOfAStopThatMissed(attempt, listingsBefore);
         return attempt;
+    }
+
+    // A stop that listed currentAttempt since listingsBefore, with no relaunchParkedReplays() begun since, may have
+    // missed attempt while its CatchupListener ran. The attempt then owes that stop's park, as one it listed and gave
+    // up on does, so its replay parks itself before it runs, and only a start(true) or a resume runs it
+    private void oweTheParkOfAStopThatMissed(CatchupAttempt attempt, long listingsBefore) {
+        synchronized (lifecycleLock) {
+            if (attemptListings != listingsBefore && relaunchesBegun == relaunchesBegunAtTheLastListing) {
+                attempt.parkOwedSince = relaunchesBegunAtTheLastListing;
+            }
+        }
     }
 
     /**
