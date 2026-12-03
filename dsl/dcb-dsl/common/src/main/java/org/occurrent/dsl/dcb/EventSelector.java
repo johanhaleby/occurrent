@@ -75,8 +75,9 @@ public record EventSelector<E>(Set<Class<? extends E>> types, Set<Tag> tags, Set
                     "can't also match any one of " + group + ". To match an event with any one of all these tags, put them in a single taggedWithAnyOf(..) " +
                     "call. To match an event with one tag from each group, write one selector per tag of the second group, each with " +
                     "taggedWith(tag).taggedWithAnyOf(..) of the first group, and combine the selectors with DecisionBoundary.anyOf(..). " +
-                    "In Java, start each of those selectors with DecisionBoundary.<DomainEvent>taggedWith(tag) or DecisionBoundary.<DomainEvent>events(..), " +
-                    "with your base event type in place of DomainEvent, since Java infers the type of a call that another call follows from its arguments alone.");
+                    "In Java, start a selector with taggedWith(tag) as DecisionBoundary.<DomainEvent>taggedWith(tag), with your base event type in place of " +
+                    "DomainEvent, since Java infers the type of a call that another call follows from its arguments alone. A selector that starts from " +
+                    "DecisionBoundary.events(..) doesn't need it inside anyOf(..).");
         }
         return new EventSelector<>(types, tags, group);
     }
