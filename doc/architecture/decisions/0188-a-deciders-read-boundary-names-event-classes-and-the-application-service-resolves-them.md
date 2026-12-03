@@ -76,8 +76,8 @@ the repository needs that. Excluded types are left out of `EventSelector`, since
 
 `toCriteria(CloudEventTypeGetter<? super E>)` is the only place classes become strings. It expands a sealed type or an
 enum with `EventTypeExpansion` (ADR 126) and refuses a type whose concrete types can't all be found, with the same
-helper and the same messages `DcbCriteriaBuilder` uses. Every boundary resolves to the `DcbCriteria` a caller would
-write by hand for the same meaning, so it gets the same snapshot key, and a boundary lifted with `of(...)` resolves to
+helper and the same messages `DcbCriteriaBuilder` uses. A boundary resolves to the `DcbCriteria` a caller would
+write by hand for the same meaning when the getter's type strings have no surrounding whitespace, so it gets the same snapshot key, and a boundary lifted with `of(...)` resolves to
 exactly the criteria it was given.
 
 Tags start a selector as well as classes do. Kotlin and Java read like this:
@@ -156,5 +156,4 @@ twice, and a typed decider and a raw one couldn't be composed without converting
   for a class-based boundary. One that doesn't makes such a boundary fail with `UnsupportedOperationException`.
   Boundaries built from `DcbCriteria` never call it.
 - The queries and the subscriptions keep `DcbCriteriaBuilder`. Both use the same expansion helper and the same
-  `tagsAnyOf`, so the two APIs give the same criteria for the same meaning. Accepting a `DecisionBoundary` in them is an
-  additive overload for later.
+  `tagsAnyOf`. Accepting a `DecisionBoundary` in them is an additive overload for later.
