@@ -161,10 +161,12 @@ class SnapshotAnnotationRegistrar {
         startPositionSupport.applyStartupWorkarounds();
         if (stream) {
             StreamSubscriptions<E> streamSubscriptions = applicationContext.getBean(StreamSubscriptions.class);
-            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> streamSubscriptions.subscribe(id, filter(eventFilter), startAt, waitUntilStarted, consumer));
+            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> streamSubscriptions.subscribe(id, filter(eventFilter), startAt,
+                    waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Snapshot", id, streamSubscriptions.getSubscriptionModel()), consumer));
         } else {
             Subscriptions<E> subscriptions = applicationContext.getBean(Subscriptions.class);
-            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscriptions.subscribe(id, AgnosticSubscriptionFilter.filter(eventFilter), startAt, waitUntilStarted, consumer));
+            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscriptions.subscribe(id, AgnosticSubscriptionFilter.filter(eventFilter), startAt,
+                    waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Snapshot", id, subscriptions.getSubscriptionModel()), consumer));
         }
     }
 
@@ -221,7 +223,8 @@ class SnapshotAnnotationRegistrar {
         boolean replaysHistory = annotation.startAtGlobalPosition() >= 0 || annotation.startAt() == org.occurrent.annotation.StartPosition.BEGINNING;
         BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
             var subscription = dcbSubscriptions.subscribeWithMetadata(id, criteria, startAt, fold);
-            if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())) {
+            if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())
+                    && BackgroundStartup.waitsForCatchUp("@Snapshot", id, dcbSubscriptions.subscriptionModel())) {
                 subscription.waitUntilStarted();
             }
         });

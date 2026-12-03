@@ -339,9 +339,8 @@ other sections compile fine and behave differently, so read them first.
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
-  except a Kafka source set to `latest`. A `@Projection` or `@Saga` with `source = PUSH` whose source is built after
-  the application context refreshes fails the startup with a message, unless its `startupMode` is `BACKGROUND` or it
-  is started by hand. Compiles unchanged.
+  except a Kafka source set to `latest`. A `@Projection` or `@Saga` whose source isn't built yet when it would wait
+  for its catch-up catches up in the background and logs a warning. Compiles unchanged.
 
 #### Kafka
 
@@ -5281,20 +5280,17 @@ events. A Kafka source whose `auto.offset.reset` is set to `latest` is the excep
 published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
 
-A `@Projection` or `@Saga` with `source = PUSH` waits for its catch-up while the application context refreshes, unless
-its `startupMode` is `BACKGROUND`, and `liveFeedReady()` has to have been called by the time the context has created its
-singletons. A RabbitMQ or Kafka source built in a `@Bean` method that isn't `@Lazy` makes the call before that method
-returns. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for
-example, would keep the catch-up waiting forever, since the code that builds it can't run until the refresh is done.
-So the startup fails instead, with an `IllegalStateException` like this one:
+A `@Projection`, `@Saga`, `@Subscription` or `@Snapshot` that would wait for its catch-up, and finds that nothing has
+called `liveFeedReady()` yet, catches up in the background instead and logs a warning like this one:
 
 ```
-@Projection 'my-projection' can't start, because its catch-up waits for liveFeedReady() while the application context refreshes, and nothing had called it by the time the context created its singletons. ...
+@Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
 ```
 
-Such a source needs `startupMode = BACKGROUND` on the annotation, or `occurrent.subscription.mode=manual` with
-`ManualStartPushSources.start(id)` called after the build. In 0.34.0 the same setup started, and could lose events with
-nothing logged.
+Waiting would hold the startup for good when the source is built after the application context refreshes, in an
+`ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
+method that isn't `@Lazy` makes the call before that method returns, so its subscriptions wait for their catch-up as in
+source built later started, and could lose events with nothing logged.
 
 A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
 client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
@@ -5307,10 +5303,6 @@ pushModel.liveFeedReady();
 ```
 
 On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered.
-
-In a Spring Boot application, a feeder behind a `@Projection` or `@Saga` with `source = PUSH` makes the call before its
-`@Bean` method returns. One that makes it later, from a thread of its own, needs `startupMode = BACKGROUND` or
-`occurrent.subscription.mode=manual`, or the startup fails with the exception above.
 
 Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
 
