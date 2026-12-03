@@ -1094,10 +1094,17 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
 
     // Delivered from only once this node's version is stored with it, so a node that has lost its lease can't store a
     // later checkpoint over it. storeWriteVersion leaves the checkpoint stored as it is, so an empty answer means
-    // nothing is stored any more, or a storage that stores no version, which the read after it tells apart
+    // nothing is stored any more, or a storage that stores no version, which the read after it tells apart. Numbered as
+    // every other write of the id, so a prepared resume whose read began before it returned sees it
     private Stamped stampWriteVersion(String subscriptionId, long writeVersion) {
-        Optional<Checkpoint> stamped = storage.storeWriteVersion(subscriptionId, writeVersion);
-        return stamped.isPresent() ? new Stamped(stamped.get(), true) : new Stamped(storage.read(subscriptionId), false);
+        Optional<Checkpoint> stamped;
+        Numbered numbered;
+        try {
+            stamped = storage.storeWriteVersion(subscriptionId, writeVersion);
+        } finally {
+            numbered = wroteTo(subscriptionId);
+        }
+        return new Stamped(stamped.isPresent() ? stamped.get() : storage.read(subscriptionId), stamped.isPresent(), numbered);
     }
 
     // Thrown and caught inside withThisNodesWriteVersionStoredUnlessStoppedOrRepositioned only, so it needs no message or stack trace
@@ -1113,8 +1120,9 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     }
 
     // The checkpoint stored once the version was offered, null when nothing is stored any more. versionStored is false
-    // when the storage answered empty, so the version stored with the checkpoint is the one it had
-    private record Stamped(@Nullable Checkpoint checkpoint, boolean versionStored) {
+    // when the storage answered empty, so the version stored with the checkpoint is the one it had. Numbered is the
+    // number the version write took, null when no version was offered
+    private record Stamped(@Nullable Checkpoint checkpoint, boolean versionStored, @Nullable Numbered numbered) {
     }
 
     // A RuntimeException from the source stores no version with the stored checkpoint, and the subscription goes on
@@ -1380,10 +1388,17 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     }
 
     /**
-     * Read the checkpoint and write version {@link #resumeSubscription(String)} decides from, under this model's lock
-     * for the id, without resuming anything. A subscribe of the id on another thread whose {@code StartAt.dynamic}
-     * function is still being asked is waited for, as {@link #resumeSubscription(String)} waits for it, and if that
-     * function doesn't return within 10 seconds, this throws {@link IllegalStateException}.
+     * Read the checkpoint and write version {@link #resumeSubscription(String)} decides from, and store this node's write
+     * version with the stored checkpoint as it does, under this model's lock for the id and the locks the deliveries and
+     * saves of the id take, without resuming anything. The version stays stored when no resume follows. When the storage
+     * holds a newer write version, this throws that {@link CheckpointWriteConditionNotFulfilledException}. For a
+     * subscription the wrapped model reports as running, nothing is read or stored, and
+     * {@link #resumeAsPrepared(String, PreparedResume)} then throws {@link SubscriptionAlreadyRunningException} if it still
+     * runs, or answers empty.
+     * <p>
+     * A subscribe of the id on another thread whose {@code StartAt.dynamic} function is still being asked is waited for,
+     * as {@link #resumeSubscription(String)} waits for it, and if that function doesn't return within 10 seconds, this
+     * throws {@link IllegalStateException}.
      */
     @Override
     public PreparedResume prepareResume(String subscriptionId) {
@@ -1393,16 +1408,40 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             Long lastWrite = lastStorageWriteOf.get(subscriptionId);
             CheckpointRegistration registration = registrations.get(subscriptionId);
             boolean notCheckpointed = notCheckpointedSubscriptions.contains(subscriptionId);
-            Checkpoint resumeAt = notCheckpointed ? null : storedCheckpointToResumeAt(subscriptionId, registration);
-            return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, notCheckpointed, resumeAt);
+            List<CheckpointRegistration> writing = registrationsWritingFor(subscriptionId);
+            if (getWrappedSubscriptionModel().isRunning(subscriptionId)) {
+                // Nothing read or stored, as resumeSubscription reads and stores nothing for a running subscription
+                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, true, null);
+            }
+            if (notCheckpointed || RepositionableSubscriptions.findIn(getWrappedSubscriptionModel()).isEmpty()) {
+                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, false, null);
+            }
+            // Asked before anything is read, as resumeFromStoredCheckpoint asks it
+            StoredBefore before = registration == null ? null : registration.storedBeforeOwnStartUnlessItStoredOne();
+            AtomicReference<@Nullable ReadToResume> readToResume = new AtomicReference<>();
+            underLocks(deliveryThenSaveLocksOf(writing), () -> readToResume.set(readAndStampToResumeAt(subscriptionId, registration, before)));
+            ReadToResume read = Objects.requireNonNull(readToResume.get());
+            // The version this call stored is its own write, so it moves nothing prepared when it followed the write read
+            // above. A write of the id numbered between the two makes what is prepared stale
+            Numbered stamp = read.stamp();
+            boolean stale = stamp != null && !Objects.equals(stamp.followed(), lastWrite);
+            Long preparedAfter = stamp == null ? lastWrite : Long.valueOf(stamp.number());
+            return new DurablePreparedResume(this, subscriptionId, preparedAfter, registration, writing, notCheckpointed, stale, read.checkpoint());
         });
     }
 
     /**
      * Resume a paused subscription where {@link #resumeSubscription(String)} would have, from what {@link #prepareResume(String)}
-     * read, without reading storage. Empty when a write or delete of the id's checkpoint by this model has returned
-     * since the read began, when the id was subscribed or cancelled since, or when another call holds this model's lock
-     * for the id. A write still under way for an event delivered before the pause isn't seen, as
+     * read and stored, without reading or writing storage. Like {@link #resumeSubscription(String)}, this throws
+     * {@link SubscriptionAlreadyRunningException} for a subscription the wrapped model reports as running, and when it
+     * resumes at the stored checkpoint, an action the pause stopped waiting for doesn't store the checkpoint of its event
+     * once it returns, and quiet saves are decided from that checkpoint, as {@link #resumeSubscription(String)} describes.
+     * <p>
+     * Empty when a write or delete of the id's checkpoint by this model, other than the version the preparation stored,
+     * has returned since the read began, when the id was subscribed or cancelled since, when the subscription was running
+     * at the preparation, or when another call holds this model's lock for the id. Empty too when it would resume at the
+     * stored checkpoint while a delivery of the id starts or ends, or a save of the id is under way. When it goes on from
+     * the wrapped model's own position, a write still under way for an event delivered before the pause isn't seen, as
      * {@link #resumeSubscription(String)} wouldn't see it either.
      */
     @Override
@@ -1417,11 +1456,26 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 return Optional.empty();
             }
             try {
-                if (!Objects.equals(lastStorageWriteOf.get(subscriptionId), read.lastWrite) || registrations.get(subscriptionId) != read.registration
-                    || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed) {
+                refuseIfRunning(subscriptionId);
+                if (read.stale) {
                     return Optional.empty();
                 }
-                return Optional.of(resumeAt(subscriptionId, read.resumeAt));
+                Checkpoint resumeAt = read.resumeAt;
+                if (resumeAt == null) {
+                    return movedSincePrepared(subscriptionId, read) ? Optional.empty() : Optional.of(getWrappedSubscriptionModel().resumeSubscription(subscriptionId));
+                }
+                RepositionableSubscriptions repositionable = RepositionableSubscriptions.findIn(getWrappedSubscriptionModel()).orElseThrow();
+                boolean paused = getWrappedSubscriptionModel().isPaused(subscriptionId);
+                // Not waited for either, since a save holds its saveLock through its storage call. Checked again while
+                // they are held, since a save is numbered before it lets its saveLock go
+                AtomicBoolean noted = new AtomicBoolean();
+                underLocksIfFree(deliveryThenSaveLocksOf(read.writing), () -> {
+                    if (!movedSincePrepared(subscriptionId, read)) {
+                        resumedAtStored(read.writing, resumeAt, paused, repositionable);
+                        noted.set(true);
+                    }
+                });
+                return noted.get() ? Optional.of(repositionable.resumeSubscription(subscriptionId, StartAt.checkpoint(resumeAt))) : Optional.empty();
             } finally {
                 idLock.lock.unlock();
             }
@@ -1430,8 +1484,17 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         }
     }
 
+    // Callers hold the id lock
+    private boolean movedSincePrepared(String subscriptionId, DurablePreparedResume read) {
+        return !Objects.equals(lastStorageWriteOf.get(subscriptionId), read.lastWrite) || registrations.get(subscriptionId) != read.registration
+               || !registrationsWritingFor(subscriptionId).equals(read.writing) || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed;
+    }
+
+    // Stale when the subscription was running at the preparation, or a write of the id was numbered between the read of
+    // lastWrite and the version the preparation stored
     private record DurablePreparedResume(DurableSubscriptionModel model, String subscriptionId, @Nullable Long lastWrite, @Nullable CheckpointRegistration registration,
-                                         boolean notCheckpointed, @Nullable Checkpoint resumeAt) implements PreparedResume {
+                                         List<CheckpointRegistration> writing, boolean notCheckpointed, boolean stale,
+                                         @Nullable Checkpoint resumeAt) implements PreparedResume {
     }
 
     // Callers hold the id lock
@@ -1455,49 +1518,12 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 boolean paused = getWrappedSubscriptionModel().isPaused(subscriptionId);
                 List<CheckpointRegistration> writing = registrationsWritingFor(subscriptionId);
                 AtomicReference<@Nullable Checkpoint> resumeAt = new AtomicReference<>();
-                List<ReentrantLock> locks = new ArrayList<>(deliveryLocksOf(writing));
-                locks.addAll(saveLocksOf(writing));
-                underLocks(locks, () -> {
-                    OptionalLong writeVersion = before == null || !before.known() ? OptionalLong.empty() : storage.writeVersion(subscriptionId);
-                    Checkpoint read = storage.read(subscriptionId);
-                    if (read == null) {
-                        return;
+                underLocks(deliveryThenSaveLocksOf(writing), () -> {
+                    Checkpoint checkpoint = readAndStampToResumeAt(subscriptionId, registration, before).checkpoint();
+                    if (checkpoint != null) {
+                        resumedAtStored(writing, checkpoint, paused, repositionable.get());
+                        resumeAt.set(checkpoint);
                     }
-                    // Stored on every branch before anything is noted on a registration, so a node that has lost its lease
-                    // can't store a later checkpoint before this node's first save, and a newer version refuses the resume
-                    // with the subscription still paused and nothing changed
-                    OptionalLong thisNodesVersion = writeVersionOfStoredCheckpoint(subscriptionId);
-                    boolean ownStartStillStored = before != null && before.stillStored(read, writeVersion);
-                    if (ownStartStillStored && thisNodesVersion.isPresent()) {
-                        // Noted before the write, so a later resume doesn't take this version for another holder's
-                        // when the write stores it and then throws, as after a lost acknowledgement
-                        registration.mayStoreThisNodesWriteVersion(thisNodesVersion.getAsLong());
-                    }
-                    Stamped stamped = thisNodesVersion.isEmpty()
-                            ? new Stamped(read, false)
-                            : stampWriteVersion(subscriptionId, thisNodesVersion.getAsLong());
-                    Checkpoint checkpoint = stamped.checkpoint();
-                    if (checkpoint == null) {
-                        // Nothing stored any more
-                        return;
-                    }
-                    if (ownStartStillStored && checkpoint.asString().equals(read.asString())) {
-                        // Still the checkpoint stored before the subscription's own start, which can lie after that start,
-                        // so the wrapped model goes on from its own position
-                        return;
-                    }
-                    // A resume at the stored checkpoint, with no checkpoint to write. A handler the pause stopped
-                    // waiting for, or a quiet position handed out before, would store a checkpoint of the run this
-                    // replaces over it, so their saves are refused whatever restartsAt answers. Another node can have
-                    // stored the checkpoint while the subscription was paused, so a quiet save compares with it rather
-                    // than with what this node stored last. The stored checkpoint covers the deliveries read before
-                    // only when the subscription was paused. One that runs again by now, after a resume that didn't go
-                    // through this model, gets SubscriptionAlreadyRunningException from the MongoDB models, which then
-                    // deliver none of them again
-                    boolean restartsThere = paused && repositionable.get().restartsAt(checkpoint);
-                    writing.forEach(writer -> writer.resumedAtStored(checkpoint, restartsThere));
-                    writing.forEach(CheckpointRegistration::decideQuietTicks);
-                    resumeAt.set(checkpoint);
                 });
                 Checkpoint stored = resumeAt.get();
                 if (stored != null) {
@@ -1508,29 +1534,64 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         return getWrappedSubscriptionModel().resumeSubscription(subscriptionId);
     }
 
-    // The stored checkpoint to move the wrapped model to, or null to resume it where it is. Callers hold the id lock
-    // and read the registration first, so a checkpoint this subscribe stores after that is the one read here, or makes
-    // the version read here differ from the one read at subscribe
-    private @Nullable Checkpoint storedCheckpointToResumeAt(String subscriptionId, @Nullable CheckpointRegistration registration) {
-        if (RepositionableSubscriptions.findIn(getWrappedSubscriptionModel()).isEmpty()) {
-            return null;
-        }
-        StoredBefore before = registration == null ? null : registration.storedBeforeOwnStartUnlessItStoredOne();
+    // The stored checkpoint a resume moves the wrapped model to, null to resume it where it is, once this node's version
+    // is stored with it, and the number that version write took. Callers hold the id lock and the locks of
+    // deliveryThenSaveLocksOf for the id, and ask for before first
+    private ReadToResume readAndStampToResumeAt(String subscriptionId, @Nullable CheckpointRegistration registration, @Nullable StoredBefore before) {
         OptionalLong writeVersion = before == null || !before.known() ? OptionalLong.empty() : storage.writeVersion(subscriptionId);
-        Checkpoint checkpoint = storage.read(subscriptionId);
-        return checkpoint != null && (before == null || !before.stillStored(checkpoint, writeVersion)) ? checkpoint : null;
-    }
-
-    // Reads no storage. Callers hold the id lock
-    private Subscription resumeAt(String subscriptionId, @Nullable Checkpoint resumeAt) {
-        if (resumeAt != null) {
-            return RepositionableSubscriptions.findIn(getWrappedSubscriptionModel()).orElseThrow().resumeSubscription(subscriptionId, StartAt.checkpoint(resumeAt));
+        Checkpoint read = storage.read(subscriptionId);
+        if (read == null) {
+            return new ReadToResume(null, null);
         }
-        return getWrappedSubscriptionModel().resumeSubscription(subscriptionId);
+        // Stored on every branch before anything is noted on a registration, so a node that has lost its lease
+        // can't store a later checkpoint before this node's first save, and a newer version refuses the resume
+        // with the subscription still paused and nothing changed
+        OptionalLong thisNodesVersion = writeVersionOfStoredCheckpoint(subscriptionId);
+        boolean ownStartStillStored = before != null && before.stillStored(read, writeVersion);
+        if (ownStartStillStored && thisNodesVersion.isPresent()) {
+            // Noted before the write, so a later resume doesn't take this version for another holder's
+            // when the write stores it and then throws, as after a lost acknowledgement
+            registration.mayStoreThisNodesWriteVersion(thisNodesVersion.getAsLong());
+        }
+        Stamped stamped = thisNodesVersion.isEmpty()
+                ? new Stamped(read, false, null)
+                : stampWriteVersion(subscriptionId, thisNodesVersion.getAsLong());
+        Checkpoint checkpoint = stamped.checkpoint();
+        if (checkpoint == null) {
+            // Nothing stored any more
+            return new ReadToResume(null, stamped.numbered());
+        }
+        if (ownStartStillStored && checkpoint.asString().equals(read.asString())) {
+            // Still the checkpoint stored before the subscription's own start, which can lie after that start,
+            // so the wrapped model goes on from its own position
+            return new ReadToResume(null, stamped.numbered());
+        }
+        return new ReadToResume(checkpoint, stamped.numbered());
     }
 
-    private void wroteTo(String subscriptionId) {
-        lastStorageWriteOf.put(subscriptionId, storageWrites.incrementAndGet());
+    private record ReadToResume(@Nullable Checkpoint checkpoint, @Nullable Numbered stamp) {
+    }
+
+    // A resume at the stored checkpoint, with no checkpoint to write. A handler the pause stopped waiting for, or a
+    // quiet position handed out before, would store a checkpoint of the run this replaces over it, so their saves are
+    // refused whatever restartsAt answers. Another node can have stored the checkpoint while the subscription was
+    // paused, so a quiet save compares with it rather than with what this node stored last. The stored checkpoint
+    // covers the deliveries read before only when the subscription was paused. One that runs again by now, after a
+    // resume that didn't go through this model, gets SubscriptionAlreadyRunningException from the MongoDB models, which
+    // then deliver none of them again. Callers hold the locks of deliveryThenSaveLocksOf(writing)
+    private static void resumedAtStored(List<CheckpointRegistration> writing, Checkpoint checkpoint, boolean paused, RepositionableSubscriptions repositionable) {
+        boolean restartsThere = paused && repositionable.restartsAt(checkpoint);
+        writing.forEach(writer -> writer.resumedAtStored(checkpoint, restartsThere));
+        writing.forEach(CheckpointRegistration::decideQuietTicks);
+    }
+
+    private Numbered wroteTo(String subscriptionId) {
+        long number = storageWrites.incrementAndGet();
+        return new Numbered(lastStorageWriteOf.put(subscriptionId, number), number);
+    }
+
+    // The number a write of an id took, and the number of the write of the id it followed, null when none is kept
+    private record Numbered(@Nullable Long followed, long number) {
     }
 
     private void deleteFromStorage(String subscriptionId) {
@@ -1704,6 +1765,31 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
 
     private static List<ReentrantLock> deliveryLocksOf(List<CheckpointRegistration> registrations) {
         return registrations.stream().map(registration -> registration.deliveryLock).toList();
+    }
+
+    // The deliveryLocks of writing and then their saveLocks, the order a resume takes them in
+    private static List<ReentrantLock> deliveryThenSaveLocksOf(List<CheckpointRegistration> writing) {
+        List<ReentrantLock> locks = new ArrayList<>(deliveryLocksOf(writing));
+        locks.addAll(saveLocksOf(writing));
+        return locks;
+    }
+
+    // As underLocks, but takes no lock another thread holds. Then it runs nothing and lets go of those it took
+    private static void underLocksIfFree(List<ReentrantLock> locks, Runnable action) {
+        int locked = 0;
+        try {
+            for (ReentrantLock lock : locks) {
+                if (!lock.tryLock()) {
+                    return;
+                }
+                locked++;
+            }
+            action.run();
+        } finally {
+            for (int i = locked - 1; i >= 0; i--) {
+                locks.get(i).unlock();
+            }
+        }
     }
 
     // Takes the locks in the order given and lets them go in the reverse order

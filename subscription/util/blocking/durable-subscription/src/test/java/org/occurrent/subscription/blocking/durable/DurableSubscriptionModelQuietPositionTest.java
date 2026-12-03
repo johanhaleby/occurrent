@@ -28,6 +28,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.CheckpointWriteVersionSource;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.io.IOException;
@@ -87,15 +88,32 @@ class DurableSubscriptionModelQuietPositionTest {
 
     @Test
     void a_resume_as_prepared_is_empty_when_a_quiet_position_was_saved_since_the_preparation() throws InterruptedException {
-        // Given a subscription whose quiet position is saved after an interval, and a resume prepared for it
-        DurableSubscriptionModel model = new DurableSubscriptionModel(wrapped, storage, saveQuietPositionEvery(INTERVAL));
+        // Given a paused subscription whose quiet position is saved after an interval, and a resume prepared for it
+        QuietPositionReportingModel paused = new QuietPositionReportingModel() {
+            @Override
+            public boolean isRunning(String subscriptionId) {
+                return false;
+            }
+
+            @Override
+            public boolean isPaused(String subscriptionId) {
+                return true;
+            }
+
+            @Override
+            public Subscription resumeSubscription(String subscriptionId) {
+                return subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), __ -> {
+                });
+            }
+        };
+        DurableSubscriptionModel model = new DurableSubscriptionModel(paused, storage, saveQuietPositionEvery(INTERVAL));
         subscribeFromTheStoredStart(model, storage, __ -> {
         });
         org.occurrent.subscription.api.blocking.PreparedResumeSubscriptions.PreparedResume prepared = model.prepareResume("id");
 
         // When the quiet position is saved
         Thread.sleep(INTERVAL.toMillis() + 50);
-        assertThat(wrapped.readNothing("id", QUIET)).as("wanted the quiet position after the interval").isTrue();
+        assertThat(paused.readNothing("id", QUIET)).as("wanted the quiet position after the interval").isTrue();
 
         // Then the resume as prepared is refused, so the caller prepares again
         Object answer;
