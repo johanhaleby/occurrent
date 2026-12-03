@@ -816,7 +816,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets, until MongoDB answers or the
      * subscriber cancels. A shutdown of this model doesn't end it. Every failed attempt is logged at warn level. Any
      * other failure, such as a {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client, fails
-     * the {@code Mono} at once. On such a client every server selection timeout is one, so none is asked again.
+     * the {@code Mono} at once. With a {@code timeoutMS} above 0 every server selection timeout is one, so none is asked again.
      */
     @Override
     public Mono<Checkpoint> globalCheckpoint() {
@@ -847,7 +847,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets, until MongoDB answers or the
      * subscriber cancels. Every failed attempt is logged at warn level. Lost history is never asked again, and any other
      * failure fails the {@code Mono} at once. A {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on
-     * the client is such a failure, and on such a client every server selection timeout is one.
+     * the client is such a failure, and with a {@code timeoutMS} above 0 every server selection timeout is one.
      */
     @Override
     public Mono<Boolean> canResumeFrom(Checkpoint checkpoint) {

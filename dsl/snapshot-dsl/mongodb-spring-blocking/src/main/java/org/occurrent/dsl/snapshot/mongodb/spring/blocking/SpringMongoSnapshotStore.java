@@ -47,7 +47,7 @@ import java.util.function.Supplier;
  * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
  * that stepped down, is sent again with the {@link RetryStrategy} the store was given. With the default strategy, any
  * other error reaches the caller at once, and so does a {@code MongoOperationTimeoutException} from a {@code timeoutMS}
- * set on the client. On such a client every server selection timeout is one, so none is sent again. A strategy you
+ * set on the client. With a {@code timeoutMS} above 0 every server selection timeout is one, so none is sent again. A strategy you
  * implement yourself decides on its own which errors to send again. When
  * nothing else writes or deletes the same snapshot while the store retries, a read, a save or a delete sent again gives
  * the same result as sending it once.
@@ -75,8 +75,9 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
      * times when the error is one a later attempt can pass. It waits between attempts with exponential backoff from
      * 100 ms up to 2 seconds, 11.1 seconds of waiting in all. Each attempt can also take as long as the client's server
      * selection timeout, 30 seconds unless you set another, so on a client without {@code timeoutMS} a call made while
-     * MongoDB can't be reached fails after about 5 minutes. With {@code timeoutMS} set it fails at the first server
-     * selection timeout, which is not retried. The attempts are bounded because a command waits for the store.
+     * MongoDB can't be reached fails after about 5 minutes. With a {@code timeoutMS} above 0 it fails at the first server
+     * selection timeout, which is not retried, and a {@code timeoutMS} of 0 means no limit, so the call waits until MongoDB
+     * answers. The attempts are bounded because a command waits for the store.
      *
      * @param mongoOperations The {@link MongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.

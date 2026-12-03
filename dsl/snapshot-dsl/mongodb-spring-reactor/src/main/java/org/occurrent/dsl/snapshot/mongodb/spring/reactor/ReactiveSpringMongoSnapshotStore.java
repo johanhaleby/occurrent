@@ -48,7 +48,7 @@ import java.util.Objects;
  * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
  * that stepped down, is sent again with the {@link Retry} the store was given. With the default retry, any other error
  * fails the {@code Mono} at once, and so does a {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on
- * the client. On such a client every server selection timeout is one, so none is sent again. A retry of your own
+ * the client. With a {@code timeoutMS} above 0 every server selection timeout is one, so none is sent again. A retry of your own
  * without a filter sends every error again. When nothing else writes or deletes the same snapshot while the store retries, a read, a save or a
  * delete sent again gives the same result as sending it once.
  *
@@ -81,8 +81,8 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
      * exponential backoff from 100 ms up to 2 seconds, and Reactor adds random jitter to each wait, so the total wait
      * differs from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds
      * unless you set another, so on a client without {@code timeoutMS} a call made while MongoDB can't be reached fails
-     * after about 5 minutes. With {@code timeoutMS} set it fails at the first server selection timeout, which is not
-     * retried. When the attempts run out, the {@code Mono} fails with the error of the last attempt. The attempts are bounded because a
+     * after about 5 minutes. With a {@code timeoutMS} above 0 it fails at the first server selection timeout, which is not
+     * retried, and a {@code timeoutMS} of 0 means no limit, so the call waits until MongoDB answers. When the attempts run out, the {@code Mono} fails with the error of the last attempt. The attempts are bounded because a
      * command waits for the store.
      *
      * @param mongoOperations The {@link ReactiveMongoOperations} used to read and write snapshot documents.

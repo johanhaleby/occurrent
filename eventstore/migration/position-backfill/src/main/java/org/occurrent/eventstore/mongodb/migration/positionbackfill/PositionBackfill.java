@@ -58,9 +58,11 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * <p>
  * A call to MongoDB that fails with an error a later attempt can pass, such as a lost connection or a primary that
  * stepped down, is retried with the {@link RetryStrategy} the backfill was given, so a momentary outage does not end a
- * run that may have hours of collection left. Any other error ends the run at once, and running it again resumes from
- * the checkpoint. On a client with {@code timeoutMS} set, a server selection timeout is a
- * {@code MongoOperationTimeoutException} and is not retried, so the first one ends the run. A retried reservation of positions can leave a block of positions unused when the first attempt
+ * run that may have hours of collection left. With a strategy built by {@link RetryStrategy#retry()} or
+ * {@link RetryStrategy#none()}, any other error ends the run at once, and running it again resumes from the checkpoint.
+ * A strategy you implement yourself decides on its own which errors to retry. On a client with a {@code timeoutMS} above 0,
+ * a server selection timeout is a {@code MongoOperationTimeoutException}, which such a strategy does not retry, so the
+ * first one ends the run. A retried reservation of positions can leave a block of positions unused when the first attempt
  * reached the server and only its reply was lost, so there can be a gap but no position is given twice.
  * <p>
  * Typical usage for a one-off migration run:
@@ -95,8 +97,9 @@ public final class PositionBackfill {
      * On a client without {@code timeoutMS}, a connection string that names a host nobody answers on, a replica set
      * name no member has, or a TLS setting the server doesn't speak fails the same way as a server that is down, so the
      * backfill retries it until the operator stops it, logging a warning about every 32 seconds with the client's
-     * default 30 second server selection timeout. With {@code timeoutMS} set, the first server selection timeout is a
-     * {@code MongoOperationTimeoutException}, which is not retried, so the run ends with it.
+     * default 30 second server selection timeout. With a {@code timeoutMS} above 0, the first server selection timeout is a
+     * {@code MongoOperationTimeoutException}, which is not retried, so the run ends with it. A {@code timeoutMS} of 0
+     * means no limit, so the call waits until MongoDB answers.
      * To make a run end with an error on a client without {@code timeoutMS}, pass a strategy with a limit to the other
      * constructor, for example
      * {@code RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)}.
@@ -106,12 +109,13 @@ public final class PositionBackfill {
     }
 
     /**
-     * Only an error a later attempt can pass is retried, a network error, a server selection timeout, a primary that
-     * stepped down or a command that failed with a code MongoDB says passes on its own. A
-     * {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client is not retried, and with that
-     * set every server selection timeout is one, so none is retried. Each retry is
-     * logged at WARN with the error that caused it. Any other error, such as a refused command or a missing privilege,
-     * ends the run at once, and running it again resumes from the checkpoint.
+     * With a strategy built by {@link RetryStrategy#retry()} or {@link RetryStrategy#none()}, only an error a later
+     * attempt can pass is retried, a network error, a server selection timeout, a primary that stepped down or a command
+     * that failed with a code MongoDB says passes on its own. A {@code MongoOperationTimeoutException} from a
+     * {@code timeoutMS} set on the client is not retried, and with a {@code timeoutMS} above 0 every server selection
+     * timeout is one, so none is retried. Each retry is logged at WARN with the error that caused it. Any other error,
+     * such as a refused command or a missing privilege, ends the run at once, and running it again resumes from the
+     * checkpoint.
      *
      * @param retryStrategy How to retry such an error. A backfill walks a whole collection, so a strategy that gives up
      *                      immediately turns a momentary outage into a run an operator has to notice and restart. Pass

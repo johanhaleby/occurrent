@@ -411,9 +411,9 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * model's {@code RetryStrategy} and thrown when that strategy gives up or doesn't retry, when the model shuts down,
      * or when the calling thread is interrupted. The default strategy has no limit on attempts, and neither a
      * {@code stop()} nor a cancelled subscription ends the retry, so during an outage this call waits until MongoDB
-     * answers. On a client with {@code timeoutMS} set, a server selection timeout is a
-     * {@code MongoOperationTimeoutException} and is thrown at once instead. A catch-up over a MongoDB event store calls
-     * {@link #globalCheckpoint(BooleanSupplier)} instead, whose {@code stillWanted} also ends it. Any other failure is
+     * answers. On a client with a {@code timeoutMS} above 0, a server selection timeout is a
+     * {@code MongoOperationTimeoutException} and is thrown at once instead. A catch-up's replay over an event store that
+     * reports no live start calls {@link #globalCheckpoint(BooleanSupplier)} instead, whose {@code stillWanted} also ends it. Any other failure is
      * thrown at once. Every failed attempt is logged at warn level, or at debug level once the
      * model shuts down.
      */
@@ -427,8 +427,8 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
 
     /**
      * {@link #globalCheckpoint()}, except that a transient failure is also thrown, instead of retried, once
-     * {@code stillWanted} answers {@code false}. A catch-up calls this overload from its replay thread. It calls
-     * {@link #globalCheckpoint()}, so a subclass that overrides only that method is still called, and
+     * {@code stillWanted} answers {@code false}. A catch-up's replay over an event store that reports no live start calls this
+     * overload from its replay thread. It calls {@link #globalCheckpoint()}, so a subclass that overrides only that method is still called, and
      * {@code stillWanted} ends the retry when the override calls {@code super.globalCheckpoint()} on the same thread.
      */
     @Override
