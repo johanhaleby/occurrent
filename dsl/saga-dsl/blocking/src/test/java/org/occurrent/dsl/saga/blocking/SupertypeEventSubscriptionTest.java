@@ -98,15 +98,16 @@ class SupertypeEventSubscriptionTest {
     }
 
     @Test
-    void subscribes_on_every_concrete_type_the_supertype_permits() {
+    void subscribes_on_the_supertype_and_every_concrete_type_it_permits() {
         Saga<OrderEvent, String, OrderCommand> saga = Saga.<OrderEvent, String, OrderCommand>builder(null)
                 .correlateAll(OrderEvent::orderId)
                 .startsOn(OrderEvent.class)
                 .evolve(OrderEvent.class, (state, e) -> e.orderId())
                 .build();
 
-        assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderPlaced.class, PaymentReserved.class);
+        assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
         assertThat(SagaFilters.filterFor(converter, saga).toString())
+                .contains(converter.getCloudEventType(OrderEvent.class))
                 .contains(converter.getCloudEventType(OrderPlaced.class))
                 .contains(converter.getCloudEventType(PaymentReserved.class));
     }

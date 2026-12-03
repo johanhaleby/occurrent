@@ -82,7 +82,7 @@ public interface ExecuteFilter<E> {
     static <E> ExecuteFilter<E> includeTypes(Class<? extends E> first, Class<? extends E>... more) {
         Set<Class<? extends E>> declaredTypes = declaredTypes(first, more);
         return cloudEventTypeGetter -> {
-            List<String> types = resolveCloudEventTypes(EventTypeExpansion.expand(declaredTypes, ExecuteFilter::cannotFilterOn), cloudEventTypeGetter);
+            List<String> types = resolveCloudEventTypes(declaredTypes, EventTypeExpansion.expand(declaredTypes, ExecuteFilter::cannotFilterOn), cloudEventTypeGetter);
             return StreamReadFilter.type(types.size() == 1 ? Condition.eq(types.getFirst()) : Condition.in(types));
         };
     }
@@ -101,10 +101,9 @@ public interface ExecuteFilter<E> {
      * enum whose constants have bodies and lists each body in that clause, so only Kotlin's enum is read through its
      * constants. It reads no classpath and
      * consults no index of subtypes, so a subclass declared outside a {@code permits} clause is beyond it. For a declared type {@code T} and a {@link CloudEventTypeGetter}
-     * {@code g}, the filter excludes the CloudEvent types {@code g} returns for every concrete type that walk reaches
-     * at or below {@code T}, and for {@code T} itself only when the walk can't reach them all or reaches none. So an
-     * event written under the type of a sealed interface or abstract class whose concrete types the walk all reaches is
-     * not excluded. Growing that set only takes events out of the read, so a
+     * {@code g}, the filter excludes the CloudEvent types {@code g} returns for {@code T} itself and for every
+     * concrete type that walk reaches below {@code T}. A sealed interface or abstract class {@code T} that {@code g}
+     * throws for is left out. Growing that set only takes events out of the read, so a
      * type the walk cannot reach means an event the caller wanted out stays in, rather than the reverse. Being
      * incomplete is harmless in that one direction, which is a smaller claim than the exclusion doing what its
      * name promises.
@@ -148,7 +147,7 @@ public interface ExecuteFilter<E> {
                     throw cannotDiscoverFamilyToExclude(declared);
                 }
             }
-            return StreamReadFilter.type(Condition.not(Condition.in(resolveCloudEventTypes(expanded, cloudEventTypeGetter))));
+            return StreamReadFilter.type(Condition.not(Condition.in(resolveCloudEventTypes(declaredTypes, expanded, cloudEventTypeGetter))));
         };
     }
 
@@ -177,9 +176,13 @@ public interface ExecuteFilter<E> {
         return declared;
     }
 
-    private static <E> List<String> resolveCloudEventTypes(Set<Class<? extends E>> eventTypes, CloudEventTypeGetter<? super E> cloudEventTypeGetter) {
+    @SuppressWarnings("unchecked")
+    private static <E> List<String> resolveCloudEventTypes(Set<Class<? extends E>> declaredTypes, Set<Class<? extends E>> expanded,
+                                                           CloudEventTypeGetter<? super E> cloudEventTypeGetter) {
         Objects.requireNonNull(cloudEventTypeGetter, "cloudEventTypeGetter cannot be null");
-        return eventTypes.stream().map(cloudEventTypeGetter::getCloudEventType).distinct().toList();
+        return EventTypeExpansion.cloudEventTypesOf(EventTypeExpansion.withSealedRoots(declaredTypes, expanded),
+                        type -> cloudEventTypeGetter.getCloudEventType((Class<? extends E>) type))
+                .stream().distinct().toList();
     }
 
     private static IllegalArgumentException cannotFilterOn(Class<?> eventType) {

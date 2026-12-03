@@ -150,10 +150,9 @@ public interface Saga<E, S extends @Nullable Object, C> {
      * Empty means "no type narrowing". Feeding a saga a broader stream is safe: an input it does not handle folds to the
      * same state and produces no effects.
      * <p>
-     * A saga built by {@link Builder} or {@code FlowSaga.Builder} that declares a sealed type reports every concrete type
-     * that type permits, and leaves the sealed type itself out unless it is a concrete class or the
-     * {@link #replacementFilter()} case below applies. Handler lookup already
-     * accepts a supertype, so those concrete types are the ones a subscription has to ask for.
+     * A saga built by {@link Builder} or {@code FlowSaga.Builder} reports more than it was given whenever it declares a
+     * sealed type, because every concrete type that type permits is in here too. Handler lookup already accepts a
+     * supertype, so those concrete types are the ones a subscription has to ask for.
      * <p>
      * A declared type whose concrete types cannot all be found is refused when the saga is built, since a filter derived
      * from it would miss some of them. Under a {@link #replacementFilter()} no filter is derived, so that type is
@@ -403,9 +402,9 @@ public interface Saga<E, S extends @Nullable Object, C> {
             union.addAll(starts);
             // No filter is derived under a replacement, so the walk that refuses a type a derived filter would miss
             // has nothing to protect and only reports what it finds.
-            types = replacementFilter == null
+            types = EventTypeExpansion.withSealedRoots(union, replacementFilter == null
                     ? EventTypeExpansion.expand(union, Saga::cannotSubscribeOn)
-                    : EventTypeExpansion.expandWhatCanBeFound(union, Saga::cannotSubscribeOn);
+                    : EventTypeExpansion.expandWhatCanBeFound(union, Saga::cannotSubscribeOn));
         }
         return new Saga<>() {
             @Override
@@ -784,7 +783,7 @@ public interface Saga<E, S extends @Nullable Object, C> {
             EventReactor<S, E, C> onStartFn = this.onStart;
             Predicate<S> terminalFn = this.isTerminal;
             Set<Class<? extends E>> starts = Set.copyOf(startTypes);
-            Set<Class<? extends E>> types = allTypes;
+            Set<Class<? extends E>> types = EventTypeExpansion.withSealedRoots(declaredTypes, allTypes);
             Filter narrowing = this.narrowingFilter;
             Filter replacement = this.replacementFilter;
 

@@ -23,7 +23,11 @@ import net.bytebuddy.dynamic.scaffold.MethodGraph;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.StubMethod;
 import org.aopalliance.intercept.MethodInterceptor;
+import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.Test;
+import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.filter.Filter;
+import org.occurrent.springboot.common.internal.SubscriptionAnnotations.ResolvedTypeFilter;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.StartPosition;
 import org.occurrent.annotation.StreamId;
@@ -77,6 +81,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import static org.occurrent.filter.Filter.CompositionOperator.OR;
 
 class SubscriptionAnnotationsTest {
 
@@ -607,15 +612,104 @@ class SubscriptionAnnotationsTest {
     }
 
     @Test
-    void a_sealed_event_type_resolves_to_the_concrete_types_it_permits_and_leaves_the_declared_type_out() {
+    void a_sealed_event_type_resolves_to_itself_and_the_concrete_types_it_permits() {
         assertThat(resolveOrderEventTypes())
-                .containsExactly(OrderPlaced.class, PaymentReserved.class);
+                .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test
     void a_sealed_event_type_listed_in_the_annotation_resolves_the_same_way() {
         assertThat(resolveOrderEventTypes(OrderEvent.class))
-                .containsExactly(OrderPlaced.class, PaymentReserved.class);
+                .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+    }
+
+    private static ResolvedTypeFilter resolveOrderEventTypeFilter(CloudEventConverter<OrderEvent> converter, Class<?>... eventTypesInAnnotation) {
+        return SubscriptionAnnotations.resolveTypeFilter("order-subscription", new Handlers(), handler("onOrderEvent"),
+                eventTypesInAnnotation, "@Subscription", converter);
+    }
+
+    @Test
+    void the_type_filter_of_a_sealed_event_type_names_the_sealed_type_when_the_converter_maps_it() {
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(false));
+
+        assertThat(resolved.filter()).isEqualTo(new Filter.CompositionFilter(OR, List.of(
+                Filter.type("OrderEvent"), Filter.type("OrderPlaced"), Filter.type("PaymentReserved"))));
+    }
+
+    @Test
+    void the_type_filter_of_a_sealed_event_type_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(true));
+
+        assertThat(resolved.filter()).isEqualTo(new Filter.CompositionFilter(OR, List.of(
+                Filter.type("OrderPlaced"), Filter.type("PaymentReserved"))));
+    }
+
+    @Test
+    void the_type_filter_of_a_concrete_event_type_is_a_single_type_condition() {
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(true), OrderPlaced.class);
+
+        assertThat(resolved.filter()).isEqualTo(Filter.type("OrderPlaced"));
+    }
+
+    @Test
+    void the_type_filter_propagates_an_exception_the_converter_throws_for_a_concrete_type() {
+        IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
+        CloudEventConverter<OrderEvent> converter = new SimpleNameConverter(false) {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> type) {
+                if (type == PaymentReserved.class) {
+                    throw failure;
+                }
+                return super.getCloudEventType(type);
+            }
+        };
+
+        assertThatThrownBy(() -> resolveOrderEventTypeFilter(converter)).isSameAs(failure);
+    }
+
+    @Test
+    void cloudEventTypesOf_keeps_the_sealed_type_when_the_converter_maps_it() {
+        List<Class<OrderEvent>> resolved = SubscriptionAnnotations.resolveDomainEventTypes("order-subscription",
+                new Handlers(), handler("onOrderEvent"), OrderEvent.class, new Class<?>[0], "@DcbSubscription");
+
+        assertThat(SubscriptionAnnotations.cloudEventTypesOf(resolved, new SimpleNameConverter(false)))
+                .containsExactly("OrderEvent", "OrderPlaced", "PaymentReserved");
+    }
+
+    @Test
+    void cloudEventTypesOf_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
+        List<Class<OrderEvent>> resolved = SubscriptionAnnotations.resolveDomainEventTypes("order-subscription",
+                new Handlers(), handler("onOrderEvent"), OrderEvent.class, new Class<?>[0], "@DcbSubscription");
+
+        assertThat(SubscriptionAnnotations.cloudEventTypesOf(resolved, new SimpleNameConverter(true)))
+                .containsExactly("OrderPlaced", "PaymentReserved");
+    }
+
+    /** Maps a type to its simple name, and throws for a sealed interface when {@code throwsForSealedInterface}, the way a mapper keyed on concrete types does. */
+    private static class SimpleNameConverter implements CloudEventConverter<OrderEvent> {
+        private final boolean throwsForSealedInterface;
+
+        SimpleNameConverter(boolean throwsForSealedInterface) {
+            this.throwsForSealedInterface = throwsForSealedInterface;
+        }
+
+        @Override
+        public CloudEvent toCloudEvent(OrderEvent domainEvent) {
+            throw new UnsupportedOperationException("not needed for these tests");
+        }
+
+        @Override
+        public OrderEvent toDomainEvent(CloudEvent cloudEvent) {
+            throw new UnsupportedOperationException("not needed for these tests");
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends OrderEvent> type) {
+            if (throwsForSealedInterface && type.isInterface()) {
+                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+            }
+            return type.getSimpleName();
+        }
     }
 
     @Test

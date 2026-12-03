@@ -144,7 +144,36 @@ class SagaFilterOverrideTest {
 
         // A filter changes which events arrive, never which event types the saga says it handles.
         assertThat(withFilter.eventTypes()).isEqualTo(withoutFilter.eventTypes());
-        assertThat(withFilter.eventTypes()).containsExactly(OrderPlaced.class, PaymentReserved.class);
+        assertThat(withFilter.eventTypes()).containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+    }
+
+    @Test
+    void reports_a_declared_sealed_type_next_to_its_concrete_types_from_the_flow_builder_with_and_without_one() {
+        Saga<OrderEvent, FlowState<OrderEvent>, OrderCommand> withFilter = sealedFlowSaga(SUBJECT_FILTER);
+        Saga<OrderEvent, FlowState<OrderEvent>, OrderCommand> withoutFilter = sealedFlowSaga(null);
+
+        assertThat(withFilter.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+        assertThat(withoutFilter.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+    }
+
+    @Test
+    void a_flow_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_still_builds() {
+        Saga<OrderEvent, FlowState<OrderEvent>, OrderCommand> saga = FlowSaga.<OrderEvent, OrderCommand>builder()
+                .correlate(OrderPlaced.class, OrderPlaced::orderId)
+                .correlate(PaymentReserved.class, PaymentReserved::orderId)
+                .startsOn(OrderPlaced.class)
+                .step("wait", step -> step.on(OrderEvent.class, Continuation.end()))
+                .build();
+
+        assertThat(saga.eventTypes()).contains(OrderEvent.class);
+    }
+
+    @Test
+    void reports_a_declared_sealed_type_next_to_its_concrete_types_from_the_create_factory() {
+        Saga<OrderEvent, String, OrderCommand> saga = Saga.create(null, OrderEvent::orderId, Set.of(OrderPlaced.class),
+                Set.of(OrderEvent.class), (state, input) -> state, (state, input) -> List.of(), SUBJECT_FILTER);
+
+        assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test
@@ -164,7 +193,7 @@ class SagaFilterOverrideTest {
         Saga<OrderEvent, String, OrderCommand> saga = sealedSaga(SUBJECT_FILTER);
         Set<Class<? extends OrderEvent>> eventTypes = saga.eventTypes();
 
-        assertThat(eventTypes).containsExactly(OrderPlaced.class, PaymentReserved.class);
+        assertThat(eventTypes).containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
         assertThatThrownBy(() -> eventTypes.add(OrderPlaced.class)).isInstanceOf(UnsupportedOperationException.class);
     }
 
@@ -340,6 +369,16 @@ class SagaFilterOverrideTest {
             builder.replacementFilter(filter);
         }
         return builder.build();
+    }
+
+    private static Saga<OrderEvent, FlowState<OrderEvent>, OrderCommand> sealedFlowSaga(Filter filter) {
+        FlowSaga.Builder<OrderEvent, OrderCommand> builder = FlowSaga.<OrderEvent, OrderCommand>builder()
+                .correlateAll(OrderEvent::orderId)
+                .startsOn(OrderPlaced.class);
+        if (filter != null) {
+            builder.replacementFilter(filter);
+        }
+        return builder.step("wait", step -> step.on(OrderEvent.class, Continuation.end())).build();
     }
 
     private static Saga<OrderEvent, String, OrderCommand> uncorrelatedSaga(Filter filter) {

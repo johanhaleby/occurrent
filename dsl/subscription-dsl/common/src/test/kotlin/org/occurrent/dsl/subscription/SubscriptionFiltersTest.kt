@@ -42,7 +42,7 @@ abstract class ReopenedBase : ReopenedEvent
 
 /**
  * [filterFromEventTypes] derives its filter through `EventTypeExpansion.deriveFilter`, so a declared sealed type asks
- * for every concrete type it permits (ADR 126).
+ * for itself and every concrete type it permits (ADR 126).
  */
 @DisplayName("SubscriptionFilters")
 @DisplayNameGeneration(ReplaceUnderscores::class)
@@ -63,8 +63,17 @@ class SubscriptionFiltersTest {
     }
 
     @Test
-    fun `a declared sealed type asks for every concrete type it permits`() {
+    fun `a declared sealed type asks for itself and every concrete type it permits`() {
         val filter = filterFromEventTypes(converter<OrderEvent>(), arrayOf(OrderEvent::class))
+
+        assertThat(filter).isEqualTo(
+            Filter.type(Condition.or(listOf(Condition.eq("OrderEvent"), Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"))))
+        )
+    }
+
+    @Test
+    fun `a declared sealed type the converter throws for asks for every concrete type it permits only`() {
+        val filter = filterFromEventTypes(concreteTypesOnlyConverter<OrderEvent>(), arrayOf(OrderEvent::class))
 
         assertThat(filter).isEqualTo(
             Filter.type(Condition.or(listOf(Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"))))
@@ -72,10 +81,29 @@ class SubscriptionFiltersTest {
     }
 
     @Test
+    fun `an exception the converter throws for a concrete type propagates`() {
+        val failure = IllegalStateException("no type for PaymentReserved")
+        val converter = object : CloudEventConverter<OrderEvent> by converter<OrderEvent>() {
+            override fun getCloudEventType(type: Class<out OrderEvent>): String =
+                if (type == PaymentReserved::class.java) throw failure else type.simpleName
+        }
+
+        assertThatThrownBy { filterFromEventTypes(converter, arrayOf(OrderEvent::class)) }.isSameAs(failure)
+    }
+
+    @Test
     fun `a declared sealed type reopened below it is refused`() {
         assertThatThrownBy { filterFromEventTypes(converter<ReopenedEvent>(), arrayOf(ReopenedEvent::class)) }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining(ReopenedEvent::class.java.name)
+    }
+
+    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
+    private fun <E : Any> concreteTypesOnlyConverter(): CloudEventConverter<E> = object : CloudEventConverter<E> by converter<E>() {
+        override fun getCloudEventType(type: Class<out E>): String {
+            check(!type.isInterface && !java.lang.reflect.Modifier.isAbstract(type.modifiers)) { "No event has ${type.name} as its class" }
+            return type.simpleName
+        }
     }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */

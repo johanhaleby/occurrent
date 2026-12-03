@@ -289,7 +289,8 @@ public final class FlowSaga {
             validateStepWindowCanKeepCounts();
 
             return new FlowSagaImpl<>(startType, onStartCommands, List.copyOf(steps), stepIndex, stepsByName,
-                    correlators, correlateAll, Set.of(startType), eventTypes, stepDeclaredEventTypes, historyWindow,
+                    correlators, correlateAll, Set.of(startType), EventTypeExpansion.withSealedRoots(declaredTypes, eventTypes),
+                    stepDeclaredEventTypes, historyWindow,
                     stepWindow, narrowingFilter, replacementFilter);
         }
 

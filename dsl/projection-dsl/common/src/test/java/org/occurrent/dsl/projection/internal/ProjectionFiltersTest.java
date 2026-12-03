@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * {@link ProjectionFilters#filterFor(CloudEventConverter, Projection)} derives its filter through
  * {@code EventTypeExpansion.deriveFilter}, so a handler registered on a sealed supertype asks for every concrete type
- * it permits (ADR 126). These tests check the derivation directly, independent of any runner or subscription stack.
+ * it permits and for the supertype itself when the converter maps it (ADR 126). These tests check the derivation directly, independent of any runner or subscription stack.
  */
 @DisplayName("ProjectionFilters")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -98,16 +98,40 @@ class ProjectionFiltersTest {
     }
 
     @Test
-    void a_handler_on_a_sealed_supertype_asks_for_every_concrete_type_it_permits() {
-        Projection<Integer, OrderEvent, String> projection = Projection.<Integer, OrderEvent, String>builder(0)
-                .id(event -> "id")
-                .on(OrderEvent.class, (state, event) -> state + 1)
-                .build();
+    void a_handler_on_a_sealed_supertype_asks_for_the_supertype_and_every_concrete_type_it_permits() {
+        Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
 
         Filter filter = ProjectionFilters.filterFor(CONVERTER, projection);
 
         assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
+                Condition.eq("OrderEvent"), Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved")))));
+    }
+
+    @Test
+    void a_handler_on_a_sealed_supertype_the_converter_throws_for_asks_for_every_concrete_type_it_permits_only() {
+        Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
+
+        Filter filter = ProjectionFilters.filterFor(new ConcreteTypesOnlyConverter(), projection);
+
+        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
                 Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved")))));
+    }
+
+    @Test
+    void an_exception_the_converter_throws_for_a_concrete_type_propagates() {
+        Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
+        IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
+        CloudEventConverter<OrderEvent> converter = new PerTypeConverter<>() {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> type) {
+                if (type == PaymentReserved.class) {
+                    throw failure;
+                }
+                return super.getCloudEventType(type);
+            }
+        };
+
+        assertThatThrownBy(() -> ProjectionFilters.filterFor(converter, projection)).isSameAs(failure);
     }
 
     @Test
@@ -123,8 +147,27 @@ class ProjectionFiltersTest {
                 .hasMessageContaining(ReopenedEvent.class.getName());
     }
 
+    private static Projection<Integer, OrderEvent, String> sealedSupertypeProjection() {
+        return Projection.<Integer, OrderEvent, String>builder(0)
+                .id(event -> "id")
+                .on(OrderEvent.class, (state, event) -> state + 1)
+                .build();
+    }
+
+    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
+    private static final class ConcreteTypesOnlyConverter extends PerTypeConverter<OrderEvent> {
+
+        @Override
+        public String getCloudEventType(Class<? extends OrderEvent> type) {
+            if (type.isInterface()) {
+                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+            }
+            return super.getCloudEventType(type);
+        }
+    }
+
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */
-    private static final class PerTypeConverter<E> implements CloudEventConverter<E> {
+    private static class PerTypeConverter<E> implements CloudEventConverter<E> {
 
         @Override
         public CloudEvent toCloudEvent(E event) {

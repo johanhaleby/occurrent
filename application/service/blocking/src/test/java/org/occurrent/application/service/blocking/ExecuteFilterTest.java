@@ -65,7 +65,7 @@ class ExecuteFilterTest {
     class When_a_declared_type_does_not_resolve_to_a_single_cloud_event_type {
 
         @Test
-        void type_class_expands_a_sealed_supertype_to_every_concrete_type_it_permits() {
+        void type_class_expands_a_sealed_supertype_to_itself_and_every_concrete_type_it_permits() {
             // Given
             ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.type(DomainEvent.class);
 
@@ -73,7 +73,54 @@ class ExecuteFilterTest {
             StreamReadFilter filter = executeFilter.resolve(typeGetter());
 
             // Then
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in(DomainEvent.class.getName(), "name-defined-v1", "name-was-changed-v1")));
+        }
+
+        @Test
+        void type_class_leaves_out_a_sealed_supertype_the_getter_throws_for_without_failing() {
+            // Given
+            ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.type(DomainEvent.class);
+
+            // When
+            StreamReadFilter filter = executeFilter.resolve(typeGetterThrowingFor(DomainEvent.class));
+
+            // Then
             assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in("name-defined-v1", "name-was-changed-v1")));
+        }
+
+        @Test
+        void include_types_names_a_sealed_supertype_the_getter_maps_next_to_its_concrete_types() {
+            // Given
+            ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.includeTypes(DomainEvent.class);
+
+            // When
+            StreamReadFilter filter = executeFilter.resolve(typeGetter());
+
+            // Then
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in(DomainEvent.class.getName(), "name-defined-v1", "name-was-changed-v1")));
+        }
+
+        @Test
+        void include_types_leaves_out_a_sealed_supertype_the_getter_throws_for_without_failing() {
+            // Given
+            ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.includeTypes(DomainEvent.class);
+
+            // When
+            StreamReadFilter filter = executeFilter.resolve(typeGetterThrowingFor(DomainEvent.class));
+
+            // Then
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in("name-defined-v1", "name-was-changed-v1")));
+        }
+
+        @Test
+        void include_types_propagates_an_exception_the_getter_throws_for_a_concrete_type() {
+            // Given
+            ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.includeTypes(DomainEvent.class);
+
+            // When / Then
+            assertThatThrownBy(() -> executeFilter.resolve(typeGetterThrowingFor(NameWasChanged.class)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(NameWasChanged.class.getName());
         }
 
         @Test
@@ -99,13 +146,26 @@ class ExecuteFilterTest {
         }
 
         @Test
-        void exclude_types_widens_an_excluded_sealed_supertype_to_every_concrete_subtype_it_covers() {
-            // Given: excludeTypes(DomainEvent.class) used to exclude only the supertype's own CloudEvent type, which
-            // no stored event ever carries, so nothing was really excluded. It must widen to both concrete subtypes.
+        void exclude_types_widens_an_excluded_sealed_supertype_to_every_concrete_subtype_it_covers_and_keeps_the_supertype_itself() {
+            // Given: excludeTypes(DomainEvent.class) used to exclude only the supertype's own CloudEvent type, so
+            // nothing was really excluded. It widens to both concrete subtypes, and an event stored under the
+            // supertype's own CloudEvent type stays excluded too.
             ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.excludeTypes(DomainEvent.class);
 
             // When
             StreamReadFilter filter = executeFilter.resolve(typeGetter());
+
+            // Then
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.not(Condition.in(DomainEvent.class.getName(), "name-defined-v1", "name-was-changed-v1"))));
+        }
+
+        @Test
+        void exclude_types_leaves_out_a_sealed_supertype_the_getter_throws_for_and_still_excludes_its_concrete_subtypes() {
+            // Given
+            ExecuteFilter<DomainEvent> executeFilter = ExecuteFilter.excludeTypes(DomainEvent.class);
+
+            // When
+            StreamReadFilter filter = executeFilter.resolve(typeGetterThrowingFor(DomainEvent.class));
 
             // Then
             assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.not(Condition.in("name-defined-v1", "name-was-changed-v1"))));
@@ -297,6 +357,17 @@ class ExecuteFilterTest {
                 return "name-was-changed-v1";
             }
             return eventType.getName();
+        };
+    }
+
+    /** Maps like {@link #typeGetter()} but throws for {@code failingType}, the way a mapper keyed on concrete types does for a supertype. */
+    private static CloudEventTypeGetter<DomainEvent> typeGetterThrowingFor(Class<? extends DomainEvent> failingType) {
+        CloudEventTypeGetter<DomainEvent> mapping = typeGetter();
+        return eventType -> {
+            if (eventType.equals(failingType)) {
+                throw new IllegalStateException("No CloudEvent type for " + eventType.getName());
+            }
+            return mapping.getCloudEventType(eventType);
         };
     }
 

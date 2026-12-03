@@ -106,8 +106,9 @@ class DcbCriteriaBuilder<E : Any> private constructor(
         return if (boundary != null) boundary.types(mapped) else DcbCriteria.types(mapped)
     }
 
+    @Suppress("UNCHECKED_CAST")
     private fun expandedCloudEventTypes(declaredTypes: Set<Class<out E>>): List<String> =
-        EventTypeExpansion.expand(declaredTypes, ::cannotBuildCriterionOn).map { typeGetter.getCloudEventType(it) }
+        EventTypeExpansion.cloudEventTypes(declaredTypes, { typeGetter.getCloudEventType(it as Class<out E>) }, ::cannotBuildCriterionOn)
 
     /** A criterion matching events containing all the supplied DCB tags (all-of). */
     fun tags(first: Tag, vararg rest: Tag): DcbCriterion =

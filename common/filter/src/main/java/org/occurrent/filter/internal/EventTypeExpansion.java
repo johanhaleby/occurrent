@@ -20,6 +20,8 @@ import org.occurrent.condition.Condition;
 import org.occurrent.filter.Filter;
 
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -65,9 +67,9 @@ public final class EventTypeExpansion {
 
     /**
      * The concrete types each declared type covers, which are the only classes an event can have. A declared interface
-     * or abstract class is left out, so a caller that maps each type to a CloudEvent type never asks its converter
-     * about a class no event has, and a concrete declared type stays in, ahead of what it permits. Iteration order
-     * follows the declared types, so a filter and any message naming one of them come out the same on every run.
+     * or abstract class is left out, and {@link #withSealedRoots} puts a sealed one back for a set a filter is derived
+     * from. A concrete declared type stays in, ahead of what it permits. Iteration order follows the declared types, so
+     * a filter and any message naming one of them come out the same on every run.
      *
      * @param cannotExpand builds the exception to throw for a type that cannot be turned into a filter
      */
@@ -83,9 +85,78 @@ public final class EventTypeExpansion {
     }
 
     /**
-     * The plain {@link Filter} a caller's declared event types derive: {@link #expand} them and match every CloudEvent
-     * type the expansion names, one {@link Condition#eq} per type, combined with {@link Condition#or} when there is more
-     * than one. No declared types derives {@link Filter#all()}.
+     * The CloudEvent types a filter derived from {@code declaredTypes} names, which is {@link #cloudEventTypesOf} applied
+     * to {@link #withSealedRoots} of {@link #expand}. So it has the type of every concrete type each declared type
+     * covers, and the type of a declared sealed interface or abstract class when {@code cloudEventTypeOf} gives one.
+     *
+     * @param cloudEventTypeOf the CloudEvent type string an event type is stored under
+     * @param cannotExpand     builds the exception to throw for a type that cannot be turned into a filter
+     */
+    public static <E> List<String> cloudEventTypes(Set<Class<? extends E>> declaredTypes,
+                                                   Function<Class<?>, String> cloudEventTypeOf,
+                                                   Function<Class<?>, RuntimeException> cannotExpand) {
+        requireNonNull(declaredTypes, "declaredTypes cannot be null");
+        requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
+        requireNonNull(cannotExpand, "cannotExpand cannot be null");
+        return cloudEventTypesOf(withSealedRoots(declaredTypes, expand(declaredTypes, cannotExpand)), cloudEventTypeOf);
+    }
+
+    /**
+     * {@code expanded} with each declared sealed interface or abstract class in front of it, in declared order. An
+     * event can be stored under the CloudEvent type of that root, so a set a filter is derived from keeps it.
+     * {@code expanded} is what {@link #expand} or {@link #expandWhatCanBeFound} returned for {@code declaredTypes}.
+     */
+    public static <E> Set<Class<? extends E>> withSealedRoots(Set<Class<? extends E>> declaredTypes,
+                                                              Set<Class<? extends E>> expanded) {
+        requireNonNull(declaredTypes, "declaredTypes cannot be null");
+        requireNonNull(expanded, "expanded cannot be null");
+        Set<Class<? extends E>> types = new LinkedHashSet<>();
+        for (Class<? extends E> declared : declaredTypes) {
+            if (isSealedRoot(declared)) {
+                types.add(declared);
+            }
+        }
+        types.addAll(expanded);
+        return Collections.unmodifiableSet(types);
+    }
+
+    /**
+     * The CloudEvent type of each of {@code types}, in the same order. A sealed interface or abstract class is left out
+     * when {@code cloudEventTypeOf} throws a {@link RuntimeException} for it, since a converter that maps only the
+     * classes an event can have throws for one. Any other class's exception, and an {@link Error}, propagates. If
+     * every one of {@code types} is left out, the first exception is thrown, so a non-empty set never gives no types.
+     *
+     * @param cloudEventTypeOf the CloudEvent type string an event type is stored under
+     */
+    public static List<String> cloudEventTypesOf(Collection<? extends Class<?>> types,
+                                                 Function<Class<?>, String> cloudEventTypeOf) {
+        requireNonNull(types, "types cannot be null");
+        requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
+        List<String> cloudEventTypes = new ArrayList<>(types.size());
+        RuntimeException firstSkipped = null;
+        for (Class<?> type : types) {
+            if (!isSealedRoot(type)) {
+                cloudEventTypes.add(cloudEventTypeOf.apply(type));
+                continue;
+            }
+            try {
+                cloudEventTypes.add(cloudEventTypeOf.apply(type));
+            } catch (RuntimeException e) {
+                if (firstSkipped == null) {
+                    firstSkipped = e;
+                }
+            }
+        }
+        if (cloudEventTypes.isEmpty() && firstSkipped != null) {
+            throw firstSkipped;
+        }
+        return Collections.unmodifiableList(cloudEventTypes);
+    }
+
+    /**
+     * The plain {@link Filter} a caller's declared event types derive, with one {@link Condition#eq} per type
+     * {@link #cloudEventTypes} gives, combined with {@link Condition#or} when there is more than one. No declared types
+     * derives {@link Filter#all()}.
      * <p>
      * This is the one step every caller that derives a filter from declared event types was hand-rolling its own copy
      * of, {@code expand} plus the branch on how many types it comes back with. A declared type whose concrete types
@@ -100,9 +171,8 @@ public final class EventTypeExpansion {
         requireNonNull(declaredTypes, "declaredTypes cannot be null");
         requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
         requireNonNull(cannotExpand, "cannotExpand cannot be null");
-        Set<Class<? extends E>> expanded = expand(declaredTypes, cannotExpand);
-        List<Condition<String>> typeConditions = expanded.stream()
-                .map(type -> Condition.eq(cloudEventTypeOf.apply(type)))
+        List<Condition<String>> typeConditions = cloudEventTypes(declaredTypes, cloudEventTypeOf, cannotExpand).stream()
+                .map(Condition::eq)
                 .toList();
         return switch (typeConditions.size()) {
             case 0 -> Filter.all();
@@ -234,6 +304,11 @@ public final class EventTypeExpansion {
             foundAll &= collect((Class<? extends E>) permitted, concrete, visited);
         }
         return foundAll;
+    }
+
+    // A sealed type no event has as its class. A sealed concrete class is already one of its own concrete types.
+    private static boolean isSealedRoot(Class<?> type) {
+        return type.isSealed() && !isStoredUnderItsOwnName(type);
     }
 
     // An array is final and not an interface, so it has to be ruled out by name rather than by its modifiers.

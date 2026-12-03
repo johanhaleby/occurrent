@@ -98,9 +98,8 @@ other sections compile fine and behave differently, so read them first.
   `MongoTemplate` fails at construction.
 - [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed).
   Only the canonical constructors remain.
-- [A derived event type filter no longer names a declared interface or abstract class](#a-derived-event-type-filter-no-longer-names-a-declared-interface-or-abstract-class).
-  `Saga.eventTypes()` and the filters derived from a sealed interface or abstract class name only its concrete types.
-  Compiles unchanged.
+- [A derived event type filter leaves out a sealed root the converter can't map](#a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cant-map).
+  A converter that maps only the concrete types of a sealed root no longer fails a derived filter. Compiles unchanged.
 
 ### DCB
 
@@ -248,9 +247,8 @@ other sections compile fine and behave differently, so read them first.
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
   handler of a synchronous subscription that fails now makes `execute` throw, where a retry could run the command again.
-- [A derived event type filter no longer names a declared interface or abstract class](#a-derived-event-type-filter-no-longer-names-a-declared-interface-or-abstract-class).
-  `Saga.eventTypes()` and the filters derived from a sealed interface or abstract class name only its concrete types.
-  Compiles unchanged.
+- [A derived event type filter leaves out a sealed root the converter can't map](#a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cant-map).
+  A converter that maps only the concrete types of a sealed root no longer fails a derived filter. Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -5408,41 +5406,18 @@ Remove the whitespace from the type you pass in, or from the converter or type m
 stored with a padded or blank type were never read by a criterion that names a type, and still aren't. A criterion with
 tags only reads them as before.
 
-## A derived event type filter no longer names a declared interface or abstract class
+## A derived event type filter leaves out a sealed root the converter can't map
 
-When you declare a sealed interface or an abstract class as an event type, Occurrent expands it to the concrete types it
-permits. In 0.34.0 the expanded set also held the declared type, so the converter was asked for the CloudEvent type of a
-class no event has, and a converter that maps only concrete events threw. The set now holds only the concrete types. A
-concrete declared type stays in.
+When you declare a sealed interface or a sealed abstract class as an event type, a derived filter names the CloudEvent
+type of each concrete type it permits and of the declared type itself. In 0.34.0 a converter that maps only concrete
+events threw for the declared type, and deriving the filter failed. The filter now leaves the declared type out when
+`getCloudEventType` throws a `RuntimeException` for it, and names it as before when the converter returns a type.
 
-This applies to `Saga.eventTypes()`, the filters of `@Subscription`, `@DcbSubscription`, `@Projection` and `@Snapshot`,
-the subscription, query and projection DSLs, `ExecuteFilter.type(..)`, `includeTypes(..)` and `excludeTypes(..)`, and
-`DcbCriteriaBuilder.type(..)` and `types(..)`. A declared type whose concrete types can't all be found is refused as
-before. `excludeTypes(..)` excludes the declared type's own CloudEvent type only for a declared type whose concrete
-types it can't all find.
+This applies to the filters of sagas, `@Subscription`, `@DcbSubscription`, `@Projection` and `@Snapshot`, the
+subscription, query and projection DSLs, `ExecuteFilter.type(..)`, `includeTypes(..)` and `excludeTypes(..)`, and
+`DcbCriteriaBuilder.type(..)` and `types(..)`.
 
 A Kotlin `subscribe<E>()` declared with the root and no subscription id still asks the converter for the root's type,
 since that type is its default id. Pass a subscription id there.
 
-### Who is affected
-
-- Code that reads `Saga.eventTypes()` and looks for the sealed interface itself.
-- A converter or type mapper that writes every event of a hierarchy under the type of the declared supertype, while its
-  `getCloudEventType` returns another type for a concrete class. A filter derived from the supertype no longer reads
-  those events. Make `getCloudEventType` return the type you write for each concrete class.
-- Events already stored under the type of a declared interface or abstract class, by a mapping that once wrote the
-  root's type and now writes one type per concrete class, are no longer read by a derived filter. To keep reading them,
-  build the filter or the DCB criterion yourself from the root's type and every concrete type, for example
-  `DcbCriteria.types("OrderEvent", "OrderPlaced", "PaymentReserved")`. Naming the root's type alone would drop the events
-  stored under the concrete types. No annotation takes a CloudEvent type string, so an annotated subscription can't do
-  this.
-- `excludeTypes(..)` of a sealed root no longer excludes events stored under the root's own type, so a command whose
-  filter excluded them now reads them. To keep excluding them, pass
-  `ExecuteFilter.from(StreamReadFilter.type(Condition.not(Condition.in("OrderEvent", "OrderPlaced", "PaymentReserved"))))`
-  in place of `excludeTypes(..)`.
-
-Making `getCloudEventType` return another type changes the default id of a Kotlin `subscribe<E>()`. The section on
-[a DCB append whose converter writes another type than `getCloudEventType` returns](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused)
-says how to keep the position stored under the old id.
-
-See [ADR 190](../architecture/decisions/0190-an-expanded-event-type-set-holds-only-classes-an-event-can-have.md).
+See [ADR 190](../architecture/decisions/0190-a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cannot-map.md).

@@ -165,17 +165,26 @@ public final class SubscriptionAnnotations {
         Class<E> specifiedEventType = (Class<E>) eventTypeOf(parameters);
         List<Class<E>> domainEventTypes = resolveDomainEventTypes(id, bean, method, specifiedEventType, eventTypesSpecifiedInAnnotation, annotationName);
 
+        List<String> cloudEventTypes = cloudEventTypesOf(domainEventTypes, cloudEventConverter);
         Filter filter;
-        if (domainEventTypes.size() == 1) {
-            filter = Filter.type(cloudEventConverter.getCloudEventType(domainEventTypes.get(0)));
+        if (cloudEventTypes.size() == 1) {
+            filter = Filter.type(cloudEventTypes.get(0));
         } else {
-            List<Filter> typeFilters = domainEventTypes.stream()
-                    .map(cloudEventConverter::getCloudEventType)
+            List<Filter> typeFilters = cloudEventTypes.stream()
                     .map(Filter::type)
                     .toList();
             filter = new Filter.CompositionFilter(OR, typeFilters);
         }
         return new ResolvedTypeFilter(parameters, filter);
+    }
+
+    /**
+     * The CloudEvent types of what {@link #resolveDomainEventTypes} returned. A sealed interface or abstract class is
+     * left out when {@code cloudEventConverter} throws for it.
+     */
+    @SuppressWarnings("unchecked")
+    public static <E> List<String> cloudEventTypesOf(List<Class<E>> domainEventTypes, CloudEventConverter<E> cloudEventConverter) {
+        return EventTypeExpansion.cloudEventTypesOf(domainEventTypes, type -> cloudEventConverter.getCloudEventType((Class<E>) type));
     }
 
     public static DcbCriteria buildDcbCriteria(List<String> cloudEventTypes, List<Tag> tags) {
@@ -520,16 +529,14 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The types a subscription's filter names, the concrete types each declared type covers. A declared interface or
-     * abstract class is left out, since no event has it as its class. A {@code CloudEventTypeMapper} that writes a
-     * hierarchy under the type string of the type it was declared with matches through this filter only when it returns
-     * that string for each concrete type too.
+     * The types a subscription's filter names, the concrete types each declared type covers and each declared sealed
+     * interface or abstract class.
      */
     @SuppressWarnings("unchecked")
     private static <E> @NonNull List<Class<E>> typesToSubscribeOn(String subscriptionId, List<Class<E>> declaredTypes) {
         Set<Class<? extends E>> declared = new LinkedHashSet<>(declaredTypes);
-        return (List<Class<E>>) (List<?>) List.copyOf(
-                EventTypeExpansion.expand(declared, type -> cannotSubscribeOn(subscriptionId, type)));
+        return (List<Class<E>>) (List<?>) List.copyOf(EventTypeExpansion.withSealedRoots(declared,
+                EventTypeExpansion.expand(declared, type -> cannotSubscribeOn(subscriptionId, type))));
     }
 
     private static IllegalArgumentException cannotSubscribeOn(String subscriptionId, Class<?> eventType) {

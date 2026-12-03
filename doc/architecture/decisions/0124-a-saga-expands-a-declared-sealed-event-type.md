@@ -16,9 +16,9 @@ outcomes rather than three. The decision itself is otherwise unchanged. See the 
 changes and section 3 of
 [the 0.34.0 upgrade guide](../../migration/upgrading-to-0.34.0.md#3-declaring-an-event-type-whose-concrete-subtypes-cannot-be-found-is-refused).
 
-Amended by [ADR 190](0190-an-expanded-event-type-set-holds-only-classes-an-event-can-have.md) from 0.35.0, where a
-declared interface or abstract class no longer stays in the expanded set. The paragraph below that starts "The declared
-type stays in the set" describes 0.33.0 and 0.34.0.
+Amended by [ADR 190](0190-a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cannot-map.md) from
+0.35.0, where a filter derived from the set leaves out the CloudEvent type of a declared sealed root when the converter
+throws a `RuntimeException` for it. `expand` returns only the concrete types, and `withSealedRoots` puts the root back.
 
 123 was the highest number claimed anywhere at write time, on `cdx33/u11-stepcondition-counters`, which is unmerged.
 The check covered every remote branch (47 of them) rather than `main` alone, because this repository has already had one

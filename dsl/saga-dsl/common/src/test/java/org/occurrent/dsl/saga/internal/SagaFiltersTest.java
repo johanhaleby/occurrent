@@ -96,6 +96,38 @@ class SagaFiltersTest {
     }
 
     @Test
+    void names_a_declared_sealed_event_type_when_the_converter_maps_it() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+
+        Filter filter = SagaFilters.filterFor(CONVERTER, saga);
+
+        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
+                Condition.eq(typeOf(OrderEvent.class)),
+                Condition.eq(typeOf(OrderPlaced.class)),
+                Condition.eq(typeOf(PaymentReserved.class))))));
+    }
+
+    @Test
+    void leaves_out_a_declared_sealed_event_type_the_converter_throws_for_without_failing() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+
+        Filter filter = SagaFilters.filterFor(new ConcreteTypesOnlyConverter(null), saga);
+
+        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
+                Condition.eq(typeOf(OrderPlaced.class)),
+                Condition.eq(typeOf(PaymentReserved.class))))));
+    }
+
+    @Test
+    void propagates_an_exception_the_converter_throws_for_a_concrete_event_type() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
+
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ConcreteTypesOnlyConverter(failure), saga))
+                .isSameAs(failure);
+    }
+
+    @Test
     void a_replacement_filter_is_used_as_the_base_instead_of_a_derived_one() {
         Filter replacement = Filter.subject("replacement");
         Saga<OrderEvent, String, OrderCommand> saga = orderPlacedOnly(replacement);
@@ -177,6 +209,14 @@ class SagaFiltersTest {
         return builder.build();
     }
 
+    private static Saga<OrderEvent, String, OrderCommand> sealedRootSaga() {
+        return Saga.<OrderEvent, String, OrderCommand>builder(null)
+                .correlateAll(OrderEvent::orderId)
+                .startsOn(OrderPlaced.class)
+                .evolve(OrderEvent.class, (state, e) -> state)
+                .build();
+    }
+
     private static Saga<OrderEvent, String, OrderCommand> orderPlacedAndPaymentReserved() {
         return Saga.<OrderEvent, String, OrderCommand>builder(null)
                 .correlateAll(OrderEvent::orderId)
@@ -228,6 +268,40 @@ class SagaFiltersTest {
 
     private static String typeOf(Class<? extends OrderEvent> type) {
         return type.getSimpleName();
+    }
+
+    /**
+     * Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed
+     * interface. A non-null {@code failureForPaymentReserved} is thrown for {@link PaymentReserved} instead of mapping it.
+     */
+    private static final class ConcreteTypesOnlyConverter implements CloudEventConverter<OrderEvent> {
+
+        private final @Nullable RuntimeException failureForPaymentReserved;
+
+        ConcreteTypesOnlyConverter(@Nullable RuntimeException failureForPaymentReserved) {
+            this.failureForPaymentReserved = failureForPaymentReserved;
+        }
+
+        @Override
+        public CloudEvent toCloudEvent(OrderEvent event) {
+            return CONVERTER.toCloudEvent(event);
+        }
+
+        @Override
+        public OrderEvent toDomainEvent(CloudEvent cloudEvent) {
+            return CONVERTER.toDomainEvent(cloudEvent);
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends OrderEvent> type) {
+            if (type.isInterface()) {
+                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+            }
+            if (failureForPaymentReserved != null && type == PaymentReserved.class) {
+                throw failureForPaymentReserved;
+            }
+            return type.getSimpleName();
+        }
     }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */
