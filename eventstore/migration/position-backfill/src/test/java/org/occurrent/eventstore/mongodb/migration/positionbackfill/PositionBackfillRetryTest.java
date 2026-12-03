@@ -254,7 +254,7 @@ class PositionBackfillRetryTest {
     }
 
     @Test
-    void backfillBatch_retries_a_lost_connection_on_the_write_of_the_checkpoint_and_records_the_batch_once() {
+    void backfillBatch_retries_a_lost_connection_on_the_write_of_the_checkpoint_and_leaves_one_checkpoint_with_the_batch_counted() {
         // The first findAndModify of a batch reserves the positions and the second writes the checkpoint. The strategy switches the fail point off when it retries, so only the checkpoint write fails
         PositionBackfill backfill = backfillWith(RetryStrategy.fixed(Duration.ofMillis(10)).maxAttempts(5).onBeforeRetry((info, error) -> {
             FailPoint.off(client);
@@ -288,7 +288,7 @@ class PositionBackfillRetryTest {
 
     @Test
     void the_backfill_made_without_a_strategy_keeps_retrying_one_operation_past_ten_attempts_until_it_succeeds() {
-        // A default with a limit on attempts, ten or fewer, would end the run on the twelfth lost connection
+        // A default with a limit on attempts, ten or fewer, would end the run on or before the twelfth lost connection
         PositionBackfill backfill = new PositionBackfill(database, COLLECTION, PositionBackfillOptions.defaults());
         FailPoint.closingTheConnectionOf(client, "find", FailPoint.times(12));
 

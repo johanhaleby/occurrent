@@ -45,8 +45,10 @@ import java.util.function.Supplier;
  * with the same {@code MongoConverter} the rest of the application uses, so any type Spring Data can map is supported.
  * <p>
  * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
- * that stepped down, is sent again with the {@link RetryStrategy} the store was given. Any other error reaches the
- * caller at once, and so does a {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client. When
+ * that stepped down, is sent again with the {@link RetryStrategy} the store was given. With the default strategy, any
+ * other error reaches the caller at once, and so does a {@code MongoOperationTimeoutException} from a {@code timeoutMS}
+ * set on the client. On such a client every server selection timeout is one, so none is sent again. A strategy you
+ * implement yourself decides on its own which errors to send again. When
  * nothing else writes or deletes the same snapshot while the store retries, a read, a save or a delete sent again gives
  * the same result as sending it once.
  *
@@ -72,8 +74,9 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
      * Create a MongoDB-backed snapshot store that tries a failing call to MongoDB up to {@link #DEFAULT_MAX_ATTEMPTS}
      * times when the error is one a later attempt can pass. It waits between attempts with exponential backoff from
      * 100 ms up to 2 seconds, 11.1 seconds of waiting in all. Each attempt can also take as long as the client's server
-     * selection timeout, 30 seconds unless you set another, so a call made while MongoDB can't be reached fails after
-     * about 5 minutes. The attempts are bounded because a command waits for the store.
+     * selection timeout, 30 seconds unless you set another, so on a client without {@code timeoutMS} a call made while
+     * MongoDB can't be reached fails after about 5 minutes. With {@code timeoutMS} set it fails at the first server
+     * selection timeout, which is not retried. The attempts are bounded because a command waits for the store.
      *
      * @param mongoOperations The {@link MongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.
@@ -85,8 +88,8 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
 
     /**
      * Create a MongoDB-backed snapshot store that retries a failing call to MongoDB with {@code retryStrategy}. Only an
-     * error a later attempt can pass is sent again, a network error, a server selection timeout, a primary that
-     * stepped down or a command that failed with a code MongoDB says passes on its own. A strategy built by
+     * error a later attempt can pass is sent again, a network error, a server selection timeout on a client without
+     * {@code timeoutMS}, a primary that stepped down or a command that failed with a code MongoDB says passes on its own. A strategy built by
      * {@link RetryStrategy#retry()} keeps its own {@code retryIf} as well, so it can narrow that set but not widen it.
      * One you implement yourself decides on its own which errors to retry. Pass {@link RetryStrategy#none()} to have
      * every error reach the caller on the first attempt.

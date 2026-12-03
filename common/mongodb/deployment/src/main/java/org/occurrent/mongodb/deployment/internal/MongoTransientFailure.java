@@ -61,7 +61,8 @@ public final class MongoTransientFailure {
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
      * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
      * {@link MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs out,
-     * is not transient either, since another attempt would run past that time.
+     * is not transient either, since another attempt would run past that time. On a client with {@code timeoutMS} set the
+     * driver throws one for every server selection timeout, so there no server selection timeout is transient.
      */
     public static boolean isTransient(Throwable throwable) {
         // Spring translates the driver's exception into one of its own and keeps the driver's as the cause

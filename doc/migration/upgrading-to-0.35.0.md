@@ -5268,16 +5268,19 @@ code compiles unchanged, there is no OpenRewrite recipe, and nothing stored chan
 first failing call to MongoDB, for example during a failover, reached the caller. In 0.35.0 each retries a call that fails
 with a failure that can pass on its own, such as a lost connection, a server selection timeout or a primary that stepped down.
 A refused command or a failed login is not retried, and neither is a `MongoOperationTimeoutException`, which the driver throws
-when the `timeoutMS` you set on the client runs out.
+when the `timeoutMS` you set on the client runs out. With `timeoutMS` set, the driver throws one for every server selection
+timeout too, so on such a client a server selection timeout is not retried.
 
 The snapshot stores try a call up to 10 times and wait between attempts with a backoff from 100 milliseconds up to 2 seconds.
 The blocking store waits 11.1 seconds in all, and the reactive store adds random jitter to each wait, so its total differs
 from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds unless you set
-another. A call made while MongoDB can't be reached then fails after about 5 minutes, where 0.34.0 failed after about 30 seconds.
+another. On a client without `timeoutMS`, a call made while MongoDB can't be reached then fails after about 5 minutes, where
+0.34.0 failed after about 30 seconds. With `timeoutMS` set, it fails at the first server selection timeout, after `timeoutMS`.
 
-`PositionBackfill` retries until MongoDB answers, because it is a one-off job that should survive a failover.
-A connection string with a host nobody answers on or a replica set name no member has looks the same as a server that is
-down, so a backfill started with it retries, with a warning about every 32 seconds, until you stop it.
+On a client without `timeoutMS`, `PositionBackfill` retries until MongoDB answers, because it is a one-off job that should
+survive a failover. A connection string with a host nobody answers on or a replica set name no member has looks the same as
+a server that is down, so a backfill started with it retries, with a warning about every 32 seconds, until you stop it.
+With `timeoutMS` set, the first server selection timeout ends the run, and running it again resumes from its checkpoint.
 A retried call in `PositionBackfill` can reserve a position that it then does not use, so the positions can have gaps. It never reuses one.
 
 ### Who is affected
@@ -5305,12 +5308,27 @@ but with Reactor's `RetryExhaustedException` wrapping the exception the call fai
 new ReactiveSpringMongoSnapshotStore<>(mongoOperations, State.class, "snapshots", Retry.max(0).filter(error -> false));
 ```
 
-With a Spring Boot starter, declare the store as a bean of your own, built with the constructor above, and name it with
-`storeName` on the `@Snapshot`. Use the collection the starter used, `occurrent-snapshot-` followed by the snapshot id,
-to keep the snapshots stored so far. You can also declare your own `DefaultSnapshotStoreProvider` bean, or
-`DefaultReactiveSnapshotStoreProvider` for the reactive starter, which replaces the starter's for every `@Snapshot` that
-names no store.
+With a Spring Boot starter, declare your own `DefaultSnapshotStoreProvider` bean, or `DefaultReactiveSnapshotStoreProvider`
+for the reactive starter. It replaces the starter's for every `@Snapshot` that names no store, and it builds the store with
+the constructor above in the collection the starter used, `occurrent-snapshot-` followed by the snapshot id, so the snapshots
+stored so far stay where they are:
 
-To make `PositionBackfill` give up, pass a strategy with a limit, for example
+```java
+@Bean
+DefaultSnapshotStoreProvider snapshotStoreProvider(MongoOperations mongoOperations) {
+    return new DefaultSnapshotStoreProvider() {
+        @Override
+        public <S> SnapshotStore<S> createDefaultSnapshotStore(String snapshotId, Class<S> stateType) {
+            return new SpringMongoSnapshotStore<>(mongoOperations, stateType, "occurrent-snapshot-" + snapshotId, RetryStrategy.none());
+        }
+    };
+}
+```
+
+Don't declare a single `SnapshotStore` bean instead. Every `@Snapshot` that names no store then uses that bean, and with two
+such beans each of them fails at startup. If you do declare one, name it with `storeName` on every `@Snapshot`.
+
+`PositionBackfill.main` takes no retry strategy and always uses the default, which has no limit. To make a backfill give up,
+a script needs its own entry point that uses the four-argument constructor with a strategy that has a limit, for example
 `RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)`. Nothing else
 changes, and nothing stored changes.

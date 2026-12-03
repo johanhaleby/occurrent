@@ -238,7 +238,8 @@ public class MongoCommons {
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
      * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
      * {@code MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs
-     * out, is not transient either.
+     * out, is not transient either. On a client with {@code timeoutMS} set the driver throws one for every server
+     * selection timeout, so there no server selection timeout is transient.
      */
     public static boolean isTransientFailure(Throwable throwable) {
         return MongoTransientFailure.isTransient(throwable);
