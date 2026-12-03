@@ -60,6 +60,7 @@ class RecordingProjectionBufferOverflowBeforeReplayTest {
     void an_append_that_finds_the_live_buffer_full_before_the_replay_starts_fails_the_catch_up_without_a_marker_and_later_appends_are_refused() throws Exception {
         // Given
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         CountDownLatch markerLookupReached = new CountDownLatch(1);
         CountDownLatch releaseMarkerLookup = new CountDownLatch(1);

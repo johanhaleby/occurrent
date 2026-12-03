@@ -36,6 +36,7 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         // Given
         List<RoutingOutcome> observed = new CopyOnWriteArrayList<>();
         PushSubscriptionModel feed = new PushSubscriptionModel(DataFieldReader.refusing(), (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("stream", List.of(event("1")));
         CountDownLatch replaying = new CountDownLatch(1);

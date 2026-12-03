@@ -42,6 +42,11 @@ class CatchupThenPushSubscriptionModelFixture implements SubscriptionModelFixtur
     private final PushSubscriptionModel liveFeed = new PushSubscriptionModel();
     private final InMemoryEventStore store = new InMemoryEventStore(liveFeed::accept);
     private final CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
+
+    {
+        liveFeed.liveFeedReady();
+    }
+
     private final String streamId = UUID.randomUUID().toString();
 
     @Override

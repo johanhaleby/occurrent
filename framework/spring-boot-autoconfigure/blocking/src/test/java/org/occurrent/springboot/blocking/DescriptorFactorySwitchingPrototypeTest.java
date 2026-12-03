@@ -241,7 +241,9 @@ class DescriptorFactorySwitchingPrototypeTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

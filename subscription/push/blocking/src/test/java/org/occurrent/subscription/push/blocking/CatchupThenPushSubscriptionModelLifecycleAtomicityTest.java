@@ -81,6 +81,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
                 return subscription;
             }
         };
+        feed.liveFeedReady();
 
         List<String> handled = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1"), cloudEvent("2"), cloudEvent("3")));
@@ -117,6 +118,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
     void a_pause_asked_for_while_the_replay_is_completing_is_never_both_recorded_and_ignored() throws Exception {
         for (int attempt = 0; attempt < 40; attempt++) {
             PushSubscriptionModel feed = new PushSubscriptionModel();
+            feed.liveFeedReady();
             PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1")));
             CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -144,6 +146,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
     @Test
     void a_stop_landing_between_the_pause_check_and_the_pause_still_completes_the_catch_up() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -200,6 +203,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         CountDownLatch closing = new CountDownLatch(1);
         CountDownLatch releaseClose = new CountDownLatch(1);
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1"), cloudEvent("2")).onClose(() -> {
             closing.countDown();
             awaitLatch(releaseClose);
@@ -265,6 +269,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
 
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
@@ -303,6 +308,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         AtomicReference<CatchupThenPushSubscriptionModel> modelRef = new AtomicReference<>();
         // The live event is fed while the history stream is being read, so it is buffered rather than delivered.
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("hist"))
@@ -411,6 +417,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         };
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
         });
@@ -492,6 +499,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         };
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
         });
@@ -536,6 +544,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         AtomicReference<CatchupThenPushSubscriptionModel> modelRef = new AtomicReference<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
         modelRef.set(model);
