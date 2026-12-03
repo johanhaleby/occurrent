@@ -811,13 +811,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     /**
      * Completes empty when the server prohibits the {@code hostInfo} command, which is what a shared Atlas
      * cluster does. See {@link CheckpointAwareSubscriptionModel#globalCheckpoint()} for what an empty completion
-     * means to a caller.
+     * means to a caller. A transient failure, such as a lost connection, a timeout or a primary that stepped down, is
+     * asked again with the backoff that {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets,
+     * until MongoDB answers or the subscriber cancels. Every failed attempt is logged at warn level. Any other failure
+     * fails the {@code Mono} at once.
      */
     @Override
     public Mono<Checkpoint> globalCheckpoint() {
         // Increment by 1 so the resume position lands after the most recently written event, matching
         // SpringMongoSubscriptionModel, avoiding a replay.
         return mongo.executeCommand(new Document("hostInfo", 1))
+                .retryWhen(unboundedBackoff().filter(MongoCommons::isTransientFailure)
+                        .doBeforeRetry(retrySignal -> log.warn("Asking MongoDB for the global checkpoint failed with {}: {}. Will ask again.",
+                                retrySignal.failure().getClass().getName(), retrySignal.failure().getMessage(), retrySignal.failure())))
                 .map(document -> MongoCommons.getServerOperationTime(document, 1))
                 .onErrorResume(UncategorizedMongoDbException.class, throwable -> {
                     if (throwable.getCause() instanceof MongoCommandException) {

@@ -21,7 +21,6 @@ import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import jakarta.annotation.PreDestroy;
-import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
@@ -43,7 +42,6 @@ import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.internal.ExecutorShutdown;
-import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.subscription.mongodb.spring.internal.ApplyFilterToChangeStreamOptionsBuilder;
@@ -70,7 +68,6 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
-import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFindGlobalCheckpointErrorMessage;
 import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubscriptionModelConfig.withConfig;
 
 /**
@@ -132,7 +129,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     private final boolean ownsExecutor;
     private final boolean autoStartup;
     private final ChangeStreamSubscriptions subscriptions;
-    // The stillWanted of a two-argument canResumeFrom running on this thread, for the one-argument canResumeFrom it calls
+    // The stillWanted of a two-argument canResumeFrom or globalCheckpoint running on this thread, for the one-argument method it calls
     private final ThreadLocal<BooleanSupplier> stillWantedOfTheCall = new ThreadLocal<>();
 
     /**
@@ -301,23 +298,29 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
         subscriptions.shutdown();
     }
 
+    /**
+     * Asks the server for its operation time with {@code hostInfo}, and answers {@code null} when the server refuses
+     * that command, as a shared Atlas cluster does. A transient failure, such as a lost connection, is retried with the
+     * model's {@code RetryStrategy} and thrown when that strategy gives up or doesn't retry, or when the model shuts
+     * down. Any other failure is thrown at once. Every failed attempt is logged at warn level, or at debug level once
+     * the model shuts down.
+     */
     @Override
     public @Nullable Checkpoint globalCheckpoint() {
-        // Increment by 1 to avoid clashing with an existing event, preventing duplicates in rare replay cases.
-        BsonTimestamp currentOperationTime;
-        try {
-            currentOperationTime = MongoCommons.getServerOperationTime(mongoTemplate.executeCommand(new Document("hostInfo", 1)), 1);
-        } catch (UncategorizedMongoDbException e) {
-            if (e.getCause() instanceof MongoCommandException) {
-                log.warn(cannotFindGlobalCheckpointErrorMessage(e.getCause()));
-                // Happens when the server prohibits "hostInfo" (e.g. shared Atlas clusters). Null is the
-                // contract's answer for a problem this model cannot resolve.
-                return null;
-            } else {
-                throw e;
-            }
-        }
-        return new MongoOperationTimeCheckpoint(currentOperationTime);
+        BooleanSupplier stillWanted = stillWantedOfTheCall.get();
+        return subscriptions.globalCheckpoint(stillWanted == null ? () -> true : stillWanted, () -> mongoTemplate.executeCommand(new Document("hostInfo", 1)),
+                e -> e instanceof UncategorizedMongoDbException && e.getCause() instanceof MongoCommandException commandException ? commandException : null);
+    }
+
+    /**
+     * {@link #globalCheckpoint()}, except that a transient failure is also thrown, instead of retried, once
+     * {@code stillWanted} answers {@code false}. A catch-up calls this overload from its replay thread. It calls
+     * {@link #globalCheckpoint()}, so a subclass that overrides only that method is still called, and
+     * {@code stillWanted} ends the retry when the override calls {@code super.globalCheckpoint()} on the same thread.
+     */
+    @Override
+    public @Nullable Checkpoint globalCheckpoint(BooleanSupplier stillWanted) {
+        return withStillWanted(stillWanted, this::globalCheckpoint);
     }
 
     /**
@@ -342,10 +345,14 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      */
     @Override
     public boolean canResumeFrom(Checkpoint checkpoint, BooleanSupplier stillWanted) {
+        return withStillWanted(stillWanted, () -> canResumeFrom(checkpoint));
+    }
+
+    private <T extends @Nullable Object> T withStillWanted(BooleanSupplier stillWanted, Supplier<T> call) {
         BooleanSupplier outer = stillWantedOfTheCall.get();
         stillWantedOfTheCall.set(stillWanted);
         try {
-            return canResumeFrom(checkpoint);
+            return call.get();
         } finally {
             if (outer == null) {
                 stillWantedOfTheCall.remove();

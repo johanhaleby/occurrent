@@ -123,6 +123,24 @@ class MongoCommonsIsTransientFailureTest {
     }
 
     @Test
+    void a_command_failure_with_a_code_that_passes_on_its_own_is_transient() {
+        for (int code : new int[]{133, 63, 150, 13388}) {
+            assertThat(MongoCommons.isTransientFailure(new MongoCommandException(commandFailure(code), ADDRESS)))
+                    .as("error code %d", code)
+                    .isTrue();
+        }
+    }
+
+    @Test
+    void a_server_selection_timeout_that_names_a_security_failure_is_not_transient() {
+        MongoTimeoutException timeout = new MongoTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSecurityException: Exception authenticating}}]");
+
+        assertThat(MongoCommons.isTransientFailure(timeout)).isFalse();
+    }
+
+    @Test
     void a_plain_runtime_exception_is_not_transient() {
         assertThat(MongoCommons.isTransientFailure(new RuntimeException("boom"))).isFalse();
         assertThat(MongoCommons.isTransientFailure(new RuntimeException("boom", new IllegalArgumentException("root")))).isFalse();

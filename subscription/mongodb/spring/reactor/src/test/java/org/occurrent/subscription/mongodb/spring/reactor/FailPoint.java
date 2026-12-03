@@ -41,9 +41,17 @@ final class FailPoint {
      * @param failure         What the command does instead, for example {@code new Document("errorCode", 286)}.
      */
     static void failNext(MongoClient admin, String applicationName, String commandName, Document failure) {
+        failing(admin, applicationName, commandName, new Document("times", 1), failure);
+    }
+
+    /**
+     * Makes {@code commandName} fail as described by {@code failure} for as long as {@code mode} lasts, for example
+     * {@code "alwaysOn"}, until {@link #off(MongoClient)}.
+     */
+    static void failing(MongoClient admin, String applicationName, String commandName, Object mode, Document failure) {
         Document data = new Document("failCommands", List.of(commandName)).append("appName", applicationName);
         data.putAll(failure);
-        configure(admin, new Document("mode", new Document("times", 1)).append("data", data));
+        configure(admin, new Document("mode", mode).append("data", data));
     }
 
     static void off(MongoClient admin) {
