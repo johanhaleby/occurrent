@@ -138,11 +138,12 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 ## Consequences
 
 - Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into type
-  strings through its converter, so the boundary follows the type mapper. Renaming a persisted type needs the old type
-  string kept, or the stored events migrated, for as long as events or writers under the old name exist. Until then the
-  boundary doesn't match the old events, so the decider reads less than it needs and the append condition misses a
-  concurrent write under the old name, for example from an older writer during a rolling upgrade. The same happens when
-  the converter's getter returns a string its conversion doesn't write.
+  strings through its converter, so the boundary follows the type mapper. The resolved boundary matches only the type
+  string the converter's getter returns now. A decider misses events stored or written under any other string, whether
+  that is the string the getter returned before a rename or the one it returns after, and the append condition doesn't
+  see them either. The decider then reads less than it needs and a concurrent write under the other string doesn't make
+  the append fail. The same happens when the converter's getter returns a string its conversion doesn't write. This ADR
+  doesn't decide how to rename a persisted type.
 - `DcbCriteria`, `DcbSnapshotKeys.canonicalKey`, the marker versions and the consistency tokens don't change. A decider
   that keeps its `DcbCriteria` gets the same criteria and the same snapshot key. A decider whose boundary moves to
   classes usually gets a different `DcbCriteria`, so a new snapshot key and one full read before the next snapshot, which is
