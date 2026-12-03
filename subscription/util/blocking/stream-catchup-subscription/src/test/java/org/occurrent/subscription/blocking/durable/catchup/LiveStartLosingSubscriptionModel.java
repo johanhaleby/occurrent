@@ -95,6 +95,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private final Set<Checkpoint> opensElsewhere = ConcurrentHashMap.newKeySet();
     private final List<HistoryLossListener> listeners = new CopyOnWriteArrayList<>();
     private final Map<String, Held> paused = new ConcurrentHashMap<>();
+    // Opens accepted and not yet returned, per subscription. A resume meanwhile throws SubscriptionAlreadyRunningException,
+    // as the delegate's own resume does for a subscription it doesn't hold paused
+    private final Map<String, Integer> opening = new ConcurrentHashMap<>();
 
     final List<Checkpoint> readLiveStarts = new CopyOnWriteArrayList<>();
     final List<Checkpoint> openedAt = new CopyOnWriteArrayList<>();
@@ -257,11 +260,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     @Override
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         OpenHandle handle = new OpenHandle(subscriptionId);
-        if (opensOnTheCallingThread) {
-            open(subscriptionId, filter, startAt, action, handle);
-        } else {
-            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(() -> open(subscriptionId, filter, startAt, action, handle));
-        }
+        opening.merge(subscriptionId, 1, Integer::sum);
+        openAccepted(subscriptionId, () -> open(subscriptionId, filter, startAt, action, handle));
         return handle;
     }
 
@@ -277,23 +277,39 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
 
     private Subscription resume(String subscriptionId, Function<Held, StartAt> startAt, Runnable beforeTheOpen) {
         resumeCalls.incrementAndGet();
-        Held held = paused.remove(subscriptionId);
-        if (held == null && isRunning(subscriptionId)) {
+        Held held;
+        synchronized (opening) {
+            held = paused.remove(subscriptionId);
+            if (held != null) {
+                opening.merge(subscriptionId, 1, Integer::sum);
+            }
+        }
+        if (held == null && (opening.containsKey(subscriptionId) || isRunning(subscriptionId))) {
             throw new SubscriptionAlreadyRunningException(subscriptionId);
         } else if (held == null) {
             throw new IllegalStateException("Subscription " + subscriptionId + " is not paused");
         }
         OpenHandle resumed = new OpenHandle(subscriptionId);
-        Runnable open = () -> {
+        openAccepted(subscriptionId, () -> {
             beforeTheOpen.run();
             open(subscriptionId, held.filter(), startAt.apply(held), held.action(), resumed);
+        });
+        return resumed;
+    }
+
+    private void openAccepted(String subscriptionId, Runnable open) {
+        Runnable openThenDropFromOpening = () -> {
+            try {
+                open.run();
+            } finally {
+                opening.computeIfPresent(subscriptionId, (id, opens) -> opens == 1 ? null : opens - 1);
+            }
         };
         if (opensOnTheCallingThread) {
-            open.run();
+            openThenDropFromOpening.run();
         } else {
-            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(open);
+            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(openThenDropFromOpening);
         }
-        return resumed;
     }
 
     private void open(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, OpenHandle handle) {
