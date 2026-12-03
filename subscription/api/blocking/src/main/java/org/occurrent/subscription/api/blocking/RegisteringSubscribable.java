@@ -101,8 +101,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * without buffering when {@code bufferIfNotLive} is {@code false} and report that refusal accurately.
      * <p>
      * Dispatch, in this class, means handing the event to the handler behind the action. Calling the action is not
-     * dispatch, since the action may refuse the event, or decline it, before it gets that far, so a
-     * {@link Refusal} is decided before dispatch.
+     * dispatch, since the action may refuse the event, or decline it, before it gets that far. A {@link Refusal} is
+     * decided before dispatch too, except when the handler feeds another event back into the same
+     * catch-up-then-live engine while handling the event, and the engine's refusal of that other event propagates
+     * out of the handler. The action then wraps it in a {@link Refusal} for the event the handler ran for.
      * <p>
      * Public so a same-package-but-not-a-subclass caller reached through a {@code protected} pass-through, the
      * shape {@link org.occurrent.subscription.push.blocking.PushSubscriptionModel} exposes to
