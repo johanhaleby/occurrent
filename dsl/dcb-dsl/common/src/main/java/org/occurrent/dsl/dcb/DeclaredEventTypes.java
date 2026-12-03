@@ -59,9 +59,7 @@ final class DeclaredEventTypes {
                     String cloudEventType = typeGetter.getCloudEventType(type);
                     if (cloudEventType == null || cloudEventType.isBlank() || !cloudEventType.equals(cloudEventType.strip())) {
                         throw new IllegalArgumentException("The type getter gave \"" + cloudEventType + "\" for " + type.getName() + ", which a DecisionBoundary refuses " +
-                                "because it is blank or has surrounding whitespace. A criterion strips the type strings it is given, so it would match " +
-                                "events stored under \"" + (cloudEventType == null ? null : cloudEventType.strip()) + "\" and miss the ones the converter stores under \"" + cloudEventType + "\". " +
-                                "Make the getter return the type without surrounding whitespace, in the conversion as well, or build the DcbCriterion yourself and use DecisionBoundary.of(..).");
+                                "because it is blank or has surrounding whitespace.");
                     }
                     return cloudEventType;
                 })
