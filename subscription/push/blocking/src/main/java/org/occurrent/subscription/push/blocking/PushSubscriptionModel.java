@@ -129,6 +129,10 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * {@code KafkaCloudEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an
      * HTTP endpoint or an {@code InMemoryEventStore} listener, calls it once, as soon as it is ready to receive events.
      * Calling it again does nothing.
+     * <p>
+     * A {@link CatchupThenPushSubscriptionModel} in front of this model doesn't read the event store until this call
+     * has been made, so an event that its replay doesn't read is one the feeder receives. Until then it logs a warning
+     * every 10 seconds that names this method, and a stop, a cancel or a shutdown ends the wait without a replay.
      */
     public void liveFeedReady() {
         liveFeedFence.open();
@@ -139,6 +143,11 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      */
     public boolean isLiveFeedReady() {
         return liveFeedFence.isOpen();
+    }
+
+    // Package-private, so CatchupThenPushSubscriptionModel can wait for liveFeedReady() before it replays
+    LiveFeedFence liveFeedFence() {
+        return liveFeedFence;
     }
 
     /**

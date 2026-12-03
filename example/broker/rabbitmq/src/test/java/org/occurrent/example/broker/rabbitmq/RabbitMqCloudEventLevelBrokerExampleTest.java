@@ -348,6 +348,8 @@ class RabbitMqCloudEventLevelBrokerExampleTest extends AbstractBrokerExampleTest
         PositionOrderedReader parkedReader = new ParkedUntilReleasedPositionOrderedReader(eventStore, replayStarted, releaseReplay);
 
         PushSubscriptionModel pushModel = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        pushModel.liveFeedReady();
         CheckpointStorage pushCatchupMarker = new NativeMongoCheckpointStorage(mongoClient.getDatabase(databaseName), "push-catchup-checkpoints");
         Map<String, OrderStatusProjection.OrderStatusView> store = new ConcurrentHashMap<>();
         ViewStateRepository<OrderStatusProjection.OrderStatusView, String> repository = ViewStateRepository.create(store::get, store::put);

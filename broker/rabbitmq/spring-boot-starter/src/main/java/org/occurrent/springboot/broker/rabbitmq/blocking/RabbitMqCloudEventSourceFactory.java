@@ -30,10 +30,12 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * itself makes, a missing resolver with {@code declareTopology} left on, {@code PARK} with no parking destination,
  * still applies unchanged. This factory only fills in defaults and never relaxes what the builder already enforces.
  * <p>
- * Call {@code build()} on the returned builder before the first subscription starts on the model, or on a catch-up in
- * front of it, since that declares the queue and its bindings. With {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the
- * topology must create them before then. The Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost
- * otherwise.
+ * A catch-up in front of the model doesn't read the event store until {@code build()} on the returned builder has
+ * declared the queue and its bindings, so the source can be built before or after that catch-up's {@code subscribe}.
+ * Build it before a subscription on the model with no catch-up in front starts. With
+ * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates
+ * the queue and its bindings before the source is built. The Topology paragraph of {@link RabbitMqCloudEventSource}
+ * says what is lost otherwise.
  * <p>
  * <strong>The returned builder's {@link RabbitMqCloudEventSource#close()} is the caller's to call once the
  * consumer is done with it,</strong> the same way the hand-wired bootstraps already do. The source this builds is
