@@ -46,7 +46,9 @@ import java.util.function.Supplier;
  * <p>
  * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
  * that stepped down, is sent again with the {@link RetryStrategy} the store was given. Any other error reaches the
- * caller at once. Reading, saving and deleting a snapshot give the same result when sent again.
+ * caller at once, and so does a {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client. When
+ * nothing else writes or deletes the same snapshot while the store retries, a read, a save or a delete sent again gives
+ * the same result as sending it once.
  *
  * @param <S> The snapshot state type.
  */
@@ -67,9 +69,11 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
     private final RetryStrategy retryStrategy;
 
     /**
-     * Create a MongoDB-backed snapshot store that retries a failing call to MongoDB up to {@link #DEFAULT_MAX_ATTEMPTS}
-     * times, with exponential backoff from 100 ms up to 2 seconds, when the error is one a later attempt can pass. The
-     * attempts are bounded because a command waits for the store.
+     * Create a MongoDB-backed snapshot store that tries a failing call to MongoDB up to {@link #DEFAULT_MAX_ATTEMPTS}
+     * times when the error is one a later attempt can pass. It waits between attempts with exponential backoff from
+     * 100 ms up to 2 seconds, 11.1 seconds of waiting in all. Each attempt can also take as long as the client's server
+     * selection timeout, 30 seconds unless you set another, so a call made while MongoDB can't be reached fails after
+     * about 5 minutes. The attempts are bounded because a command waits for the store.
      *
      * @param mongoOperations The {@link MongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.

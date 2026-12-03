@@ -90,6 +90,12 @@ public final class PositionBackfill {
      * 100 ms up to 2 seconds and no limit on attempts, so a transient outage does not abandon a backfill that may have
      * hours of collection left to walk. See {@link #PositionBackfill(MongoDatabase, String, PositionBackfillOptions, RetryStrategy)}
      * for which errors those are.
+     * <p>
+     * A connection string that names a host nobody answers on, a replica set name no member has, or a TLS setting the
+     * server doesn't speak fails the same way as a server that is down, so the backfill retries it until the operator
+     * stops it, logging a warning about every 32 seconds with the client's default 30 second server selection timeout.
+     * To make such a run end with an error, pass a strategy with a limit to the other constructor, for example
+     * {@code RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)}.
      */
     public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options) {
         this(database, eventStoreCollectionName, options, defaultRetryStrategy());
@@ -97,9 +103,10 @@ public final class PositionBackfill {
 
     /**
      * Only an error a later attempt can pass is retried, a network error, a server selection timeout, a primary that
-     * stepped down or a command that failed with a code MongoDB says passes on its own. Each retry is logged at WARN
-     * with the error that caused it. Any other error, such as a refused command or a missing privilege, ends the run at
-     * once, and running it again resumes from the checkpoint.
+     * stepped down or a command that failed with a code MongoDB says passes on its own. A
+     * {@code MongoOperationTimeoutException} from a {@code timeoutMS} set on the client is not retried. Each retry is
+     * logged at WARN with the error that caused it. Any other error, such as a refused command or a missing privilege,
+     * ends the run at once, and running it again resumes from the checkpoint.
      *
      * @param retryStrategy How to retry such an error. A backfill walks a whole collection, so a strategy that gives up
      *                      immediately turns a momentary outage into a run an operator has to notice and restart. Pass
@@ -287,7 +294,8 @@ public final class PositionBackfill {
 
     /**
      * Command-line entry point taking {@code <mongoUri> <database> <collection>} and running with
-     * {@link PositionBackfillOptions#defaults()}. Use the constructor directly to control batching and throttling.
+     * {@link PositionBackfillOptions#defaults()} and the default retry, which has no limit on attempts. Use the
+     * constructor directly to control batching, throttling and retrying.
      */
     public static void main(String[] args) {
         if (args.length != 3) {

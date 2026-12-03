@@ -53,6 +53,11 @@ final class FailPoint {
         configure(client, mode, new Document("failCommands", List.of(command)).append("closeConnection", true));
     }
 
+    /** Holds {@code command} for {@code blockTimeMillis} before the server answers it, while {@code mode} lasts */
+    static void blocking(MongoClient client, String command, Object mode, int blockTimeMillis) {
+        configure(client, mode, new Document("failCommands", List.of(command)).append("blockConnection", true).append("blockTimeMS", blockTimeMillis));
+    }
+
     static void off(MongoClient client) {
         client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
     }

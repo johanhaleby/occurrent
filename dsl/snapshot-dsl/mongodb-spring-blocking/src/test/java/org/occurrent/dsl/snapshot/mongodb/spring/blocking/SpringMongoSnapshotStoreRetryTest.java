@@ -18,6 +18,9 @@ package org.occurrent.dsl.snapshot.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoCommandException;
+import com.mongodb.MongoOperationTimeoutException;
+import com.mongodb.MongoSocketReadException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -29,14 +32,17 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.dsl.snapshot.Snapshot;
-import org.occurrent.mongodb.deployment.internal.MongoTransientFailure;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.occurrent.retry.RetryStrategy;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.data.mongodb.UncategorizedMongoDbException;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -66,12 +72,13 @@ class SpringMongoSnapshotStoreRetryTest {
 
     private final ConcurrentHashMap<String, AtomicInteger> commandsStarted = new ConcurrentHashMap<>();
     private final AtomicInteger retries = new AtomicInteger();
+    private ConnectionString connectionString;
     private MongoClient client;
     private MongoTemplate template;
 
     @BeforeEach
     void connect() {
-        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("snapshot-retry-" + UUID.randomUUID().toString().substring(0, 8)));
+        connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("snapshot-retry-" + UUID.randomUUID().toString().substring(0, 8)));
         client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).retryWrites(false)
                 .addCommandListener(new CommandListener() {
                     @Override
@@ -133,7 +140,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(RetryStrategy.none());
         FailPoint.closingTheConnectionOf(client, "find", FailPoint.times(1));
 
-        assertThatThrownBy(() -> store.findLatest(KEY)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isTrue());
+        assertLostConnection(() -> store.findLatest(KEY));
         assertThat(started("find")).isEqualTo(1);
     }
 
@@ -142,7 +149,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(RetryStrategy.none());
         FailPoint.closingTheConnectionOf(client, "update", FailPoint.times(1));
 
-        assertThatThrownBy(() -> store.save(KEY, SNAPSHOT)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isTrue());
+        assertLostConnection(() -> store.save(KEY, SNAPSHOT));
         assertThat(started("update")).isEqualTo(1);
     }
 
@@ -151,7 +158,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(RetryStrategy.none());
         FailPoint.closingTheConnectionOf(client, "delete", FailPoint.times(1));
 
-        assertThatThrownBy(() -> store.delete(KEY)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isTrue());
+        assertLostConnection(() -> store.delete(KEY));
         assertThat(started("delete")).isEqualTo(1);
     }
 
@@ -161,7 +168,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(retryingEveryError());
         FailPoint.failing(client, "find", FailPoint.ALWAYS_ON, UNAUTHORIZED);
 
-        assertThatThrownBy(() -> store.findLatest(KEY)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isFalse());
+        assertRefusedAsUnauthorized(() -> store.findLatest(KEY));
         assertThat(started("find")).isEqualTo(1);
         assertThat(retries).hasValue(0);
     }
@@ -171,7 +178,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(retryingEveryError());
         FailPoint.failing(client, "update", FailPoint.ALWAYS_ON, UNAUTHORIZED);
 
-        assertThatThrownBy(() -> store.save(KEY, SNAPSHOT)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isFalse());
+        assertRefusedAsUnauthorized(() -> store.save(KEY, SNAPSHOT));
         assertThat(started("update")).isEqualTo(1);
         assertThat(retries).hasValue(0);
     }
@@ -181,7 +188,7 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = storeWith(retryingEveryError());
         FailPoint.failing(client, "delete", FailPoint.ALWAYS_ON, UNAUTHORIZED);
 
-        assertThatThrownBy(() -> store.delete(KEY)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isFalse());
+        assertRefusedAsUnauthorized(() -> store.delete(KEY));
         assertThat(started("delete")).isEqualTo(1);
         assertThat(retries).hasValue(0);
     }
@@ -203,8 +210,45 @@ class SpringMongoSnapshotStoreRetryTest {
         SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(template, String.class, COLLECTION);
         FailPoint.failing(client, "find", FailPoint.ALWAYS_ON, UNAUTHORIZED);
 
-        assertThatThrownBy(() -> store.findLatest(KEY)).satisfies(e -> assertThat(MongoTransientFailure.isTransient(e)).isFalse());
+        assertRefusedAsUnauthorized(() -> store.findLatest(KEY));
         assertThat(started("find")).isEqualTo(1);
+    }
+
+    @Test
+    void the_store_made_without_a_strategy_succeeds_on_the_tenth_attempt_after_nine_lost_connections() {
+        SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(template, String.class, COLLECTION);
+        store.save(KEY, SNAPSHOT);
+        FailPoint.closingTheConnectionOf(client, "find", FailPoint.times(9));
+
+        Optional<Snapshot<String>> found = store.findLatest(KEY);
+
+        assertThat(found).contains(SNAPSHOT);
+        assertThat(started("find")).isEqualTo(10);
+    }
+
+    @Test
+    void the_store_made_without_a_strategy_throws_the_lost_connection_after_ten_attempts_when_ten_connections_are_lost() {
+        SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(template, String.class, COLLECTION);
+        store.save(KEY, SNAPSHOT);
+        FailPoint.closingTheConnectionOf(client, "find", FailPoint.times(10));
+
+        assertLostConnection(() -> store.findLatest(KEY));
+        assertThat(started("find")).isEqualTo(10);
+    }
+
+    @Test
+    void the_store_made_without_a_strategy_throws_an_operation_timeout_after_one_attempt() {
+        // The fail point holds only the first find, so an attempt after the timeout would find the snapshot, and the call failing shows there was none
+        try (MongoClient timingOutClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString)
+                .retryReads(false).retryWrites(false).timeout(300, TimeUnit.MILLISECONDS).build())) {
+            SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(new MongoTemplate(timingOutClient, requireNonNull(connectionString.getDatabase())), String.class, COLLECTION);
+            store.save(KEY, SNAPSHOT);
+            FailPoint.blocking(client, "find", FailPoint.times(1), 3_000);
+
+            assertThatThrownBy(() -> store.findLatest(KEY))
+                    .isInstanceOf(UncategorizedMongoDbException.class)
+                    .hasCauseInstanceOf(MongoOperationTimeoutException.class);
+        }
     }
 
     private SpringMongoSnapshotStore<String> storeWith(RetryStrategy retryStrategy) {
@@ -218,6 +262,15 @@ class SpringMongoSnapshotStoreRetryTest {
 
     private RetryStrategy retryingEveryError() {
         return RetryStrategy.fixed(Duration.ofMillis(10)).maxAttempts(5).retryIf(error -> true).onBeforeRetry((info, error) -> retries.incrementAndGet());
+    }
+
+    private static void assertLostConnection(ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOf(DataAccessResourceFailureException.class).cause().isInstanceOf(MongoSocketReadException.class);
+    }
+
+    private static void assertRefusedAsUnauthorized(ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOf(UncategorizedMongoDbException.class).cause()
+                .isInstanceOfSatisfying(MongoCommandException.class, refused -> assertThat(refused.getErrorCode()).isEqualTo(UNAUTHORIZED));
     }
 
     private int started(String command) {

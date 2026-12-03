@@ -47,7 +47,9 @@ import java.util.Objects;
  * <p>
  * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
  * that stepped down, is sent again with the {@link Retry} the store was given. Any other error fails the {@code Mono}
- * at once. Reading, saving and deleting a snapshot give the same result when sent again.
+ * at once, and the default retry fails it at once on a {@code MongoOperationTimeoutException} from a {@code timeoutMS}
+ * set on the client. When nothing else writes or deletes the same snapshot while the store retries, a read, a save or a
+ * delete sent again gives the same result as sending it once.
  *
  * @param <S> The snapshot state type.
  */
@@ -73,9 +75,13 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
     public static final int DEFAULT_MAX_ATTEMPTS = 10;
 
     /**
-     * Create a reactive MongoDB-backed snapshot store that retries a failing call to MongoDB up to
-     * {@link #DEFAULT_MAX_ATTEMPTS} times, with exponential backoff from 100 ms up to 2 seconds, when the error is one
-     * a later attempt can pass. The attempts are bounded because a command waits for the store.
+     * Create a reactive MongoDB-backed snapshot store that tries a failing call to MongoDB up to
+     * {@link #DEFAULT_MAX_ATTEMPTS} times when the error is one a later attempt can pass. It waits between attempts with
+     * exponential backoff from 100 ms up to 2 seconds, and Reactor adds random jitter to each wait, so the total wait
+     * differs from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds
+     * unless you set another, so a call made while MongoDB can't be reached fails after about 5 minutes. When the
+     * attempts run out, the {@code Mono} fails with the error of the last attempt. The attempts are bounded because a
+     * command waits for the store.
      *
      * @param mongoOperations The {@link ReactiveMongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.
@@ -89,8 +95,10 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
      * Create a reactive MongoDB-backed snapshot store that retries a failing call to MongoDB with {@code retry}. {@link Retry}
      * rather than the blocking {@code RetryStrategy}, because this is the reactive stack. The retry decides on its own
      * which errors to send again, so give it a filter that lets through only an error a later attempt can pass, as the
-     * default does, to keep a refused command from being sent again. Pass {@link Retry#max(long) Retry.max(0)} to have
-     * every error fail the {@code Mono} on the first attempt.
+     * default does, to keep a refused command from being sent again. Pass {@code Retry.max(0).filter(error -> false)} to
+     * have every error fail the {@code Mono} on the first attempt with the exception the call itself failed with. A plain
+     * {@link Retry#max(long) Retry.max(0)} fails it with Reactor's {@code RetryExhaustedException} instead, with that
+     * exception as its cause.
      *
      * @param mongoOperations The {@link ReactiveMongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.
