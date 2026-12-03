@@ -344,8 +344,8 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
   except a Kafka source set to `latest`. A `@Projection` or `@Saga` with `source = PUSH` whose source is built after
-  the application context refreshes keeps the application from starting, unless its `startupMode` is `BACKGROUND` or
-  it is started by hand. Compiles unchanged.
+  the application context refreshes fails the startup with a message, unless its `startupMode` is `BACKGROUND` or it
+  is started by hand. Compiles unchanged.
 
 #### Kafka
 
@@ -5506,10 +5506,16 @@ subscription on a `PushSubscriptionModel` with no catch-up in front.
 A `@Projection` or `@Saga` with `source = PUSH` waits for its catch-up while the application context refreshes, unless
 its `startupMode` is `BACKGROUND`. So build its source in a `@Bean` method that isn't `@Lazy`, which Spring runs during
 that refresh. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for
-example, keeps the refresh from finishing. The code that builds the source never runs, the application never starts,
-and the catch-up logs the warning below every 10 seconds. Such a source needs `startupMode = BACKGROUND` on the
-annotation, or `occurrent.subscription.mode=manual` with `ManualStartPushSources.start(id)` called after the build. In
-0.34.0 the same setup started, and could lose events with nothing logged.
+example, would keep the catch-up waiting forever, since the code that builds it can't run until the refresh is done.
+So the startup fails instead, with an `IllegalStateException` like this one:
+
+```
+@Projection 'my-projection' can't start, because its catch-up waits for liveFeedReady() while the application context refreshes, and nothing has called it. ...
+```
+
+Such a source needs `startupMode = BACKGROUND` on the annotation, or `occurrent.subscription.mode=manual` with
+`ManualStartPushSources.start(id)` called after the build. In 0.34.0 the same setup started, and could lose events with
+nothing logged.
 
 A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
 client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
@@ -5529,8 +5535,8 @@ Without the call the catch-up replays nothing and logs a warning every 10 second
 The catch-up of subscription my-projection is still waiting for liveFeedReady() on the PushSubscriptionModel it wraps, and replays nothing until it is called. ...
 ```
 
-Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so an
-application that waits for the catch-up at startup waits until the call is made. On a `CatchupProjectionFeed` or `DomainEventFeed`,
+Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so code of
+your own that waits for the catch-up at startup waits until the call is made. On a `CatchupProjectionFeed` or `DomainEventFeed`,
 `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)` or `shutdown()` on
 the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker, even when `liveFeedReady()`
 is called right after the stop. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw

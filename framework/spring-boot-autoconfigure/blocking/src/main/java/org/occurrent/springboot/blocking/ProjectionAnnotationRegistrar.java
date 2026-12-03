@@ -85,7 +85,7 @@ import static org.occurrent.subscription.StreamSubscriptionFilter.filter;
  * Registers {@code @Projection} factory methods: resolves the read-model store, routes push/domain-push feeds, and
  * subscribes the materialized view. Invoked from the coordinator's {@code afterSingletonsInstantiated}, after all
  * subscription ids are collected. Domain-push feeds registered here are caught up once through
- * {@link #catchUpCollectedFeeds()} after all projections are registered.
+ * {@link #catchUpCollectedFeeds(boolean)} after all projections are registered.
  */
 class ProjectionAnnotationRegistrar {
 
@@ -290,13 +290,17 @@ class ProjectionAnnotationRegistrar {
     }
 
 
-    // Catch up each domain-push feed once, after every projection is registered.
-    void catchUpCollectedFeeds() {
+    // Catch up each domain-push feed once, after every projection is registered. heldBack is true on the run
+    // StartupSubscribes held back until the startup scan was done.
+    void catchUpCollectedFeeds(boolean heldBack) {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
             if (pending.waitUntilStarted()) {
+                if (heldBack) {
+                    LiveFeedReadyAtStartup.requireReady("@Projection", pending.id(), pending.feed().isLiveFeedReady());
+                }
                 runTrackedOnThisThread(recordingProgress(pending.id(), () -> pending.feed().catchUpAll()),
                         pending.feed()::stopCatchUp);
             } else {
@@ -751,7 +755,10 @@ class ProjectionAnnotationRegistrar {
         boolean waitUntilStarted = SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode());
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             // Held until the startup scan is done, like every other asynchronous start
-            startupSubscribes.run(() -> {
+            startupSubscribes.runTellingWhetherHeldBack(heldBack -> {
+                if (heldBack && waitUntilStarted && catchesUp) {
+                    LiveFeedReadyAtStartup.requireReady("@Projection", id, pushModel.isLiveFeedReady());
+                }
                 // With waitUntilStarted the catch-up replay finishes here before handing over to the live push feed.
                 // Without it the replay runs on its own thread and this returns straight away.
                 Subscription subscription = runner.project(id, projection, materializedView, null, waitUntilStarted);

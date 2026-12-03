@@ -78,6 +78,17 @@ the replay to end as it did before, and a waiting replay ends within 50 ms of th
 **The wait is on by default and has no timeout.** It logs a warning every 10 seconds that names `liveFeedReady()`.
 While it waits, `isReadyForLiveDelivery(id)` answers `false` and `isCatchingUp(id)` answers `true`.
 
+**A Spring Boot startup that would wait forever fails instead.** A `@Projection` or `@Saga` with `source = PUSH` waits
+for its catch-up while the application context refreshes, unless its `startupMode` is `BACKGROUND`. That wait runs on
+the thread that refreshes the context, after every `@Bean` method that isn't `@Lazy` has run. A source built in one of
+those has made the call by then. A source built after the refresh, in an `ApplicationRunner` or an
+`ApplicationReadyEvent` listener, can't be built until the refresh is done, so the catch-up would wait forever and the
+application would never start. So before that wait the annotation registrars ask `isLiveFeedReady()`, and when it
+answers `false` the startup fails with an `IllegalStateException`. Its message names the id and the three setups that
+start: a `@Bean` method that isn't `@Lazy`, `startupMode = BACKGROUND`, or `occurrent.subscription.mode=manual` with
+`ManualStartPushSources.start(id)` called after the build. A `BACKGROUND` catch-up, a manual start and a subscription
+registered after the startup scan still wait, because the code that builds the source can still run while they do.
+
 With the fence, every order of the bind and the subscribe reads like the order in which the source is built first. A
 replay that starts after the bind reads every event stored before it, and every event stored later was published
 after the bind, so the queue holds it.
@@ -89,6 +100,9 @@ after the bind, so the queue holds it.
 * **Refuse a late build in the source.** `build()` would throw once the model has a subscription. It comes after the
   marker in the order above, so the event is still lost. It also misses a build that runs at the same time as a
   subscribe, and refuses a late build on a restart whose queue already exists, which 0.34.0 allows.
+* **Let a Spring Boot startup wait like any other catch-up.** The application never starts, and the only sign of why
+  is a warning every 10 seconds. A timeout on the wait would fail a startup whose source is only slow to build, so the
+  startup asks `isLiveFeedReady()` once, at the point where a source built in a `@Bean` method has made the call.
 * **Read the gap again after a late bind.** Events from the store would arrive alongside events from the queue, so the
   handover would have to leave live again to keep them in order, and the marker would have to wait for that read. It
   reopens the handover and the marker meaning of ADR 179 for a case a wait handles.
@@ -104,11 +118,11 @@ after the bind, so the queue holds it.
   catch-up, such as an HTTP endpoint or an event store listener. That code calls `liveFeedReady()` once, or its
   catch-up waits and logs. No OpenRewrite recipe can add the call, since it goes in the user's feeder. The upgrade guide
   for 0.35.0 has the migration.
-* The wrong order is no longer silent, and it can keep an application from starting. A `@Projection` or `@Saga` with
+* The wrong order is no longer silent, and it can stop an application from starting. A `@Projection` or `@Saga` with
   `source = PUSH` waits for its catch-up while the application context refreshes, unless its `startupMode` is
   `BACKGROUND`. When its source is built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent`
-  listener, that code never runs, so the application never starts and logs a warning every 10 seconds that names
-  `liveFeedReady()`. 0.34.0 started and lost events with nothing logged. Such a source is built in a `@Bean` method that
+  listener, the startup fails with a message that names the id and the three setups that start. 0.34.0 started and
+  lost events with nothing logged. Such a source is built in a `@Bean` method that
   isn't `@Lazy`, or keeps its late build and sets `startupMode = BACKGROUND`, or sets `occurrent.subscription.mode=manual`
   and calls `ManualStartPushSources.start(id)` after the build.
 * A call to `CatchupProjectionFeed.catchUp()` that the view makes while it applies an event waits for the fence too.

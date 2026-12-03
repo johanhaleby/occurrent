@@ -144,7 +144,8 @@ class SagaAnnotationRegistrar {
         // Resolved through AsynchronousSubscribables rather than a bare getBean(Subscribable.class): that also
         // matches the register-only SynchronousSubscriptionModel, which is ambiguous the moment an application
         // supplies its own asynchronous model without marking it @Primary (see AsynchronousSubscribables, and #541).
-        Subscribable subscribable = push ? pushFeed(annotation, id)
+        @Nullable PushSubscriptionModel pushModel = push ? pushModel(annotation, id) : null;
+        Subscribable subscribable = pushModel != null ? pushFeed(annotation, id, pushModel)
                 : AsynchronousSubscribables.resolve(applicationContext, Subscribable.class, RegisteringSubscribable.class);
         SagaStateStore<S> stateStore = resolveSagaStateStore(annotation, method, HandlerScan.implementationClassOf(bean), id);
         CommandDispatcher<C> commandDispatcher = resolveCommandDispatcher(annotation, id);
@@ -209,7 +210,10 @@ class SagaAnnotationRegistrar {
         refuseIfSagaSubscriptionBeanNameIsTaken(id);
         // Held until the startup scan is done, like every other asynchronous start, since a saga dispatches commands
         // that write
-        BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
+        startupSubscribes.runTellingWhetherHeldBack(heldBack -> BackgroundStartup.subscribe(annotation.startupMode(), () -> {
+            if (heldBack && waitUntilStarted && pushModel != null) {
+                LiveFeedReadyAtStartup.requireReady("@Saga", id, pushModel.isLiveFeedReady());
+            }
             SagaSubscription sagaSubscription = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waitUntilStarted);
             sagaSubscriptions.add(sagaSubscription);
             // Reached on the refresh thread at startup, and from postProcessAfterInitialization for a saga on a bean
@@ -223,7 +227,7 @@ class SagaAnnotationRegistrar {
                 watchBackgroundCatchUpIfNobodyElseWill(annotation, id, sagaSubscription, waitUntilStarted);
             }
             publishSagaInstances(id, sagaSubscription.instances());
-        });
+        }));
     }
 
     // Under startupMode = BACKGROUND nobody joins the replay, so a failure would reach no one. Worse, the model forgets
@@ -307,21 +311,26 @@ class SagaAnnotationRegistrar {
     }
 
     /**
-     * The resolved push feed, with a one-time catch-up in front of it unless {@code catchup = NONE}, so a saga that has
-     * never run is folded up from the event store before it starts taking live events. With {@code catchup = NONE} the
-     * feed is used bare and no event store is touched, which is the only thing that works when the events come from
-     * another application's broker.
-     * <p>
      * Only a {@code PushSubscriptionModel} is accepted, unlike {@code @Projection}, which also takes a
      * {@code DomainEventFeed}. A domain-event feed carries no stream metadata, and without it a saga cannot recognise a
      * redelivered event, so binding one would quietly cost the saga its redelivery protection.
      */
-    private Subscribable pushFeed(org.occurrent.annotation.Saga annotation, String id) {
+    private PushSubscriptionModel pushModel(org.occurrent.annotation.Saga annotation, String id) {
         Object feedBean = SubscriptionAnnotations.resolveFeedBean(applicationContext, "@Saga", annotation.subscriptionModel(),
                 annotation.subscriptionModelName(), id, PushSubscriptionModel.class);
         if (!(feedBean instanceof PushSubscriptionModel pushModel)) {
             throw new IllegalArgumentException("@Saga '%s' with source=PUSH resolved a %s, which is not a PushSubscriptionModel.".formatted(id, feedBean.getClass().getName()));
         }
+        return pushModel;
+    }
+
+    /**
+     * The resolved push feed, with a one-time catch-up in front of it unless {@code catchup = NONE}, so a saga that has
+     * never run is folded up from the event store before it starts taking live events. With {@code catchup = NONE} the
+     * feed is used bare and no event store is touched, which is the only thing that works when the events come from
+     * another application's broker.
+     */
+    private Subscribable pushFeed(org.occurrent.annotation.Saga annotation, String id, PushSubscriptionModel pushModel) {
         if (annotation.catchup() == org.occurrent.annotation.Catchup.NONE) {
             // Recorded with no wrapper, so a second projection or saga on this feed in this context still fails refresh.
             CatchupThenPushWrapperRegistry.register(applicationContext, "@Saga", id, pushModel, null);
