@@ -39,14 +39,15 @@ import org.occurrent.subscription.RoutingOutcome;
  * the action ran and neither refused the event before attempting it nor declined it by completing with
  * {@code false}, independent of whether that handler then completes or errors, apart from the {@link Error} named
  * above, which reports nothing at all. An action that declined the event that way reports
- * {@link RoutingOutcome#DEFERRED} instead, and the event is safe to offer again, though the handler may already
- * have run for it. A
+ * {@link RoutingOutcome#DEFERRED} instead. Have the broker deliver that event again, and know the handler may already
+ * have run for it, so a handler with side effects has to tolerate running more than once for the same event. A
  * {@link CatchupThenPushSubscriptionModel} in front declines an event it refuses rather than buffers while it
  * replays, and the handler has not run for it then. It also declines an event after the handler has run for it,
  * when a replay holds back what the handler wrote while handling that event. Once what the handler wrote is
- * applied, that model adds the event's id to an in-memory set it keeps for that handover, and skips an offer whose
- * id is in the set. The set holds the last {@code dedupCacheSize} ids added and drops the oldest first, so an
- * offer after that many later events were added, after a restart, or to a new handover runs the handler again.
+ * applied, that model adds the event's id and source to an in-memory set it keeps for that handover, and skips an
+ * offer whose id and source are in the set. The set holds the last {@code dedupCacheSize} entries added and drops
+ * the oldest first, so an offer after that many later events were added, after a restart, or to a new handover
+ * runs the handler again.
  * With a
  * {@link CatchupThenPushSubscriptionModel} in front, an event written from inside its handler is reported
  * {@link RoutingOutcome#DELIVERED} once it is queued, before the handler has run for it. It is queued behind that
