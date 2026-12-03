@@ -62,7 +62,9 @@ import java.util.stream.Stream;
  * <p>
  * A replay doesn't start until the feeder of the {@link PushSubscriptionModel} has called
  * {@link PushSubscriptionModel#liveFeedReady()}. The shipped RabbitMQ and Kafka sources make that call when they are
- * built, so a source built after this model's {@code subscribe} still gets every event the replay doesn't read. While
+ * built, so a source built after this model's {@code subscribe} still gets every event the replay doesn't read. A
+ * Kafka source whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records
+ * published before its first poll, as the {@code KafkaCloudEventSource} builder's javadoc says. While
  * it waits, this model logs a warning every 10 seconds that names the call, and
  * {@link #isReadyForLiveDelivery(String)} answers {@code false}. A {@link #stop()}, a
  * {@link #cancelSubscription(String)} or a {@link #shutdown()} ends the wait without a replay or a marker, and a

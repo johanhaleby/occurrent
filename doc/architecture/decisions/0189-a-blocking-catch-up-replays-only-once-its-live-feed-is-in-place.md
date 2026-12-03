@@ -62,8 +62,13 @@ so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is 
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
 whether the attempt still owns its id, every 50 ms. After a stopped wait the subscription is in the state a stopped
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits again. A
-cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait. An interrupt
-ends the wait on both, replays nothing and stays on the thread.
+cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait. The wait asks
+once more after the fence opens, so a stop made just before `liveFeedReady()` still ends it without a replay.
+
+**An interrupt ends the wait, replays nothing and stays on the thread.** On the feed, `catchUp()` and `catchUpAll()`
+then throw an `IllegalStateException` with the `InterruptedException` as its cause, rather than return. The annotation
+registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only when it throws on an
+interrupted thread, so a return would record a catch-up that never replayed as live.
 
 **The wait holds no lock.** It runs without the model's monitor and without a handover lock, so a `start(..)`,
 `stop()`, `cancelSubscription(id)` or `shutdown()` made while a catch-up waits takes effect at once, in the order
@@ -93,13 +98,19 @@ after the bind, so the queue holds it.
 ## Consequences
 
 * A source built after its catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses events. A slow broker
-  stops being a hazard, since the catch-up waits while `build()` retries.
+  stops being a hazard, since the catch-up waits while `build()` retries. A Kafka source whose `auto.offset.reset` is
+  `latest` is the exception, since it skips the records published before its first poll.
 * It's a breaking change for code that feeds a `PushSubscriptionModel` or a `DomainEventFeed` by hand behind a
   catch-up, such as an HTTP endpoint or an event store listener. That code calls `liveFeedReady()` once, or its
   catch-up waits and logs. No OpenRewrite recipe can add the call, since it goes in the user's feeder. The upgrade guide
   for 0.35.0 has the migration.
-* The wrong order is no longer silent. A startup that waits for a catch-up while the source is built later on the same
-  path hangs with a warning that names the call, where 0.34.0 lost events with nothing logged.
+* The wrong order is no longer silent, and it can keep an application from starting. A `@Projection` or `@Saga` with
+  `source = PUSH` waits for its catch-up while the application context refreshes, unless its `startupMode` is
+  `BACKGROUND`. When its source is built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent`
+  listener, that code never runs, so the application never starts and logs a warning every 10 seconds that names
+  `liveFeedReady()`. 0.34.0 started and lost events with nothing logged. Such a source is built in a `@Bean` method that
+  isn't `@Lazy`, or keeps its late build and sets `startupMode = BACKGROUND`, or sets `occurrent.subscription.mode=manual`
+  and calls `ManualStartPushSources.start(id)` after the build.
 * A call to `CatchupProjectionFeed.catchUp()` that the view makes while it applies an event waits for the fence too.
   When a feeder delivers events without having made the call, the view's handling of that event waits until it does.
 * `DomainEventFeed.goLive` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history,
