@@ -29,8 +29,13 @@ import static java.util.Objects.requireNonNull;
 /**
  * The events a decider reads for a command, described with event classes and DCB tags instead of CloudEvent type
  * strings. A {@code DecisionBoundary} holds no converter. The application service that runs the decider turns it into
- * a {@link DcbCriteria} with {@link #toCriteria(CloudEventTypeGetter)}, using the same converter it writes the events
- * with, so the boundary always names the type strings the events are stored under.
+ * a {@link DcbCriteria} with {@link #toCriteria(CloudEventTypeGetter)}, passing the type getter of the converter it
+ * writes the events with. The boundary names the type strings that getter returns. They are the strings the events are
+ * stored under only when the getter returns the type the converter's conversion writes. A
+ * {@code GenericCloudEventConverter} built with its two-argument constructor doesn't promise that, because its getter
+ * is the simple class name whatever its conversion writes. Give such a converter the getter with its three-argument
+ * constructor. Events stored under a type string the getter no longer returns, after a renamed type or from an older
+ * writer, aren't matched either.
  * <p>
  * A boundary is one of these:
  * <ul>

@@ -25,7 +25,7 @@ import java.util.Set;
 import static java.util.Objects.requireNonNull;
 
 /**
- * The CloudEvent types that declared event classes are stored under, for {@link DcbCriteriaBuilder} and
+ * The CloudEvent types a type getter gives for declared event classes, for {@link DcbCriteriaBuilder} and
  * {@link DecisionBoundary}. Both expand and refuse a declared type the same way, so the same classes give the same
  * criteria in either API.
  */
