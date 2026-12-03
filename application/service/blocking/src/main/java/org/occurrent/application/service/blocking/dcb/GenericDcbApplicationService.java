@@ -25,6 +25,7 @@ import org.occurrent.application.service.blocking.SynchronousEventDispatcher;
 import org.occurrent.application.service.blocking.TransactionExecutor;
 import org.occurrent.application.service.dcb.TagGenerator;
 import org.occurrent.application.service.internal.FailureAfterWrite;
+import org.occurrent.application.service.internal.WrittenEventTypes;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.retry.RetryStrategy.Retry;
@@ -47,6 +48,11 @@ import java.util.function.Supplier;
  * {@link TagGenerator} so application code can keep domain decisions expressed in domain
  * events while DCB metadata is applied at the CloudEvent boundary. Storage stream
  * placement is configured on the {@link DcbEventStore}.
+ * <p>
+ * The converter's {@link CloudEventConverter#getCloudEventType(Class)} must return the CloudEvent type its
+ * {@link CloudEventConverter#toCloudEvent(Object)} writes for that class, since a DCB criterion built from a class reads
+ * by that type. {@code execute} refuses an append with an {@link IllegalStateException} when a converted event has
+ * another type, before it writes any of the events.
  */
 @NullMarked
 public class GenericDcbApplicationService<E> implements DcbApplicationService<E> {
@@ -195,6 +201,7 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             }
 
             List<CloudEvent> cloudEvents = cloudEventConverter.toCloudEvents(newDomainEvents);
+            WrittenEventTypes.requireTypesTheConverterGives(newDomainEvents, cloudEvents, this::cloudEventTypeOf);
             List<CloudEvent> taggedEvents = addTags(options.tagGenerator(), newDomainEvents, cloudEvents);
             writeCheck.check(taggedEvents);
             return Optional.of(new Decision<>(eventStream, newDomainEvents, taggedEvents));
@@ -359,6 +366,11 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             dcbEvents.add(DcbCloudEvents.withTags(cloudEvents.get(i), effective.tags(domainEvents.get(i))));
         }
         return dcbEvents;
+    }
+
+    @SuppressWarnings("unchecked")
+    private String cloudEventTypeOf(E domainEvent) {
+        return cloudEventConverter.getCloudEventType((Class<? extends E>) domainEvent.getClass());
     }
 
 

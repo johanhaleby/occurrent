@@ -84,7 +84,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         var store = failingStore();
         var applicationService = GenericApplicationService.builder((EventStore) store, new TestEventConverter()).synchronousSubscriptions(model).build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").isInstanceOf(IllegalStateException.class).hasMessage("store failed");
         assertThatAPauseAndAStopApply("a write whose store failed");
@@ -99,7 +99,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 .synchronousSubscriptions(model)
                 .build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").isInstanceOf(IllegalStateException.class).hasMessage("store failed");
         assertThatAPauseAndAStopApply("a write whose store failed");
@@ -112,7 +112,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         });
         var applicationService = GenericApplicationService.builder((EventStore) new InMemoryEventStore(), new TestEventConverter()).synchronousSubscriptions(model).build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").hasStackTraceContaining("handler failed");
         assertThatAPauseAndAStopApply("a write whose handler failed");
@@ -128,7 +128,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 .synchronousSubscriptions(model)
                 .build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").hasStackTraceContaining("handler failed");
         assertThatAPauseAndAStopApply("a write whose handler failed");
@@ -141,7 +141,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         model.pauseSubscription("paused");
         var applicationService = GenericApplicationService.builder((EventStore) new InMemoryEventStore(), new TestEventConverter()).synchronousSubscriptions(model).build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").isInstanceOf(WriteRefusedException.class).hasMessageContaining("paused");
         assertThatAPauseAndAStopApply("a write that a paused subscription refused");
@@ -157,7 +157,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 .synchronousSubscriptions(model)
                 .build();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> List.of(new NameDefined())));
 
         assertThat(thrown).as("what the write threw").isInstanceOf(WriteRefusedException.class).hasMessageContaining("paused");
         assertThatAPauseAndAStopApply("a write that a paused subscription refused");
@@ -178,7 +178,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> {
                     sideEffectRan.set(true);
                     runOnAnotherThreadAndWait(model::stop);
-                }), events -> List.of(new TestEvent("NameDefined"))));
+                }), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(store.read(streamId).events().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -199,7 +199,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> {
                     sideEffectRan.set(true);
                     runOnAnotherThreadAndWait(() -> model.pauseSubscription("p"));
-                }), events -> List.of(new TestEvent("NameDefined"))));
+                }), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(store.read(streamId).events().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -222,7 +222,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> {
                     sideEffectRan.set(true);
                     runOnAnotherThreadAndWait(model::stop);
-                }), events -> List.of(new TestEvent("NameDefined"))));
+                }), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isPresent();
         assertThat(store.read(tags(TAG)).events().stream().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -245,7 +245,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
                 DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> {
                     sideEffectRan.set(true);
                     runOnAnotherThreadAndWait(() -> model.pauseSubscription("p"));
-                }), events -> List.of(new TestEvent("NameDefined"))));
+                }), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isPresent();
         assertThat(store.read(tags(TAG)).events().stream().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -395,7 +395,24 @@ class SynchronousSubscriptionModelWriteWindowTest {
         return true;
     }
 
-    private record TestEvent(String type) {
+    private interface TestEvent {
+        default String type() {
+            return getClass().getSimpleName();
+        }
+    }
+
+    private record NameDefined() implements TestEvent {
+    }
+
+    private record NameWasChanged() implements TestEvent {
+    }
+
+    private static TestEvent testEvent(String type) {
+        return switch (type) {
+            case "NameDefined" -> new NameDefined();
+            case "NameWasChanged" -> new NameWasChanged();
+            default -> throw new IllegalArgumentException(type);
+        };
     }
 
     private static final class TestEventConverter implements CloudEventConverter<TestEvent> {
@@ -410,12 +427,12 @@ class SynchronousSubscriptionModelWriteWindowTest {
 
         @Override
         public TestEvent toDomainEvent(CloudEvent cloudEvent) {
-            return new TestEvent(cloudEvent.getType());
+            return testEvent(cloudEvent.getType());
         }
 
         @Override
         public String getCloudEventType(Class<? extends TestEvent> type) {
-            throw new UnsupportedOperationException();
+            return type.getSimpleName();
         }
     }
 }

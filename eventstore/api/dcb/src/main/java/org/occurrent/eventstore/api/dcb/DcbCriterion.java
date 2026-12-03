@@ -30,7 +30,8 @@ import static java.util.stream.Collectors.toUnmodifiableSet;
  * <p>
  * {@code types} match CloudEvent types as any-of. {@code tags} match DCB tags as
  * all-of. {@code excludedTypes} removes matching events whose CloudEvent type is
- * present in that set.
+ * present in that set. A type matches the type an event was written with exactly, so a blank type, or one with
+ * whitespace around it, is refused with an {@link IllegalArgumentException}.
  * <p>
  * Build it through {@link DcbCriteria#type(String)}, {@link DcbCriteria#types(String, String...)}, or
  * {@link DcbCriteria#tags(Tag, Tag...)} and refine it fluently, for example
@@ -49,8 +50,8 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
         requireNonNull(excludedTypes, "Excluded types cannot be null");
         types = copyWithoutNulls(types, "Type cannot be null");
         excludedTypes = copyWithoutNulls(excludedTypes, "Excluded type cannot be null");
-        types = stripAndValidate(types, "Types");
-        excludedTypes = stripAndValidate(excludedTypes, "Excluded types");
+        refuseBlankOrPadded(types, "Types");
+        refuseBlankOrPadded(excludedTypes, "Excluded types");
         // Canonicalize criterion tags the same way stored tags are canonicalized (dedup, sorted), so a criterion can
         // never carry a tag that no stored event could match.
         tags = DcbCloudEvents.canonicalizeTags(tags);
@@ -140,11 +141,17 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
                 .collect(toUnmodifiableSet());
     }
 
-    private static Set<String> stripAndValidate(Set<String> values, String name) {
-        Set<String> stripped = values.stream().map(String::strip).collect(toUnmodifiableSet());
-        if (stripped.stream().anyMatch(String::isEmpty)) {
-            throw new IllegalArgumentException(name + " cannot contain blank values");
+    // A stored type is matched exactly, so a criterion with a stripped copy of a padded type would never read it
+    private static void refuseBlankOrPadded(Set<String> values, String name) {
+        for (String value : values) {
+            if (value.isBlank()) {
+                throw new IllegalArgumentException(name + " cannot contain blank values");
+            }
+            if (!value.equals(value.strip())) {
+                throw new IllegalArgumentException(("%s cannot contain a CloudEvent type with whitespace around it, got \"%s\". "
+                        + "A criterion matches an event's type exactly, so remove the whitespace here, or from the converter or type mapper "
+                        + "that returned the type.").formatted(name, value));
+            }
         }
-        return stripped;
     }
 }

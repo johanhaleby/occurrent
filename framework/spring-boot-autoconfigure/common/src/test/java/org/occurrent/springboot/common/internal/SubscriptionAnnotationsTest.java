@@ -607,17 +607,15 @@ class SubscriptionAnnotationsTest {
     }
 
     @Test
-    void a_sealed_event_type_resolves_to_the_declared_type_and_the_concrete_types_it_permits() {
-        // The declared type used to be dropped, so an event stored under its own CloudEvent type never matched. That
-        // happens with a CloudEventTypeMapper that maps a hierarchy onto the type string it was declared with.
+    void a_sealed_event_type_resolves_to_the_concrete_types_it_permits_and_leaves_the_declared_type_out() {
         assertThat(resolveOrderEventTypes())
-                .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+                .containsExactly(OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test
-    void a_sealed_event_type_listed_in_the_annotation_keeps_the_declared_type_too() {
+    void a_sealed_event_type_listed_in_the_annotation_resolves_the_same_way() {
         assertThat(resolveOrderEventTypes(OrderEvent.class))
-                .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+                .containsExactly(OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test

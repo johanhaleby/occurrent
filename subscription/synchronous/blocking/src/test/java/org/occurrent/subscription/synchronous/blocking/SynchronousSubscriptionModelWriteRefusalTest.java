@@ -81,7 +81,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.stop();
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("stopped");
         assertThat(eventStore.exists(streamId)).as("the refused write was stored").isFalse();
@@ -93,7 +93,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.stop();
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isNull();
         assertThat(eventStore.exists(streamId)).as("the write was stored").isTrue();
@@ -106,7 +106,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.start();
         String streamId = UUID.randomUUID().toString();
 
-        applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined")));
+        applicationService.execute(streamId, events -> List.of(new NameDefined()));
 
         assertThat(eventStore.exists(streamId)).isTrue();
         assertThat(handled).containsExactly("NameDefined");
@@ -118,7 +118,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.pauseSubscription("orders-projection");
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("orders-projection");
         assertThat(eventStore.exists(streamId)).as("the refused write was stored").isFalse();
@@ -132,7 +132,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.pauseSubscription("orders-projection");
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameWasChanged"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameWasChanged())));
 
         assertThat(thrown).isNull();
         assertThat(eventStore.exists(streamId)).as("the write was stored").isTrue();
@@ -146,7 +146,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.resumeSubscription("orders-projection");
         String streamId = UUID.randomUUID().toString();
 
-        applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined")));
+        applicationService.execute(streamId, events -> List.of(new NameDefined()));
 
         assertThat(eventStore.exists(streamId)).isTrue();
         assertThat(handled).containsExactly("NameDefined");
@@ -157,7 +157,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.subscribe("orders-projection", StreamSubscriptionFilter.filter(Filter.streamId("x")), event -> handled.add(event.getType()));
         model.pauseSubscription("orders-projection");
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute("x", events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute("x", events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("orders-projection");
         assertThat(eventStore.exists("x")).as("the refused write was stored").isFalse();
@@ -169,7 +169,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.subscribe("orders-projection", StreamSubscriptionFilter.filter(Filter.streamId("x")), event -> handled.add(event.getType()));
         model.pauseSubscription("orders-projection");
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute("y", events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute("y", events -> List.of(new NameDefined())));
 
         assertThat(thrown).isNull();
         assertThat(eventStore.exists("y")).as("the write was stored").isTrue();
@@ -182,7 +182,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.pauseSubscription("orders-projection");
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("orders-projection");
         assertThat(eventStore.exists(streamId)).as("the refused write was stored").isFalse();
@@ -195,7 +195,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.pauseSubscription("orders-projection");
         String streamId = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamId, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isNull();
         assertThat(eventStore.exists(streamId)).as("the write was stored").isTrue();
@@ -207,7 +207,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.subscribe("orders-projection", StreamSubscriptionFilter.filter(Filter.type("NameDefined")), event -> handled.add(event.getType()));
         model.pauseSubscription("orders-projection");
 
-        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("orders-projection");
         assertThat(eventStore.read(DcbCriteria.all()).events()).as("events stored by the refused write").isEmpty();
@@ -220,7 +220,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.subscribe("orders-projection", StreamSubscriptionFilter.filter(Filter.type("NameDefined")), event -> handled.add("orders-projection"));
         model.pauseSubscription("orders-projection");
 
-        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameWasChanged"))));
+        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new NameWasChanged())));
 
         assertThat(thrown).isNull();
         assertThat(eventStore.read(DcbCriteria.all()).events()).as("events stored by the write").hasSize(1);
@@ -232,7 +232,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         model.subscribe("handler", event -> handled.add(event.getType()));
         model.stop();
 
-        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> dcbApplicationService.execute(tags(TAG), events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("stopped");
         assertThat(eventStore.read(DcbCriteria.all()).events()).as("events stored by the refused write").isEmpty();
@@ -241,7 +241,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
     @Test
     void a_pause_from_another_thread_waits_for_the_write_in_flight_and_the_paused_subscription_still_gets_its_event() throws Exception {
         HeldHandler held = subscribeHeldHandler("p", Filter.type("NameDefined"));
-        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
         held.awaitEntered();
 
         Thread pauser = start(() -> model.pauseSubscription("p"));
@@ -263,7 +263,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
             model.pauseSubscription("p");
             pausedInsideTheHandler.add(model.isPaused("p"));
         });
-        CompletableFuture<?> write = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))), daemonThreads());
+        CompletableFuture<?> write = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())), daemonThreads());
 
         assertThat(write).as("the write whose handler paused its own subscription").succeedsWithin(Duration.ofSeconds(10));
         assertThat(handled).containsExactly("NameDefined");
@@ -278,10 +278,10 @@ class SynchronousSubscriptionModelWriteRefusalTest {
             handled.add(event.getType());
             model.pauseSubscription("p");
         });
-        Thread earlierWrite = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameWasChanged"))));
+        Thread earlierWrite = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameWasChanged())));
         held.awaitEntered();
 
-        CompletableFuture<?> pausingWrite = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))), daemonThreads());
+        CompletableFuture<?> pausingWrite = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())), daemonThreads());
 
         assertThat(pausingWrite).as("the write whose handler paused its own subscription").succeedsWithin(Duration.ofSeconds(10));
         assertThat(model.isPaused("p")).as("paused once its own write returned, while the earlier write is open").isFalse();
@@ -299,7 +299,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
             model.stop();
             runningInsideTheHandler.add(model.isRunning());
         });
-        CompletableFuture<?> write = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))), daemonThreads());
+        CompletableFuture<?> write = CompletableFuture.runAsync(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())), daemonThreads());
 
         assertThat(write).as("the write whose handler stopped its own model").succeedsWithin(Duration.ofSeconds(10));
         assertThat(handled).containsExactly("NameDefined");
@@ -310,13 +310,13 @@ class SynchronousSubscriptionModelWriteRefusalTest {
     @Test
     void a_stop_from_another_thread_refuses_a_new_write_and_waits_for_the_write_in_flight() throws Exception {
         HeldHandler held = subscribeHeldHandler("p", Filter.type("NameDefined"));
-        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
         held.awaitEntered();
         Thread stopper = start(() -> model.stop());
         assertThat(waitingOrDone(stopper)).as("what the stopping thread does while the write is in flight").isEqualTo(Thread.State.WAITING);
         String streamIdAfterTheStop = UUID.randomUUID().toString();
 
-        Throwable thrown = catchThrowable(() -> applicationService.execute(streamIdAfterTheStop, events -> List.of(new TestEvent("NameDefined"))));
+        Throwable thrown = catchThrowable(() -> applicationService.execute(streamIdAfterTheStop, events -> List.of(new NameDefined())));
 
         assertThat(thrown).isInstanceOf(WriteRefusedException.class).hasMessageContaining("stopped");
         assertThat(eventStore.exists(streamIdAfterTheStop)).as("the refused write was stored").isFalse();
@@ -330,15 +330,15 @@ class SynchronousSubscriptionModelWriteRefusalTest {
     @Test
     void while_a_pause_waits_a_new_write_its_subscription_matches_is_refused_and_one_it_does_not_match_goes_through() throws Exception {
         HeldHandler held = subscribeHeldHandler("orders-projection", Filter.type("NameDefined"));
-        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent("NameDefined"))));
+        Thread writer = start(() -> applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new NameDefined())));
         held.awaitEntered();
         Thread pauser = start(() -> model.pauseSubscription("orders-projection"));
         assertThat(waitingOrDone(pauser)).as("what the pausing thread does while the write is in flight").isEqualTo(Thread.State.WAITING);
         String matchingStreamId = UUID.randomUUID().toString();
         String otherStreamId = UUID.randomUUID().toString();
 
-        Throwable matching = catchThrowable(() -> applicationService.execute(matchingStreamId, events -> List.of(new TestEvent("NameDefined"))));
-        Throwable other = catchThrowable(() -> applicationService.execute(otherStreamId, events -> List.of(new TestEvent("NameWasChanged"))));
+        Throwable matching = catchThrowable(() -> applicationService.execute(matchingStreamId, events -> List.of(new NameDefined())));
+        Throwable other = catchThrowable(() -> applicationService.execute(otherStreamId, events -> List.of(new NameWasChanged())));
 
         assertThat(matching).isInstanceOf(WriteRefusedException.class).hasMessageContaining("orders-projection");
         assertThat(eventStore.exists(matchingStreamId)).as("the refused write was stored").isFalse();
@@ -422,7 +422,24 @@ class SynchronousSubscriptionModelWriteRefusalTest {
                 .build();
     }
 
-    private record TestEvent(String type) {
+    private interface TestEvent {
+        default String type() {
+            return getClass().getSimpleName();
+        }
+    }
+
+    private record NameDefined() implements TestEvent {
+    }
+
+    private record NameWasChanged() implements TestEvent {
+    }
+
+    private static TestEvent testEvent(String type) {
+        return switch (type) {
+            case "NameDefined" -> new NameDefined();
+            case "NameWasChanged" -> new NameWasChanged();
+            default -> throw new IllegalArgumentException(type);
+        };
     }
 
     private static final class TestEventConverter implements CloudEventConverter<TestEvent> {
@@ -437,12 +454,12 @@ class SynchronousSubscriptionModelWriteRefusalTest {
 
         @Override
         public TestEvent toDomainEvent(CloudEvent cloudEvent) {
-            return new TestEvent(cloudEvent.getType());
+            return testEvent(cloudEvent.getType());
         }
 
         @Override
         public String getCloudEventType(Class<? extends TestEvent> type) {
-            throw new UnsupportedOperationException();
+            return type.getSimpleName();
         }
     }
 }

@@ -520,10 +520,10 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The types a subscription's filter names, the declared types plus the concrete types each covers. The declared type
-     * stays in, so an event stored under its own CloudEvent type still matches, which is the case for a
-     * {@code CloudEventTypeMapper} that maps a hierarchy onto the type string of the type it was declared with. An extra
-     * type in the filter can only widen what matches.
+     * The types a subscription's filter names, the concrete types each declared type covers. A declared interface or
+     * abstract class is left out, since no event has it as its class. A {@code CloudEventTypeMapper} that maps a
+     * hierarchy onto the type string of the type it was declared with returns that string for each concrete type too,
+     * so the filter still matches its events.
      */
     @SuppressWarnings("unchecked")
     private static <E> @NonNull List<Class<E>> typesToSubscribeOn(String subscriptionId, List<Class<E>> declaredTypes) {

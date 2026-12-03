@@ -29,6 +29,12 @@ data class KotlinOrderPlaced(val orderId: String) : KotlinOrderEvent
 
 data class KotlinPaymentReserved(val orderId: String) : KotlinOrderEvent
 
+sealed class KotlinSealedRoot
+
+class KotlinSealedLeaf : KotlinSealedRoot()
+
+class KotlinOtherSealedLeaf : KotlinSealedRoot()
+
 sealed interface KotlinPartlyOpenEvent
 
 data class KotlinSealedSubtype(val orderId: String) : KotlinPartlyOpenEvent
@@ -90,9 +96,18 @@ class EventTypeExpansionKotlinTest {
         val expanded = EventTypeExpansion.expand<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
 
         assertThat(expanded).containsExactlyInAnyOrder(
-            KotlinOrderEvent::class.java,
             KotlinOrderPlaced::class.java,
             KotlinPaymentReserved::class.java
+        )
+    }
+
+    @Test
+    fun `a Kotlin sealed class is abstract so it is left out and its subclasses are named`() {
+        val expanded = EventTypeExpansion.expand<KotlinSealedRoot>(setOf(KotlinSealedRoot::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
+
+        assertThat(expanded).containsExactlyInAnyOrder(
+            KotlinSealedLeaf::class.java,
+            KotlinOtherSealedLeaf::class.java
         )
     }
 
@@ -132,7 +147,6 @@ class EventTypeExpansionKotlinTest {
         val expanded = EventTypeExpansion.expand<Any>(setOf(KotlinPaymentEvent::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
 
         assertThat(expanded).containsExactlyInAnyOrder(
-            KotlinPaymentEvent::class.java,
             KotlinPaymentEvent.Reserved.javaClass,
             KotlinPaymentEvent.Settled.javaClass
         )
@@ -157,7 +171,6 @@ class EventTypeExpansionKotlinTest {
         val expanded = EventTypeExpansion.expand<KotlinEnumEvent>(setOf(KotlinEnumEvent::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
 
         assertThat(expanded).containsExactlyInAnyOrder(
-            KotlinEnumEvent::class.java,
             KotlinPaymentEvent.Reserved.javaClass,
             KotlinPaymentEvent.Settled.javaClass
         )
@@ -170,7 +183,6 @@ class EventTypeExpansionKotlinTest {
         val expanded = EventTypeExpansion.expandWhatCanBeFound<Any>(setOf(KotlinPaymentEvent::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
 
         assertThat(expanded).containsExactlyInAnyOrder(
-            KotlinPaymentEvent::class.java,
             KotlinPaymentEvent.Reserved.javaClass,
             KotlinPaymentEvent.Settled.javaClass
         )

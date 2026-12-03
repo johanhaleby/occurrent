@@ -144,7 +144,7 @@ class SagaFilterOverrideTest {
 
         // A filter changes which events arrive, never which event types the saga says it handles.
         assertThat(withFilter.eventTypes()).isEqualTo(withoutFilter.eventTypes());
-        assertThat(withFilter.eventTypes()).contains(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+        assertThat(withFilter.eventTypes()).containsExactly(OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test
@@ -164,7 +164,7 @@ class SagaFilterOverrideTest {
         Saga<OrderEvent, String, OrderCommand> saga = sealedSaga(SUBJECT_FILTER);
         Set<Class<? extends OrderEvent>> eventTypes = saga.eventTypes();
 
-        assertThat(eventTypes).startsWith(OrderEvent.class);
+        assertThat(eventTypes).containsExactly(OrderPlaced.class, PaymentReserved.class);
         assertThatThrownBy(() -> eventTypes.add(OrderPlaced.class)).isInstanceOf(UnsupportedOperationException.class);
     }
 

@@ -124,7 +124,8 @@ class DcbPerExecuteTagGeneratorTest {
 
             @Override
             public String getCloudEventType(Class<? extends DomainEvent> type) {
-                return type.getName();
+                // Every event of this fixture is written as NameDefined
+                return "NameDefined";
             }
         };
     }

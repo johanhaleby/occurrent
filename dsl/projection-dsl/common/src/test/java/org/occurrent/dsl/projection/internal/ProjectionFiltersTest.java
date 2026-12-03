@@ -107,7 +107,7 @@ class ProjectionFiltersTest {
         Filter filter = ProjectionFilters.filterFor(CONVERTER, projection);
 
         assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
-                Condition.eq("OrderEvent"), Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved")))));
+                Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved")))));
     }
 
     @Test

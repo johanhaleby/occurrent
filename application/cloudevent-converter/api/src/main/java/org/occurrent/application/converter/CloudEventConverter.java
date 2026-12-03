@@ -49,6 +49,10 @@ public interface CloudEventConverter<T> {
 
     /**
      * Get the cloud event type from a Java class.
+     * <p>
+     * It must return the type {@link #toCloudEvent(Object)} writes for an event of that class. Filters, queries and DCB
+     * criteria built from a class read by the type this returns, so an event written under another type is never read
+     * by them, and both {@code GenericDcbApplicationService} implementations refuse to append it.
      *
      * @param type The java class that represents a specific domain event type
      * @return The cloud event type of the domain event (cannot be {@code null})

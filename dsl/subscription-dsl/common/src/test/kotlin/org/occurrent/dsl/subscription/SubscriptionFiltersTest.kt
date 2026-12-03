@@ -67,7 +67,7 @@ class SubscriptionFiltersTest {
         val filter = filterFromEventTypes(converter<OrderEvent>(), arrayOf(OrderEvent::class))
 
         assertThat(filter).isEqualTo(
-            Filter.type(Condition.or(listOf(Condition.eq("OrderEvent"), Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"))))
+            Filter.type(Condition.or(listOf(Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"))))
         )
     }
 

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Covers the fluent {@link DcbCriteria} construction surface. The internal criterion representation is unchanged, so
@@ -107,5 +108,44 @@ class DcbCriteriaTest {
     @Test
     void tagsAnyOf_of_one_tag_collapses_to_a_single_alternative() {
         assertThat(DcbCriteria.tagsAnyOf(Tag.of("a", "1"))).isEqualTo(DcbCriteria.tags(Tag.of("a", "1")));
+    }
+
+    @Test
+    void a_type_with_whitespace_around_it_is_refused_instead_of_stripped() {
+        assertThatThrownBy(() -> DcbCriteria.type(" OrderPlaced"))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("whitespace around it")
+                .hasMessageContaining("\" OrderPlaced\"");
+    }
+
+    @Test
+    void a_padded_type_among_several_is_refused() {
+        assertThatThrownBy(() -> DcbCriteria.types("A", "B\t"))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("whitespace around it")
+                .hasMessageContaining("\"B\t\"");
+        assertThatThrownBy(() -> DcbCriteria.types(List.of("A", " B ")))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("whitespace around it");
+    }
+
+    @Test
+    void an_excluded_type_with_whitespace_around_it_is_refused_instead_of_stripped() {
+        assertThatThrownBy(() -> DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("OrderPlaced "))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("whitespace around it")
+                .hasMessageContaining("\"OrderPlaced \"");
+    }
+
+    @Test
+    void a_blank_type_is_still_refused_as_blank() {
+        assertThatThrownBy(() -> DcbCriteria.type(" "))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Types cannot contain blank values");
+    }
+
+    @Test
+    void a_type_with_whitespace_inside_it_is_kept_as_it_is() {
+        assertThat(DcbCriteria.type("Order Placed").types()).containsExactly("Order Placed");
     }
 }

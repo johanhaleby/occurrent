@@ -73,7 +73,7 @@ class ExecuteFilterTest {
             StreamReadFilter filter = executeFilter.resolve(typeGetter());
 
             // Then
-            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in(DomainEvent.class.getName(), "name-defined-v1", "name-was-changed-v1")));
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.in("name-defined-v1", "name-was-changed-v1")));
         }
 
         @Test
@@ -108,7 +108,7 @@ class ExecuteFilterTest {
             StreamReadFilter filter = executeFilter.resolve(typeGetter());
 
             // Then
-            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.not(Condition.in(DomainEvent.class.getName(), "name-defined-v1", "name-was-changed-v1"))));
+            assertThat(filter).isEqualTo(StreamReadFilter.type(Condition.not(Condition.in("name-defined-v1", "name-was-changed-v1"))));
         }
 
         @Test

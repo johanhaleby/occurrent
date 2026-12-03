@@ -939,7 +939,7 @@ class SagaTest {
                     (state, input) -> state,
                     (state, input) -> List.of());
 
-            assertThat(saga.eventTypes()).contains(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+            assertThat(saga.eventTypes()).contains(OrderPlaced.class, PaymentReserved.class).doesNotContain(OrderEvent.class);
         }
 
         @Test

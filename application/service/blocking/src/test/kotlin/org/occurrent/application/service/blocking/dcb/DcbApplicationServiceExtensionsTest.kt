@@ -42,7 +42,7 @@ class DcbApplicationServiceExtensionsTest {
     fun setup() {
         val domainEventConverter = DomainEventConverter(ObjectMapper())
         val cloudEventConverter: CloudEventConverter<DomainEvent> =
-            GenericCloudEventConverter(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent)
+            GenericCloudEventConverter(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent) { type -> type.name }
         applicationService = GenericDcbApplicationService(InMemoryEventStore(), cloudEventConverter) { setOf(Tag.of("name", "1")) }
     }
 

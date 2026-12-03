@@ -60,7 +60,7 @@ class DcbApiTest {
 
     @Test
     void query_item_can_exclude_event_types() {
-        DcbCriterion item = DcbCriteria.tags(List.of(Tag.of("name", "1"))).excludingTypes(List.of("NameSnapshot", " NameSnapshot ", "NameImported"));
+        DcbCriterion item = DcbCriteria.tags(List.of(Tag.of("name", "1"))).excludingTypes(List.of("NameSnapshot", "NameSnapshot", "NameImported"));
 
         assertThat(item.types()).isEmpty();
         assertThat(item.tags()).containsExactly(Tag.of("name", "1"));

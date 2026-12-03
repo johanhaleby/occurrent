@@ -64,9 +64,10 @@ public final class EventTypeExpansion {
     }
 
     /**
-     * The declared types plus the concrete types each of them covers, each declared type followed by its own expansion.
-     * Iteration order follows the declared types, so a filter and any message naming one of them come out the same on
-     * every run.
+     * The concrete types each declared type covers, which are the only classes an event can have. A declared interface
+     * or abstract class is left out, so a caller that maps each type to a CloudEvent type never asks its converter
+     * about a class no event has, and a concrete declared type stays in, ahead of what it permits. Iteration order
+     * follows the declared types, so a filter and any message naming one of them come out the same on every run.
      *
      * @param cannotExpand builds the exception to throw for a type that cannot be turned into a filter
      */
@@ -76,7 +77,6 @@ public final class EventTypeExpansion {
         requireNonNull(cannotExpand, "cannotExpand cannot be null");
         Set<Class<? extends E>> expanded = new LinkedHashSet<>();
         for (Class<? extends E> declared : declaredTypes) {
-            expanded.add(declared);
             expanded.addAll(concreteTypesOf(declared, cannotExpand));
         }
         return Collections.unmodifiableSet(expanded);
@@ -112,8 +112,9 @@ public final class EventTypeExpansion {
     }
 
     /**
-     * The declared types plus every concrete type they cover that can be found, in the same order {@link #expand} uses.
-     * A declared type whose concrete types cannot all be found contributes the ones that can, instead of being refused.
+     * What {@link #expand} returns for a declared type whose concrete types can all be found, in the same order. A
+     * declared type whose concrete types cannot all be found contributes itself and the ones that can, instead of being
+     * refused, since the declared type may be the only one an event of the hierarchy is written under.
      * <p>
      * <strong>Never for deriving a filter that decides what gets read.</strong> The rule at the top of this class is
      * enforced by {@link #expand}, and this method does not enforce it, so an inclusive filter built from what comes
@@ -145,8 +146,11 @@ public final class EventTypeExpansion {
         Set<Class<? extends E>> expanded = new LinkedHashSet<>();
         for (Class<? extends E> declared : declaredTypes) {
             refuseArrayOrPrimitive(declared, cannotExpand);
-            expanded.add(declared);
-            collect(declared, expanded, new HashSet<>());
+            Set<Class<? extends E>> concrete = new LinkedHashSet<>();
+            if (!collect(declared, concrete, new HashSet<>()) || concrete.isEmpty()) {
+                expanded.add(declared);
+            }
+            expanded.addAll(concrete);
         }
         return Collections.unmodifiableSet(expanded);
     }

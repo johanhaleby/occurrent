@@ -44,7 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DcbCriteriaIdentityPropertyTest {
 
     // Values with the characters the canonical form has to quote or that a naive join would confuse. Only a tab sits
-    // between letters, since a criterion strips leading and trailing whitespace from its types and tags
+    // between letters, since a criterion refuses whitespace around a type and strips it from a tag
     private static final List<String> VALUES = List.of("A", "B", "C", "a\"b", "c\\d", "e,f", "[g]", "{h}", "i:j", "k\tl", "m\"],[\"n", "A\",\"B");
 
     @Property(tries = 2000)

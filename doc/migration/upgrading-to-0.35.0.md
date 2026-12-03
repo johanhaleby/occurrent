@@ -98,6 +98,9 @@ other sections compile fine and behave differently, so read them first.
   `MongoTemplate` fails at construction.
 - [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed).
   Only the canonical constructors remain.
+- [A derived event type filter no longer names a declared interface or abstract class](#a-derived-event-type-filter-no-longer-names-a-declared-interface-or-abstract-class).
+  `Saga.eventTypes()` and the filters derived from a sealed interface or abstract class name only its concrete types.
+  Compiles unchanged.
 
 ### DCB
 
@@ -120,6 +123,10 @@ other sections compile fine and behave differently, so read them first.
   `markerVersionsCommitTimeout`.
 - [The default transaction executors retry on a MongoDB error label](#the-default-transaction-executors-retry-on-a-mongodb-error-label).
   A duplicate key from a write made outside the transaction is no longer retried.
+- [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
+  `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
+- [A DCB criterion refuses a type with whitespace around it](#a-dcb-criterion-refuses-a-type-with-whitespace-around-it).
+  It throws `IllegalArgumentException` instead of stripping the type. Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -241,6 +248,9 @@ other sections compile fine and behave differently, so read them first.
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
   handler of a synchronous subscription that fails now makes `execute` throw, where a retry could run the command again.
+- [A derived event type filter no longer names a declared interface or abstract class](#a-derived-event-type-filter-no-longer-names-a-declared-interface-or-abstract-class).
+  `Saga.eventTypes()` and the filters derived from a sealed interface or abstract class name only its concrete types.
+  Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -5257,3 +5267,58 @@ change what one reports, declare your own `HealthContributor` bean named `compet
 to code of your own. The
 code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes. See
 [ADR 183](../architecture/decisions/0183-a-competing-consumer-reports-its-status-and-the-mongodb-starter-turns-it-into-health.md).
+
+## A DCB append whose converter writes another type than `getCloudEventType` returns is refused
+
+A DCB criterion built from a class with `DcbCriteriaBuilder` reads by the CloudEvent type the
+converter's `getCloudEventType` returns for that class. A converter whose `toCloudEvent` writes another type, such as a
+two-argument `GenericCloudEventConverter` whose writer stores `Class.getName()` while its getter defaults to
+`Class.getSimpleName()`, wrote events those criteria never read. The decision ran without them, and the append condition
+didn't see another command append the same type, with no error.
+
+The blocking and the reactor `GenericDcbApplicationService` now compare each converted event's type with
+`getCloudEventType` of its class before they append. When one differs, `execute` throws an `IllegalStateException`
+that names the class and both types, and writes none of the events. It also throws when the converter returns another
+number of CloudEvents than it was given domain events.
+
+### What to do
+
+Make `getCloudEventType` return the type `toCloudEvent` writes. With a `GenericCloudEventConverter`, pass the function
+your writer uses to the three-argument constructor, for example `Class::getName` next to a writer that stores
+`getClass().getName()`. Events already stored under the type your writer used keep matching, since the getter now
+returns that type. There is no OpenRewrite recipe, since the fix depends on what your converter writes.
+
+## A DCB criterion refuses a type with whitespace around it
+
+`DcbCriterion` stripped whitespace from around each type and excluded type, while every store compares an event's type
+exactly. A converter that wrote `"OrderPlaced "` got a criterion for `"OrderPlaced"`, which never read its own events.
+`DcbCriteria.type(..)`, `types(..)`, `excludingTypes(..)` and `DcbCriteriaBuilder` now throw an
+`IllegalArgumentException` that quotes the type instead. A type without whitespace around it is unaffected, and tags are
+still stripped as before.
+
+### What to do
+
+Remove the whitespace from the type you pass in, or from the converter or type mapper that returns it. Events already
+stored with a padded type were never read by a criterion, and are read only once the criterion and the stored type
+agree.
+
+## A derived event type filter no longer names a declared interface or abstract class
+
+When you declare a sealed interface or an abstract class as an event type, Occurrent expands it to the concrete types it
+permits. In 0.34.0 the expanded set also held the declared type, so the converter was asked for the CloudEvent type of a
+class no event has, and a converter that maps only concrete events threw. The set now holds only the concrete types. A
+concrete declared type stays in.
+
+This applies to `Saga.eventTypes()`, the filters of `@Subscription`, `@DcbSubscription`, `@Projection` and `@Snapshot`,
+the subscription, query and projection DSLs, `ExecuteFilter.type(..)`, `includeTypes(..)` and `excludeTypes(..)`, and
+`DcbCriteriaBuilder.type(..)` and `types(..)`. A declared type whose concrete types can't all be found is refused as
+before, and `excludeTypes(..)` still excludes its own type.
+
+### Who is affected
+
+- Code that reads `Saga.eventTypes()` and looks for the sealed interface itself.
+- A converter or type mapper that writes every event of a hierarchy under the type of the declared supertype, while its
+  `getCloudEventType` returns another type for a concrete class. A filter derived from the supertype no longer reads
+  those events. Make `getCloudEventType` return the type you write for each concrete class.
+
+See [ADR 190](../architecture/decisions/0190-an-expanded-event-type-set-holds-only-classes-an-event-can-have.md).

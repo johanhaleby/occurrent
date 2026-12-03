@@ -74,7 +74,7 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.type(OrderEvent::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderEvent", "OrderPlaced", "OrderCancelled")))
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced", "OrderCancelled")))
     }
 
     @Test
@@ -85,7 +85,24 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.types(OrderPlaced::class.java, OrderEvent::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced", "OrderEvent", "OrderCancelled")))
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced", "OrderCancelled")))
+    }
+
+    @Test
+    fun type_on_a_sealed_interface_never_asks_the_converter_for_the_type_of_an_interface_or_abstract_class() {
+        // A converter that can only name a class an event can have, so asking it about the root would throw
+        val converter = object : CloudEventConverter<OrderEvent> {
+            override fun toCloudEvent(domainEvent: OrderEvent): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun toDomainEvent(cloudEvent: CloudEvent): OrderEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun getCloudEventType(type: Class<out OrderEvent>): String {
+                require(!type.isInterface && !java.lang.reflect.Modifier.isAbstract(type.modifiers)) { "No event has ${type.name} as its class" }
+                return type.simpleName
+            }
+        }
+
+        val criterion = DcbCriteriaBuilder(converter).type(OrderEvent::class.java)
+
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced", "OrderCancelled")))
     }
 
     @Test
@@ -113,7 +130,7 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.type(OrderEvent::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriterion(setOf("OrderEvent", "OrderPlaced", "OrderCancelled"), setOf(Tag.of("k", "v"))))
+        assertThat(criterion).isEqualTo(DcbCriterion(setOf("OrderPlaced", "OrderCancelled"), setOf(Tag.of("k", "v"))))
     }
 
     @Test
@@ -125,7 +142,7 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.type(EnumWithBodies::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("EnumWithBodies", "A", "B")))
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("A", "B")))
     }
 
     @Test
@@ -136,7 +153,7 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.type(EnumRoot::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("EnumRoot", "A", "B")))
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("A", "B")))
     }
 
     @Test
@@ -174,13 +191,13 @@ class DcbCriteriaBuilderTypeExpansionTest {
 
         val criterion = builder.type(BodilessEnumRoot::class.java)
 
-        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("BodilessEnumRoot", "EnumWithoutBodies")))
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("EnumWithoutBodies")))
     }
 
     @Test
     fun types_declared_on_each_enum_constant_class_directly_still_works() {
         // Given: each constant body compiles to its own final class, so naming them individually has always worked
-        // and still does. It narrows to those two constants, where declaring the enum also names the enum itself.
+        // and still does. Declaring the enum names the same two constants.
         val builder = DcbCriteriaBuilder(simpleNameConverter<EnumWithBodies>())
 
         val criterion = builder.types(EnumWithBodies.A.javaClass, EnumWithBodies.B.javaClass)
