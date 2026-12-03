@@ -250,6 +250,11 @@ they set `startAt`.
   starters answer for those MongoDB checkpoint storages only. The blocking starter asks the storage whether it
   implements the internal `OrdersFirstCheckpointsByOperationTime`, which both blocking MongoDB storages do, since the
   starter doesn't depend on the native one.
+- On the blocking starter, when the subscription model has no `DurableSubscriptionModel` behind its wrappers, such
+  as a `CatchupThenPushSubscriptionModel` the application declares, the starter stores nothing and the subscription
+  starts as in 0.34.0. The live start is stored as a durable model's first checkpoint. `CatchupThenPushSubscriptionModel`
+  refuses every start but its default and reads any checkpoint stored under the id as a finished catch-up, so a live
+  start stored for it would make its next start skip the history.
 - A subscription that has a checkpoint stored already, or whose start the application's `SubscriptionResumePoints`
   gives, starts as in 0.34.0. So does any other one when Spring can't pick a `CheckpointStorage`. A checkpoint that
   another node stored after this node read its live start is different. On those MongoDB checkpoint storages, when
