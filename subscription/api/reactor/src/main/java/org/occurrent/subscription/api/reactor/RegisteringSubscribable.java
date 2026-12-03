@@ -631,7 +631,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * @param matchObserver   Told this event's {@link RoutingOutcome} at most once, after its registration's action
      *                        (if any) has run, whether that action completed, declined, or errored. The paragraphs
      *                        above name the three failures it is not told about at all, two from the matcher and
-     *                        one from the action. What it throws is suppressed onto the failure this method is
+     *                        one from the action. An action whose {@link Mono} completes empty, which its contract
+     *                        rules out, is not reported at all. What it throws is suppressed onto the failure this method is
      *                        already propagating, a matcher that threw, an action that errored or a refusal, and
      *                        propagates on its own when there is no such failure. When it throws the very instance
      *                        that failure is, nothing is attached, since a throwable cannot suppress itself.
@@ -718,7 +719,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                                 // (ReactiveHandover's catch-up failure, say), apart from the case it names, and is never
                                 // a delivery, so this reports whichever of NOT_DELIVERABLE or REFUSED
                                 // refusal.outcome() decided, never
-                                // DELIVERED, and the wrapped cause is what propagates, unchanged. Any other error
+                                // DELIVERED, and the wrapped cause is what propagates, unchanged, unless the caller takes the
+                                // outcome instead. Any other error
                                 // means the action was invoked, which is what DELIVERED has always meant; whether the
                                 // eventual fold succeeds or errors is a separate signal (RoutingOutcome's own javadoc
                                 // says so).

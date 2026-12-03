@@ -59,8 +59,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * {@link RoutingOutcome}'s values are kept apart rather than collapsed back into a single flag. Read that enum for
  * what each of them asks a caller to do next, since offering the event again, applying a failure policy and
  * stopping for good are three different answers. The outcome shares the same
- * filter evaluation the actual dispatch
- * decision is made from, so the two can never disagree, and no lifecycle transition landing between the evaluation
+ * filter evaluation the decision to call the
+ * action is made from, so the two can never disagree, and no lifecycle transition landing between the evaluation
  * and this call can change which outcome is reported.
  * <p>
  * A filter that throws while being evaluated (a supplied {@code DataFieldReader} can) never gets to answer whether
@@ -98,8 +98,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * <p>
  * The returned {@link reactor.core.publisher.Mono} from {@link PushSubscriptionModel#accept(CloudEvent)} is cold, so
  * "once per event" means once per subscription to it, not once per event handed to {@code accept(..)}. Subscribing
- * twice to the same {@code Mono} observes and, if eligible, dispatches the same event twice, the same way
- * {@code route(CloudEvent)} already re-dispatches on a resubscription.
+ * twice to the same {@code Mono} observes the event twice and, if eligible, calls its action twice, the same way
+ * {@code route(CloudEvent)} calls it again on a resubscription.
  * <p>
  * The default, {@link #noop()}, changes nothing for existing code, and {@link PushSubscriptionModel} skips both this
  * call and the match check entirely when no other observer is configured.

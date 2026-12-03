@@ -47,8 +47,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * event that model has only buffered, and an action that threw is reported {@link RoutingOutcome#DELIVERED} too.
  * {@link RoutingOutcome}'s values are kept apart rather than collapsed back into a single flag. Read that enum for
  * what each of them asks a caller to do next, since offering the event again, applying a failure policy and
- * stopping for good are three different answers. The outcome shares the same filter evaluation the actual
- * dispatch decision is made from, so the two can never disagree, and no lifecycle transition landing between the
+ * stopping for good are three different answers. The outcome shares the same filter evaluation the decision to
+ * call the action is made from, so the two can never disagree, and no lifecycle transition landing between the
  * evaluation and this call can change which outcome is reported.
  * <p>
  * <strong>A broker source feeding this model from outside the process, rather than the in-memory event store's
