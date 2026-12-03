@@ -106,7 +106,6 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private volatile Runnable beforeTheFirstTakeOverIsHeldPaused = () -> {
     };
     private final Map<String, Held> losingTheHistory = new ConcurrentHashMap<>();
-    private final Set<String> pausedBeforeItHeldTheTakeOverPaused = ConcurrentHashMap.newKeySet();
     private volatile boolean refusesAPauseOfAHeldSubscription;
     private volatile Runnable betweenTheFirstTakeOverPauseAndWhatFollows = () -> {
     };
@@ -121,7 +120,11 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     // The open in flight per subscription, from the subscribe, resume or start that accepted it until it subscribes in
     // the delegate, holds the subscription paused or gives up. The subscription runs meanwhile, as a MongoDB subscription
     // model's does from the resume it accepts. A pause or a cancel meanwhile takes the open's place, as a MongoDB model's
-    // stops a run whose change stream is still opening, and the open then changes nothing
+    // stops a run whose change stream is still opening, and the open then changes nothing. A late loss report is in
+    // flight here too, with the subscription held paused until the listeners answer.
+    // Also the lock. It is held for every read and write of this map, paused, losingTheHistory, the superseded handles
+    // and the gates, and for every delegate call. A listener, a takeover's afterPause and a test's hook run without it,
+    // since they call into this model from other threads
     private final Map<String, Opening> opening = new ConcurrentHashMap<>();
     // The handles of the opens a pause took the place of, until a later open goes live and releases them, as a MongoDB
     // subscription model's handle of a run paused before it started waits for a later run to start
@@ -255,32 +258,50 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     // the change stream it opens there fails. The open stays current while the listeners are asked, so a pause or a cancel
     // meanwhile takes its place and the loss changes nothing, as for any other open
     void losesWhatAStartResumedAt(Checkpoint lostFrom) {
-        opening.forEach((subscriptionId, open) -> {
-            if (open.resumedByAStart && open.from.heldAt() instanceof StartAtCheckpoint at && at.checkpoint.equals(lostFrom)) {
-                lostLiveStarts.add(lostFrom);
-                try {
-                    historyLost(subscriptionId, open, open.from.filter(), lostFrom, open.from.action(), open.handle);
-                } finally {
-                    forgottenUnlessSettled(subscriptionId, open);
-                }
+        List<Map.Entry<String, Opening>> resumedThere;
+        synchronized (opening) {
+            resumedThere = opening.entrySet().stream()
+                    .filter(entry -> entry.getValue().resumedByAStart && entry.getValue().from.heldAt() instanceof StartAtCheckpoint at && at.checkpoint.equals(lostFrom))
+                    .map(entry -> Map.entry(entry.getKey(), entry.getValue()))
+                    .toList();
+        }
+        resumedThere.forEach(entry -> {
+            lostLiveStarts.add(lostFrom);
+            try {
+                historyLost(entry.getKey(), entry.getValue(), lostFrom);
+            } finally {
+                forgottenUnlessSettled(entry.getKey(), entry.getValue());
             }
         });
     }
 
-    // The run a pause stopped reports late that the position it was held at is gone
+    // The run a pause stopped reports late that the position it was held at is gone. The report stays in flight as an
+    // open while the listeners are asked, so a resume or a cancel meanwhile takes its place and the report changes nothing
     void losesTheHistoryOfWhatItHoldsPaused(String subscriptionId) {
-        Held held = paused.get(subscriptionId);
-        if (held == null || !(held.heldAt() instanceof StartAtCheckpoint at)) {
-            throw new IllegalStateException("Subscription " + subscriptionId + " is not held paused at a checkpoint");
-        }
-        if (held.heldBack() != null) {
-            // The position is gone, so what the delegate held back for a resume there is dropped
-            synchronized (opening) {
+        Opening report;
+        Checkpoint lostFrom;
+        synchronized (opening) {
+            Held held = paused.get(subscriptionId);
+            if (held == null || !(held.heldAt() instanceof StartAtCheckpoint at)) {
+                throw new IllegalStateException("Subscription " + subscriptionId + " is not held paused at a checkpoint");
+            }
+            if (held.heldBack() != null) {
+                // The position is gone, so what the delegate held back for a resume there is dropped
                 dropHeldBack(subscriptionId, held.heldBack());
-                paused.put(subscriptionId, new Held(held.filter(), held.action(), held.heldAt()));
+                held = new Held(held.filter(), held.action(), held.heldAt());
+                paused.put(subscriptionId, held);
+            }
+            lostFrom = at.checkpoint;
+            report = new Opening(held, new OpenHandle(subscriptionId), null);
+            opening.put(subscriptionId, report);
+        }
+        try {
+            historyLost(subscriptionId, report, lostFrom);
+        } finally {
+            synchronized (opening) {
+                opening.remove(subscriptionId, report);
             }
         }
-        historyLost(subscriptionId, null, held.filter(), at.checkpoint, held.action(), new OpenHandle(subscriptionId));
     }
 
     // heldBack is what the delegate holds back for a resume a pause took the place of, which a resume at heldAt lets through
@@ -294,7 +315,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private static final class Opening {
         private final Held from;
         private final OpenHandle handle;
-        // What a resume subscribed in the delegate once it was accepted, null for the open of a subscribe
+        // What a resume subscribed in the delegate once it was accepted, null for the open of a subscribe or a late report
         private final @Nullable Gate gate;
         // Made by start(true) where the subscription was held, and open until the test reports the loss of that position
         private final boolean resumedByAStart;
@@ -371,7 +392,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         OpenHandle handle = new OpenHandle(subscriptionId);
         Opening open = new Opening(new Held(filter, action, startAt), handle, null);
-        opening.put(subscriptionId, open);
+        synchronized (opening) {
+            opening.put(subscriptionId, open);
+        }
         openAccepted(subscriptionId, open, () -> open(subscriptionId, open, filter, startAt, action, handle));
         return handle;
     }
@@ -383,16 +406,21 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         };
         beforeThisResume.run();
         return resume(subscriptionId, held -> startAt, () -> {
-        });
+        }, false);
     }
 
-    private Subscription resume(String subscriptionId, Function<Held, StartAt> startAt, Runnable beforeTheOpen) {
+    // A resume without a position resumes in the delegate a subscription the delegate holds paused
+    private Subscription resume(String subscriptionId, Function<Held, StartAt> startAt, Runnable beforeTheOpen, boolean withoutAPosition) {
         resumeCalls.incrementAndGet();
         Opening open;
         synchronized (opening) {
             Held held = paused.remove(subscriptionId);
             if (held == null && isRunning(subscriptionId)) {
                 throw new SubscriptionAlreadyRunningException(subscriptionId);
+            } else if (held == null && withoutAPosition && delegate.isPaused(subscriptionId)) {
+                // An open the delegate made runs there, so a pause pauses it there and a resume resumes it there
+                resumedInTheDelegate.add(subscriptionId);
+                return delegate.resumeSubscription(subscriptionId);
             } else if (held == null) {
                 throw new IllegalStateException("Subscription " + subscriptionId + " is not paused");
             }
@@ -414,7 +442,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 // A stop paused the delegate's subscription that holds it back, so it is resumed there too
                 delegate.resumeSubscription(subscriptionId);
             }
-            open =new Opening(from, new OpenHandle(subscriptionId), gate);
+            open = new Opening(from, new OpenHandle(subscriptionId), gate);
             opening.put(subscriptionId, open);
         }
         Held from = open.from;
@@ -458,11 +486,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
     }
 
-    // Settles the subscription with change unless a pause or a cancel took the open's place. A null open is a loss
-    // reported outside an open, which nothing can take the place of
-    private boolean settled(String subscriptionId, @Nullable Opening open, Runnable change) {
+    // Settles the subscription with change unless something took the open's place
+    private boolean settled(String subscriptionId, Opening open, Runnable change) {
         synchronized (opening) {
-            if (open != null && !opening.remove(subscriptionId, open)) {
+            if (!opening.remove(subscriptionId, open)) {
                 return false;
             }
             change.run();
@@ -470,8 +497,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
     }
 
-    private boolean isCurrent(String subscriptionId, @Nullable Opening open) {
-        return open == null || opening.get(subscriptionId) == open;
+    private boolean isCurrent(String subscriptionId, Opening open) {
+        synchronized (opening) {
+            return opening.get(subscriptionId) == open;
+        }
     }
 
     private void open(String subscriptionId, Opening open, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, OpenHandle handle) {
@@ -489,7 +518,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             }
             if (lost.contains(opening)) {
                 lostLiveStarts.add(opening);
-                historyLost(subscriptionId, open, filter, opening, action, handle);
+                historyLost(subscriptionId, open, opening);
                 return;
             }
             openedAt.add(opening);
@@ -510,9 +539,11 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         releaseTheHandlesOfSupersededOpens(subscriptionId);
     }
 
-    private void goesLiveFromThePresent(String subscriptionId, @Nullable Opening open, @Nullable SubscriptionFilter filter, Consumer<CloudEvent> action) {
+    // Drops what a late report held paused too
+    private void goesLiveFromThePresent(String subscriptionId, Opening open) {
         discardGate(subscriptionId, open);
-        delegate.subscribe(subscriptionId, filter, StartAt.now(), action);
+        paused.remove(subscriptionId);
+        delegate.subscribe(subscriptionId, open.from.filter(), StartAt.now(), open.from.action());
         releaseTheHandlesOfSupersededOpens(subscriptionId);
     }
 
@@ -542,33 +573,38 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
     }
 
-    private void historyLost(String subscriptionId, @Nullable Opening open, @Nullable SubscriptionFilter filter, Checkpoint lostFrom, Consumer<CloudEvent> action, OpenHandle handle) {
+    private void historyLost(String subscriptionId, Opening open, Checkpoint lostFrom) {
         if (!isCurrent(subscriptionId, open)) {
             // Paused or cancelled since the open began, so no listener is asked, as a MongoDB subscription model asks none
             // for a run it finds no longer current
             return;
         }
+        Held heldAtTheLoss = new Held(open.from.filter(), open.from.action(), StartAt.checkpoint(lostFrom));
         for (HistoryLossListener listener : listeners) {
             if (listener.handleHistoryLoss(subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver takeOver) {
                 if (firstTakeOverHeld.compareAndSet(true, false)) {
-                    losingTheHistory.put(subscriptionId, new Held(filter, action, StartAt.checkpoint(lostFrom)));
+                    synchronized (opening) {
+                        losingTheHistory.put(subscriptionId, heldAtTheLoss);
+                    }
                     try {
                         beforeTheFirstTakeOverIsHeldPaused.run();
                     } finally {
-                        losingTheHistory.remove(subscriptionId);
+                        synchronized (opening) {
+                            losingTheHistory.remove(subscriptionId);
+                        }
                     }
                 }
                 boolean heldPaused = settled(subscriptionId, open, () -> {
                     discardGate(subscriptionId, open);
-                    paused.put(subscriptionId, new Held(filter, action, StartAt.checkpoint(lostFrom)));
+                    paused.put(subscriptionId, heldAtTheLoss);
                 });
                 if (firstTakeOver.compareAndSet(true, false)) {
                     betweenTheFirstTakeOverPauseAndWhatFollows.run();
                 }
-                if (!heldPaused | pausedBeforeItHeldTheTakeOverPaused.remove(subscriptionId)) {
-                    // A pause or a cancel came after the answer and before this pause, so the subscription is held as it
-                    // left it, and the takeover is dropped without afterPause, as a MongoDB subscription model drops a
-                    // takeover of a run it finds no longer current
+                if (!heldPaused) {
+                    // A pause, a cancel or a resume came after the answer and before this pause, so the subscription is
+                    // held as it left it, and the takeover is dropped without afterPause, as a MongoDB subscription model
+                    // drops a takeover of a run it finds no longer current
                     takeOversAsked.incrementAndGet();
                     return;
                 }
@@ -583,8 +619,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             for (HistoryLossListener listener : listeners) {
                 listener.restartingAfterHistoryLoss(subscriptionId, present, () -> true);
             }
-            if (settled(subscriptionId, open, () -> goesLiveFromThePresent(subscriptionId, open, filter, action))) {
-                handle.opened.countDown();
+            if (settled(subscriptionId, open, () -> goesLiveFromThePresent(subscriptionId, open))) {
+                open.handle.opened.countDown();
             }
         }
     }
@@ -619,9 +655,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // The delegate pauses every subscription it runs. A stop while an open is in flight, or while a loss of the history
-    // is being reported, throws before it changes anything, since no test needs it modelled. The delegate stops under the
-    // lock, so no resume is accepted between the check and the stop. Its stop marks every subscription paused and waits
-    // for no thread, so it can't deadlock with one the delegate runs
+    // is being reported, throws before it changes anything, since no test needs it modelled
     @Override
     public void stop() {
         synchronized (opening) {
@@ -641,22 +675,27 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         };
         beforeThisStart.run();
         Runnable beforeTheStartResumes = startResumesWhereItWasHeldOnceThisReturns;
-        if (resumeSubscriptionsAutomatically && beforeTheStartResumes != null) {
+        boolean resumesWhereHeld = resumeSubscriptionsAutomatically && beforeTheStartResumes != null;
+        if (resumesWhereHeld) {
             startResumesWhereItWasHeldOnceThisReturns = null;
             beforeTheStartResumes.run();
-            synchronized (opening) {
+        }
+        synchronized (opening) {
+            if (resumesWhereHeld) {
                 Set.copyOf(paused.keySet()).forEach(subscriptionId -> {
                     Held held = paused.remove(subscriptionId);
                     opening.put(subscriptionId, new Opening(held, new OpenHandle(subscriptionId), held.heldBack(), true));
                 });
             }
+            delegate.start(resumeSubscriptionsAutomatically);
         }
-        delegate.start(resumeSubscriptionsAutomatically);
     }
 
     @Override
     public boolean isRunning() {
-        return delegate.isRunning();
+        synchronized (opening) {
+            return delegate.isRunning();
+        }
     }
 
     @Override
@@ -672,19 +711,16 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         if (answered != null) {
             return answered;
         }
-        return paused.containsKey(subscriptionId) || delegate.isPaused(subscriptionId);
+        synchronized (opening) {
+            return paused.containsKey(subscriptionId) || delegate.isPaused(subscriptionId);
+        }
     }
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
-        // An open the delegate made runs there, so a pause pauses it there and a resume resumes it there
-        if (!paused.containsKey(subscriptionId) && delegate.isPaused(subscriptionId)) {
-            resumeCalls.incrementAndGet();
-            resumedInTheDelegate.add(subscriptionId);
-            return delegate.resumeSubscription(subscriptionId);
-        }
         Runnable beforeTheResumedOpen = resumesWhereItWasHeldOnceThisReturns;
-        return beforeTheResumedOpen == null ? resumeSubscription(subscriptionId, StartAt.now()) : resume(subscriptionId, Held::heldAt, beforeTheResumedOpen);
+        return beforeTheResumedOpen == null ? resume(subscriptionId, held -> StartAt.now(), () -> {
+        }, true) : resume(subscriptionId, Held::heldAt, beforeTheResumedOpen, true);
     }
 
     @Override
@@ -692,45 +728,44 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         if (firstPause.compareAndSet(true, false)) {
             beforeTheFirstPause.run();
         }
-        if (paused.containsKey(subscriptionId)) {
-            if (refusesAPauseOfAHeldSubscription) {
-                throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+        synchronized (opening) {
+            if (paused.containsKey(subscriptionId)) {
+                if (refusesAPauseOfAHeldSubscription) {
+                    throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+                }
+                return;
             }
-            return;
-        }
-        if (!pausedHere(subscriptionId)) {
-            delegate.pauseSubscription(subscriptionId);
+            if (!pausedHere(subscriptionId)) {
+                delegate.pauseSubscription(subscriptionId);
+            }
         }
     }
 
-    // Holds paused a subscription whose open is in flight or whose history is being lost, and answers whether it did. The
-    // delegate pauses any other
+    // Called with the lock held. Holds paused a subscription whose open is in flight or whose history is being lost, and
+    // answers whether it did. The delegate pauses any other
     private boolean pausedHere(String subscriptionId) {
-        synchronized (opening) {
-            Held heldWhileLosing = losingTheHistory.get(subscriptionId);
-            if (heldWhileLosing != null) {
-                // Holds the subscription paused from now on, as a MongoDB subscription model does, and the takeover that
-                // finds it paused is dropped without afterPause
-                Opening losing = opening.remove(subscriptionId);
-                if (losing != null) {
-                    discardGate(subscriptionId, losing);
-                    superseded(subscriptionId, losing);
-                }
-                paused.put(subscriptionId, heldWhileLosing);
-                pausedBeforeItHeldTheTakeOverPaused.add(subscriptionId);
-                return true;
+        Held heldWhileLosing = losingTheHistory.get(subscriptionId);
+        if (heldWhileLosing != null) {
+            // Holds the subscription paused from now on, as a MongoDB subscription model does, and the takeover that
+            // finds its open replaced is dropped without afterPause
+            Opening losing = opening.remove(subscriptionId);
+            if (losing != null) {
+                discardGate(subscriptionId, losing);
+                superseded(subscriptionId, losing);
             }
-            Opening inFlight = opening.remove(subscriptionId);
-            if (inFlight == null) {
-                return false;
-            }
-            // Held at the position the open was given, so a resume opens it again, as a MongoDB subscription model holds a
-            // run whose change stream is still opening. What the delegate holds back for the open of a resume stays held
-            // back, so a resume at that position delivers it, as a MongoDB subscription model reads it from there
-            superseded(subscriptionId, inFlight);
-            paused.put(subscriptionId, new Held(inFlight.from.filter(), inFlight.from.action(), inFlight.from.heldAt(), inFlight.gate));
+            paused.put(subscriptionId, heldWhileLosing);
             return true;
         }
+        Opening inFlight = opening.remove(subscriptionId);
+        if (inFlight == null) {
+            return false;
+        }
+        // Held at the position the open was given, so a resume opens it again, as a MongoDB subscription model holds a
+        // run whose change stream is still opening. What the delegate holds back for the open of a resume stays held
+        // back, so a resume at that position delivers it, as a MongoDB subscription model reads it from there
+        superseded(subscriptionId, inFlight);
+        paused.put(subscriptionId, new Held(inFlight.from.filter(), inFlight.from.action(), inFlight.from.heldAt(), inFlight.gate));
+        return true;
     }
 
     @Override
@@ -742,12 +777,14 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         synchronized (opening) {
             discardGate(subscriptionId, opening.remove(subscriptionId));
             handlesOfSupersededOpens.remove(subscriptionId);
+            // A pause after the cancel, while the first takeover's hook still runs, finds nothing to hold paused
+            losingTheHistory.remove(subscriptionId);
             Held held = paused.remove(subscriptionId);
             if (held != null) {
                 dropHeldBack(subscriptionId, held.heldBack());
-                return;
+            } else {
+                delegate.cancelSubscription(subscriptionId);
             }
         }
-        delegate.cancelSubscription(subscriptionId);
     }
 }
