@@ -396,6 +396,17 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         return handover != null && handover.isReadyForLiveDelivery();
     }
 
+    /**
+     * Whether {@link PushSubscriptionModel#liveFeedReady()} has been called on the {@link PushSubscriptionModel} this
+     * model wraps. Until it has, a replay waits before it reads the event store, so a caller that would otherwise wait
+     * for a subscription to start can ask this first and decide not to wait. Once {@code true}, it stays {@code true}.
+     *
+     * @return {@code true} once {@link PushSubscriptionModel#liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeed.isLiveFeedReady();
+    }
+
     // Starts one replay for subscriptionId and returns its handle. Called by subscribe, and again by start(true) or
     // resumeSubscription for a replay that a stop interrupted or that was given up after failing on an interrupt.
     private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,

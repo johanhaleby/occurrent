@@ -35,11 +35,11 @@ import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.OccurrentProperties;
 import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.springboot.blocking.LiveFeedReadyStartupFixture.StartupWarnings;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
-import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.NestedExceptionUtils;
 
 import java.net.URI;
 import java.time.Duration;
@@ -49,45 +49,44 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
+import static org.occurrent.springboot.blocking.LiveFeedReadyStartupFixture.started;
 
 /**
- * A {@code @Saga(source = PUSH)} that catches up and doesn't run in the background waits for its catch-up while the
- * context refreshes, and that catch-up waits for {@code liveFeedReady()}. A source built after the refresh, in an
- * {@code ApplicationRunner} for example, can't be built while the refresh waits, so the start fails at once instead.
+ * A {@code @Saga(source = PUSH)} that catches up and waits for its catch-up. The catch-up replays nothing until
+ * {@code liveFeedReady()} is called, so a feed nothing has called it on when the start runs, such as one a source
+ * built after the refresh feeds, has the start run in the background with a warning, and a ready feed has it wait as
+ * before.
  * <p>
  * Container-free, because a fake reader and the real push model are all this needs.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class SagaPushLiveFeedReadyAtStartupTest {
 
-    private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(10);
-
     @Test
-    void a_default_push_saga_whose_feed_never_gets_liveFeedReady_fails_the_startup_instead_of_waiting_for_it() {
-        assertTimeoutPreemptively(STARTUP_TIMEOUT, () -> runnerWith(UnreadyFeedConfiguration.class).run(context -> {
-            assertThat(context).hasFailed();
-            assertThat(NestedExceptionUtils.getMostSpecificCause(context.getStartupFailure()))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("@Saga 'push-saga-default' can't start")
-                    .hasMessageContaining("ManualStartPushSources.start(\"push-saga-default\")")
-                    .hasMessageContaining("startupMode = BACKGROUND");
-        }), "the context start must fail fast, not wait for liveFeedReady()");
+    void a_waiting_push_saga_whose_feed_has_not_got_liveFeedReady_lets_the_context_start_with_one_warning_and_reacts_to_the_history_once_liveFeedReady_is_called() {
+        try (StartupWarnings warnings = StartupWarnings.capture();
+             ConfigurableApplicationContext context = started(SagaSupportConfiguration.class, UnreadyFeedConfiguration.class, DefaultSagaConfiguration.class)) {
+            assertThat(warnings.messages()).singleElement().asString().contains("'push-saga-default'", "liveFeedReady()");
+            RecordingDispatcher dispatcher = context.getBean(RecordingDispatcher.class);
+            assertThat(dispatcher.issued).as("commands before liveFeedReady()").isEmpty();
+
+            // When
+            context.getBean(PushSubscriptionModel.class).liveFeedReady();
+
+            // Then
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(dispatcher.issued).containsExactly(new ShipOrder("order-1")));
+        }
     }
 
     @Test
-    void a_default_push_saga_whose_feed_got_liveFeedReady_in_its_bean_method_starts_and_reacts_to_the_history() {
-        assertTimeoutPreemptively(STARTUP_TIMEOUT, () -> runnerWith(ReadyFeedConfiguration.class).run(context -> {
-            assertThat(context).hasNotFailed();
+    void a_waiting_push_saga_whose_feed_got_liveFeedReady_in_its_bean_method_reacts_to_the_history_before_the_context_has_started_and_warns_about_nothing() {
+        try (StartupWarnings warnings = StartupWarnings.capture();
+             ConfigurableApplicationContext context = started(SagaSupportConfiguration.class, ReadyFeedConfiguration.class, DefaultSagaConfiguration.class)) {
             assertThat(context.getBean(RecordingDispatcher.class).issued).containsExactly(new ShipOrder("order-1"));
-        }));
-    }
-
-    private ApplicationContextRunner runnerWith(Class<?> feedConfiguration) {
-        return new ApplicationContextRunner()
-                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
-                .withUserConfiguration(SagaSupportConfiguration.class, feedConfiguration, DefaultSagaConfiguration.class);
+            assertThat(warnings.messages()).isEmpty();
+        }
     }
 
     sealed interface OrderEvent {

@@ -783,7 +783,7 @@ class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor,
             }
         }
         // Catch up each domain-push feed once, after all its projections are registered.
-        startupSubscribes.runTellingWhetherHeldBack(projectionRegistrar::catchUpCollectedFeeds);
+        startupSubscribes.run(projectionRegistrar::catchUpCollectedFeeds);
         for (Object[] sm : snapshotMethods) {
             String beanName = (String) sm[0];
             HandlerMethod handler = (HandlerMethod) sm[1];

@@ -332,7 +332,8 @@ class SubscriptionAnnotationRegistrar {
         StreamSubscriptions<E> subscribable = applicationContext.getBean(StreamSubscriptions.class);
         startPositionSupport.applyStartupWorkarounds();
 
-        return () -> BackgroundStartup.subscribe(startupSubscribes, subscription.startupMode(), () -> subscribable.subscribe(id, filter(filter), startAt, shouldWaitUntilStarted, consumer));
+        return () -> BackgroundStartup.subscribe(startupSubscribes, subscription.startupMode(), () -> subscribable.subscribe(id, filter(filter), startAt,
+                shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp(subscription.annotationName(), id, subscribable.getSubscriptionModel()), consumer));
     }
 
     @SuppressWarnings("unchecked")
@@ -361,7 +362,8 @@ class SubscriptionAnnotationRegistrar {
         Subscriptions<E> subscribable = applicationContext.getBean(Subscriptions.class);
         startPositionSupport.applyStartupWorkarounds();
 
-        return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscribable.subscribe(id, AgnosticSubscriptionFilter.filter(filter), startAt, shouldWaitUntilStarted, consumer));
+        return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscribable.subscribe(id, AgnosticSubscriptionFilter.filter(filter), startAt,
+                shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp("@Subscription", id, subscribable.getSubscriptionModel()), consumer));
     }
 
     @SuppressWarnings("unchecked")
@@ -434,7 +436,7 @@ class SubscriptionAnnotationRegistrar {
 
         return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
             var subscription = dcbSubscriptions.subscribeWithMetadata(id, criteria, startAt, consumer);
-            if (shouldWaitUntilStarted) {
+            if (shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp("@DcbSubscription", id, dcbSubscriptions.subscriptionModel())) {
                 subscription.waitUntilStarted();
             }
         });

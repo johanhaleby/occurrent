@@ -27,15 +27,9 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
  * <p>
  * {@code catchUp} and {@code catchUpAll} on the feed don't read the event store until {@code build()} on the returned
  * builder has declared the queue and its bindings, and they wait on the calling thread until then. A
- * {@code @Projection} with {@code source = PUSH} on the feed waits for its catch-up while the
- * application context refreshes, unless its {@code startupMode} is {@code BACKGROUND}, and {@code build()} has to
- * have run by the time the context has created its singletons. So call it in a {@code @Bean} method that isn't
- * {@code @Lazy}, before that method returns. A source built later, in an {@code ApplicationRunner}, an
- * {@code ApplicationReadyEvent} listener or on a thread the {@code @Bean} method doesn't wait for, needs
- * {@code startupMode = BACKGROUND}, or {@code occurrent.subscription.mode=manual} with
- * {@code ManualStartPushSources.start(id)} called after the build. Without one of those, a source that isn't built by
- * the time the context has created its singletons fails the startup with an {@code IllegalStateException} that names
- * the projection. Build the source before {@code goLive} is called on the feed. With
+ * {@code @Projection} on the feed that would wait for its catch-up and finds {@code build()} hasn't run yet catches
+ * up in the background instead and logs a warning that names it. Build the source before {@code goLive} is called on
+ * the feed. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates the
  * queue and its bindings before the source is built. The Topology paragraph of {@code RabbitMqCloudEventSource} says
  * what is lost otherwise.

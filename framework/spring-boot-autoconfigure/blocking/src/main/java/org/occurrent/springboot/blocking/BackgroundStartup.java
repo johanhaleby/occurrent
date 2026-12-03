@@ -18,7 +18,11 @@ package org.occurrent.springboot.blocking;
 
 import org.occurrent.annotation.StartupMode;
 import org.occurrent.springboot.common.internal.StartupSubscribes;
+import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.internal.LostStartHold;
+import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Subscribes a subscription that asks for {@code startupMode = BACKGROUND} so that a position MongoDB no longer has the
@@ -27,8 +31,39 @@ import org.occurrent.subscription.internal.LostStartHold;
  * {@code startupMode} unset still fails the startup.
  */
 final class BackgroundStartup {
+    private static final Logger log = LoggerFactory.getLogger(BackgroundStartup.class);
 
     private BackgroundStartup() {
+    }
+
+    // Asked when the start runs, whatever the thread. A catch-up replays nothing until liveFeedReady() is called, and
+    // the call can come from a source built after this start, so waiting could hold this thread for good.
+    // liveFeedReady() can't be undone, so a true answer stays true
+    static boolean waitsForCatchUp(String annotation, String id, boolean liveFeedReady) {
+        if (!liveFeedReady) {
+            log.warn("{} '{}' catches up in the background instead of holding up its start, because nothing had called "
+                    + "liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing "
+                    + "until that call. "
+                    + "The RabbitMQ and Kafka sources call it when they are built.", annotation, id);
+        }
+        return liveFeedReady;
+    }
+
+    // The same for the catch-up behind subscriptionModel, which is ready unless it's a CatchupThenPushSubscriptionModel,
+    // or a wrapper around one, whose liveFeedReady() hasn't been called
+    static boolean waitsForCatchUp(String annotation, String id, Object subscriptionModel) {
+        return waitsForCatchUp(annotation, id, isLiveFeedReady(subscriptionModel));
+    }
+
+    private static boolean isLiveFeedReady(Object subscriptionModel) {
+        Object model = subscriptionModel;
+        while (!(model instanceof CatchupThenPushSubscriptionModel catchUp)) {
+            if (!(model instanceof SubscriptionModelWrapper wrapper)) {
+                return true;
+            }
+            model = wrapper.getWrappedSubscriptionModel();
+        }
+        return catchUp.isLiveFeedReady();
     }
 
     // Held back until the startup scan is done, see StartupSubscribes
