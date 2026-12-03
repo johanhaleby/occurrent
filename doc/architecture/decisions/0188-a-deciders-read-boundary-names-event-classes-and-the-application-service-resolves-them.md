@@ -103,6 +103,18 @@ and `events(A::class, ...)` takes any number of classes. Each call in the block 
 generic arguments mean nothing to an erased type mapping. `anyOf` takes `DecisionBoundary<? extends E>`, so a selector
 over `CourseEvent` and one over `StudentEvent` combine into a `DecisionBoundary<DomainEvent>`.
 
+Java infers the type of a call that another call follows from that call's arguments alone. So
+`DecisionBoundary.events(CourseDefined.class).taggedWith(course)` is an `EventSelector<CourseDefined>`, and
+`DecisionBoundary.taggedWith(tenant).taggedWithAnyOf(course, student)` is an `EventSelector<Object>`. Neither can be
+returned as a `DecisionBoundary<DomainEvent>`, and the second can't be an alternative in an `anyOf` of `DomainEvent`
+either. The caller names the base type, `DecisionBoundary.<DomainEvent>events(..)` or
+`DecisionBoundary.<DomainEvent>taggedWith(..)`, and the javadoc of the three factories shows it. Kotlin callers of the
+factories write `DecisionBoundary.taggedWith<DomainEvent>(..)`, and `decisionBoundary<DomainEvent> { }` needs neither.
+Making the selector's narrowing methods generic would remove the need only with an unchecked cast, which also lets a
+`CourseDefined` selector be typed as a selector of `String`. The layer that changes
+`DcbDecider` should take a `Function<C, DecisionBoundary<? extends E>>`, which accepts a chain that starts from
+classes without the type named. A chain that starts from tags still needs it.
+
 **The application service resolves the boundary with the `CloudEventConverter` it writes events with.**
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws
 `UnsupportedOperationException` naming the fix, and `GenericDcbApplicationService` answers it with its converter.
