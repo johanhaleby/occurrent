@@ -110,7 +110,7 @@ the type strings that converter's `getCloudEventType` returns. They are the stri
 getter returns the type the converter's conversion writes. A `GenericCloudEventConverter` built with the two-argument
 constructor doesn't promise that, since its getter is the simple class name whatever its conversion writes, and the
 three-argument constructor is where its user gives the getter. The strings are also the ones the converter returns
-today, so events stored under a string it no longer returns aren't matched, which the consequences below spell out. A
+at resolution, which the consequences below spell out. A
 `CloudEventTypeMapper` is optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users
 without class-based boundaries.
 
@@ -138,12 +138,9 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 ## Consequences
 
 - Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into type
-  strings through its converter, so the boundary follows the type mapper. The resolved boundary matches only the type
-  string the converter's getter returns now. A decider misses events stored or written under any other string, whether
-  that is the string the getter returned before a rename or the one it returns after, and the append condition doesn't
-  see them either. The decider then reads less than it needs and a concurrent write under the other string doesn't make
-  the append fail. The same happens when the converter's getter returns a string its conversion doesn't write. This ADR
-  doesn't decide how to rename a persisted type.
+  strings through its converter, so the boundary follows the type mapper. The type a class selector resolves to is the
+  string the converter's getter returns at resolution, so that selector doesn't match an event stored under another
+  string. This ADR doesn't decide how to rename a persisted type.
 - `DcbCriteria`, `DcbSnapshotKeys.canonicalKey`, the marker versions and the consistency tokens don't change. A decider
   that keeps its `DcbCriteria` gets the same criteria and the same snapshot key. A decider whose boundary moves to
   classes usually gets a different `DcbCriteria`, so a new snapshot key and one full read before the next snapshot, which is
