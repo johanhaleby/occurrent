@@ -171,14 +171,14 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * {@code CatchupThenPushSubscriptionModel} in front, whose earlier delivery is still running on another thread.
      * Have the broker redeliver the message for those two, as {@link RoutingOutcome.Disposition#HOLD} describes. It
      * returns {@link RoutingOutcome#REFUSED} when the catch-up
-     * in front has failed for good, which no redelivery can get past, so stop consuming. Any other refusal decided
-     * before the handler would run comes back as {@link RoutingOutcome#NOT_DELIVERABLE}, for the listener's failure
-     * policy.
+     * in front has failed for good, which no redelivery can get past, so stop consuming. Any other refusal comes back as
+     * {@link RoutingOutcome#NOT_DELIVERABLE}, for the listener's failure policy.
      * <p>
      * It throws instead of returning only when the handler throws or the subscription's filter throws, in each case
-     * with that failure. With a {@code CatchupThenPushSubscriptionModel} in front, a {@link RuntimeException} from the
-     * handler is not thrown when the catch-up has failed for good, which returns {@link RoutingOutcome#REFUSED}, or
-     * when the subscription was cancelled while the handler ran, which returns {@link RoutingOutcome#NOT_DELIVERABLE}.
+     * with that failure. With a {@code CatchupThenPushSubscriptionModel} in front whose catch-up has failed for good, a
+     * {@link RuntimeException} from the handler is not thrown. This method returns {@link RoutingOutcome#REFUSED} instead, or
+     * {@link RoutingOutcome#NOT_DELIVERABLE} when the subscription was cancelled or the model shut down while the
+     * handler ran.
      * {@link #accept(CloudEvent)} still throws for a failed catch-up.
      * <p>
      * Always evaluates the full routing decision, even when this model was built with no {@link PushObserver},

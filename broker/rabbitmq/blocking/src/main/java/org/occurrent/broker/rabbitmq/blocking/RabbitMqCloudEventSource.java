@@ -74,8 +74,8 @@ import static java.util.Objects.requireNonNull;
  * {@link RoutingOutcome#mayAcknowledge()} answers true for it.
  * {@link RoutingOutcome.Disposition#HOLD} holds the delivery unacknowledged and paces it rather than sending it
  * through a failure policy, see below, and {@link RoutingOutcome.Disposition#STOP} stops this source for good, also
- * below. {@link RoutingOutcome#NOT_DELIVERABLE}, a refusal the model decided before dispatch without promising it is
- * permanent, goes through the failure policy like an exception. For those failures this source's configured {@link DeliveryFailurePolicy} applies, {@link DeliveryFailurePolicy#REDELIVER} (the default) holds the
+ * below. {@link RoutingOutcome#NOT_DELIVERABLE}, a refusal the model does not promise is permanent, goes through the
+ * failure policy like an exception. For those failures this source's configured {@link DeliveryFailurePolicy} applies, {@link DeliveryFailurePolicy#REDELIVER} (the default) holds the
  * delivery unacknowledged and negatively acknowledges it with requeue on the next poll, {@link DeliveryFailurePolicy#PARK} republishes to a parking destination and only then
  * acknowledges the original. A normal return with {@link RoutingOutcome#DEFERRED}, a
  * {@link CatchupThenPushSubscriptionModel} wrapping {@code model} still replaying or draining, say, also never
@@ -150,10 +150,12 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * <strong>A permanently failed catch-up stops this source, it does not park or redeliver into it.</strong> A
  * {@link CatchupThenPushSubscriptionModel} wrapping {@code model} whose replay has permanently failed refuses
- * every later live event before attempting any dispatch, and promises that refusing is permanent, which
- * {@code acceptOrDefer(...)} returns as {@link RoutingOutcome#REFUSED}. That outcome is returned for nothing
- * else, so this source decides on it alone. A handler that reached into some other permanently failed engine throws
- * instead, and goes through {@link DeliveryFailurePolicy} like any other handler failure.
+ * every later live event before attempting any dispatch, and an event whose handler throws a
+ * {@link RuntimeException} after that failure. {@code acceptOrDefer(...)} returns either refusal as
+ * {@link RoutingOutcome#REFUSED}, unless the subscription was cancelled or the model shut down while the call ran.
+ * No other refusal returns that outcome, so this source decides on it alone. A handler whose own catch-up is fine
+ * and that reached into some other permanently failed engine throws instead, and goes through
+ * {@link DeliveryFailurePolicy} like any other handler failure.
  * <p>
  * On {@link RoutingOutcome#REFUSED} this source logs at error once and stops consuming for good.
  * {@link #stopPermanently()} cancels the consumer, releases every tag this source is still holding
@@ -580,9 +582,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         worker.submit(deliveryTag, () -> handleDeliveryOrStop(delivery, deliveryTag));
     }
 
-    // handleDelivery routes a handler's own RuntimeException and AssertionError through the delivery failure policy, so
-    // anything escaping it is an Error the handler threw, a checked exception it threw, or an acknowledgement this
-    // source could not issue. Throwable rather than the exception types javac allows here, because a handler written
+    // A RuntimeException or an AssertionError a handler throws never escapes handleDelivery, so anything escaping it
+    // is an Error the handler threw, a checked exception it threw, or an acknowledgement this source could not issue. Throwable rather than the exception types javac allows here, because a handler written
     // in Kotlin has no checked exception to declare and throws one straight through the Java interface this source
     // calls it behind. An acknowledgement that failed because the connection dropped and is being recovered does not
     // stop this source, since RabbitMQ puts the delivery back on the queue when the connection drops, and closing this
@@ -698,7 +699,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 yield RoutingOutcome.Disposition.HOLD;
             }
             case FAIL -> {
-                // NOT_DELIVERABLE, a refusal the model decided before dispatch without promising it is permanent
+                // NOT_DELIVERABLE, a refusal the model does not promise is permanent
                 log.debug("A message on queue \"{}\", delivery tag {}, could not be delivered. Routing it " +
                         "through the configured delivery failure policy.", queue, deliveryTag);
                 routeFailure(deliveryTag, properties, body, null);

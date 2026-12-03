@@ -120,12 +120,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          * @return {@code true} once {@code cloudEvent} has genuinely landed, {@code false} when this call declined
          *         to hand it over at all (never when it was accepted and then failed; an exception is how that
          *         propagates instead).
-         * @throws Refusal to report a refusal decided before any dispatch was attempted (an engine-level guard,
-         *                 not a handler running at all), so {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)}
-         *                 can tell it apart from a handler that threw after genuinely being invoked. A refusal may
-         *                 also be thrown after the handler ran. Any other unchecked exception this
-         *                 method throws is taken to mean the opposite, that dispatch was attempted and the handler
-         *                 behind it failed.
+         * @throws Refusal when the action refused the event, before any dispatch or after its handler threw, which
+         *                 {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} never reports as
+         *                 {@link RoutingOutcome#DELIVERED}. Any other unchecked exception this method throws is taken
+         *                 to mean that dispatch was attempted and the handler behind it failed.
          */
         boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 

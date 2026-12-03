@@ -88,7 +88,8 @@ public enum RoutingOutcome {
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
      * refused an event that handler fed back into the same engine while handling the reported event. A blocking one
-     * reports it when its handler threw and the subscription was cancelled while the handler ran.
+     * reports it when its handler threw a {@link RuntimeException} after the catch-up had failed for good, and the
+     * subscription was cancelled or the model shut down while the handler ran.
      */
     NOT_DELIVERABLE,
 
@@ -145,7 +146,8 @@ public enum RoutingOutcome {
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
      * refused an event that handler fed back into the same engine while handling the reported event, and its refusal
-     * is permanent. A blocking one reports it when its handler threw after the catch-up had failed for good.
+     * is permanent. A blocking one reports it when its handler threw a {@link RuntimeException} after the catch-up
+     * had failed for good, unless the subscription was cancelled or the model shut down while the handler ran.
      */
     REFUSED;
 

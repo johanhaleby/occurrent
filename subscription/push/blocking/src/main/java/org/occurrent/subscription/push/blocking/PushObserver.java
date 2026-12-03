@@ -37,9 +37,9 @@ import org.occurrent.subscription.RoutingOutcome;
  * {@code false}, independent of whether that action then succeeds or throws a {@link RuntimeException} or an
  * {@link AssertionError}. An action that declined the event that way reports {@link RoutingOutcome#DEFERRED}
  * instead, which the paragraph on {@code acceptOrDefer(...)} below describes. Behind a
- * {@link CatchupThenPushSubscriptionModel}, the outcome for a handler that throws a {@link RuntimeException} is
- * {@link RoutingOutcome#REFUSED} instead when the catch-up has failed for good, and
- * {@link RoutingOutcome#NOT_DELIVERABLE} when its subscription was cancelled while it ran. It is
+ * {@link CatchupThenPushSubscriptionModel} whose catch-up has failed for good, the outcome for a handler that throws
+ * a {@link RuntimeException} is {@link RoutingOutcome#REFUSED} instead, or {@link RoutingOutcome#NOT_DELIVERABLE}
+ * when the subscription was cancelled or the model shut down while the handler ran. It is
  * {@link RoutingOutcome#FILTERED} when that same subscription evaluated the event and declined it, and
  * {@link RoutingOutcome#UNAVAILABLE} when there was no running, unpaused subscription for the event to reach at
  * all, whether because nothing is registered, the model is stopped, or the subscription is paused.
@@ -48,7 +48,7 @@ import org.occurrent.subscription.RoutingOutcome;
  * returns, never on what this observer is told for {@code accept(...)}. Behind a
  * {@link CatchupThenPushSubscriptionModel}, {@code accept(...)} reports {@link RoutingOutcome#DELIVERED} for an
  * event that model has only buffered, and an action that threw is reported {@link RoutingOutcome#DELIVERED} too,
- * unless the catch-up has failed for good or the subscription was cancelled while the action ran.
+ * unless it threw a {@link RuntimeException} after the catch-up had failed for good.
  * {@link RoutingOutcome}'s values are kept apart rather than collapsed back into a single flag. Read that enum for
  * what each of them asks a caller to do next, since offering the event again, applying a failure policy and
  * stopping for good are three different answers. The outcome shares the same filter evaluation the decision to

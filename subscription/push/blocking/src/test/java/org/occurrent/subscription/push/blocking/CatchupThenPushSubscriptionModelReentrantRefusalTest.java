@@ -31,12 +31,14 @@ import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover.PreDispatchRefusalException;
 
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -56,8 +58,10 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * When the handler of an event feeds a second event back into the same catch-up, and the catch-up refuses that second
  * event, the handler ran. The refusal is then that handler's failure and the first event is reported DELIVERED. Only a
  * call the catch-up refuses before its handler runs is reported as a refusal, unless the catch-up has failed for good,
- * which acceptOrDefer reports as REFUSED also when the handler threw something else, or the subscription was cancelled while the
- * handler ran, which it reports as NOT_DELIVERABLE.
+ * which acceptOrDefer reports as REFUSED also when the handler threw something else. That REFUSED stops a source, so it
+ * is reported as NOT_DELIVERABLE instead once the subscription was cancelled, or the model shut down, while the handler
+ * ran. A handler of a healthy catch-up that throws its own exception is DELIVERED and its exception is rethrown, also
+ * after a cancel or a shutdown.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupThenPushSubscriptionModelReentrantRefusalTest {
@@ -219,7 +223,7 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
     }
 
     @Test
-    void a_handler_of_a_cancelled_and_resubscribed_subscription_whose_old_handover_failed_for_good_reports_not_deliverable_and_leaves_the_new_subscription_live() throws Exception {
+    void a_handler_of_a_cancelled_and_resubscribed_subscription_whose_old_handover_failed_for_good_reports_not_deliverable_from_accept_or_defer() throws Exception {
         CloudEvent first = event("1");
         CloudEvent second = event("2");
         CloudEvent third = event("3");
@@ -269,6 +273,184 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
         assertThat(liveFeed.acceptOrDefer(third)).isEqualTo(RoutingOutcome.DELIVERED);
         assertThat(newHandlerEvents).containsExactly(third);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_subscription_was_cancelled_reports_delivered_and_rethrows_it_from_accept() throws Exception {
+        CloudEvent first = event("1");
+        IllegalArgumentException own = new IllegalArgumentException("own");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, own, false, false, model -> model.cancelSubscription("sub"));
+
+        assertThat(result.thrown()).isSameAs(own);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_subscription_was_cancelled_reports_delivered_and_rethrows_it_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+        IllegalArgumentException own = new IllegalArgumentException("own");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, own, true, false, model -> model.cancelSubscription("sub"));
+
+        assertThat(result.thrown()).isSameAs(own);
+        assertThat(result.outcome()).isNull();
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_model_was_shut_down_reports_delivered_and_rethrows_it_from_accept() throws Exception {
+        CloudEvent first = event("1");
+        IllegalArgumentException own = new IllegalArgumentException("own");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, own, false, false, CatchupThenPushSubscriptionModel::shutdown);
+
+        assertThat(result.thrown()).isSameAs(own);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_model_was_shut_down_reports_delivered_and_rethrows_it_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+        IllegalArgumentException own = new IllegalArgumentException("own");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, own, true, false, CatchupThenPushSubscriptionModel::shutdown);
+
+        assertThat(result.thrown()).isSameAs(own);
+        assertThat(result.outcome()).isNull();
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_catch_up_failed_for_good_and_the_subscription_was_cancelled_reports_not_deliverable_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, new IllegalArgumentException("own"), true, true, model -> model.cancelSubscription("sub"));
+
+        assertThat(result.thrown()).isNull();
+        assertThat(result.outcome()).isEqualTo(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_the_catch_up_failed_for_good_and_the_model_was_shut_down_reports_not_deliverable_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+
+        CallResult result = callWhoseHandlerThrowsAfterTheSubscriptionEnds(first, new IllegalArgumentException("own"), true, true, CatchupThenPushSubscriptionModel::shutdown);
+
+        assertThat(result.thrown()).isNull();
+        assertThat(result.outcome()).isEqualTo(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+    }
+
+    @Test
+    void a_call_the_handover_refuses_before_its_handler_runs_reports_not_deliverable_from_accept_also_when_the_subscription_was_cancelled_meanwhile() throws Exception {
+        CallResult result = callRefusedBeforeItsHandlerRunsWhileTheSubscriptionIsCancelled(false);
+
+        assertThat(result.thrown()).isInstanceOf(PreDispatchRefusalException.class);
+        assertThat(observed).extracting(Observed::outcome).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+    }
+
+    @Test
+    void a_call_the_handover_refuses_before_its_handler_runs_reports_not_deliverable_from_accept_or_defer_also_when_the_subscription_was_cancelled_meanwhile() throws Exception {
+        CallResult result = callRefusedBeforeItsHandlerRunsWhileTheSubscriptionIsCancelled(true);
+
+        assertThat(result.thrown()).isNull();
+        assertThat(result.outcome()).isEqualTo(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(observed).extracting(Observed::outcome).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+    }
+
+    private record CallResult(RoutingOutcome outcome, Throwable thrown) {
+    }
+
+    // The handover asks the event for its id to decide the call, and the event answers none, so the handover refuses
+    // the call without running the handler. The cancel runs while the handover waits for that answer.
+    private CallResult callRefusedBeforeItsHandlerRunsWhileTheSubscriptionIsCancelled(boolean viaAcceptOrDefer) throws Exception {
+        CountDownLatch idRequested = new CountDownLatch(1);
+        CountDownLatch releaseId = new CountDownLatch(1);
+        AtomicInteger handlerCalls = new AtomicInteger();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, null);
+        assertThat(model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> handlerCalls.incrementAndGet())
+                .waitUntilStarted(Duration.ofSeconds(5))).isTrue();
+        CloudEvent withoutId = eventWithoutId(() -> {
+            if (Arrays.stream(Thread.currentThread().getStackTrace()).anyMatch(frame -> frame.getClassName().equals(BlockingHandover.class.getName()))) {
+                idRequested.countDown();
+                await(releaseId);
+            }
+        });
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread call = new Thread(() -> {
+            try {
+                if (viaAcceptOrDefer) {
+                    outcome.set(liveFeed.acceptOrDefer(withoutId));
+                } else {
+                    liveFeed.accept(withoutId);
+                }
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        call.setDaemon(true);
+        call.start();
+        await(idRequested);
+
+        model.cancelSubscription("sub");
+        releaseId.countDown();
+        call.join(TimeUnit.SECONDS.toMillis(10));
+
+        assertThat(call.isAlive()).as("the call did not return in time").isFalse();
+        assertThat(handlerCalls).hasValue(0);
+        return new CallResult(outcome.get(), thrown.get());
+    }
+
+    // The handler blocks on another thread until the subscription has ended, then throws the given exception. With
+    // failsForGood the catch-up has failed for good by the time the subscription ends.
+    private CallResult callWhoseHandlerThrowsAfterTheSubscriptionEnds(CloudEvent event, RuntimeException own, boolean viaAcceptOrDefer, boolean failsForGood,
+                                                                      Consumer<CatchupThenPushSubscriptionModel> endSubscription) {
+        CountDownLatch handlerStarted = new CountDownLatch(1);
+        CountDownLatch handlerSettled = new CountDownLatch(1);
+        CountDownLatch releaseHandler = new CountDownLatch(1);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed,
+                failsForGood ? markerStorage(handlerStarted, false) : null);
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            handlerStarted.countDown();
+            if (failsForGood) {
+                awaitUntil(() -> !model.isReadyForLiveDelivery("sub"));
+            }
+            handlerSettled.countDown();
+            await(releaseHandler);
+            throw own;
+        });
+        // Live is reached before the held marker write, so the call is delivered rather than deferred
+        awaitUntil(() -> model.isReadyForLiveDelivery("sub"));
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread call = new Thread(() -> {
+            try {
+                if (viaAcceptOrDefer) {
+                    outcome.set(liveFeed.acceptOrDefer(event));
+                } else {
+                    liveFeed.accept(event);
+                }
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        call.setDaemon(true);
+        call.start();
+        await(handlerSettled);
+
+        endSubscription.accept(model);
+        releaseHandler.countDown();
+        try {
+            call.join(TimeUnit.SECONDS.toMillis(10));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+        assertThat(call.isAlive()).as("the call the handler runs in did not return in time").isFalse();
+        return new CallResult(outcome.get(), thrown.get());
     }
 
     // The handler feeds a second event back once the catch-up has failed for good, keeps the refusal it gets and throws what mapped says
@@ -378,6 +560,11 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
 
     // The builder refuses a null id, so the event is a delegating view of a valid one
     private static CloudEvent eventWithoutId() {
+        return eventWithoutId(() -> {
+        });
+    }
+
+    private static CloudEvent eventWithoutId(Runnable beforeAnsweringNone) {
         CloudEvent delegate = event("unused");
         return new CloudEvent() {
             @Override
@@ -392,6 +579,7 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
 
             @Override
             public String getId() {
+                beforeAnsweringNone.run();
                 return null;
             }
 

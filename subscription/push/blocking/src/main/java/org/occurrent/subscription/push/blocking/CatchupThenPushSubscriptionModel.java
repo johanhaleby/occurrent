@@ -302,29 +302,29 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // lost in the gap between the replay head and going live. Registers a delivery-reporting action rather than
         // a plain Consumer, so PushSubscriptionModel.accept(..) (the write path, bufferIfNotLive true) buffers during
         // the replay and waits while the catch-up delivers what it held, while PushSubscriptionModel.acceptOrDefer(..) (a broker path that can redeliver,
-        // bufferIfNotLive false) refuses instead of buffering, reported as RoutingOutcome.DEFERRED. What the call
-        // throws is reported as a RoutingAction.Refusal only in the three cases below, and anything else propagates as
-        // a handler failure, reported DELIVERED. Route and routeReportingMatch unwrap the Refusal, so accept(..) throws
-        // what the call threw, whether or not a PushObserver is configured. acceptOrDefer(..) goes through
-        // routeRedeliverable, which returns the refusal's outcome instead.
+        // bufferIfNotLive false) refuses instead of buffering, reported as RoutingOutcome.DEFERRED. A RuntimeException
+        // the call throws is reported as a RoutingAction.Refusal only in the two cases below. Anything else
+        // propagates as a handler failure, reported DELIVERED for a RuntimeException or an AssertionError. Route and
+        // routeReportingMatch unwrap the Refusal, so accept(..) throws what the call threw, whether or not a
+        // PushObserver is configured. acceptOrDefer(..) goes through routeRedeliverable, which returns the refusal's
+        // outcome instead.
         RoutingSubscribeAction routingAction = (cloudEvent, bufferIfNotLive) -> {
                     try {
                         return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
                     } catch (RuntimeException e) {
-                        if (handoversBySubscriptionId.get(subscriptionId) != handover) {
-                            // Cancelled, and maybe subscribed again, while the call ran. This handover's failure says
-                            // nothing about the subscription now registered for the id, so a source must not stop for it
-                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
-                        }
                         if (handover.refusesPermanently()) {
-                            // The catch-up failed for good, before or while the handler ran. REFUSED stops a source
-                            // rather than send the event through its failure policy, whatever the handler threw
-                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, true);
+                            // The catch-up failed for good, before or while the handler ran, so any RuntimeException
+                            // is a refusal. REFUSED stops a source, so it's reported only while this handover is still
+                            // registered for the id, not after a cancel, a shutdown or a new subscribe
+                            boolean stillRegistered = handoversBySubscriptionId.get(subscriptionId) == handover;
+                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, stillRegistered);
                         }
                         if (e instanceof BlockingHandover.PreDispatchRefusalException refusal && refusal.refusedCallTo(handover)) {
                             // Refused before the handler ran, so the event can be offered again
                             throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
                         }
+                        // The handler's own failure, reported DELIVERED, whether or not the subscription was cancelled
+                        // while it ran
                         throw e;
                     }
                 };
