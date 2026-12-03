@@ -5280,9 +5280,9 @@ events. A Kafka source whose `auto.offset.reset` is set to `latest` is the excep
 published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
 
-A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
-and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
-this one:
+A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription`, `@DcbSubscription` or `@Snapshot` that would wait
+for its catch-up, and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and
+logs a warning like this one:
 
 ```
 @Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...

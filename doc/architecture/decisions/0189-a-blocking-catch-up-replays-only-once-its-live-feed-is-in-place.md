@@ -62,10 +62,13 @@ so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is 
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
 whether the attempt still owns its id, every 50 ms. After a stopped wait the subscription is in the state a stopped
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
-again. A cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait. The
-annotation registrar's `close()` stops each background catch-up again every 50 ms while it waits for it, so a
-catch-up whose `catchUp()` started after the first stop still ends. The wait asks once more after the fence opens, so
-a stop made just before `liveFeedReady()` still ends it without a replay.
+again. A cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait, and
+one made before it doesn't, so a later `catchUp()` on the same feed still replays. The annotation registrar's
+`close()` therefore stops every catch-up it started that hasn't ended again every 50 ms until its 5 second deadline,
+whichever one it is waiting for, and once more at that deadline. A catch-up whose `catchUp()` started after the first
+stop still ends, even while another one is stuck in its fold. `close()` doesn't stop one whose thread makes its
+`catchUp()` call after that deadline, more than 5 seconds after the registrar checked that it isn't closing. The wait asks once more after the
+fence opens, so a stop made just before `liveFeedReady()` still ends it without a replay.
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
