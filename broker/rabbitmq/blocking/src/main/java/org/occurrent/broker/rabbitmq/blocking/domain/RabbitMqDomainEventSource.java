@@ -160,8 +160,8 @@ import static java.util.Objects.requireNonNull;
  * declared and bound, and {@code catchUp} and {@code catchUpAll} on the feed don't read the event store before that
  * call. So this source can be built before or after either call, and an event published before the bind is still in
  * the history the replay reads. In a Spring Boot application, the javadoc of
- * {@code RabbitMqDomainEventSourceFactory} says where to build it so the application still starts. {@code goLive}
- * reads no history, so build this source before calling it. With
+ * {@code RabbitMqDomainEventSourceFactory} says what a {@code @Projection} on the feed does when this source isn't
+ * built yet. {@code goLive} reads no history, so build this source before calling it. With
  * {@code declareTopology(false)} the build declares nothing, so whoever owns the topology creates the queue and its
  * bindings before this source is built. The Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost
  * otherwise.

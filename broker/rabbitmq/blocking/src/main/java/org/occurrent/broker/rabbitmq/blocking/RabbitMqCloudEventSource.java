@@ -97,13 +97,13 @@ import static java.util.Objects.requireNonNull;
  * {@link CatchupThenPushSubscriptionModel} in front of {@code model} doesn't read the event store before that call. So
  * this source can be built before or after that catch-up's {@code subscribe}, and an event published before the bind
  * is still in the history the replay reads. In a Spring Boot application, the javadoc of
- * {@code RabbitMqCloudEventSourceFactory} says where to build it so the application still starts. A subscription on
- * {@code model} with no catch-up in front reads no
- * history, so for it the queue and its bindings have to exist before the first event it should get is published. With
- * {@code declareTopology(false)} the build declares nothing, so whoever owns the topology creates the queue and its
- * bindings before this source is built. The broker returns a {@code mandatory} publish,
- * the kind {@link RabbitMqCloudEventSink} makes, as unroutable only when no queue matches it, so a publish that some
- * other queue matches succeeds without reporting that this queue is missing.
+ * {@code RabbitMqCloudEventSourceFactory} says what an annotated subscription does when this source isn't built yet.
+ * A subscription on {@code model} with no catch-up in front reads no history, so for it the queue and its bindings
+ * have to exist before the first event it should get is published. With {@code declareTopology(false)} the build
+ * declares nothing, so whoever owns the topology creates the queue and its bindings before this source is built. The
+ * broker returns a {@code mandatory} publish, the kind {@link RabbitMqCloudEventSink} makes, as unroutable only when
+ * no queue matches it, so a publish that some other queue matches succeeds without reporting that this queue is
+ * missing.
  * <p>
  * <strong>{@link Builder#build()} retries a broker briefly unreachable, per #867, on the {@code Connection} it was
  * given.</strong> Opening the channel, declaring the queue and its bindings, and setting QoS all happen inside

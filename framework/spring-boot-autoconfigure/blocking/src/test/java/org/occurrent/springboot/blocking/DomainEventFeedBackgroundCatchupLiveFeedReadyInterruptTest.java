@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.awaitility.core.ConditionFactory;
 import org.mockito.Mockito;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
@@ -45,14 +46,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
-import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.anyString;
 
 /**
@@ -90,24 +91,24 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
                     DomainEventFeed<?> feed = context.getBean(DomainEventFeed.class);
                     ReadCountingReader reader = context.getBean(ReadCountingReader.class);
 
-                    awaitTrue("the background catch-up thread to start", () -> catchUpThread.get() != null);
+                    polling("the background catch-up thread to start").until(() -> catchUpThread.get() != null);
                     Thread thread = catchUpThread.get();
-                    awaitTrue("the catch-up to wait for liveFeedReady()", () -> isIn(thread, "awaitOpen"));
+                    polling("the catch-up to wait for liveFeedReady()").until(() -> isIn(thread, "awaitOpen"));
                     assertThat(status.of(ID)).as("status while the catch-up waits").isInstanceOf(PushCatchupStatus.CatchingUp.class);
 
                     // When it is interrupted, the registrar waits to retry and the retry waits for the live feed again.
                     // The sleep is what tells the retry from the wait the interrupt has not reached yet. A thread that
                     // ended instead is a catch-up that was not retried, which the folded count below then fails on.
                     thread.interrupt();
-                    awaitTrue("the registrar to wait before its retry, or the thread to end", () -> !thread.isAlive() || isIn(thread, "sleep"));
-                    awaitTrue("the retried catch-up to wait for liveFeedReady(), or the thread to end", () -> !thread.isAlive() || isIn(thread, "awaitOpen"));
+                    polling("the registrar to wait before its retry, or the thread to end").until(() -> !thread.isAlive() || isIn(thread, "sleep"));
+                    polling("the retried catch-up to wait for liveFeedReady(), or the thread to end").until(() -> !thread.isAlive() || isIn(thread, "awaitOpen"));
                     assertThat(reader.reads.get()).as("reads of the event store before liveFeedReady()").isZero();
 
                     // When
                     feed.liveFeedReady();
 
                     // Then
-                    awaitTrue("the projection to be recorded live", () -> status.of(ID) instanceof PushCatchupStatus.Live);
+                    polling("the projection to be recorded live").until(() -> status.of(ID) instanceof PushCatchupStatus.Live);
                     @SuppressWarnings("unchecked")
                     ViewStateRepository<Integer, String> views = context.getBean(ViewStateRepository.class);
                     assertThat(views.findById("k")).as("events the projection folded").contains(2);
@@ -115,19 +116,13 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
                 });
     }
 
-    private static boolean isIn(Thread thread, String methodNameFragment) {
-        return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().contains(methodNameFragment));
+    // Polled every millisecond, since the registrar's wait before a retry is only 100 ms and a coarser poll can miss it
+    private static ConditionFactory polling(String description) {
+        return await(description).atMost(20, SECONDS).pollInterval(1, MILLISECONDS);
     }
 
-    // No Awaitility in this module. Polls observable state, with no fixed wait the outcome depends on.
-    private static void awaitTrue(String description, BooleanSupplier condition) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() > deadline) {
-                throw new AssertionError("Timed out waiting for " + description);
-            }
-            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
-        }
+    private static boolean isIn(Thread thread, String methodNameFragment) {
+        return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().contains(methodNameFragment));
     }
 
     @Configuration(proxyBeanMethods = false)

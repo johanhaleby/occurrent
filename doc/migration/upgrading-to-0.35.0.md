@@ -343,8 +343,8 @@ other sections compile fine and behave differently, so read them first.
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
-  except a Kafka source set to `latest`. A `@Projection` or `@Saga` whose source isn't built yet when it would wait
-  for its catch-up catches up in the background and logs a warning. Compiles unchanged.
+  except a Kafka source set to `latest`. An annotated subscription, projection, saga or snapshot whose source isn't
+  built yet when it would wait for its catch-up catches up in the background and logs a warning. Compiles unchanged.
 
 #### Kafka
 
@@ -5502,8 +5502,9 @@ events. A Kafka source whose `auto.offset.reset` is set to `latest` is the excep
 published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
 
-A `@Projection`, `@Saga`, `@Subscription` or `@Snapshot` that would wait for its catch-up, and finds that nothing has
-called `liveFeedReady()` yet, catches up in the background instead and logs a warning like this one:
+A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
+and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
+this one:
 
 ```
 @Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
@@ -5511,8 +5512,8 @@ called `liveFeedReady()` yet, catches up in the background instead and logs a wa
 
 Waiting would hold the startup for good when the source is built after the application context refreshes, in an
 `ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
-method that isn't `@Lazy` makes the call before that method returns, so its subscriptions wait for their catch-up as in
-source built later started, and could lose events with nothing logged.
+method that isn't `@Lazy` makes the call before that method returns, so its subscriptions still wait for their
+catch-up at startup.
 
 A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
 client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
@@ -5533,13 +5534,17 @@ The catch-up of subscription my-projection is still waiting for liveFeedReady() 
 ```
 
 Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so code of
-your own that waits for the catch-up at startup waits until the call is made. On a `CatchupProjectionFeed` or `DomainEventFeed`,
-`catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)` or `shutdown()` on
-the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker, even when `liveFeedReady()`
-is called right after the stop. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw
-an `IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread
-interrupted, so a later call replays the history. With `declareTopology(false)`
-on a RabbitMQ source, the source doesn't create the queue or its bindings, so create them before the source is built.
+your own that waits for the catch-up at startup waits as long as the catch-up does. On a `CatchupProjectionFeed` or
+`DomainEventFeed`, `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)`
+or `shutdown()` on the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker, even when
+`liveFeedReady()` is called right after the stop. The subscription is on the `PushSubscriptionModel` while it waits,
+so `accept(..)` buffers the events for it, and once the buffer holds `maxBufferedEvents`, 100,000 by default, the
+catch-up fails for good and `accept(..)` throws for every later event the subscription would receive. On the feed, a
+failure recorded while `catchUp(..)` or `catchUpAll()` waits, from a `goLive(..)` for example, ends the wait, and the
+call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
+`IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread interrupted,
+so a later call replays the history. With `declareTopology(false)` on a RabbitMQ source, the source doesn't create
+the queue or its bindings, so create them before the source is built.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).

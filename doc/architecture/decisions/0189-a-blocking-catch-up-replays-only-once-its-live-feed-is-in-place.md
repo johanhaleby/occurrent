@@ -61,14 +61,24 @@ so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
 whether the attempt still owns its id, every 50 ms. After a stopped wait the subscription is in the state a stopped
-replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits again. A
-cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait. The wait asks
-once more after the fence opens, so a stop made just before `liveFeedReady()` still ends it without a replay.
+replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
+again. A cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait. The
+annotation registrar's `close()` stops each background catch-up again every 50 ms while it waits for it, so a
+catch-up whose `catchUp()` started after the first stop still ends. The wait asks once more after the fence opens, so
+a stop made just before `liveFeedReady()` still ends it without a replay.
 
-**An interrupt ends the wait, replays nothing and stays on the thread.** On the feed, `catchUp()` and `catchUpAll()`
-then throw an `IllegalStateException` with the `InterruptedException` as its cause, rather than return. The annotation
-registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only when it throws on an
-interrupted thread, so a return would record a catch-up that never replayed as live.
+**An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
+`IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
+interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
+when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. On
+`CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
+retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
+
+**A full live buffer ends the wait and fails the catch-up.** The subscription is on the live feed while it waits, so
+`PushSubscriptionModel.accept(..)` buffers the events for it. Once the buffer holds `maxBufferedEvents`, 100,000 by
+default, the next event fails the catch-up for good. The wait asks for that every 50 ms too, and the model then
+fails the catch-up the way it fails a replay, with no marker and a registration that refuses every later event.
+On the feed, a failure recorded while `catchUp()` waits, from a `goLive()` for example, ends the wait with that failure.
 
 **The wait holds no lock.** It runs without the model's monitor and without a handover lock, so a `start(..)`,
 `stop()`, `cancelSubscription(id)` or `shutdown()` made while a catch-up waits takes effect at once, in the order
@@ -119,8 +129,9 @@ after the bind, so the queue holds it.
   `latest` is the exception, since it skips the records published before its first poll.
 * It's a breaking change for code that feeds a `PushSubscriptionModel` or a `DomainEventFeed` by hand behind a
   catch-up, such as an HTTP endpoint or an event store listener. That code calls `liveFeedReady()` once, or its
-  catch-up waits and logs. No OpenRewrite recipe can add the call, since it goes in the user's feeder. The upgrade guide
-  for 0.35.0 has the migration.
+  catch-up waits and logs, and on a `PushSubscriptionModel` the events `accept(..)` buffers meanwhile fail the catch-up
+  for good once they reach `maxBufferedEvents`, 100,000 by default. No OpenRewrite recipe can add the call, since it
+  goes in the user's feeder. The upgrade guide for 0.35.0 has the migration.
 * The wrong order is no longer silent. An annotated subscription that would wait for a catch-up whose source isn't
   built yet catches up in the background and logs a warning that names its id. 0.34.0 started and lost events with
   nothing logged.
