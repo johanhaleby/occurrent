@@ -222,8 +222,8 @@ public final class BlockingHandover<T, K> {
      */
     public static final class PreDispatchRefusalException extends IllegalStateException {
         private final BlockingHandover<?, ?> owner;
-        // Set where it comes out of a handler or an alreadyDeliveredByReplay call that a live accept ran or that a drain ran
-        // for a held payload, and read further up the same thread's stack
+        // Set where it comes out of a handler call that a live accept or a drain ran, or out of an alreadyDeliveredByReplay call
+        // that a live accept ran. Read further up the same thread's stack
         private boolean leftOwnCode;
 
         PreDispatchRefusalException(BlockingHandover<?, ?> owner, String message) {
@@ -251,11 +251,11 @@ public final class BlockingHandover<T, K> {
         /**
          * Whether {@code handover} refused the call this came out of, before it ran a handler for that call's
          * payload. {@code false} when another handover threw it. Also {@code false} once it has come out of a
-         * handler that {@link #accept(Object)}, {@link #acceptReportingDelivery(Object)} or
-         * {@link #acceptIfLive(Object)} ran on the calling thread, or that the drain after a replay ran for a payload
-         * held during it, or out of a {@link Source#alreadyDeliveredByReplay(Object)} call those three ran, since
-         * that code ran and the refusal is then that code's failure. The handler calls of the replay itself and the
-         * other {@link Source} callbacks do not set it. So for a handler that feeds a payload back into
+         * handler that {@link #accept(Object)}, {@link #acceptReportingDelivery(Object)}, {@link #acceptIfLive(Object)}
+         * or a drain ran on the calling thread, or out of a {@link Source#alreadyDeliveredByReplay(Object)} call that
+         * one of those three methods ran, since that code ran and the refusal is then that code's failure. The
+         * replay's own handler calls, the drain's {@code alreadyDeliveredByReplay} calls and the other
+         * {@link Source} callbacks do not set it. So for a handler that feeds a payload back into
          * {@code handover} and lets the refusal escape, this answers {@code false} where
          * {@link #thrownBy(BlockingHandover)} answers {@code true}.
          *
