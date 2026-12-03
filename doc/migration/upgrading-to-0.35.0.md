@@ -5362,12 +5362,33 @@ number of CloudEvents than it was given domain events.
 It also throws when a type the converter writes is blank or has whitespace around it, since `DcbCriterion` refuses such
 a type and no criterion could name the event.
 
+The check runs on every append, whatever the command's criteria, so a command whose criteria name only tags or type
+strings you wrote yourself is refused too. `execute` calls `getCloudEventType` for the class of every event it appends,
+so a `getCloudEventType` that throws for such a class makes `execute` fail with that exception.
+
+The DCB services refuse a two-argument `GenericCloudEventConverter` whose writer stores another type than
+`Class.getSimpleName()`, since the getter of that constructor returns the simple name.
+
+They also refuse a converter or type mapper that gives instances of one class different types, for example a mapper
+whose `getCloudEventType(event)` reads a field of the event, or a `toCloudEvent` that writes a type stored in a field of the event.
+`getCloudEventType` of the class can return only one of those types, so a criterion built from the class would read
+only the events written under that one. A stream application service and a read of an event stream don't check the
+type and are unaffected.
+
 ### What to do
 
 Make `getCloudEventType` return the type `toCloudEvent` writes. With a `GenericCloudEventConverter`, pass the function
 your writer uses to the three-argument constructor, for example `Class::getName` next to a writer that stores
 `getClass().getName()`. Events already stored under the type your writer used keep matching, since the getter now
 returns that type. There is no OpenRewrite recipe, since the fix depends on what your converter writes.
+
+For a converter that gives instances of one class different types, give each class one type, or use it only with a
+stream application service.
+
+A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
+id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
+finds the position it stored under the old id. To keep it, pass the old id, for example
+`subscribe<OrderPlaced>("OrderPlaced") { e -> ... }`.
 
 A converter that writes a blank type, or one with whitespace around it, already agrees with its getter, and the append still
 throws. Make `toCloudEvent` and `getCloudEventType` return a type that isn't blank and has no whitespace around it.
@@ -5397,7 +5418,11 @@ concrete declared type stays in.
 This applies to `Saga.eventTypes()`, the filters of `@Subscription`, `@DcbSubscription`, `@Projection` and `@Snapshot`,
 the subscription, query and projection DSLs, `ExecuteFilter.type(..)`, `includeTypes(..)` and `excludeTypes(..)`, and
 `DcbCriteriaBuilder.type(..)` and `types(..)`. A declared type whose concrete types can't all be found is refused as
-before, and `excludeTypes(..)` still excludes its own type.
+before. `excludeTypes(..)` excludes the declared type's own CloudEvent type only for a declared type whose concrete
+types it can't all find.
+
+A Kotlin `subscribe<E>()` declared with the root and no subscription id still asks the converter for the root's type,
+since that type is its default id. Pass a subscription id there.
 
 ### Who is affected
 
@@ -5405,5 +5430,14 @@ before, and `excludeTypes(..)` still excludes its own type.
 - A converter or type mapper that writes every event of a hierarchy under the type of the declared supertype, while its
   `getCloudEventType` returns another type for a concrete class. A filter derived from the supertype no longer reads
   those events. Make `getCloudEventType` return the type you write for each concrete class.
+- Events already stored under the type of a declared interface or abstract class, by a mapping that once wrote the
+  root's type and now writes one type per concrete class, are no longer read by a derived filter. Name that type in
+  the filter or the DCB criterion yourself, for example `DcbCriteria.type("OrderEvent")`, to keep reading them.
+- `excludeTypes(..)` of a sealed root no longer excludes events stored under the root's own type, so a command whose
+  filter excluded them now reads them.
+
+Making `getCloudEventType` return another type changes the default id of a Kotlin `subscribe<E>()`. The section on
+[a DCB append whose converter writes another type than `getCloudEventType` returns](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused)
+says how to keep the position stored under the old id.
 
 See [ADR 190](../architecture/decisions/0190-an-expanded-event-type-set-holds-only-classes-an-event-can-have.md).

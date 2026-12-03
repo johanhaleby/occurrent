@@ -387,17 +387,17 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_keeps_subscribing_to_the_erased_bound_and_its_permitted_subtypes() {
+    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_keeps_subscribing_to_the_concrete_types_the_erased_bound_permits() {
         runner.withBean(RawBoundedSubscription.class, RawBoundedSubscription::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean("subscriptions"), "subscribe", "bounded-subscription"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("OrderEvent"), Filter.type("Placed"), Filter.type("Paid")))));
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
         });
     }
 
     @Test
-    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_builds_its_criteria_from_the_bound() {
-        assertSubscribesTo(RawBoundedDcb.class, "dcbSubscriptions", "subscribeWithMetadata", "bounded-dcb", DcbCriteria.types("OrderEvent", "Placed", "Paid"));
+    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_builds_its_criteria_from_the_concrete_types_the_bound_permits() {
+        assertSubscribesTo(RawBoundedDcb.class, "dcbSubscriptions", "subscribeWithMetadata", "bounded-dcb", DcbCriteria.types("Placed", "Paid"));
     }
 
     @Test
@@ -663,20 +663,20 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_that_binds_the_bound_keeps_subscribing_to_the_bound_and_its_permitted_subtypes() {
+    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_that_binds_the_bound_keeps_subscribing_to_the_concrete_types_the_bound_permits() {
         runner.withBean(PublicSubscriberBindingTheBound.class, PublicSubscriberBindingTheBound::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "bridged-generic-handler"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("OrderEvent"), Filter.type("Placed"), Filter.type("Paid")))));
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
         });
     }
 
     @Test
-    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_through_a_raw_supertype_keeps_subscribing_to_the_bound_and_its_permitted_subtypes() {
+    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_through_a_raw_supertype_keeps_subscribing_to_the_concrete_types_the_bound_permits() {
         runner.withBean(PublicSubscriberThroughRawSupertype.class, PublicSubscriberThroughRawSupertype::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "bridged-generic-handler"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("OrderEvent"), Filter.type("Placed"), Filter.type("Paid")))));
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
         });
     }
 
@@ -2423,12 +2423,12 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_interface_handler_subscribes_to_the_bound_for_a_jdk_proxy_that_implements_the_generic_interface_itself() {
+    void a_generic_interface_handler_subscribes_to_the_concrete_types_the_bound_permits_for_a_jdk_proxy_that_implements_the_generic_interface_itself() {
         runner.withUserConfiguration(NoTargetClassBoundedProxyConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
 
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "proxy-bounded"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("OrderEvent"), Filter.type("Placed"), Filter.type("Paid")))));
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
         });
     }
 
@@ -2443,12 +2443,12 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_interface_handler_subscribes_to_the_bound_for_a_jdk_proxy_that_implements_a_sub_interface_binding_the_bound() {
+    void a_generic_interface_handler_subscribes_to_the_concrete_types_the_bound_permits_for_a_jdk_proxy_that_implements_a_sub_interface_binding_the_bound() {
         runner.withUserConfiguration(NoTargetClassOrderEventProxyConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
 
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "proxy-bounded"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("OrderEvent"), Filter.type("Placed"), Filter.type("Paid")))));
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
         });
     }
 

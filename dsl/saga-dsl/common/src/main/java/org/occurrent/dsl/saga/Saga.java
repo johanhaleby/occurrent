@@ -150,9 +150,10 @@ public interface Saga<E, S extends @Nullable Object, C> {
      * Empty means "no type narrowing". Feeding a saga a broader stream is safe: an input it does not handle folds to the
      * same state and produces no effects.
      * <p>
-     * A saga built by {@link Builder} or {@code FlowSaga.Builder} reports more than it was given whenever it declares a
-     * sealed type, because every concrete type that type permits is in here too. Handler lookup already accepts a
-     * supertype, so those concrete types are the ones a subscription has to ask for.
+     * A saga built by {@link Builder} or {@code FlowSaga.Builder} that declares a sealed type reports every concrete type
+     * that type permits, and leaves the sealed type itself out unless it is a concrete class or the
+     * {@link #replacementFilter()} case below applies. Handler lookup already
+     * accepts a supertype, so those concrete types are the ones a subscription has to ask for.
      * <p>
      * A declared type whose concrete types cannot all be found is refused when the saga is built, since a filter derived
      * from it would miss some of them. Under a {@link #replacementFilter()} no filter is derived, so that type is

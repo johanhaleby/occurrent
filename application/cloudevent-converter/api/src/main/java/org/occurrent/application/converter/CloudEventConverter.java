@@ -61,6 +61,14 @@ public interface CloudEventConverter<T> {
 
     /**
      * Get the cloud event type from a Java instance.
+     * <p>
+     * By default it returns what {@link #getCloudEventType(Class)} returns for the event's class. A read built from a
+     * class, such as a derived filter, a subscription or a DCB criterion, sees an event only when
+     * {@link #toCloudEvent(Object)} writes that same type. An override that returns another type for some events, next
+     * to a {@code toCloudEvent} that writes what this method returns, writes those events under a type no such read
+     * names. Both {@code GenericDcbApplicationService}
+     * implementations refuse to append an event whose written type differs from what {@link #getCloudEventType(Class)}
+     * returns for its class, and write none of the events of that append.
      *
      * @param event An instance of a domain event
      * @return The cloud event type of the domain event (cannot be {@code null})

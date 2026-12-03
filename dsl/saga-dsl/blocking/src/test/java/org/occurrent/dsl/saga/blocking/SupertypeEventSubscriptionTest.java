@@ -105,7 +105,7 @@ class SupertypeEventSubscriptionTest {
                 .evolve(OrderEvent.class, (state, e) -> e.orderId())
                 .build();
 
-        assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+        assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderPlaced.class, PaymentReserved.class);
         assertThat(SagaFilters.filterFor(converter, saga).toString())
                 .contains(converter.getCloudEventType(OrderPlaced.class))
                 .contains(converter.getCloudEventType(PaymentReserved.class));

@@ -101,8 +101,10 @@ public interface ExecuteFilter<E> {
      * enum whose constants have bodies and lists each body in that clause, so only Kotlin's enum is read through its
      * constants. It reads no classpath and
      * consults no index of subtypes, so a subclass declared outside a {@code permits} clause is beyond it. For a declared type {@code T} and a {@link CloudEventTypeGetter}
-     * {@code g}, the filter excludes the CloudEvent types {@code g} returns for {@code T} itself and for every
-     * concrete type that walk reaches below {@code T}. Growing that set only takes events out of the read, so a
+     * {@code g}, the filter excludes the CloudEvent types {@code g} returns for every concrete type that walk reaches
+     * at or below {@code T}, and for {@code T} itself only when the walk can't reach them all or reaches none. So an
+     * event written under the type of a sealed interface or abstract class whose concrete types the walk all reaches is
+     * not excluded. Growing that set only takes events out of the read, so a
      * type the walk cannot reach means an event the caller wanted out stays in, rather than the reverse. Being
      * incomplete is harmless in that one direction, which is a smaller claim than the exclusion doing what its
      * name promises.
