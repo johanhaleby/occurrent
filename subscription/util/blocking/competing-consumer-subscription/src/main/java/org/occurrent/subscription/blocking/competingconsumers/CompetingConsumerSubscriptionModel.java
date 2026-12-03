@@ -134,8 +134,11 @@ import static java.util.Objects.requireNonNull;
  * After {@link #stop()}, and until the next {@link #start(boolean)}, this node holds no lease and delivers nothing for a
  * competing subscription, also one made while it is stopped, with four exceptions. {@code stop()} pauses a
  * subscription in the wrapped model when that model still runs it, which it can after throwing from its own
- * {@code stop()}. The first exception is a subscription the wrapped model cannot pause, which keeps its lease and stays
- * running, since it still delivers, and {@code stop()} throws. The second is a subscription the user resumes with
+ * {@code stop()}. The first exception is a subscription the wrapped model still runs, and doesn't report as paused,
+ * once {@code stop()} has paused it there. It keeps its lease and stays running, since it still delivers, and
+ * {@code stop()} throws. One the wrapped model reports as both running and paused, as a catch-up model does while a
+ * replay runs for it, keeps its lease until the pause has taken effect there, as described below, and {@code stop()}
+ * doesn't throw for it. The second is a subscription the user resumes with
  * {@link #resumeSubscription(String)}. It competes for its lease and runs once this node wins it, whether that happens
  * straight away or on a later grant. The third is an event that waits for its lease, which this model lets through in
  * the cases listed below. Over a wrapped model that doesn't redeliver, one of them is a resume by the user of another
@@ -150,6 +153,18 @@ import static java.util.Objects.requireNonNull;
  * still reports it held. When the MongoDB lease strategies fail to remove a lease, they report it as not held, stop
  * refreshing it and remove it again on their next refresh. Another node can take the subscription over once that
  * removal succeeds, or at the latest once the lease has expired.
+ * <br>
+ * <br>
+ * A {@code stop()} that finds a subscription running and paused in the wrapped model once it has paused it there keeps
+ * that subscription's lease on this node until the wrapped model has applied the pause, so no other node delivers the
+ * subscription while this node still can. A catch-up model reads that way while a replay runs for the subscription,
+ * whether {@code stop()} is made from the replay's action or from another thread. Made from the action, it keeps the
+ * lease until the catch-up has applied the pause {@code stop()} asked for there, so no other node delivers the
+ * subscription while this node is still in the action. That has no time limit of its own, and lasts at least while
+ * the action runs. Each
+ * try that finds the pause not yet applied tries again after a backoff that starts at 100 milliseconds and doubles up
+ * to 2 seconds, and a {@code WARN} is logged every fifth failed try. The first try that finds the pause applied gives
+ * the lease up.
  * <br>
  * <br>
  * While this model is started, a competing subscription that is neither cancelled nor paused by the user is registered
@@ -1686,7 +1701,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         try {
             if (cc.isRunning() && isRunningInTheWrappedModel(subscriptionId)) {
                 pauseInTheWrappedModel(subscriptionId);
-                if (isRunningInTheWrappedModel(subscriptionId)) {
+                // A wrapped model that took the pause and hasn't applied it yet reads as running and paused, as a
+                // catch-up model does while a replay runs for the subscription, since it holds the subscription paused
+                // once the replay hands over or parks. One whose action handed a call over before reads as running and
+                // not paused until the pause handed over after that call has run
+                if (isRunningInTheWrappedModel(subscriptionId) && !isPausedInTheWrappedModel(subscriptionId)) {
                     throw new IllegalStateException("Subscription " + subscriptionId + " still runs in the wrapped subscription model after it was paused there, so this node keeps its lease");
                 }
             }
@@ -1695,7 +1714,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             failedToPause.add(e);
             throw e;
         }
-        unregisterCompetingConsumer(cc, c -> {
+        Consumer<CompetingConsumer> pausedByThisStop = c -> {
             logDebug("Stopped CompetingConsumer subscription (subscriberId={}, subscriptionId={})", c.getSubscriberId(), c.getSubscriptionId());
             if (c.isRunning()) {
                 competingConsumers.put(c.subscriptionIdAndSubscriberId, c.registerPaused(true));
@@ -1705,7 +1724,16 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             } else if (c.isMeantToRunBefore(stop)) {
                 competingConsumers.put(c.subscriptionIdAndSubscriberId, c.registerPaused(true));
             }
-        });
+        };
+        // A catch-up replay whose action called this stop() parks only once that action has returned, so the try gives
+        // the lease up then, and no other node delivers the subscription while this node is still in the action
+        if (isRunningInTheWrappedModel(subscriptionId) && isPausedInTheWrappedModel(subscriptionId)) {
+            logDebug("CompetingConsumer is unregistered once its pause takes effect in the wrapped model (subscriberId={}, subscriptionId={})", cc.getSubscriberId(), subscriptionId);
+            pausedByThisStop.accept(cc);
+            reconcileLater(cc.subscriptionIdAndSubscriberId, false);
+        } else {
+            unregisterCompetingConsumer(cc, pausedByThisStop);
+        }
     }
 
     /**
@@ -5128,6 +5156,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 if (runs && holdsLease && pausedByTheLossOfItsLease(key) && isPausedInTheWrappedModel(key.subscriptionId())) {
                     throw new NotPausedThereYet(key);
                 }
+                // The same for one that no longer competes, such as one a stop() called from its replay's action paused,
+                // whose lease is given up only once the pause has taken effect, so no other node delivers it meanwhile
+                if (runs && registrations.containsKey(key) && !competesNow(key) && isPausedInTheWrappedModel(key.subscriptionId())) {
+                    throw new IllegalStateException("CompetingConsumer (subscriberId=" + key.subscriberId() + ", subscriptionId=" + key.subscriptionId() + ") still runs in the wrapped subscription model until the pause it was asked for there takes effect, so it keeps its lease until it is paused there");
+                }
                 @Nullable BooleanSupplier call = nextCall(key, runs, holdsLease, stillRunsAfterItsPause);
                 if (call == null) {
                     return;
@@ -5166,6 +5199,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     private boolean pausedByTheLossOfItsLease(SubscriptionIdAndSubscriberId key) {
         @Nullable CompetingConsumer competingConsumer = competingConsumers.get(key);
         return competingConsumer != null && competingConsumer.isPausedByTheLossOfItsLease();
+    }
+
+    private boolean competesNow(SubscriptionIdAndSubscriberId key) {
+        @Nullable CompetingConsumer competingConsumer = competingConsumers.get(key);
+        return competingConsumer != null && competes(competingConsumer);
     }
 
     // Null once this model is shut down. Waits for each pause, resume or cancel that the try lets go first, see
