@@ -60,17 +60,31 @@ public final class MongoTransientFailure {
      * timeout, a primary that stepped down, or a command that failed with an error code that passes on its own. Anything
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
      * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
-     * {@link MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs out,
-     * is not transient either, since another attempt would run past that time. On a client with a {@code timeoutMS} above 0 the
+     * {@link MongoOperationTimeoutException} is not transient either, since a caller waits on the call and another attempt
+     * would run past the {@code timeoutMS} set on the client. On a client that sets {@code timeoutMS}, 0 included, the
      * driver throws one for every server selection timeout, so there no server selection timeout is transient.
      */
     public static boolean isTransient(Throwable throwable) {
+        return isTransient(throwable, false);
+    }
+
+    /**
+     * {@link #isTransient(Throwable)}, except that a {@link MongoOperationTimeoutException} is transient too, unless its
+     * message names wrong credentials or a certificate the client refuses. The MongoDB subscription models use it, so
+     * they retry a server selection timeout whether or not the client sets {@code timeoutMS}, as their test counted
+     * every timeout as transient in 0.34.0.
+     */
+    public static boolean isTransientIncludingOperationTimeout(Throwable throwable) {
+        return isTransient(throwable, true);
+    }
+
+    private static boolean isTransient(Throwable throwable, boolean operationTimeoutIsTransient) {
         // Spring translates the driver's exception into one of its own and keeps the driver's as the cause
         boolean transientCauseFound = false;
         int hops = 0;
         for (Throwable cause = throwable; cause != null && hops < 64; cause = cause.getCause() == cause ? null : cause.getCause(), hops++) {
             // Extends MongoTimeoutException, so it is told apart before the server selection timeout below
-            if (cause instanceof MongoOperationTimeoutException
+            if ((cause instanceof MongoOperationTimeoutException && !operationTimeoutIsTransient)
                     || (cause instanceof MongoTimeoutException timeout && namesAPermanentReason(timeout))) {
                 return false;
             }

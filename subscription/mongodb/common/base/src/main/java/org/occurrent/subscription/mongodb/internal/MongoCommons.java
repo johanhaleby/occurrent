@@ -237,12 +237,12 @@ public class MongoCommons {
      * timeout, a primary that stepped down, or a command that failed with an error code that passes on its own. Anything
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
      * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
-     * {@code MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs
-     * out, is not transient either. On a client with a {@code timeoutMS} above 0 the driver throws one for every server
-     * selection timeout, so there no server selection timeout is transient.
+     * {@code MongoOperationTimeoutException} is transient too, as every timeout was in 0.34.0, unless its message names
+     * one of those. On a client that sets {@code timeoutMS}, 0 included, the driver throws one for every server selection
+     * timeout, so a subscription model retries that timeout whether or not the client sets {@code timeoutMS}.
      */
     public static boolean isTransientFailure(Throwable throwable) {
-        return MongoTransientFailure.isTransient(throwable);
+        return MongoTransientFailure.isTransientIncludingOperationTimeout(throwable);
     }
 
     /**

@@ -21,10 +21,13 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.MongoSocketReadException;
+import com.mongodb.MongoWriteConcernException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import com.mongodb.event.CommandSucceededEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -47,9 +50,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -69,11 +74,15 @@ class SpringMongoSnapshotStoreRetryTest {
     private static final Snapshot<String> SNAPSHOT = new Snapshot<>("state", 3L, 1);
     private static final int UNAUTHORIZED = 13;
     private static final int INTERRUPTED_AT_SHUTDOWN = 11600;
+    private static final int SHUTDOWN_IN_PROGRESS = 91;
 
     private final ConcurrentHashMap<String, AtomicInteger> commandsStarted = new ConcurrentHashMap<>();
     private final AtomicInteger retries = new AtomicInteger();
+    private final AtomicInteger resets = new AtomicInteger();
+    private final AtomicReference<Runnable> afterTheNextUpdateIsAnswered = new AtomicReference<>();
     private ConnectionString connectionString;
     private MongoClient client;
+    private MongoClient resettingClient;
     private MongoTemplate template;
 
     @BeforeEach
@@ -87,14 +96,36 @@ class SpringMongoSnapshotStoreRetryTest {
                             commandsStarted.computeIfAbsent(event.getCommandName(), command -> new AtomicInteger()).incrementAndGet();
                         }
                     }
+
+                    @Override
+                    public void commandSucceeded(CommandSucceededEvent event) {
+                        runAfterAnUpdateIsAnswered(event.getCommandName());
+                    }
+
+                    @Override
+                    public void commandFailed(CommandFailedEvent event) {
+                        runAfterAnUpdateIsAnswered(event.getCommandName());
+                    }
                 }).build());
+        resettingClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).retryWrites(false).build());
         template = new MongoTemplate(client, requireNonNull(connectionString.getDatabase()));
+    }
+
+    // Runs once, on the thread that got the answer of the update, before the call that sent it sees that answer
+    private void runAfterAnUpdateIsAnswered(String commandName) {
+        if ("update".equals(commandName)) {
+            Runnable hook = afterTheNextUpdateIsAnswered.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
+        }
     }
 
     @AfterEach
     void close() {
         FailPoint.off(client);
         client.close();
+        resettingClient.close();
     }
 
     @Test
@@ -111,15 +142,35 @@ class SpringMongoSnapshotStoreRetryTest {
     }
 
     @Test
-    void save_retries_a_lost_connection_with_the_strategy_it_was_given_and_stores_the_snapshot() {
+    void save_sends_the_write_once_and_throws_a_lost_connection_even_when_the_strategy_retries() {
+        // A save that MongoDB applied and answered with an error would undo a delete made in between if it were sent again, so the caller gets the error
         SpringMongoSnapshotStore<String> store = storeWith(countedRetry());
         FailPoint.closingTheConnectionOf(client, "update", FailPoint.times(1));
 
-        store.save(KEY, SNAPSHOT);
+        assertLostConnection(() -> store.save(KEY, SNAPSHOT));
+        assertThat(started("update")).isEqualTo(1);
+        assertThat(retries).hasValue(0);
+    }
 
-        assertThat(storeWith(RetryStrategy.none()).findLatest(KEY)).contains(SNAPSHOT);
-        assertThat(retries).hasValue(1);
-        assertThat(started("update")).isEqualTo(2);
+    @Test
+    void save_leaves_a_delete_made_after_the_write_was_applied_and_answered_with_a_retryable_error_in_place() {
+        // The reset's delete runs after the attempt MongoDB applied and before the one a retrying store would send next
+        SpringMongoSnapshotStore<String> store = storeWith(countedRetry());
+        SpringMongoSnapshotStore<String> reset = new SpringMongoSnapshotStore<>(new MongoTemplate(resettingClient, requireNonNull(connectionString.getDatabase())), String.class, COLLECTION, RetryStrategy.none());
+        FailPoint.answeringWithAWriteConcernError(client, "update", FailPoint.times(1), SHUTDOWN_IN_PROGRESS);
+        afterTheNextUpdateIsAnswered.set(() -> {
+            reset.delete(KEY);
+            resets.incrementAndGet();
+        });
+
+        Throwable thrown = catchThrowable(() -> store.save(KEY, SNAPSHOT));
+
+        assertThat(resets).as("deletes made after the update was answered").hasValue(1);
+        assertThat(storeWith(RetryStrategy.none()).findLatest(KEY)).as("snapshot after the reset").isEmpty();
+        // MongoDB answered the save with a write concern error, which is the outcome the caller gets, and the save is not sent again
+        assertThat(thrown).isInstanceOf(DataAccessResourceFailureException.class).cause().isInstanceOf(MongoWriteConcernException.class);
+        assertThat(started("update")).isEqualTo(1);
+        assertThat(retries).hasValue(0);
     }
 
     @Test
@@ -203,6 +254,15 @@ class SpringMongoSnapshotStoreRetryTest {
 
         assertThat(found).contains(SNAPSHOT);
         assertThat(started("find")).isEqualTo(2);
+    }
+
+    @Test
+    void the_store_made_without_a_strategy_throws_a_lost_connection_of_a_save_after_one_attempt() {
+        SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(template, String.class, COLLECTION);
+        FailPoint.closingTheConnectionOf(client, "update", FailPoint.times(1));
+
+        assertLostConnection(() -> store.save(KEY, SNAPSHOT));
+        assertThat(started("update")).isEqualTo(1);
     }
 
     @Test

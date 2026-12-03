@@ -193,6 +193,86 @@ class MongoTransientFailureTest {
     }
 
     @Test
+    void an_operation_timeout_is_transient_when_the_operation_timeout_counts() {
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(new MongoOperationTimeoutException("Operation exceeded the timeout limit"))).isTrue();
+    }
+
+    @Test
+    void an_operation_timeout_is_transient_when_the_operation_timeout_counts_and_it_is_the_cause_of_a_wrapper() {
+        RuntimeException wrapper = new RuntimeException("translated", new MongoOperationTimeoutException("Operation exceeded the timeout limit"));
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(wrapper)).isTrue();
+    }
+
+    @Test
+    void an_operation_timeout_caused_by_a_socket_read_timeout_is_transient_when_the_operation_timeout_counts() {
+        MongoSocketReadTimeoutException socketTimeout = new MongoSocketReadTimeoutException("Timeout while receiving message", ADDRESS, new IOException("Read timed out"));
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(new MongoOperationTimeoutException("Operation exceeded the timeout limit", socketTimeout))).isTrue();
+    }
+
+    @Test
+    void a_server_selection_operation_timeout_is_transient_when_the_operation_timeout_counts() {
+        // With timeoutMS set on the client the driver throws this for a server selection timeout, with the message of a plain one
+        MongoOperationTimeoutException timeout = new MongoOperationTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSocketOpenException: Exception opening socket}, caused by {java.net.ConnectException: Connection refused}}]");
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(timeout)).isTrue();
+        assertThat(MongoTransientFailure.isTransient(timeout)).as("isTransient").isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_a_security_failure_is_not_transient_when_the_operation_timeout_counts() {
+        // Wrong credentials fail every attempt, whichever of the two timeout types names them
+        MongoOperationTimeoutException timeout = operationTimeoutWith("exception={com.mongodb.MongoSecurityException: Exception authenticating MongoCredential{mechanism=SCRAM-SHA-256, userName='root'}}");
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(timeout)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_an_untrusted_certificate_is_not_transient_when_the_operation_timeout_counts() {
+        // A certificate the client does not trust is the same on every attempt
+        MongoOperationTimeoutException timeout = operationTimeoutWith("exception={com.mongodb.MongoSocketWriteException: Exception sending message}, caused by {javax.net.ssl.SSLHandshakeException: PKIX path building failed}");
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(timeout)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_a_certificate_for_another_host_is_not_transient_when_the_operation_timeout_counts() {
+        MongoOperationTimeoutException timeout = operationTimeoutWith("exception={com.mongodb.MongoSocketOpenException: Exception opening socket}, caused by {javax.net.ssl.SSLPeerUnverifiedException: Certificate does not match}");
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(timeout)).isFalse();
+    }
+
+    @Test
+    void a_permanent_operation_timeout_is_not_transient_when_the_operation_timeout_counts_and_it_is_the_cause_of_a_wrapper() {
+        RuntimeException wrapper = new RuntimeException("translated", operationTimeoutWith("caused by {javax.net.ssl.SSLHandshakeException: PKIX path building failed}"));
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(wrapper)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_above_a_permanent_server_selection_timeout_is_not_transient_when_the_operation_timeout_counts() {
+        MongoOperationTimeoutException above = new MongoOperationTimeoutException("Operation exceeded the timeout limit",
+                serverSelectionTimeoutWith("caused by {javax.net.ssl.SSLHandshakeException: PKIX path building failed}"));
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(above)).isFalse();
+    }
+
+    @Test
+    void everything_but_an_operation_timeout_is_judged_the_same_when_the_operation_timeout_counts() {
+        MongoCommandException passesOnItsOwn = new MongoCommandException(commandFailure(133), ADDRESS);
+        MongoCommandException permanent = new MongoCommandException(commandFailure(13), ADDRESS);
+        MongoTimeoutException serverSelection = serverSelectionTimeoutWith("exception={com.mongodb.MongoSocketOpenException: Exception opening socket}, caused by {java.net.ConnectException: Connection refused}");
+
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(passesOnItsOwn)).as("a code that passes on its own").isTrue();
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(permanent)).as("a permanent code").isFalse();
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(serverSelection)).as("a server selection timeout").isTrue();
+        assertThat(MongoTransientFailure.isTransientIncludingOperationTimeout(new RuntimeException("boom", new IllegalArgumentException("root")))).as("a plain exception").isFalse();
+    }
+
+    @Test
     void a_failure_that_is_its_own_cause_ends_the_walk() {
         RuntimeException selfCausing = new RuntimeException("loop") {
             @Override
@@ -225,6 +305,11 @@ class MongoTransientFailureTest {
 
     private static MongoTimeoutException serverSelectionTimeoutWith(String serverDescription) {
         return new MongoTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, " + serverDescription + "}]");
+    }
+
+    private static MongoOperationTimeoutException operationTimeoutWith(String serverDescription) {
+        return new MongoOperationTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
                 + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, " + serverDescription + "}]");
     }
 

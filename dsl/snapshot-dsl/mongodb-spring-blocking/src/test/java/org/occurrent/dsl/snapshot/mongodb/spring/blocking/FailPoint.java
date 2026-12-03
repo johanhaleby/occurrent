@@ -58,6 +58,11 @@ final class FailPoint {
         configure(client, mode, new Document("failCommands", List.of(command)).append("blockConnection", true).append("blockTimeMS", blockTimeMillis));
     }
 
+    /** Applies {@code command} and then answers it with a write concern error of code {@code errorCode}, while {@code mode} lasts */
+    static void answeringWithAWriteConcernError(MongoClient client, String command, Object mode, int errorCode) {
+        configure(client, mode, new Document("failCommands", List.of(command)).append("writeConcernError", new Document("code", errorCode).append("errmsg", "failed on purpose")));
+    }
+
     static void off(MongoClient client) {
         client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
     }

@@ -5267,21 +5267,24 @@ code compiles unchanged, there is no OpenRewrite recipe, and nothing stored chan
 `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` accepted no retry strategy in 0.34.0, so the
 first failing call to MongoDB, for example during a failover, reached the caller. In 0.35.0 each retries, by default, a call that fails
 with a failure that can pass on its own, such as a lost connection, a server selection timeout or a primary that stepped down.
-A refused command or a failed login is not retried, and neither is a `MongoOperationTimeoutException`, which the driver throws
-when the `timeoutMS` you set on the client runs out. With a `timeoutMS` above 0, the driver throws one for every server selection
-timeout too, so on such a client a server selection timeout is not retried. A `timeoutMS` of 0 means no limit, so server
-selection never times out and a call waits until MongoDB answers.
+The snapshot stores retry a read and a delete but not a save. MongoDB can apply a save and still answer with an error, and a
+save sent again would bring back a snapshot that a delete in between, such as a reset's, removed.
 
-The snapshot stores try a call up to 10 times and wait between attempts with a backoff from 100 milliseconds up to 2 seconds.
+A refused command or a failed login is not retried, and neither is a `MongoOperationTimeoutException`, which the driver throws
+when the `timeoutMS` you set on the client runs out. On a client that sets `timeoutMS`, 0 included, the driver throws one for
+every server selection timeout too, so on such a client a server selection timeout is not retried. A `timeoutMS` of 0 sets no
+limit on the whole call, but server selection still stops after `serverSelectionTimeoutMS`, 30 seconds unless you set another.
+
+The snapshot stores try a read or a delete up to 10 times and wait between attempts with a backoff from 100 milliseconds up to 2 seconds.
 The blocking store waits 11.1 seconds in all, and the reactive store adds random jitter to each wait, so its total differs
 from call to call. Each attempt can also take as long as the client's server selection timeout, 30 seconds unless you set
-another. On a client without `timeoutMS`, a call made while MongoDB can't be reached then fails after about 5 minutes, where
-0.34.0 failed after about 30 seconds. With a `timeoutMS` above 0, it fails at the first server selection timeout, after `timeoutMS`.
+another. On a client without `timeoutMS`, a read or a delete made while MongoDB can't be reached then fails after about 5 minutes,
+where 0.34.0 failed after about 30 seconds. On a client that sets `timeoutMS`, it fails at the first server selection timeout.
 
 On a client without `timeoutMS`, a `PositionBackfill` with the default strategy retries until MongoDB answers, because it is a one-off job that should
 survive a failover. A connection string with a host nobody answers on or a replica set name no member has looks the same as
 a server that is down, so a backfill started with it retries, with a warning about every 32 seconds, until you stop it.
-With the default strategy and a `timeoutMS` above 0, the first server selection timeout ends the run, and running it again resumes from its checkpoint.
+On a client that sets `timeoutMS`, the first server selection timeout ends a run with the default strategy, and running it again resumes from its checkpoint.
 A retried call in `PositionBackfill` can reserve a position that it then does not use, so the positions can have gaps. It never reuses one.
 
 ### Who is affected

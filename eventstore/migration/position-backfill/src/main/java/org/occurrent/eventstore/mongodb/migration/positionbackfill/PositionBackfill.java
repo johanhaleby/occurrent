@@ -60,9 +60,9 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * stepped down, is retried with the {@link RetryStrategy} the backfill was given, so a momentary outage does not end a
  * run that may have hours of collection left. With a strategy built by {@link RetryStrategy#retry()} or
  * {@link RetryStrategy#none()}, any other error ends the run at once, and running it again resumes from the checkpoint.
- * A strategy you implement yourself decides on its own which errors to retry. On a client with a {@code timeoutMS} above 0,
- * a server selection timeout is a {@code MongoOperationTimeoutException}, which such a strategy does not retry, so the
- * first one ends the run. A retried reservation of positions can leave a block of positions unused when the first attempt
+ * A strategy you implement yourself decides on its own which errors to retry. On a client that sets {@code timeoutMS},
+ * 0 included, a server selection timeout is a {@code MongoOperationTimeoutException}, which such a strategy does not
+ * retry, so the first one ends the run. A retried reservation of positions can leave a block of positions unused when the first attempt
  * reached the server and only its reply was lost, so there can be a gap but no position is given twice.
  * <p>
  * Typical usage for a one-off migration run:
@@ -97,9 +97,10 @@ public final class PositionBackfill {
      * On a client without {@code timeoutMS}, a connection string that names a host nobody answers on, a replica set
      * name no member has, or a TLS setting the server doesn't speak fails the same way as a server that is down, so the
      * backfill retries it until the operator stops it, logging a warning about every 32 seconds with the client's
-     * default 30 second server selection timeout. With a {@code timeoutMS} above 0, the first server selection timeout is a
-     * {@code MongoOperationTimeoutException}, which is not retried, so the run ends with it. A {@code timeoutMS} of 0
-     * means no limit, so the call waits until MongoDB answers.
+     * default 30 second server selection timeout. On a client that sets {@code timeoutMS}, 0 included, the first server
+     * selection timeout is a {@code MongoOperationTimeoutException}, which is not retried, so the run ends with it. A
+     * {@code timeoutMS} of 0 sets no limit on the whole call, but server selection still stops after the server
+     * selection timeout.
      * To make a run end with an error on a client without {@code timeoutMS}, pass a strategy with a limit to the other
      * constructor, for example
      * {@code RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)}.
@@ -112,8 +113,8 @@ public final class PositionBackfill {
      * With a strategy built by {@link RetryStrategy#retry()} or {@link RetryStrategy#none()}, only an error a later
      * attempt can pass is retried, a network error, a server selection timeout, a primary that stepped down or a command
      * that failed with a code MongoDB says passes on its own. A {@code MongoOperationTimeoutException} from a
-     * {@code timeoutMS} set on the client is not retried, and with a {@code timeoutMS} above 0 every server selection
-     * timeout is one, so none is retried. Each retry is logged at WARN with the error that caused it. Any other error,
+     * {@code timeoutMS} set on the client is not retried, and on a client that sets {@code timeoutMS}, 0 included,
+     * every server selection timeout is one, so none is retried. Each retry is logged at WARN with the error that caused it. Any other error,
      * such as a refused command or a missing privilege, ends the run at once, and running it again resumes from the
      * checkpoint.
      *

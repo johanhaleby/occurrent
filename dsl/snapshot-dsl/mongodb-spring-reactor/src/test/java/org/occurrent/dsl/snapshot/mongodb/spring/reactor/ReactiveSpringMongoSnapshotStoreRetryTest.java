@@ -20,8 +20,11 @@ import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoSocketReadException;
+import com.mongodb.MongoWriteConcernException;
+import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import com.mongodb.event.CommandSucceededEvent;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import org.bson.BsonString;
@@ -45,11 +48,14 @@ import reactor.util.retry.Retry;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -70,15 +76,20 @@ class ReactiveSpringMongoSnapshotStoreRetryTest {
     private static final Snapshot<String> SNAPSHOT = new Snapshot<>("state", 3L, 1);
     private static final int UNAUTHORIZED = 13;
     private static final int INTERRUPTED_AT_SHUTDOWN = 11600;
+    private static final int SHUTDOWN_IN_PROGRESS = 91;
 
     private final ConcurrentHashMap<String, AtomicInteger> commandsStarted = new ConcurrentHashMap<>();
     private final AtomicInteger retries = new AtomicInteger();
+    private final AtomicInteger resets = new AtomicInteger();
+    private final AtomicReference<Runnable> afterTheNextUpdateIsAnswered = new AtomicReference<>();
+    private ConnectionString connectionString;
     private MongoClient client;
+    private MongoClient resettingClient;
     private ReactiveMongoTemplate template;
 
     @BeforeEach
     void connect() {
-        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("snapshot-retry-" + UUID.randomUUID().toString().substring(0, 8)));
+        connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("snapshot-retry-" + UUID.randomUUID().toString().substring(0, 8)));
         client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).retryWrites(false)
                 .addCommandListener(new CommandListener() {
                     @Override
@@ -87,14 +98,36 @@ class ReactiveSpringMongoSnapshotStoreRetryTest {
                             commandsStarted.computeIfAbsent(event.getCommandName(), command -> new AtomicInteger()).incrementAndGet();
                         }
                     }
+
+                    @Override
+                    public void commandSucceeded(CommandSucceededEvent event) {
+                        runAfterAnUpdateIsAnswered(event.getCommandName());
+                    }
+
+                    @Override
+                    public void commandFailed(CommandFailedEvent event) {
+                        runAfterAnUpdateIsAnswered(event.getCommandName());
+                    }
                 }).build());
+        resettingClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).retryWrites(false).build());
         template = new ReactiveMongoTemplate(client, requireNonNull(connectionString.getDatabase()));
+    }
+
+    // Runs once, off the driver thread, and holds the answer of the update back from the call that sent it until it is done
+    private void runAfterAnUpdateIsAnswered(String commandName) {
+        if ("update".equals(commandName)) {
+            Runnable hook = afterTheNextUpdateIsAnswered.getAndSet(null);
+            if (hook != null) {
+                CompletableFuture.runAsync(hook).join();
+            }
+        }
     }
 
     @AfterEach
     void close() {
         FailPoint.off(client);
         client.close();
+        resettingClient.close();
     }
 
     @Test
@@ -111,15 +144,35 @@ class ReactiveSpringMongoSnapshotStoreRetryTest {
     }
 
     @Test
-    void save_retries_a_lost_connection_with_the_retry_it_was_given_and_stores_the_snapshot() {
+    void save_sends_the_write_once_and_fails_with_a_lost_connection_even_when_the_retry_retries() {
+        // A save that MongoDB applied and answered with an error would undo a delete made in between if it were sent again, so the caller gets the error
         ReactiveSpringMongoSnapshotStore<String> store = storeWith(countedRetry());
         FailPoint.closingTheConnectionOf(client, "update", FailPoint.times(1));
 
-        store.save(KEY, SNAPSHOT).block(TIMEOUT);
+        assertLostConnection(() -> store.save(KEY, SNAPSHOT).block(TIMEOUT));
+        assertThat(started("update")).isEqualTo(1);
+        assertThat(retries).hasValue(0);
+    }
 
-        assertThat(storeWith(Retry.max(0)).findLatest(KEY).block(TIMEOUT)).isEqualTo(SNAPSHOT);
-        assertThat(retries).hasValue(1);
-        assertThat(started("update")).isEqualTo(2);
+    @Test
+    void save_leaves_a_delete_made_after_the_write_was_applied_and_answered_with_a_retryable_error_in_place() {
+        // The reset's delete runs after the attempt MongoDB applied and before the one a retrying store would send next
+        ReactiveSpringMongoSnapshotStore<String> store = storeWith(countedRetry());
+        ReactiveSpringMongoSnapshotStore<String> reset = new ReactiveSpringMongoSnapshotStore<>(new ReactiveMongoTemplate(resettingClient, requireNonNull(connectionString.getDatabase())), String.class, COLLECTION, Retry.max(0).filter(error -> false));
+        FailPoint.answeringWithAWriteConcernError(client, "update", FailPoint.times(1), SHUTDOWN_IN_PROGRESS);
+        afterTheNextUpdateIsAnswered.set(() -> {
+            reset.delete(KEY).block(TIMEOUT);
+            resets.incrementAndGet();
+        });
+
+        Throwable thrown = catchThrowable(() -> store.save(KEY, SNAPSHOT).block(TIMEOUT));
+
+        assertThat(resets).as("deletes made after the update was answered").hasValue(1);
+        assertThat(storeWith(Retry.max(0).filter(error -> false)).findLatest(KEY).block(TIMEOUT)).as("snapshot after the reset").isNull();
+        // MongoDB answered the save with a write concern error, which is the outcome the caller gets, and the save is not sent again
+        assertThat(thrown).isInstanceOf(DataAccessResourceFailureException.class).cause().isInstanceOf(MongoWriteConcernException.class);
+        assertThat(started("update")).isEqualTo(1);
+        assertThat(retries).hasValue(0);
     }
 
     @Test
@@ -198,6 +251,15 @@ class ReactiveSpringMongoSnapshotStoreRetryTest {
                 .satisfies(e -> assertThat(Exceptions.isRetryExhausted(e)).as("retry exhausted").isTrue())
                 .cause().isInstanceOf(DataAccessResourceFailureException.class).cause().isInstanceOf(MongoSocketReadException.class);
         assertThat(started("find")).isEqualTo(1);
+    }
+
+    @Test
+    void the_store_made_without_a_retry_fails_a_save_with_the_lost_connection_after_one_attempt() {
+        ReactiveSpringMongoSnapshotStore<String> store = new ReactiveSpringMongoSnapshotStore<>(template, String.class, COLLECTION);
+        FailPoint.closingTheConnectionOf(client, "update", FailPoint.times(1));
+
+        assertLostConnection(() -> store.save(KEY, SNAPSHOT).block(TIMEOUT));
+        assertThat(started("update")).isEqualTo(1);
     }
 
     @Test
