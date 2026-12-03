@@ -96,17 +96,14 @@ public enum RoutingOutcome {
      * replaying, say. Never a stand-in for {@link #NOT_DELIVERABLE} or {@link #REFUSED}. Nothing here is broken,
      * wrong, or permanently undeliverable, so a caller must redeliver rather than park or discard. A caller may retry
      * arbitrarily many times, though a target that is stopped rather than merely replaying needs an operator to
-     * restart it, redelivery alone will not resolve that case. Each attempt is evaluated fresh. The engine skips an
-     * event whose id and source it still holds in the in-memory set of applied events described below, and applies
-     * any other.
+     * restart it, redelivery alone will not resolve that case. Each attempt is evaluated fresh.
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when a
-     * replay holds back an event that handler fed back into the same engine while handling the reported event. Once
-     * the events fed back are applied, the engine adds the reported event's id and source to an in-memory set it keeps
-     * for that handover, and skips an offer whose id and source are in the set. The set holds the last
-     * {@code dedupCacheSize} entries added and drops the oldest first, so an offer after that many later events were
-     * added, after a restart, or to a new handover runs the handler again. The handler may also have run before this
-     * outcome was reported, so a handler with side effects has to tolerate running more than once for the same event.
+     * replay holds back an event that handler fed back into the same engine while handling the reported event.
+     * <p>
+     * The handler may already have run for a deferred event, and it can run again when the event is offered again, so
+     * a handler with side effects has to tolerate that. Which offers the target skips, and for how long, is the
+     * target's to say, so read the javadoc of the model or feed that reported this outcome.
      */
     DEFERRED,
 
