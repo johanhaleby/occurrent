@@ -34,8 +34,8 @@ import static java.util.Objects.requireNonNull;
  * stored under only when the getter returns the type the converter's conversion writes. A
  * {@code GenericCloudEventConverter} built with its two-argument constructor doesn't promise that, because its getter
  * is the simple class name whatever its conversion writes. Give such a converter the getter with its three-argument
- * constructor. Events stored or written under any other type string aren't matched, whether the getter returned that
- * string before a rename or returns it after, and the append condition doesn't see them either.
+ * constructor. A class selector's type predicate is the string the getter returns at resolution, so that selector
+ * doesn't match an event stored under another string.
  * <p>
  * A boundary is one of these:
  * <ul>
