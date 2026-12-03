@@ -40,6 +40,7 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.springframework.beans.factory.BeanCreationException;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -343,6 +344,11 @@ class FirstPositionCanBeOverwrittenLiveStartTest {
         @SuppressWarnings("unchecked")
         Subscriptions<LateBeanAnnotationRegistrationTest.TestEvent> subscriptions() {
             return mock(Subscriptions.class);
+        }
+
+        @Bean
+        DurableSubscriptionModel durableSubscriptionModel() {
+            return mock(DurableSubscriptionModel.class);
         }
 
         @Bean

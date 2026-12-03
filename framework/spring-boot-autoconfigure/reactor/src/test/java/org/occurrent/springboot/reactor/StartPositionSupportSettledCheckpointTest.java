@@ -37,6 +37,16 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.StartAtCheckpoint;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.FluxSubscriptionModel;
+import org.occurrent.subscription.api.reactor.RegisteringSubscribable;
+import org.occurrent.subscription.api.reactor.Subscribable;
+import org.occurrent.subscription.api.reactor.SubscriptionModel;
+import org.occurrent.subscription.push.reactor.CatchupThenPushSubscriptionModel;
+import org.occurrent.subscription.reactor.durable.ReactorDurableSubscriptionModel;
+import org.springframework.aop.TargetSource;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.NoSuchBeanDefinitionException;
+import org.springframework.beans.factory.NoUniqueBeanDefinitionException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationContext;
 import reactor.core.publisher.Mono;
@@ -46,12 +56,15 @@ import java.util.OptionalLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * A live start that pins the start boundary as the first checkpoint starts at the checkpoint the pin settled, for the
  * stream, capability-agnostic and DCB starts at NOW and DEFAULT. Reading storage again when the subscription model
  * subscribes could find the checkpoint of another node that delivers from a later position. When the pin kept a stored
- * checkpoint it can't order against the boundary, the start is the model default, which resumes from it.
+ * checkpoint it can't order against the boundary, the start is the model default, which resumes from it. The pin is
+ * only a first checkpoint for a {@link ReactorDurableSubscriptionModel}, so on any other model, with no model, or with
+ * several and none primary, nothing is stored and the start is the one it was in 0.34.0.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StartPositionSupportSettledCheckpointTest {
@@ -157,17 +170,179 @@ class StartPositionSupportSettledCheckpointTest {
         assertThat(storage.stored).as("nothing is stored by a pin, and storage is not read").isNull();
     }
 
-    private static StartAt startOf(Api api, StartPosition startPosition, StubStorage storage) {
-        return startOf(api, startPosition, storage, true);
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void starts_as_before_and_pins_nothing_when_the_subscription_model_is_not_a_durable_model(Api api, StartPosition startPosition) {
+        // Given a model that can refuse a start and reads any checkpoint under the id as its own, so a pin it never took would stay
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, catchupThenPushModel());
+
+        // Then
+        assertThat(start.isDefault()).as("start is the model default, as in 0.34.0").isTrue();
+        assertNothingPinned(storage);
     }
 
-    private static StartAt startOf(Api api, StartPosition startPosition, StubStorage storage, boolean liveStartCheckpointsOrderThem) {
-        StartPositionSupport support = support(storage, liveStartCheckpointsOrderThem);
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void starts_as_before_and_pins_nothing_when_no_subscription_model_resolves(Api api, StartPosition startPosition) {
+        // Given
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true);
+
+        // Then
+        assertThat(start.isDefault()).as("start is the model default, as in 0.34.0").isTrue();
+        assertNothingPinned(storage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void starts_as_before_and_pins_nothing_when_several_subscription_models_resolve_and_none_is_primary(Api api, StartPosition startPosition) {
+        // Given
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, durableModel(), catchupThenPushModel());
+
+        // Then
+        assertThat(start.isDefault()).as("start is the model default, as in 0.34.0").isTrue();
+        assertNothingPinned(storage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void pins_the_boundary_when_the_subscription_model_is_a_durable_model(Api api, StartPosition startPosition) {
+        // Given
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, durableModel());
+
+        // Then
+        assertThat(checkpointOf(start)).isEqualTo(BOUNDARY.asString());
+        assertThat(storage.stored).isEqualTo(BOUNDARY);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void pins_the_boundary_when_the_durable_model_sits_behind_a_proxy_with_a_single_target(Api api, StartPosition startPosition) {
+        // Given
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, proxyOf(durableModel()));
+
+        // Then
+        assertThat(checkpointOf(start)).isEqualTo(BOUNDARY.asString());
+        assertThat(storage.stored).isEqualTo(BOUNDARY);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void pins_the_boundary_when_the_durable_model_sits_behind_a_proxy_of_a_proxy(Api api, StartPosition startPosition) {
+        // Given
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, proxyOf(proxyOf(durableModel())));
+
+        // Then
+        assertThat(checkpointOf(start)).isEqualTo(BOUNDARY.asString());
+        assertThat(storage.stored).isEqualTo(BOUNDARY);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NOW", "STREAM,DEFAULT", "AGNOSTIC,NOW", "AGNOSTIC,DEFAULT", "DCB,NOW", "DCB,DEFAULT"})
+    void starts_as_before_and_pins_nothing_when_the_proxy_has_no_single_target(Api api, StartPosition startPosition) {
+        // Given a target looked up per call, so there is no one model to tell is durable
+        StubStorage storage = new StubStorage();
+
+        // When
+        StartAt start = startOf(api, startPosition, storage, true, proxyWithoutSingleTarget(durableModel()));
+
+        // Then
+        assertThat(start.isDefault()).as("start is the model default, as in 0.34.0").isTrue();
+        assertNothingPinned(storage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STREAM,NO_MODEL", "STREAM,NOT_DURABLE", "STREAM,DURABLE", "AGNOSTIC,NO_MODEL", "AGNOSTIC,NOT_DURABLE", "AGNOSTIC,DURABLE", "DCB,NO_MODEL", "DCB,NOT_DURABLE", "DCB,DURABLE"})
+    void starts_at_the_boundary_and_stores_nothing_at_now_when_the_resume_behavior_is_the_same_as_the_start(Api api, String model) {
+        // Given
+        StubStorage storage = new StubStorage();
+        Object[] models = switch (model) {
+            case "NOT_DURABLE" -> new Object[]{catchupThenPushModel()};
+            case "DURABLE" -> new Object[]{durableModel()};
+            default -> new Object[0];
+        };
+
+        // When
+        StartAt start = startOf(api, StartPosition.NOW, ResumeBehavior.SAME_AS_START_AT, storage, true, models);
+
+        // Then
+        assertThat(checkpointOf(start)).isEqualTo(BOUNDARY.asString());
+        assertNothingPinned(storage);
+    }
+
+    private static void assertNothingPinned(StubStorage storage) {
+        assertThat(storage.stored).as("nothing is stored by a pin").isNull();
+        assertThat(storage.reads).as("the existence of a checkpoint is not asked").isZero();
+    }
+
+    private static ReactorDurableSubscriptionModel durableModel() {
+        return mock(ReactorDurableSubscriptionModel.class);
+    }
+
+    private static CatchupThenPushSubscriptionModel catchupThenPushModel() {
+        return mock(CatchupThenPushSubscriptionModel.class, withSettings().extraInterfaces(FluxSubscriptionModel.class));
+    }
+
+    private static SubscriptionModel proxyOf(Object target) {
+        ProxyFactory proxyFactory = new ProxyFactory(target);
+        proxyFactory.setInterfaces(SubscriptionModel.class, FluxSubscriptionModel.class);
+        return (SubscriptionModel) proxyFactory.getProxy();
+    }
+
+    private static SubscriptionModel proxyWithoutSingleTarget(ReactorDurableSubscriptionModel target) {
+        ProxyFactory proxyFactory = new ProxyFactory();
+        proxyFactory.setInterfaces(SubscriptionModel.class, FluxSubscriptionModel.class);
+        proxyFactory.setTargetSource(new TargetSource() {
+            @Override
+            public Class<?> getTargetClass() {
+                return ReactorDurableSubscriptionModel.class;
+            }
+
+            @Override
+            public boolean isStatic() {
+                return false;
+            }
+
+            @Override
+            public Object getTarget() {
+                return target;
+            }
+        });
+        return (SubscriptionModel) proxyFactory.getProxy();
+    }
+
+    private static StartAt startOf(Api api, StartPosition startPosition, StubStorage storage) {
+        return startOf(api, startPosition, storage, true, durableModel());
+    }
+
+    private static StartAt startOf(Api api, StartPosition startPosition, StubStorage storage, boolean liveStartCheckpointsOrderThem, Object... models) {
+        return startOf(api, startPosition, ResumeBehavior.DEFAULT, storage, liveStartCheckpointsOrderThem, models);
+    }
+
+    private static StartAt startOf(Api api, StartPosition startPosition, ResumeBehavior resumeBehavior, StubStorage storage, boolean liveStartCheckpointsOrderThem, Object... models) {
+        StartPositionSupport support = support(storage, liveStartCheckpointsOrderThem, models);
         support.startAtLateBoundary(ID, LIVE_START);
         return switch (api) {
-            case STREAM -> support.generateStreamStartAt(new StreamSubscriptionDefinition(ID, new Class<?>[0], "", -1, StreamSubscription.StartPosition.valueOf(startPosition.name()), ResumeBehavior.DEFAULT, StartupMode.BACKGROUND, "@StreamSubscription"), true);
-            case AGNOSTIC -> support.generateAgnosticStartAt(ID, startPosition, -1, ResumeBehavior.DEFAULT);
-            case DCB -> support.generateDcbStartAt(ID, startPosition, -1, ResumeBehavior.DEFAULT).toStartAt();
+            case STREAM -> support.generateStreamStartAt(new StreamSubscriptionDefinition(ID, new Class<?>[0], "", -1, StreamSubscription.StartPosition.valueOf(startPosition.name()), resumeBehavior, StartupMode.BACKGROUND, "@StreamSubscription"), true);
+            case AGNOSTIC -> support.generateAgnosticStartAt(ID, startPosition, -1, resumeBehavior);
+            case DCB -> support.generateDcbStartAt(ID, startPosition, -1, resumeBehavior).toStartAt();
         };
     }
 
@@ -178,7 +353,7 @@ class StartPositionSupportSettledCheckpointTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static StartPositionSupport support(CheckpointStorage storage, boolean liveStartCheckpointsOrderThem) {
+    private static StartPositionSupport support(CheckpointStorage storage, boolean liveStartCheckpointsOrderThem, Object... models) {
         ApplicationContext applicationContext = ContextWithoutBoundaryStore.mocked();
         ObjectProvider<CheckpointStorage> storages = mock(ObjectProvider.class);
         when(storages.getIfUnique()).thenReturn(storage);
@@ -199,6 +374,21 @@ class StartPositionSupportSettledCheckpointTest {
         when(applicationContext.getBeanProvider(LiveStartCheckpoints.class)).thenReturn(liveStartCheckpoints);
         ObjectProvider<SubscriptionResumePoints> resumePoints = mock(ObjectProvider.class);
         when(applicationContext.getBeanProvider(SubscriptionResumePoints.class)).thenReturn(resumePoints);
+        String[] names = new String[models.length];
+        for (int i = 0; i < models.length; i++) {
+            names[i] = "model" + i;
+            when(applicationContext.isTypeMatch(names[i], RegisteringSubscribable.class)).thenReturn(false);
+            when(applicationContext.getBean(names[i], Subscribable.class)).thenReturn((Subscribable) models[i]);
+        }
+        when(applicationContext.getBeanNamesForType(Subscribable.class)).thenReturn(names);
+        if (models.length == 1) {
+            when(applicationContext.getBean(FluxSubscriptionModel.class)).thenReturn((FluxSubscriptionModel) models[0]);
+        } else if (models.length == 0) {
+            when(applicationContext.getBean(FluxSubscriptionModel.class)).thenThrow(new NoSuchBeanDefinitionException(FluxSubscriptionModel.class));
+        } else {
+            when(applicationContext.getBean(Subscribable.class)).thenThrow(new NoUniqueBeanDefinitionException(Subscribable.class, names));
+            when(applicationContext.getBean(FluxSubscriptionModel.class)).thenThrow(new NoUniqueBeanDefinitionException(FluxSubscriptionModel.class, names));
+        }
         return new StartPositionSupport(applicationContext);
     }
 
@@ -211,10 +401,12 @@ class StartPositionSupportSettledCheckpointTest {
         @Nullable Checkpoint readAnswer;
         @Nullable Checkpoint storedByAnotherNodeAfterTheRead;
         @Nullable Checkpoint resolved;
+        int reads;
 
         @Override
         public Mono<Checkpoint> read(String subscriptionId) {
             return Mono.defer(() -> {
+                reads++;
                 @Nullable Checkpoint answer = readAnswer;
                 if (storedByAnotherNodeAfterTheRead != null) {
                     stored = storedByAnotherNodeAfterTheRead;

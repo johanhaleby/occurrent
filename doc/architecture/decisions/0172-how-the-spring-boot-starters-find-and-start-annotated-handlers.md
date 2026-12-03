@@ -250,9 +250,13 @@ they set `startAt`.
   starters answer for those MongoDB checkpoint storages only. The blocking starter asks the storage whether it
   implements the internal `OrdersFirstCheckpointsByOperationTime`, which both blocking MongoDB storages do, since the
   starter doesn't depend on the native one.
-- On the blocking starter, when the subscription model has no `DurableSubscriptionModel` behind its wrappers, such
-  as a `CatchupThenPushSubscriptionModel` the application declares, the starter stores nothing and the subscription
-  starts as in 0.34.0. The live start is stored as a durable model's first checkpoint. `CatchupThenPushSubscriptionModel`
+- When the subscription model isn't a durable one, such as a `CatchupThenPushSubscriptionModel` the application
+  declares, the starter stores nothing and the subscription starts as in 0.34.0. The blocking starter looks for a
+  `DurableSubscriptionModel` behind the model's wrappers. The reactive stack has no wrapper interface, and its durable
+  model wraps the catch-up model, so the reactive starter checks that the model is a `ReactorDurableSubscriptionModel`
+  itself. For a DCB subscription it checks the `FluxSubscriptionModel` bean, which the starter's DCB subscriptions
+  subscribe through. Both starters read a Spring AOP proxy with a single target through that target. The live start
+  is stored as a durable model's first checkpoint. `CatchupThenPushSubscriptionModel`
   refuses every start but its default and reads any checkpoint stored under the id as a finished catch-up, so a live
   start stored for it would make its next start skip the history.
 - A subscription that has a checkpoint stored already, or whose start the application's `SubscriptionResumePoints`
