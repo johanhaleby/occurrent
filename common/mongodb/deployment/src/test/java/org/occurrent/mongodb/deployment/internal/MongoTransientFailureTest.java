@@ -18,8 +18,10 @@ package org.occurrent.mongodb.deployment.internal;
 
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoCredential;
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.MongoSecurityException;
 import com.mongodb.MongoSocketOpenException;
+import com.mongodb.MongoSocketReadTimeoutException;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
 import org.bson.BsonDocument;
@@ -166,6 +168,28 @@ class MongoTransientFailureTest {
         MongoSocketOpenException transientAbove = new MongoSocketOpenException("open", ADDRESS, serverSelectionTimeoutWith("caused by {javax.net.ssl.SSLHandshakeException: PKIX path building failed}"));
 
         assertThat(MongoTransientFailure.isTransient(transientAbove)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_is_not_transient() {
+        // It extends MongoTimeoutException, which on its own is transient
+        assertThat(MongoTransientFailure.isTransient(new MongoOperationTimeoutException("Operation exceeded the timeout limit"))).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_is_not_transient_when_it_is_the_cause_of_a_wrapper() {
+        RuntimeException wrapper = new RuntimeException("translated", new MongoOperationTimeoutException("Operation exceeded the timeout limit"));
+
+        assertThat(MongoTransientFailure.isTransient(wrapper)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_caused_by_a_socket_read_timeout_is_not_transient() {
+        // A socket read timeout is transient on its own, but not when the timeoutMS ran out while waiting for it
+        MongoSocketReadTimeoutException socketTimeout = new MongoSocketReadTimeoutException("Timeout while receiving message", ADDRESS, new IOException("Read timed out"));
+        assertThat(MongoTransientFailure.isTransient(socketTimeout)).as("the socket read timeout alone").isTrue();
+
+        assertThat(MongoTransientFailure.isTransient(new MongoOperationTimeoutException("Operation exceeded the timeout limit", socketTimeout))).isFalse();
     }
 
     @Test

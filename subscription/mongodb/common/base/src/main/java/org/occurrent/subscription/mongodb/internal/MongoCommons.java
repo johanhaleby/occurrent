@@ -236,7 +236,9 @@ public class MongoCommons {
      * Whether {@code throwable} is a failure that can go away on its own, such as a lost connection, a server selection
      * timeout, a primary that stepped down, or a command that failed with an error code that passes on its own. Anything
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
-     * server selection timeout whose message names wrong credentials or a certificate the client refuses.
+     * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
+     * {@code MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs
+     * out, is not transient either.
      */
     public static boolean isTransientFailure(Throwable throwable) {
         return MongoTransientFailure.isTransient(throwable);

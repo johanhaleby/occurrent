@@ -19,6 +19,7 @@ package org.occurrent.mongodb.deployment.internal;
 import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoNodeIsRecoveringException;
 import com.mongodb.MongoNotPrimaryException;
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.MongoServerException;
 import com.mongodb.MongoSocketException;
 import com.mongodb.MongoTimeoutException;
@@ -58,14 +59,18 @@ public final class MongoTransientFailure {
      * Whether {@code throwable} is a failure that can go away on its own, such as a lost connection, a server selection
      * timeout, a primary that stepped down, or a command that failed with an error code that passes on its own. Anything
      * else, such as a refused command or a malformed resume token, stays the same on every attempt, and so does a
-     * server selection timeout whose message names wrong credentials or a certificate the client refuses.
+     * server selection timeout whose message names wrong credentials or a certificate the client refuses. A
+     * {@link MongoOperationTimeoutException}, which the driver throws when the {@code timeoutMS} the caller set runs out,
+     * is not transient either, since another attempt would run past that time.
      */
     public static boolean isTransient(Throwable throwable) {
         // Spring translates the driver's exception into one of its own and keeps the driver's as the cause
         boolean transientCauseFound = false;
         int hops = 0;
         for (Throwable cause = throwable; cause != null && hops < 64; cause = cause.getCause() == cause ? null : cause.getCause(), hops++) {
-            if (cause instanceof MongoTimeoutException timeout && namesAPermanentReason(timeout)) {
+            // Extends MongoTimeoutException, so it is told apart before the server selection timeout below
+            if (cause instanceof MongoOperationTimeoutException
+                    || (cause instanceof MongoTimeoutException timeout && namesAPermanentReason(timeout))) {
                 return false;
             }
             if (cause instanceof MongoSocketException || cause instanceof MongoTimeoutException || cause instanceof MongoNotPrimaryException
