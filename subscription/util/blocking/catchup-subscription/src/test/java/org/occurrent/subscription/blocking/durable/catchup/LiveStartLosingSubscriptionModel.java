@@ -24,6 +24,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.StartAtCheckpoint;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
@@ -47,7 +48,8 @@ import java.util.function.Consumer;
 /**
  * Opens asynchronously like a MongoDB subscription model, and loses the first live start it opens after running
  * {@code writtenInTheGap}, or every one when asked to. The handle of an open that loses the history never reads as
- * started, and a resume returns the handle of the open it makes. A listener that takes the subscription over gets it
+ * started, and a resume returns the handle of the open it makes. A resume of a subscription that runs, or whose resume
+ * is still opening, throws {@link SubscriptionAlreadyRunningException}. A listener that takes the subscription over gets it
  * paused, otherwise it restarts from the present or is forgotten. Counts the resumes it is asked for, and can hold the
  * first open and the first pause until the test lets them go.
  */
@@ -80,6 +82,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private final Set<Checkpoint> lost = ConcurrentHashMap.newKeySet();
     private final List<HistoryLossListener> listeners = new CopyOnWriteArrayList<>();
     private final Map<String, Held> paused = new ConcurrentHashMap<>();
+    private final Map<String, OpenHandle> opening = new ConcurrentHashMap<>();
 
     final List<Checkpoint> readLiveStarts = new CopyOnWriteArrayList<>();
     final List<Checkpoint> openedAt = new CopyOnWriteArrayList<>();
@@ -186,15 +189,34 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         resumeCalls.incrementAndGet();
-        Held held = paused.remove(subscriptionId);
-        if (held == null) {
+        OpenHandle resumed = new OpenHandle(subscriptionId);
+        Held held;
+        // Removed from paused and marked as opening under one lock, so a resume in between sees it as one or the other
+        synchronized (opening) {
+            held = paused.remove(subscriptionId);
+            if (held != null) {
+                opening.put(subscriptionId, resumed);
+            }
+        }
+        if (held == null && (opening.containsKey(subscriptionId) || isRunning(subscriptionId))) {
+            // SubscriptionModelLifeCycle.resumeSubscription has a model throw this for a subscription that already runs.
+            // A resume whose open hasn't finished counts as running.
+            throw new SubscriptionAlreadyRunningException(subscriptionId);
+        } else if (held == null) {
             throw new IllegalStateException("Subscription " + subscriptionId + " is not paused");
         }
-        OpenHandle resumed = new OpenHandle(subscriptionId);
+        Runnable opensIt = () -> {
+            try {
+                open(subscriptionId, held.filter(), startAt, held.action(), resumed);
+            } finally {
+                // An open that loses the history again puts the subscription back in paused, and another resume may have marked it by now
+                opening.remove(subscriptionId, resumed);
+            }
+        };
         if (opensOnTheCallingThread) {
-            open(subscriptionId, held.filter(), startAt, held.action(), resumed);
+            opensIt.run();
         } else {
-            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(() -> open(subscriptionId, held.filter(), startAt, held.action(), resumed));
+            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(opensIt);
         }
         return resumed;
     }
