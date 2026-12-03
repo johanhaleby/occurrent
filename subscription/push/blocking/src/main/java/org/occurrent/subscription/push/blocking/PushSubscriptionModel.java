@@ -131,7 +131,9 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * Calling it again does nothing.
      * <p>
      * A {@link CatchupThenPushSubscriptionModel} in front of this model doesn't read the event store until this call
-     * has been made, so an event that its replay doesn't read is one the feeder receives. Until then it logs a warning
+     * has been made, so an event that its replay doesn't read is one the feeder receives. A
+     * {@code KafkaCloudEventSource} whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it
+     * skips the records published before its first poll. Until this call the catch-up logs a warning
      * every 10 seconds that names this method, and a stop, a cancel or a shutdown ends the wait without a replay.
      */
     public void liveFeedReady() {

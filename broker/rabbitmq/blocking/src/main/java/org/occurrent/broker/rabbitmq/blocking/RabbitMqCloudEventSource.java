@@ -96,7 +96,9 @@ import static java.util.Objects.requireNonNull;
  * {@link PushSubscriptionModel#liveFeedReady()} on {@code model} once the queue is declared and bound, and a
  * {@link CatchupThenPushSubscriptionModel} in front of {@code model} doesn't read the event store before that call. So
  * this source can be built before or after that catch-up's {@code subscribe}, and an event published before the bind
- * is still in the history the replay reads. A subscription on {@code model} with no catch-up in front reads no
+ * is still in the history the replay reads. In a Spring Boot application, the javadoc of
+ * {@code RabbitMqCloudEventSourceFactory} says where to build it so the application still starts. A subscription on
+ * {@code model} with no catch-up in front reads no
  * history, so for it the queue and its bindings have to exist before the first event it should get is published. With
  * {@code declareTopology(false)} the build declares nothing, so whoever owns the topology creates the queue and its
  * bindings before this source is built. The broker returns a {@code mandatory} publish,

@@ -342,8 +342,10 @@ other sections compile fine and behave differently, so read them first.
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
-  A source built after its catch-up started no longer loses an event published before the source bound its queue.
-  Nothing to change when you use the shipped sources. Compiles unchanged.
+  A source built after its catch-up started no longer loses an event published before the source bound its queue,
+  except a Kafka source set to `latest`. A `@Projection` or `@Saga` with `source = PUSH` whose source is built after
+  the application context refreshes keeps the application from starting, unless its `startupMode` is `BACKGROUND` or
+  it is started by hand. Compiles unchanged.
 
 #### Kafka
 
@@ -5496,10 +5498,18 @@ reached neither the replay nor the queue. With another queue bound to its routin
 nothing was logged. Once the catch-up had written its marker, a restart didn't replay the event either.
 
 `RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
-call when they are built, so code that only uses them has nothing to change. A source built after the catch-up's
-`subscribe`, `catchUp` or `catchUpAll`, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for example,
-no longer loses events. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
+call when they are built. A source built after the catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses
+events. A Kafka source whose `auto.offset.reset` is set to `latest` is the exception, since it skips the records
+published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
+
+A `@Projection` or `@Saga` with `source = PUSH` waits for its catch-up while the application context refreshes, unless
+its `startupMode` is `BACKGROUND`. So build its source in a `@Bean` method that isn't `@Lazy`, which Spring runs during
+that refresh. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for
+example, keeps the refresh from finishing. The code that builds the source never runs, the application never starts,
+and the catch-up logs the warning below every 10 seconds. Such a source needs `startupMode = BACKGROUND` on the
+annotation, or `occurrent.subscription.mode=manual` with `ManualStartPushSources.start(id)` called after the build. In
+0.34.0 the same setup started, and could lose events with nothing logged.
 
 A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
 client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
@@ -5522,7 +5532,10 @@ The catch-up of subscription my-projection is still waiting for liveFeedReady() 
 Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so an
 application that waits for the catch-up at startup waits until the call is made. On a `CatchupProjectionFeed` or `DomainEventFeed`,
 `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)` or `shutdown()` on
-the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker. With `declareTopology(false)`
+the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker, even when `liveFeedReady()`
+is called right after the stop. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw
+an `IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread
+interrupted, so a later call replays the history. With `declareTopology(false)`
 on a RabbitMQ source, the source doesn't create the queue or its bindings, so create them before the source is built.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
