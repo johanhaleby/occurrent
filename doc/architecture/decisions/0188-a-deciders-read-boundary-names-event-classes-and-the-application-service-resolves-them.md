@@ -76,9 +76,10 @@ the repository needs that. Excluded types are left out of `EventSelector`, since
 
 `toCriteria(CloudEventTypeGetter<? super E>)` is the only place classes become strings. It expands a sealed type or an
 enum with `EventTypeExpansion` (ADR 126) and refuses a type whose concrete types can't all be found, with the same
-helper and the same messages `DcbCriteriaBuilder` uses. A boundary resolves to the `DcbCriteria` a caller would
-write by hand for the same meaning when the getter's type strings have no surrounding whitespace, so it gets the same snapshot key, and a boundary lifted with `of(...)` resolves to
-exactly the criteria it was given.
+helper and the same messages `DcbCriteriaBuilder` uses. An `events(..)` call that has no `taggedWithAnyOf` resolves to
+one criterion that holds the type strings of all its classes, and a boundary lifted with `of(...)` resolves to exactly
+the criteria it was given. `DcbSnapshotKeys.canonicalKey` follows the structure of the criteria, so criteria written
+another way, such as an `anyOf` with one criterion per type, get another key.
 
 Tags start a selector as well as classes do. Kotlin and Java read like this:
 
