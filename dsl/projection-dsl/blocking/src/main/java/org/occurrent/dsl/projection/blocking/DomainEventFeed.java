@@ -34,6 +34,7 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.SubscriptionFilterMatcher;
 import org.occurrent.subscription.UnreadableLiveFilterException;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.SingleConsumerMessages;
 
 import java.util.Objects;
@@ -89,6 +90,7 @@ public final class DomainEventFeed<E> {
     // unregister, so this is only ever set once in practice, but reading it is what names the collision. Paired with
     // the Filter it was registered with, so the CloudEvent accept methods always read the two together.
     private final AtomicReference<@Nullable Registered<E>> feed = new AtomicReference<>();
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     /**
      * @param reader          The store read used to replay history during the projection's catch-up.
@@ -189,6 +191,33 @@ public final class DomainEventFeed<E> {
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
         }
+        // Read after the slot is claimed, and liveFeedReady() reads the slot after it opens the fence, so a call that
+        // runs at the same moment as this registration reaches the registered feed from one side or the other
+        if (liveFeedFence.isOpen()) {
+            registering.liveFeedReady();
+        }
+    }
+
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it.
+     * {@code RabbitMqDomainEventSource} calls it once it has declared and bound its queue, and
+     * {@code KafkaDomainEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an HTTP
+     * endpoint, calls it once, as soon as it is ready to receive events. It can come before or after
+     * {@link #register}. Calling it again does nothing.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+        Registered<E> registered = feed.get();
+        if (registered != null) {
+            registered.catchupFeed().liveFeedReady();
+        }
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
     }
 
     /**
@@ -554,7 +583,9 @@ public final class DomainEventFeed<E> {
      * Go live without a catch-up: skip straight past the one-time replay for the projection registered under
      * {@code id}, draining whatever live events it already buffered. Use this over {@link #catchUp(String)} when this
      * feed's events are not in the local event store, so there is nothing to replay. No completion marker is written,
-     * so a later {@link #catchUp(String)} on the same projection still replays the full history.
+     * so a later {@link #catchUp(String)} on the same projection still replays the full history. With nothing
+     * replayed, the projection gets only what its feeder hands over, so with a RabbitMQ source built after this call,
+     * an event published before the source bound its queue never reaches the projection.
      * <p>
      * A call while {@link #catchUp(String)} or {@link #catchUpAll()} is still replaying that projection, or while this
      * feed delivers the events it held or writes its marker, returns only once that catch-up has ended and the

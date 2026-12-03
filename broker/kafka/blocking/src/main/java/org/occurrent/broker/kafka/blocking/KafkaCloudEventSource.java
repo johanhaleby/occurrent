@@ -861,6 +861,7 @@ public final class KafkaCloudEventSource implements AutoCloseable {
                 KafkaTopology.subscribe(consumer, destinations);
                 KafkaCloudEventSource source = new KafkaCloudEventSource(consumer, model, pollTimeout, closeTimeout, commitRetryStrategy, failureAction, groupId.toString(), readinessSource);
                 source.loopThread.start();
+                model.liveFeedReady();
                 return source;
             } catch (RuntimeException e) {
                 consumer.close();

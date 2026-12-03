@@ -33,6 +33,7 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.HandoverMessages;
 
 import java.util.Objects;
@@ -102,6 +103,7 @@ public final class CatchupProjectionFeed<E> {
     // Counts stopCatchUp() calls. A replay stops at its next event once a stop arrives after its catch-up was asked
     // for, so an ask from the view's own code cannot undo a stop the running replay has not seen yet.
     private final AtomicLong stops = new AtomicLong();
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     private CatchupProjectionFeed(String id, MaterializedView<E> view, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
@@ -332,6 +334,23 @@ public final class CatchupProjectionFeed<E> {
     // the moment it was thrown.
     boolean refusesPermanently() {
         return handover.refusesPermanently();
+    }
+
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
+     * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
+     * events. Calling it again does nothing. A {@link DomainEventFeed} makes this call on the feed it registers once
+     * its own {@link DomainEventFeed#liveFeedReady()} has been called.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
     }
 
     /**
