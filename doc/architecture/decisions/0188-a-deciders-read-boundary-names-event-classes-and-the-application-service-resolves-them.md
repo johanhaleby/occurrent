@@ -105,10 +105,14 @@ over `CourseEvent` and one over `StudentEvent` combine into a `DecisionBoundary<
 **The application service resolves the boundary with the `CloudEventConverter` it writes events with.**
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws
 `UnsupportedOperationException` naming the fix, and `GenericDcbApplicationService` answers it with its converter.
-Every path that runs a decider holds a `DcbApplicationService`, so one method reaches all of them. Reading with the
-converter that writes means a boundary always names the type strings the service writes. A `CloudEventTypeMapper` is
-optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users without class-based
-boundaries.
+Every path that runs a decider holds a `DcbApplicationService`, so one method reaches all of them. The boundary names
+the type strings that converter's `getCloudEventType` returns. They are the strings the service writes only when that
+getter returns the type the converter's conversion writes. A `GenericCloudEventConverter` built with the two-argument
+constructor doesn't promise that, since its getter is the simple class name whatever its conversion writes, and the
+three-argument constructor is where its user gives the getter. The strings are also the ones the converter returns
+today, so events stored under a string it no longer returns aren't matched, which the consequences below spell out. A
+`CloudEventTypeMapper` is optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users
+without class-based boundaries.
 
 **`DcbDecider` holds a `Function<C, DecisionBoundary<E>>`, named `boundary`.** `from`, `create`, Kotlin's
 `dcbDecider(criteria = ...)` and `toDcb` keep their signatures and lift a `DcbCriteria` with `DecisionBoundary.of`.
@@ -133,8 +137,12 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 
 ## Consequences
 
-- Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into the type
-  strings it writes, so changing the type mapper doesn't make a class-based boundary match nothing.
+- Once `DcbDecider` holds a `DecisionBoundary`, a decider names event classes and the service turns them into type
+  strings through its converter, so the boundary follows the type mapper. Renaming a persisted type needs the old type
+  string kept, or the stored events migrated, for as long as events or writers under the old name exist. Until then the
+  boundary doesn't match the old events, so the decider reads less than it needs and the append condition misses a
+  concurrent write under the old name, for example from an older writer during a rolling upgrade. The same happens when
+  the converter's getter returns a string its conversion doesn't write.
 - `DcbCriteria`, `DcbSnapshotKeys.canonicalKey`, the marker versions and the consistency tokens don't change. A decider
   that keeps its `DcbCriteria` gets the same criteria and the same snapshot key. A decider whose boundary moves to
   classes usually gets a different `DcbCriteria`, so a new snapshot key and one full read before the next snapshot, which is
