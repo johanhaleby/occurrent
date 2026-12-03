@@ -5686,8 +5686,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Allows the next replay on this model to run, without touching the shared live delegate. Does not run a replay
-     * {@link #stopReplay()} parked or set out to park, which {@link #relaunchParkedReplays()} does. It does run one that
-     * registered after the {@link #stopReplay()} listed the replays to park, and whose replay thread is still parking it.
+     * {@link #stopReplay()} parked or set out to park, which {@link #relaunchParkedReplays()} does.
      * <p>
      * It runs alone and waits with no deadline, as {@link #stopReplay()} does, and like it takes effect once the action
      * has returned when called from inside the action of a live call or a replay of this model.
