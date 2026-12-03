@@ -223,7 +223,7 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
     }
 
     @Test
-    void a_handler_of_a_cancelled_and_resubscribed_subscription_whose_old_handover_failed_for_good_reports_not_deliverable_from_accept_or_defer() throws Exception {
+    void a_handler_of_a_cancelled_and_resubscribed_subscription_whose_old_handover_failed_for_good_reports_not_deliverable_from_accept_or_defer_and_leaves_the_new_subscription_live() throws Exception {
         CloudEvent first = event("1");
         CloudEvent second = event("2");
         CloudEvent third = event("3");

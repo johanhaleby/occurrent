@@ -583,9 +583,10 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     // A RuntimeException or an AssertionError a handler throws never escapes handleDelivery, so anything escaping it
-    // is an Error the handler threw, a checked exception it threw, or an acknowledgement this source could not issue. Throwable rather than the exception types javac allows here, because a handler written
-    // in Kotlin has no checked exception to declare and throws one straight through the Java interface this source
-    // calls it behind. An acknowledgement that failed because the connection dropped and is being recovered does not
+    // is an Error the handler threw, a checked exception it threw, or an acknowledgement this source could not issue.
+    // Throwable rather than the exception types javac allows here, because a handler written in Kotlin has no checked
+    // exception to declare and throws one straight through the Java interface this source calls it behind. An
+    // acknowledgement that failed because the connection dropped and is being recovered does not
     // stop this source, since RabbitMQ puts the delivery back on the queue when the connection drops, and closing this
     // channel would take it out of the connection's recovery so the source never consumed again. Anything else stops
     // this source and closes the channel, which is what puts the delivery back on the queue. Without that the delivery
