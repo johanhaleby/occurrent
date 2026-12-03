@@ -83,6 +83,13 @@ public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, D
      * A boundary matching events whose class is any of the supplied classes, or any of the concrete types a sealed
      * type or an enum among them expands into. Narrow it with {@link EventSelector#taggedWith(Tag, Tag...)} and
      * {@link EventSelector#taggedWithAnyOf(Tag, Tag...)}.
+     * <p>
+     * When you call a method on the result, Java infers {@code E} from the classes alone. To return the selector as a
+     * {@code DecisionBoundary<DomainEvent>}, name the base type:
+     * <pre>{@code
+     * DecisionBoundary<DomainEvent> boundary = DecisionBoundary.<DomainEvent>events(CourseDefined.class).taggedWith(course);
+     * }</pre>
+     * An alternative inside {@link #anyOf(DecisionBoundary, DecisionBoundary[])} doesn't need it.
      */
     @SafeVarargs
     static <E> EventSelector<E> events(Class<? extends E> first, Class<? extends E>... rest) {
@@ -91,6 +98,12 @@ public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, D
 
     /**
      * A boundary matching events of any type that have all the supplied tags.
+     * <p>
+     * When you call a method on the result, Java infers {@code E} as {@code Object}, so name the base type, also for an
+     * alternative inside {@link #anyOf(DecisionBoundary, DecisionBoundary[])}:
+     * <pre>{@code
+     * DecisionBoundary<DomainEvent> boundary = DecisionBoundary.<DomainEvent>taggedWith(tenant).taggedWithAnyOf(course, student);
+     * }</pre>
      */
     static <E> EventSelector<E> taggedWith(Tag first, Tag... rest) {
         return EventSelector.ofTags(first, rest);
@@ -98,6 +111,12 @@ public sealed interface DecisionBoundary<E> permits DecisionBoundary.MatchAll, D
 
     /**
      * A boundary matching events of any type that have any one of the supplied tags.
+     * <p>
+     * When you call a method on the result, Java infers {@code E} as {@code Object}, so name the base type, also for an
+     * alternative inside {@link #anyOf(DecisionBoundary, DecisionBoundary[])}:
+     * <pre>{@code
+     * DecisionBoundary<DomainEvent> boundary = DecisionBoundary.<DomainEvent>taggedWithAnyOf(course, student).taggedWith(tenant);
+     * }</pre>
      */
     static <E> EventSelector<E> taggedWithAnyOf(Tag first, Tag... rest) {
         return EventSelector.ofAnyOfTags(first, rest);
