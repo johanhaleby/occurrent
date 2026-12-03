@@ -51,9 +51,9 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A pause moves the subscription from the running subscriptions to the paused ones and closes its cursor in between.
- * A reader that asks while the cursor is being closed finds the subscription running or paused, never neither. The
- * close is held until the reader has asked, or for half a second when the reader has to wait for the pause to end.
+ * A pause changes the subscription to paused in one write and then closes its cursor. A reader that asks while the
+ * cursor is being closed finds the subscription running or paused, never neither, and doesn't wait for the pause to
+ * end. The close is held until the reader has asked, or for half a second if the reader never does.
  */
 @Testcontainers
 @Timeout(60)
