@@ -354,12 +354,13 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         // Given a subscription whose open at the live start is held in flight, before the live delegate knows it
         CountDownLatch openHeld = new CountDownLatch(1);
         CountDownLatch letTheOpenGo = new CountDownLatch(1);
+        CountDownLatch openEnded = new CountDownLatch(1);
         liveModel.neverLosingAnOpen().beforeTheFirstOpen(() -> {
             openHeld.countDown();
             holdUntil(letTheOpenGo);
-        });
+        }).afterTheNextOpenEnds(openEnded::countDown);
 
-        // When it is paused, and the open goes on
+        // When it is paused, and the open goes on until it has ended
         Throwable pauseThrew;
         try {
             catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
@@ -368,7 +369,7 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         } finally {
             letTheOpenGo.countDown();
         }
-        assertThat(waitUpTo(15_000, () -> !liveModel.openedAt.isEmpty())).as("whether the open went on").isTrue();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
 
         // Then the live delegate never gets it, and it stays paused
         assertThat(pauseThrew).as("what the pause threw").isNull();
@@ -432,12 +433,13 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         // Given a subscription whose open at the live start is held in flight, before the live delegate knows it
         CountDownLatch openHeld = new CountDownLatch(1);
         CountDownLatch letTheOpenGo = new CountDownLatch(1);
+        CountDownLatch openEnded = new CountDownLatch(1);
         liveModel.neverLosingAnOpen().beforeTheFirstOpen(() -> {
             openHeld.countDown();
             holdUntil(letTheOpenGo);
-        });
+        }).afterTheNextOpenEnds(openEnded::countDown);
 
-        // When it is cancelled, and the open goes on
+        // When it is cancelled, and the open goes on until it has ended
         try {
             catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
             assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the live delegate began opening the subscription").isTrue();
@@ -445,7 +447,7 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         } finally {
             letTheOpenGo.countDown();
         }
-        assertThat(waitUpTo(15_000, () -> !liveModel.openedAt.isEmpty())).as("whether the open went on").isTrue();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
 
         // Then nothing brings the subscription back
         String writtenAfterTheCancel = write();
@@ -458,83 +460,85 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
     }
 
     /**
-     * A stop while the open of a resume is in flight takes the open's place, so nothing the open held back is delivered
-     * once the open goes on.
+     * A stop while the open of a resume is in flight is refused with the id of the subscription it names, and changes
+     * nothing, so the live model still runs and the subscription runs once the open has ended.
      */
     @Test
     @Timeout(60)
-    void an_event_written_while_the_open_of_a_resume_is_in_flight_is_not_delivered_once_the_model_is_stopped_and_the_open_goes_on() throws Exception {
+    void a_stop_while_the_open_of_a_resume_is_in_flight_is_refused_and_leaves_the_live_model_and_the_subscription_running() throws Exception {
         // Given a subscription held paused at a checkpoint, and its resume whose open is held in flight
         Checkpoint checkpoint = GlobalCheckpoint.of(0);
         pausedAtAfterItsFirstOpenWasInFlight(checkpoint);
         CountDownLatch resumedOpenHeld = new CountDownLatch(1);
         CountDownLatch letTheResumedOpenGo = new CountDownLatch(1);
+        CountDownLatch resumedOpenEnded = new CountDownLatch(1);
         liveModel.beforeTheNextResumedOpen(() -> {
             resumedOpenHeld.countDown();
             holdUntil(letTheResumedOpenGo);
-        });
-        String writtenWhileTheResumedOpenIsInFlight;
+        }).afterTheNextOpenEnds(resumedOpenEnded::countDown);
+        Throwable stopThrew;
+        boolean runningAfterTheStop;
+
+        // When the model is stopped while the open is in flight, and the open goes on until it has ended
         try {
             liveModel.resumeSubscription(ID, StartAt.checkpoint(checkpoint));
             assertThat(resumedOpenHeld.await(15, TimeUnit.SECONDS)).as("whether the live model began opening the resumed subscription").isTrue();
-            writtenWhileTheResumedOpenIsInFlight = write();
-
-            // When the model is stopped, and the open goes on
-            liveModel.stop();
+            stopThrew = catchThrowable(liveModel::stop);
+            runningAfterTheStop = liveModel.isRunning();
         } finally {
             letTheResumedOpenGo.countDown();
         }
+        assertThat(resumedOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open of the resume ended").isTrue();
 
-        // Then the event is not delivered
-        assertThat(waitUpTo(2000, () -> received.contains(writtenWhileTheResumedOpenIsInFlight))).as("whether the subscription got an event written while its resumed open was in flight, after the model was stopped, got " + received).isFalse();
+        // Then the stop was refused with the id, nothing was stopped, and the subscription runs
+        assertThat(stopThrew).as("what the stop threw").isInstanceOf(UnsupportedOperationException.class).hasMessageContaining(ID);
+        assertThat(runningAfterTheStop).as("whether the live model ran after the stop was refused").isTrue();
+        assertThat(liveModel.isRunning(ID)).as("whether the live model runs the subscription once the open ended").isTrue();
     }
 
     /**
-     * A pause of a resume whose open is in flight keeps what the in-memory delegate held back for it, so a resume at the
-     * checkpoint the subscription is held at delivers an event written while the first resume's open was in flight.
+     * A pause made while the open of a resume is in flight holds the subscription paused once that open has ended, and
+     * the in-memory delegate keeps no subscription for it, so what is written after the pause has nothing to reach.
      */
     @Test
     @Timeout(60)
-    void a_subscription_resumed_at_the_checkpoint_it_is_held_at_after_a_pause_of_an_earlier_resume_delivers_an_event_written_while_that_resume_was_in_flight_once() throws Exception {
+    void a_pause_made_while_the_open_of_a_resume_is_in_flight_holds_the_subscription_paused_and_leaves_the_delegate_without_it() throws Exception {
         // Given a subscription held paused at a checkpoint, and its resume whose open is held in flight
         Checkpoint checkpoint = GlobalCheckpoint.of(0);
         pausedAtAfterItsFirstOpenWasInFlight(checkpoint);
         CountDownLatch resumedOpenHeld = new CountDownLatch(1);
         CountDownLatch letTheResumedOpenGo = new CountDownLatch(1);
+        CountDownLatch resumedOpenEnded = new CountDownLatch(1);
         liveModel.beforeTheNextResumedOpen(() -> {
             resumedOpenHeld.countDown();
             holdUntil(letTheResumedOpenGo);
-        });
-        String writtenWhileTheFirstResumedOpenIsInFlight;
-        int openedBeforeTheHeldOpenWentOn;
+        }).afterTheNextOpenEnds(resumedOpenEnded::countDown);
+
+        // When it is paused while the open of its resume is in flight, and the open goes on until it has ended
         try {
             liveModel.resumeSubscription(ID, StartAt.checkpoint(checkpoint));
             assertThat(resumedOpenHeld.await(15, TimeUnit.SECONDS)).as("whether the live model began opening the resumed subscription").isTrue();
-            writtenWhileTheFirstResumedOpenIsInFlight = write();
             liveModel.pauseSubscription(ID);
         } finally {
-            openedBeforeTheHeldOpenWentOn = liveModel.openedAt.size();
             letTheResumedOpenGo.countDown();
         }
-        assertThat(waitUpTo(15_000, () -> liveModel.openedAt.size() > openedBeforeTheHeldOpenWentOn)).as("whether the paused resume's open went on").isTrue();
+        assertThat(resumedOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open of the resume ended").isTrue();
 
-        // When it is resumed at the same checkpoint
-        liveModel.resumeSubscription(ID, StartAt.checkpoint(checkpoint));
-
-        // Then the event is delivered once
-        String written = writtenWhileTheFirstResumedOpenIsInFlight;
-        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
-        assertThat(waitUpTo(1000, () -> received.stream().filter(written::equals).count() > 1)).as("whether the event written while the first resume's open was in flight was delivered more than once, got " + received).isFalse();
+        // Then the live model holds it paused, and the delegate neither runs it nor holds it paused
+        assertThat(liveModel.isPaused(ID)).as("whether the live model holds the subscription paused").isTrue();
+        assertThat(inMemory.isRunning(ID)).as("whether the delegate runs the subscription").isFalse();
+        assertThat(inMemory.isPaused(ID)).as("whether the delegate holds the subscription paused").isFalse();
     }
 
-    // Pauses the subscription while its first open is in flight, so it is held at the checkpoint that open was given, and waits for the open to go on
+    // Pauses the subscription while its first open is in flight, so it is held at the checkpoint that open was given, and waits for the open to end
     private void pausedAtAfterItsFirstOpenWasInFlight(Checkpoint checkpoint) throws InterruptedException {
         CountDownLatch openHeld = new CountDownLatch(1);
         CountDownLatch letTheOpenGo = new CountDownLatch(1);
+        CountDownLatch openEnded = new CountDownLatch(1);
         liveModel.neverLosingAnOpen().beforeTheFirstOpen(() -> {
             openHeld.countDown();
             holdUntil(letTheOpenGo);
-        });
+        }).afterTheNextOpenEnds(openEnded::countDown);
         try {
             liveModel.subscribe(ID, StartAt.checkpoint(checkpoint), action());
             assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the live model began opening the subscription").isTrue();
@@ -542,7 +546,7 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         } finally {
             letTheOpenGo.countDown();
         }
-        assertThat(waitUpTo(15_000, () -> !liveModel.openedAt.isEmpty())).as("whether the open went on").isTrue();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
     }
 
     private static void holdUntil(CountDownLatch release) {
