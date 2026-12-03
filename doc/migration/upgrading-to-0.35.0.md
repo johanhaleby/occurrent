@@ -4343,9 +4343,10 @@ event when the bean was created after it had subscribed. Over a checkpoint stora
 checkpoint storages, a write a `@PostConstruct` method makes directly to the event store before the handler registers is missed
 on a first start, as in 0.34.0, on a single node as much as on several.
 
-On the blocking starter, a handler whose subscription model has no `DurableSubscriptionModel` behind its wrappers, such
-as a `CatchupThenPushSubscriptionModel` you declare, gets no first checkpoint either and starts as in 0.34.0, except at
-`NOW` with `resumeBehavior = SAME_AS_START_AT`. `CatchupThenPushSubscriptionModel` refuses every start but its default
+A handler whose subscription model isn't a durable one, such as a `CatchupThenPushSubscriptionModel` you declare,
+gets no first checkpoint either and starts as in 0.34.0, except at `NOW` with `resumeBehavior = SAME_AS_START_AT`. On
+the blocking starter that's a model with no `DurableSubscriptionModel` behind its wrappers, and on the reactive starter
+it's a model that isn't a `ReactorDurableSubscriptionModel`. `CatchupThenPushSubscriptionModel` refuses every start but its default
 and reads any checkpoint stored under the id as a finished catch-up. With nothing stored, it replays the history on
 its first start.
 
