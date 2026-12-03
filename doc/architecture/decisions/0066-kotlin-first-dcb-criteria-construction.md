@@ -6,6 +6,8 @@ Date: 2026-07-19
 
 Accepted
 
+Amended by [ADR 188](0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md), which makes `tagsAnyOf` on a builder seeded with a boundary return `boundary.tagsAnyOf(...)` instead of throwing. `all` and `anyOf` still throw on a seeded builder.
+
 ## Context
 
 `DcbCriteriaBuilder` builds a `DcbCriteria` from domain event classes instead of raw CloudEvent type strings, resolving each class to its type string through the configured `CloudEventTypeMapper`/`CloudEventConverter` (ADR 47). It shipped in 0.30.0 as a Java class, with one Kotlin convenience, the extension `typeOf<T, E>()`.

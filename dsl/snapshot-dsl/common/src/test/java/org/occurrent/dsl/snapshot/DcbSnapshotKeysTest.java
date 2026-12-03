@@ -64,6 +64,28 @@ class DcbSnapshotKeysTest {
     }
 
     @Test
+    void a_criterion_with_tagsAnyOf_has_the_key_of_the_hand_written_anyOf() {
+        Tag tenant = Tag.of("tenant", "t1");
+        Tag course = Tag.of("course", "c1");
+        Tag student = Tag.of("student", "s1");
+        DcbCriteria viaShortcut = DcbCriteria.types("A", "B").tags(tenant).tagsAnyOf(course, student);
+        DcbCriteria handWritten = DcbCriteria.anyOf(DcbCriteria.types("A", "B").tags(tenant, course), DcbCriteria.types("A", "B").tags(tenant, student));
+
+        assertThat(DcbSnapshotKeys.canonicalKey(viaShortcut)).isEqualTo(DcbSnapshotKeys.canonicalKey(handWritten));
+    }
+
+    @Test
+    void a_criterion_with_tagsAnyOf_has_the_same_key_whatever_order_the_tags_are_supplied_in() {
+        Tag tenant = Tag.of("tenant", "t1");
+        Tag course = Tag.of("course", "c1");
+        Tag student = Tag.of("student", "s1");
+        DcbCriteria courseFirst = DcbCriteria.types("A", "B").tags(tenant).tagsAnyOf(course, student);
+        DcbCriteria studentFirst = DcbCriteria.types("A", "B").tags(tenant).tagsAnyOf(student, course);
+
+        assertThat(DcbSnapshotKeys.canonicalKey(courseFirst)).isEqualTo(DcbSnapshotKeys.canonicalKey(studentFirst));
+    }
+
+    @Test
     void key_is_the_readable_canonical_string_not_a_hash() {
         String key = DcbSnapshotKeys.canonicalKey(DcbCriteria.tags(Tag.of("customer", "1")));
 
