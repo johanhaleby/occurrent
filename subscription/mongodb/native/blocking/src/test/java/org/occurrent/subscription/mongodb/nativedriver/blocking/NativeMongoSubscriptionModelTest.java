@@ -2313,9 +2313,9 @@ public class NativeMongoSubscriptionModelTest {
                 Field subscriptionsField = NativeMongoSubscriptionModel.class.getDeclaredField("subscriptions");
                 subscriptionsField.setAccessible(true);
                 Object subscriptions = subscriptionsField.get(model);
-                Field runningField = subscriptions.getClass().getDeclaredField("runningSubscriptions");
+                Field runningField = subscriptions.getClass().getDeclaredField("held");
                 runningField.setAccessible(true);
-                Object run = ((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId);
+                Object run = runOfHeld(((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId));
                 Field firstStartField = run.getClass().getDeclaredField("firstStart");
                 firstStartField.setAccessible(true);
                 Object own = firstStartField.get(run);
@@ -2345,9 +2345,9 @@ public class NativeMongoSubscriptionModelTest {
                 Field subscriptionsField = NativeMongoSubscriptionModel.class.getDeclaredField("subscriptions");
                 subscriptionsField.setAccessible(true);
                 Object subscriptions = subscriptionsField.get(model);
-                Field runningField = subscriptions.getClass().getDeclaredField("runningSubscriptions");
+                Field runningField = subscriptions.getClass().getDeclaredField("held");
                 runningField.setAccessible(true);
-                Object run = ((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId);
+                Object run = runOfHeld(((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId));
                 Field latchField = run.getClass().getDeclaredField(latchName);
                 latchField.setAccessible(true);
                 latchField.set(run, replacement.apply((CountDownLatch) latchField.get(run)));
@@ -2356,14 +2356,21 @@ public class NativeMongoSubscriptionModelTest {
             }
         }
 
-        // The map of the running subscriptions can't be reached from a public method, so it is replaced through the private fields
+        // What a subscription id maps to is a private record of the run and whether it is paused, so the run is read through its accessor
+        private static Object runOfHeld(Object held) throws ReflectiveOperationException {
+            Method run = held.getClass().getDeclaredMethod("run");
+            run.setAccessible(true);
+            return run.invoke(held);
+        }
+
+        // The map of the held subscriptions can't be reached from a public method, so it is replaced through the private fields
         @SuppressWarnings({"unchecked", "rawtypes"})
         private static void replaceRunningSubscriptionsOf(NativeMongoSubscriptionModel model, ConcurrentHashMap replacement) {
             try {
                 Field subscriptionsField = NativeMongoSubscriptionModel.class.getDeclaredField("subscriptions");
                 subscriptionsField.setAccessible(true);
                 Object subscriptions = subscriptionsField.get(model);
-                Field runningField = subscriptions.getClass().getDeclaredField("runningSubscriptions");
+                Field runningField = subscriptions.getClass().getDeclaredField("held");
                 runningField.setAccessible(true);
                 replacement.putAll((Map) runningField.get(subscriptions));
                 runningField.set(subscriptions, replacement);
@@ -2378,9 +2385,9 @@ public class NativeMongoSubscriptionModelTest {
                 Field subscriptionsField = NativeMongoSubscriptionModel.class.getDeclaredField("subscriptions");
                 subscriptionsField.setAccessible(true);
                 Object subscriptions = subscriptionsField.get(model);
-                Field runningField = subscriptions.getClass().getDeclaredField("runningSubscriptions");
+                Field runningField = subscriptions.getClass().getDeclaredField("held");
                 runningField.setAccessible(true);
-                Object run = ((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId);
+                Object run = runOfHeld(((Map<?, ?>) runningField.get(subscriptions)).get(subscriptionId));
                 Field lockField = run.getClass().getDeclaredField("lock");
                 lockField.setAccessible(true);
                 lockField.set(run, replacement);
@@ -2509,7 +2516,7 @@ public class NativeMongoSubscriptionModelTest {
         }
     }
 
-    // Replaces the map of the running subscriptions. The thread that removes the run of a refused subscription is held
+    // Replaces the map of the held subscriptions. The thread that removes the run of a refused subscription is held
     // inside the update, once the failure is recorded and before the run is gone from the map
     private static final class HoldsTheRemovalOfARefusedRun extends ConcurrentHashMap<String, Object> {
         final CountDownLatch held = new CountDownLatch(1);
