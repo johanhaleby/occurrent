@@ -799,7 +799,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      *                                          and the registration is given up. A
      *                                          {@link CheckpointWriteConditionNotFulfilledException} for a newer write
      *                                          version stored is not thrown, unless the wrapped model still holds the
-     *                                          subscription, running or paused. Otherwise the subscription is kept and
+     *                                          subscription, running or paused, or throws when asked whether it does. An
+     *                                          {@link Error} it throws then is thrown in place of the refusal.
+     *                                          Otherwise the subscription is kept and
      *                                          waits for the lease, as the class documentation describes. For a competing subscription, a failure
      *                                          once the wrapped model has made it is logged as a warning instead, the
      *                                          subscription is recorded, and {@code subscribe} returns. What failed is
@@ -3890,19 +3892,31 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                     }
                 }
             } catch (Throwable e) {
+                @Nullable Error heldStateCheckFailure = null;
                 SubscriptionLock lock = lockSubscription(subscriptionId);
                 try {
                     if (holdALostStart && HistoryLossMessages.isHistoryLost(e) && holdsTheRefusedSubscribePaused(beingMade, (CatchupCannotResumeException) e)) {
                         return handleOf(key, null);
                     }
-                    if (e instanceof CheckpointWriteConditionNotFulfilledException refused && waitsForTheLeaseAfterARefusedWrite(beingMade, refused)) {
-                        return handleOf(key, null);
+                    if (e instanceof CheckpointWriteConditionNotFulfilledException refused) {
+                        try {
+                            if (waitsForTheLeaseAfterARefusedWrite(beingMade, refused)) {
+                                return handleOf(key, null);
+                            }
+                        } catch (Error error) {
+                            // Thrown in place of the refusal once takeBack has run
+                            addSuppressed(error, refused);
+                            heldStateCheckFailure = error;
+                        }
                     }
-                    if (recordOrTakeBackAfterAFailedStep(beingMade, e)) {
+                    if (recordOrTakeBackAfterAFailedStep(beingMade, heldStateCheckFailure == null ? e : heldStateCheckFailure)) {
                         return handleOf(key, beingMade.subscription);
                     }
                 } finally {
                     lock.unlock();
+                }
+                if (heldStateCheckFailure != null) {
+                    throw heldStateCheckFailure;
                 }
                 throw e;
             }
@@ -4301,7 +4315,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * and the subscribe throws as for any other failure, when the refusal names no stored version newer than the
      * {@link CheckpointWriteCondition#notOlderThan(long) notOlderThan} version it refused, once the model was shut down
      * or the id cancelled, or when the wrapped model still holds the subscription, running or paused, or can't say
-     * whether it does.
+     * whether it does. An {@link Error} from asking whether it does is thrown, and the subscribe takes back what it made
+     * and throws that {@code Error} with the refusal suppressed on it.
      * Called under the subscription's lock
      */
     private boolean waitsForTheLeaseAfterARefusedWrite(BeingMade beingMade, CheckpointWriteConditionNotFulfilledException refused) {
@@ -4320,7 +4335,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 return false;
             }
         } catch (Exception e) {
-            // Exception, since a wrapped model written in Kotlin can throw a checked exception
+            // Exception, since a wrapped model written in Kotlin can throw a checked exception. An Error goes to the
+            // subscribe, which takes back what it made before throwing it
             interruptAgainIfInterrupted(e);
             addSuppressed(refused, e);
             return false;
