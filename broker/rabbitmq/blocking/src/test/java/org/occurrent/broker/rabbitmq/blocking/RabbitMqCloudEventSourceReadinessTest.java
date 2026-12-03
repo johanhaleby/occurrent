@@ -174,6 +174,8 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
     void a_message_that_arrives_during_a_catch_up_replay_is_never_acknowledged_and_is_delivered_once_live_with_no_readiness_source_configured() throws Exception {
         String queue = declareAndBindQueue(OrderPlaced.class.getName());
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -226,6 +228,8 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
         adminChannel.queueBind(parkingQueue, parkingExchange, "#");
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -282,6 +286,8 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
             }
         };
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(), deferredCounter);
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -334,6 +340,8 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
         String queue = declareAndBindQueue(OrderPlaced.class.getName());
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(), (cloudEvent, outcome) -> {
         });
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);

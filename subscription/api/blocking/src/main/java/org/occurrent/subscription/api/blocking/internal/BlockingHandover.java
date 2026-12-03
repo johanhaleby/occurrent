@@ -689,8 +689,9 @@ public final class BlockingHandover<T, K> {
     /**
      * Whether this engine refuses every live payload from now on and will go on refusing. True once a
      * {@link #catchUp(Source)} attempt has thrown a failure it records, which is every failure except one on an
-     * interrupted thread, and never false again after that, since the failure it records is
-     * never cleared. False while replaying, while buffering, and once live.
+     * interrupted thread, or once {@link #acceptReportingDelivery(Object)} has found the live buffer full, and never
+     * false again after that, since the failure it records is never cleared. False while replaying, while buffering,
+     * and once live.
      * <p>
      * Distinct from {@link #isReadyForLiveDelivery()}, which is also false during a replay that is going to
      * succeed. A caller deciding whether to stop for good needs to tell those two apart, and reading this after
@@ -699,6 +700,22 @@ public final class BlockingHandover<T, K> {
     public boolean refusesPermanently() {
         synchronized (lock) {
             return catchUpFailure != null;
+        }
+    }
+
+    /**
+     * Throws the failure {@link #refusesPermanently()} answers {@code true} for, wrapped the way a payload refused for
+     * it is, and does nothing when there is none.
+     *
+     * @throws PreDispatchRefusalException with the recorded failure as its cause.
+     */
+    public void throwIfRefusesPermanently() {
+        Throwable failure;
+        synchronized (lock) {
+            failure = catchUpFailure;
+        }
+        if (failure != null) {
+            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
         }
     }
 

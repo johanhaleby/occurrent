@@ -16,7 +16,10 @@
 
 package org.occurrent.subscription.api.blocking.internal;
 
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * Internal, not part of the public API. Records that whatever feeds a push model or a domain event feed has its
@@ -24,6 +27,17 @@ import java.util.concurrent.CountDownLatch;
  * opened it stays open.
  */
 public final class LiveFeedFence {
+
+    /**
+     * How long {@link #awaitOpen} waits between two calls to its {@code keepWaiting}, so a stop that answers through
+     * it ends the wait within this many milliseconds.
+     */
+    public static final long CHECK_INTERVAL_MILLIS = 50;
+
+    /**
+     * How often a catch-up waiting on a closed fence logs a warning.
+     */
+    public static final Duration WARNING_INTERVAL = Duration.ofSeconds(10);
 
     private final CountDownLatch opened = new CountDownLatch(1);
 
@@ -39,5 +53,34 @@ public final class LiveFeedFence {
      */
     public boolean isOpen() {
         return opened.getCount() == 0;
+    }
+
+    /**
+     * Waits until the fence is open. Asks {@code keepWaiting} before the first wait, then every
+     * {@value #CHECK_INTERVAL_MILLIS} ms, and once more after the fence has opened, and calls {@code onStillWaiting}
+     * once every {@code warnInterval} for as long as it waits.
+     *
+     * @return {@code true} once the fence is open and {@code keepWaiting} still answers {@code true} after that, or
+     * {@code false} as soon as {@code keepWaiting} answers {@code false}, so a stop that comes while the fence opens
+     * is not lost.
+     * @throws InterruptedException if the thread is interrupted, before or while it waits on a closed fence.
+     */
+    public boolean awaitOpen(BooleanSupplier keepWaiting, Duration warnInterval, Runnable onStillWaiting) throws InterruptedException {
+        long warnIntervalNanos = warnInterval.toNanos();
+        long nextWarningAt = System.nanoTime() + warnIntervalNanos;
+        while (!isOpen()) {
+            if (!keepWaiting.getAsBoolean()) {
+                return false;
+            }
+            if (opened.await(CHECK_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)) {
+                break;
+            }
+            if (System.nanoTime() - nextWarningAt >= 0) {
+                onStillWaiting.run();
+                nextWarningAt += warnIntervalNanos;
+            }
+        }
+        // Asked after the fence opened, since a stop made while this thread was parked is seen only here
+        return keepWaiting.getAsBoolean();
     }
 }

@@ -37,6 +37,10 @@ public enum StartupMode {
      * subscription has bootstrapped and the subscription could miss that event. This matters only for a brand new
      * subscription. Once it has received an event recorded in a checkpoint storage, it never misses an event during
      * startup.
+     * <p>
+     * In the blocking Spring Boot starter, a push catch-up whose {@code liveFeedReady()} hasn't been called when the
+     * subscription starts catches up in the background instead, and a warning in the log names the subscription. It
+     * replays nothing until that call, which can come from a source built after the startup.
      */
     WAIT_UNTIL_STARTED,
     /**

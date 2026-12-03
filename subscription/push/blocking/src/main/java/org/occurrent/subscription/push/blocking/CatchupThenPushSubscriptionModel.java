@@ -33,6 +33,7 @@ import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.internal.ReplayFilters;
@@ -58,6 +59,19 @@ import java.util.stream.Stream;
  * replays a projection's history from the event store, then hands over to the live push feed, so a brand-new or rebuilt
  * projection is backfilled before it starts consuming the broker. It exists because a broker is not a log, so the push
  * feed alone cannot backfill a projection that started after events were already written.
+ * <p>
+ * A replay doesn't start until the feeder of the {@link PushSubscriptionModel} has called
+ * {@link PushSubscriptionModel#liveFeedReady()}. The shipped RabbitMQ and Kafka sources make that call when they are
+ * built, so a source built after this model's {@code subscribe} still gets every event the replay doesn't read. A
+ * Kafka source whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records
+ * published before its first poll, as the {@code KafkaCloudEventSource} builder's javadoc says. While
+ * it waits, this model logs a warning every 10 seconds that names the call, and
+ * {@link #isReadyForLiveDelivery(String)} answers {@code false}. A {@link #stop()}, a
+ * {@link #cancelSubscription(String)} or a {@link #shutdown()} ends the wait without a replay or a marker, and a
+ * replay launched again after that waits again. The subscription is on the live feed while it waits, so events fed
+ * through {@link PushSubscriptionModel#accept(Iterable)} meanwhile are buffered, and one that finds the buffer full
+ * fails the catch-up the way it does during a replay, as below. An interrupt while it waits is retried and given up
+ * like a replay that fails on an interrupt. See ADR 189.
  * <p>
  * Contract (the "broker owns live-resume" model, see ADR 62):
  * <ul>
@@ -381,6 +395,17 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         return handover != null && handover.isReadyForLiveDelivery();
     }
 
+    /**
+     * Whether {@link PushSubscriptionModel#liveFeedReady()} has been called on the {@link PushSubscriptionModel} this
+     * model wraps. Until it has, a replay waits before it reads the event store, so a caller that would otherwise wait
+     * for a subscription to start can ask this first and decide not to wait. Once {@code true}, it stays {@code true}.
+     *
+     * @return {@code true} once {@link PushSubscriptionModel#liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeed.isLiveFeedReady();
+    }
+
     // Starts one replay for subscriptionId and returns its handle. Called by subscribe, and again by start(true) or
     // resumeSubscription for a replay that a stop interrupted or that was given up after failing on an interrupt.
     private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,
@@ -452,7 +477,38 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // before them.
             int interruptedFailures = 0;
             long furthestRead = -1;
+            // Before the replay's first read, so the head it records is read only once the broker queue is bound.
+            // An event published before the bind would otherwise reach neither the replay nor the queue (ADR 189).
+            while (true) {
+                try {
+                    if (!awaitLiveFeedReady(subscriptionId, handover, self.get()) && !handover.refusesPermanently()) {
+                        return leaveStoppedReplay(subscriptionId, self.get());
+                    }
+                    break;
+                } catch (InterruptedException e) {
+                    // Nothing in this model interrupts a replay thread, so this came from outside. Retried and given up
+                    // like a replay that fails on an interrupt, and a wait reads nothing, so it never counts as
+                    // getting further. The interrupt is put back on every outcome but a retry.
+                    interruptedFailures++;
+                    AfterInterruptedFailure outcome = afterInterruptedFailure(subscriptionId, self.get(), ownLaunch.get(),
+                            interruptedFailures, e);
+                    if (outcome != AfterInterruptedFailure.RETRY) {
+                        Thread.currentThread().interrupt();
+                    }
+                    switch (outcome) {
+                        case RETRY -> {
+                        }
+                        case LEFT -> {
+                            return false;
+                        }
+                        case GIVEN_UP -> throw new IllegalStateException("The catch-up of subscription " + subscriptionId
+                                + " was interrupted while it waited for liveFeedReady() and replayed nothing.", e);
+                    }
+                }
+            }
             try {
+                // A live buffer that filled up while this waited fails the catch-up here, the way it fails a replay
+                handover.throwIfRefusesPermanently();
                 while (true) {
                     readByAttempt.set(0);
                     try {
@@ -504,10 +560,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 // ended, while isRunning(id) answers true for the registration that is now refusing.
                 // Logged because under startupMode = BACKGROUND nobody waits, and the failure would otherwise reach
                 // no one.
-                log.error("Catch-up failed for subscription {}. Its registration on the live feed is kept and now "
-                        + "refuses every event, so the source redelivers rather than losing them. Cancel the "
-                        + "subscription and subscribe again once the cause is fixed. "
-                        + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT, subscriptionId, e);
+                // A cancelSubscription(id) that ended the wait for liveFeedReady() while the live buffer filled up
+                // gets here with the registration already removed, as does a shutdown() that stopped waiting for this
+                // replay, so the log says that rather than that it is kept.
+                if (handoversBySubscriptionId.get(subscriptionId) == handover) {
+                    log.error("Catch-up failed for subscription {}. Its registration on the live feed is kept and now "
+                            + "refuses every event, so the source redelivers rather than losing them. Cancel the "
+                            + "subscription and subscribe again once the cause is fixed. "
+                            + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT, subscriptionId, e);
+                } else {
+                    log.error("Catch-up failed for subscription {} after cancelSubscription(id) or shutdown() had "
+                            + "already removed its registration from the live feed.", subscriptionId, e);
+                }
                 // Dropped before the replay entry, so a start(true) racing this never sees a launcher with no replay
                 // running and relaunches a catch-up that failed. By identity, never by key alone, so this replay's
                 // own completion can never evict a newer launcher a cancelSubscription(id) plus subscribe(id, ...)
@@ -517,23 +581,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 throw e;
             }
             if (!caughtUp) {
-                // Stopped rather than failed, so the handover is intact, nothing is marked, and the registration is
-                // kept. The launcher is kept too, so start(true) replays the whole history again, which is the answer
-                // CatchupProjectionFeed.stopCatchUp() already records (ADR 104). Live events in the meantime are
-                // dropped rather than refused, per ADR 85: the operator stopped this, and the window closes at
-                // start(). Forgetting the replay entry last is what makes "launcher present, nothing replaying" mean
-                // stopped.
-                // Under the monitor with the relaunch check, so a start(true) racing this either finds the entry
-                // still here and leaves it alone, or finds it gone and relaunches. Without that the start could
-                // see a replay still running, do nothing, and leave a launcher no one ever calls again.
-                synchronized (CatchupThenPushSubscriptionModel.this) {
-                    forget(subscriptionId, self.get());
-                }
-                // The lifecycle state is read where the replay is installed rather than here, because a stop() or a
-                // start(false) taking the monitor in between would make an answer read here stale by the time it
-                // was acted on.
-                relaunchInterruptedReplay(subscriptionId, true);
-                return false;
+                return leaveStoppedReplay(subscriptionId, self.get());
             }
             // By identity, for the same reason the failure path above is: this replay's own completion must never
             // evict a newer launcher a cancelSubscription(id) plus subscribe(id, ...) already put there. Forgetting
@@ -576,6 +624,39 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         }
         Thread.ofVirtual().name("occurrent-push-catchup-" + subscriptionId).start(replay);
         return replay;
+    }
+
+    // Waits on the replay's own thread and without the monitor, so a stop(), a start(..), a cancelSubscription(id) or
+    // a shutdown() is never held up by it. False once one of them has taken the replay from this attempt, or once the
+    // handover refuses for good, which happens when accept(..) fills its live buffer meanwhile. Either is noticed
+    // within LiveFeedFence.CHECK_INTERVAL_MILLIS.
+    private boolean awaitLiveFeedReady(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover,
+                                       @Nullable Future<Boolean> replay) throws InterruptedException {
+        return liveFeed.liveFeedFence().awaitOpen(
+                () -> shouldKeepReplaying(subscriptionId, replay) && !handover.refusesPermanently(), LiveFeedFence.WARNING_INTERVAL,
+                () -> log.warn("The catch-up of subscription {} is still waiting for liveFeedReady() on the "
+                        + "PushSubscriptionModel it wraps, and replays nothing until it is called. The RabbitMQ and "
+                        + "Kafka sources call it when they are built. A feeder written by hand calls it once whatever "
+                        + "feeds the model is in place.", subscriptionId));
+    }
+
+    // Stopped rather than failed, so the handover is intact, nothing is marked, and the registration is kept. The
+    // launcher is kept too, so start(true) replays the whole history again, which is the answer
+    // CatchupProjectionFeed.stopCatchUp() already records (ADR 104). Live events in the meantime are dropped rather
+    // than refused, per ADR 85: the operator stopped this, and the window closes at start(). Forgetting the replay
+    // entry last is what makes "launcher present, nothing replaying" mean stopped. The same holds for a replay stopped
+    // while it waited for liveFeedReady(), whose relaunch waits again.
+    private boolean leaveStoppedReplay(String subscriptionId, @Nullable Future<Boolean> replay) {
+        // Under the monitor with the relaunch check, so a start(true) racing this either finds the entry still here
+        // and leaves it alone, or finds it gone and relaunches. Without that the start could see a replay still
+        // running, do nothing, and leave a launcher no one ever calls again.
+        synchronized (this) {
+            forget(subscriptionId, replay);
+        }
+        // The lifecycle state is read where the replay is installed rather than here, because a stop() or a
+        // start(false) taking the monitor in between would make an answer read here stale by the time it was acted on.
+        relaunchInterruptedReplay(subscriptionId, true);
+        return false;
     }
 
     // Relaunches the replay for subscriptionId if a stop interrupted it, and returns its handle, or null if there was

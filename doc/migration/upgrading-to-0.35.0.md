@@ -120,6 +120,8 @@ other sections compile fine and behave differently, so read them first.
   `markerVersionsCommitTimeout`.
 - [The default transaction executors retry on a MongoDB error label](#the-default-transaction-executors-retry-on-a-mongodb-error-label).
   A duplicate key from a write made outside the transaction is no longer retried.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -237,6 +239,9 @@ other sections compile fine and behave differently, so read them first.
 - [A recording callback that throws fails only its own event on a blocking catch-up](#a-recording-callback-that-throws-fails-only-its-own-event-on-a-blocking-catch-up).
   A throw from `alreadyDeliveredByReplay(..)` for a held event fails that event alone, where 0.34.0 failed the whole
   catch-up. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A feeder you write yourself behind a blocking catch-up calls `liveFeedReady()` once, or the catch-up replays
+  nothing and logs a warning. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -322,6 +327,10 @@ other sections compile fine and behave differently, so read them first.
 - [The MongoDB starter adds two health contributors for competing consumers](#the-mongodb-starter-adds-two-health-contributors-for-competing-consumers).
   With Spring Boot Actuator, `/actuator/health` is down when a competing consumer subscription was given up or keeps
   failing, or when the lease refresh keeps failing. Compiles unchanged.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, on a `ManualStartSubscriptionModel` or a
+  `CompetingConsumerSubscriptionModel` around a `CatchupThenPushSubscriptionModel` throws
+  `UnsupportedSubscriptionFilterException` at startup. Compiles unchanged.
 
 ### Brokers
 
@@ -334,6 +343,10 @@ other sections compile fine and behave differently, so read them first.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A source built after its catch-up started no longer loses an event published before the source bound its queue,
+  except a Kafka source set to `latest`. An annotated subscription, projection, saga or snapshot whose source isn't
+  built yet when it would wait for its catch-up catches up in the background and logs a warning. Compiles unchanged.
 
 #### Kafka
 
@@ -5257,3 +5270,83 @@ change what one reports, declare your own `HealthContributor` bean named `compet
 to code of your own. The
 code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes. See
 [ADR 183](../architecture/decisions/0183-a-competing-consumer-reports-its-status-and-the-mongodb-starter-turns-it-into-health.md).
+
+## A blocking catch-up waits for its live feed before it replays
+
+A blocking `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a blocking `DomainEventFeed` or
+`CatchupProjectionFeed`, no longer read the event store until whatever feeds the model or the feed has called
+`liveFeedReady()` on it. In 0.34.0 a RabbitMQ source built after the catch-up had started reading could lose an
+event. The event was stored after the replay's last read and published before the source bound its queue, so it
+reached neither the replay nor the queue. With another queue bound to its routing key, the publish succeeded and
+nothing was logged. Once the catch-up had written its marker, a restart didn't replay the event either.
+
+`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
+call when they are built. A source built after the catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses
+events. A Kafka source whose `auto.offset.reset` is set to `latest` is the exception, since it skips the records
+published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
+subscription on a `PushSubscriptionModel` with no catch-up in front.
+
+A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
+and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
+this one:
+
+```
+@Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
+```
+
+Waiting would hold the startup for good when the source is built after the application context refreshes, in an
+`ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
+method that isn't `@Lazy` makes the call before that method returns, so its subscriptions still wait for their
+catch-up at startup.
+
+A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, can't run on a `CatchupThenPushSubscriptionModel`, so it
+never catches up in the background this way. It fails the startup instead, see
+[A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+
+A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
+client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
+
+```java
+PushSubscriptionModel pushModel = new PushSubscriptionModel(DataFieldReader.refusing());
+CatchupThenPushSubscriptionModel catchupThenPush = new CatchupThenPushSubscriptionModel(eventStore, pushModel, checkpointStorage);
+// Once your feeder can hand events to pushModel
+pushModel.liveFeedReady();
+```
+
+On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered.
+
+Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
+
+```
+The catch-up of subscription my-projection is still waiting for liveFeedReady() on the PushSubscriptionModel it wraps, and replays nothing until it is called. ...
+```
+
+Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so code of
+your own that waits for the catch-up at startup waits as long as the catch-up does. On a `CatchupProjectionFeed` or
+`DomainEventFeed`, `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)`
+or `shutdown()` on the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker, even when
+`liveFeedReady()` is called right after the stop. The subscription is on the `PushSubscriptionModel` while it waits,
+so `accept(..)` buffers the events for it, and once the buffer holds `maxBufferedEvents`, 100,000 by default, the
+catch-up fails for good and `accept(..)` throws for every later event the subscription would receive. On the feed, a
+failure recorded while `catchUp(..)` or `catchUpAll()` waits, from a `goLive(..)` for example, ends the wait, and the
+call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
+`IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread interrupted,
+so a later call replays the history. With `declareTopology(false)` on a RabbitMQ source, the source doesn't create
+the queue or its bindings, so create them before the source is built.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
+[ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
+
+## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
+
+The blocking Spring Boot starter throws `UnsupportedSubscriptionFilterException` when it registers a
+`@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, whose subscription model wraps a
+`CatchupThenPushSubscriptionModel`. A `ManualStartSubscriptionModel` or a `CompetingConsumerSubscriptionModel` around
+it, in either order, is refused this way, and so is any other `SubscriptionModelWrapper` around it.
+
+A `CatchupThenPushSubscriptionModel` can't replay a DCB subscription, and refuses one when it's asked to subscribe it.
+Without a wrapper, that refusal fails the startup. A wrapper could put the subscribe off until the subscription was
+started or the node took its lease, so in 0.34.0 the application could start with a handler that never ran.
+
+Run the DCB subscription on a subscription model without a `CatchupThenPushSubscriptionModel` in it. The code compiles
+unchanged, and there is no OpenRewrite recipe, since the fix is in which subscription model you configure.

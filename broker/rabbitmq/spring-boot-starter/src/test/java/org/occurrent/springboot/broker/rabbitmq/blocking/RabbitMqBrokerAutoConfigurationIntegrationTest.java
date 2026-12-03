@@ -295,6 +295,8 @@ class RabbitMqBrokerAutoConfigurationIntegrationTest {
 
                     BlockingQueue<CloudEvent> received = new LinkedBlockingQueue<>();
                     PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+                    // The replay is parked before the source is built, so the feed is declared ready up front
+                    liveFeed.liveFeedReady();
                     InMemoryEventStore store = new InMemoryEventStore();
                     store.write("s1", List.of(CloudEventBuilder.v1()
                             .withId("historical")
