@@ -29,11 +29,16 @@ import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.PositionDocumentMapper;
+import org.occurrent.mongodb.deployment.internal.MongoTransientFailure;
+import org.occurrent.retry.RetryStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static com.mongodb.client.model.Filters.*;
 import static java.util.Objects.requireNonNull;
@@ -50,6 +55,16 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * interrupt and resume via a checkpoint document, and idempotent because only events missing {@code position} are
  * touched, so a run can be repeated. Set {@link PositionBackfillOptions#throttleMillis()} to pause between batches and
  * not compete with production traffic.
+ * <p>
+ * A call to MongoDB that fails with an error a later attempt can pass, such as a lost connection or a primary that
+ * stepped down, is retried with the {@link RetryStrategy} the backfill was given, so a momentary outage does not end a
+ * run that may have hours of collection left. With a strategy built by {@link RetryStrategy#retry()} or
+ * {@link RetryStrategy#none()}, any other error ends the run at once, and running it again resumes from the checkpoint.
+ * On a client that sets {@code timeoutMS}, 0 included, a server selection timeout is a
+ * {@code MongoOperationTimeoutException}, which a strategy built by {@link RetryStrategy#retry()} or
+ * {@link RetryStrategy#none()} does not retry, so the first one ends the run. A strategy you implement yourself decides
+ * on its own which errors to retry. A retried reservation of positions can leave a block of positions unused when the first attempt
+ * reached the server and only its reply was lost, so there can be a gap but no position is given twice.
  * <p>
  * Typical usage for a one-off migration run:
  * <pre>{@code
@@ -68,12 +83,50 @@ public final class PositionBackfill {
     private final MongoDatabase database;
     private final String eventStoreCollectionName;
     private final PositionBackfillOptions options;
+    private final RetryStrategy retryStrategy;
 
     private final MongoCollection<Document> eventCollection;
     private final MongoCollection<Document> positionCollection;
     private final MongoCollection<Document> checkpointCollection;
 
+    /**
+     * Retries a call to MongoDB that failed with an error a later attempt can pass, with exponential backoff from
+     * 100 ms up to 2 seconds and no limit on attempts, so a transient outage does not abandon a backfill that may have
+     * hours of collection left to walk. See {@link #PositionBackfill(MongoDatabase, String, PositionBackfillOptions, RetryStrategy)}
+     * for which errors those are.
+     * <p>
+     * On a client without {@code timeoutMS}, a connection string that names a host nobody answers on, a replica set
+     * name no member has, or a TLS setting the server doesn't speak fails the same way as a server that is down, so the
+     * backfill retries it until the operator stops it, logging a warning about every 32 seconds with the client's
+     * default 30 second server selection timeout. On a client that sets {@code timeoutMS}, 0 included, the first server
+     * selection timeout is a {@code MongoOperationTimeoutException}, which is not retried, so the run ends with it. A
+     * {@code timeoutMS} of 0 sets no limit on the whole call, but server selection still stops after the server
+     * selection timeout.
+     * To make a run end with an error on a client without {@code timeoutMS}, pass a strategy with a limit to the other
+     * constructor, for example
+     * {@code RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)}.
+     */
     public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options) {
+        this(database, eventStoreCollectionName, options, defaultRetryStrategy());
+    }
+
+    /**
+     * With a strategy built by {@link RetryStrategy#retry()} or {@link RetryStrategy#none()}, only an error a later
+     * attempt can pass is retried, a network error, a server selection timeout, a primary that stepped down or a command
+     * that failed with a code MongoDB says passes on its own. A {@code MongoOperationTimeoutException} from a
+     * {@code timeoutMS} set on the client is not retried, and on a client that sets {@code timeoutMS}, 0 included,
+     * every server selection timeout is one, so none is retried. Each retry is logged at WARN with the error that caused it. Any other error,
+     * such as a refused command or a missing privilege, ends the run at once, and running it again resumes from the
+     * checkpoint.
+     *
+     * @param retryStrategy How to retry such an error. A backfill walks a whole collection, so a strategy that gives up
+     *                      immediately turns a momentary outage into a run an operator has to notice and restart. Pass
+     *                      {@link RetryStrategy#none()} to have every error end the run. A strategy built by
+     *                      {@link RetryStrategy#retry()} keeps its own {@code retryIf} as well, so it can narrow the set
+     *                      above but not widen it. One you implement yourself decides on its own which errors to retry.
+     */
+    public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options, RetryStrategy retryStrategy) {
+        this.retryStrategy = requireNonNull(retryStrategy, "retryStrategy cannot be null");
         this.database = requireNonNull(database, "database cannot be null");
         this.eventStoreCollectionName = requireNonNull(eventStoreCollectionName, "eventStoreCollectionName cannot be null");
         this.options = requireNonNull(options, "options cannot be null");
@@ -116,10 +169,10 @@ public final class PositionBackfill {
      * @return the counter value after this call.
      */
     public long seedCounter() {
-        long historicalCount = eventCollection.countDocuments();
+        long historicalCount = withRetry(() -> eventCollection.countDocuments());
         long seedTarget = historicalCount + options.counterSeedSlack();
 
-        Document current = positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        Document current = withRetry(() -> positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first());
         long currentValue = current == null ? 0 : ((Number) current.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
         if (currentValue >= seedTarget) {
             log.info("Position counter for collection '{}' already at {}, at or above the seed target {}; leaving it untouched.",
@@ -127,11 +180,11 @@ public final class PositionBackfill {
             return currentValue;
         }
 
-        Document updated = positionCollection.findOneAndUpdate(
+        Document updated = withRetry(() -> positionCollection.findOneAndUpdate(
                 eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                 Updates.max(DcbMarkerModel.COUNTER_POSITION, seedTarget),
                 new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER)
-        );
+        ));
         long seededTo = ((Number) requireNonNull(updated).get(DcbMarkerModel.COUNTER_POSITION)).longValue();
         log.info("Seeded position counter for collection '{}' to {} (historical count {} + slack {}).",
                 eventStoreCollectionName, seededTo, historicalCount, options.counterSeedSlack());
@@ -147,10 +200,10 @@ public final class PositionBackfill {
      */
     public long backfillBatch() {
         Bson filter = and(exists(POSITION, false), afterCheckpointFilter());
-        List<Document> batch = eventCollection.find(filter)
+        List<Document> batch = withRetry(() -> eventCollection.find(filter)
                 .sort(Sorts.ascending(ID))
                 .limit(options.batchSize())
-                .into(new ArrayList<>());
+                .into(new ArrayList<>()));
 
         if (batch.isEmpty()) {
             return 0;
@@ -162,7 +215,7 @@ public final class PositionBackfill {
         for (Document event : batch) {
             Document positionHolder = new Document();
             PositionDocumentMapper.addPosition(positionHolder, position);
-            eventCollection.updateOne(eq(ID, event.get(ID)), Updates.set(POSITION, positionHolder.get(POSITION)));
+            withRetry(() -> eventCollection.updateOne(eq(ID, event.get(ID)), Updates.set(POSITION, positionHolder.get(POSITION))));
             lastId = event.get(ID);
             position++;
         }
@@ -172,7 +225,7 @@ public final class PositionBackfill {
     }
 
     private Bson afterCheckpointFilter() {
-        Document checkpoint = checkpointCollection.find(eq(ID, PositionBackfillCheckpoint.CHECKPOINT_DOCUMENT_ID)).first();
+        Document checkpoint = withRetry(() -> checkpointCollection.find(eq(ID, PositionBackfillCheckpoint.CHECKPOINT_DOCUMENT_ID)).first());
         if (checkpoint == null) {
             return new Document();
         }
@@ -184,20 +237,20 @@ public final class PositionBackfill {
     }
 
     private void checkpoint(Object lastProcessedId, int batchSize) {
-        checkpointCollection.findOneAndUpdate(
+        withRetry(() -> checkpointCollection.findOneAndUpdate(
                 eq(ID, PositionBackfillCheckpoint.CHECKPOINT_DOCUMENT_ID),
                 Updates.combine(
                         Updates.set(PositionBackfillCheckpoint.FIELD_LAST_PROCESSED_ID, lastProcessedId),
                         Updates.inc(PositionBackfillCheckpoint.FIELD_PROCESSED_COUNT, batchSize)
                 ),
                 new FindOneAndUpdateOptions().upsert(true)
-        );
+        ));
     }
 
     // Remove the checkpoint once every event is positioned, so a completed backfill leaves no state behind. A re-run
     // then starts fresh and finds nothing to do, since only events missing position are touched.
     private void deleteCheckpoint() {
-        checkpointCollection.deleteOne(eq(ID, PositionBackfillCheckpoint.CHECKPOINT_DOCUMENT_ID));
+        withRetry(() -> checkpointCollection.deleteOne(eq(ID, PositionBackfillCheckpoint.CHECKPOINT_DOCUMENT_ID)));
     }
 
     /**
@@ -205,13 +258,36 @@ public final class PositionBackfill {
      * Uses the same counter as the live stores, so backfilled and live positions share one sequence with no overlap.
      */
     private long reservePositions(int eventCount) {
-        Document updated = positionCollection.findOneAndUpdate(
+        Document updated = withRetry(() -> positionCollection.findOneAndUpdate(
                 eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                 Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
                 new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER)
-        );
+        ));
         long lastPosition = ((Number) requireNonNull(updated, "Position document cannot be null").get(DcbMarkerModel.COUNTER_POSITION)).longValue();
         return lastPosition - eventCount + 1;
+    }
+
+    // Logged as the retry starts rather than when the error is caught, so an error the strategy has no attempts left
+    // for is not logged as retried
+    private <T> T withRetry(Supplier<T> mongoOperation) {
+        AtomicReference<RuntimeException> previousError = new AtomicReference<>();
+        return retryStrategy.execute(retryInfo -> {
+            RuntimeException previous = previousError.get();
+            if (previous != null) {
+                log.warn("Retrying a MongoDB operation in the position backfill of collection '{}', attempt {}, after the error below.",
+                        eventStoreCollectionName, retryInfo.getAttemptNumber(), previous);
+            }
+            try {
+                return mongoOperation.get();
+            } catch (RuntimeException e) {
+                previousError.set(e);
+                throw e;
+            }
+        }, MongoTransientFailure::isTransient);
+    }
+
+    private static RetryStrategy defaultRetryStrategy() {
+        return RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f);
     }
 
     private static String checkpointCollectionName(String eventStoreCollectionName) {
@@ -229,7 +305,8 @@ public final class PositionBackfill {
 
     /**
      * Command-line entry point taking {@code <mongoUri> <database> <collection>} and running with
-     * {@link PositionBackfillOptions#defaults()}. Use the constructor directly to control batching and throttling.
+     * {@link PositionBackfillOptions#defaults()} and the default retry, which has no limit on attempts. Use the
+     * constructor directly to control batching, throttling and retrying.
      */
     public static void main(String[] args) {
         if (args.length != 3) {

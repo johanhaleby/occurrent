@@ -20,6 +20,7 @@ import com.mongodb.MongoCommandException;
 import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoNodeIsRecoveringException;
 import com.mongodb.MongoNotPrimaryException;
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.MongoSocketClosedException;
 import com.mongodb.MongoSocketException;
 import com.mongodb.MongoSocketOpenException;
@@ -118,6 +119,67 @@ class MongoCommonsIsTransientFailureTest {
     @Test
     void a_permanent_command_failure_is_not_transient_when_it_is_the_cause_of_a_wrapper() {
         RuntimeException wrapper = new RuntimeException("translated", new MongoCommandException(commandFailure(13), ADDRESS));
+
+        assertThat(MongoCommons.isTransientFailure(wrapper)).isFalse();
+    }
+
+    @Test
+    void a_command_failure_with_a_code_that_passes_on_its_own_is_transient() {
+        for (int code : new int[]{133, 63, 150, 13388}) {
+            assertThat(MongoCommons.isTransientFailure(new MongoCommandException(commandFailure(code), ADDRESS)))
+                    .as("error code %d", code)
+                    .isTrue();
+        }
+    }
+
+    @Test
+    void a_server_selection_timeout_that_names_a_security_failure_is_not_transient() {
+        MongoTimeoutException timeout = new MongoTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSecurityException: Exception authenticating}}]");
+
+        assertThat(MongoCommons.isTransientFailure(timeout)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_is_transient() {
+        // A client with timeoutMS throws this when an operation runs out of time and for every server selection timeout, both transient in 0.34.0
+        assertThat(MongoCommons.isTransientFailure(new MongoOperationTimeoutException("Operation exceeded the timeout limit: Timeout while receiving message"))).isTrue();
+    }
+
+    @Test
+    void an_operation_timeout_is_transient_when_it_is_the_cause_of_a_wrapper() {
+        RuntimeException wrapper = new RuntimeException("translated", new MongoOperationTimeoutException("Operation exceeded the timeout limit"));
+
+        assertThat(MongoCommons.isTransientFailure(wrapper)).isTrue();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_a_security_failure_is_not_transient() {
+        MongoOperationTimeoutException timeout = new MongoOperationTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSecurityException: Exception authenticating}}]");
+
+        assertThat(MongoCommons.isTransientFailure(timeout)).isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_a_certificate_failure_is_not_transient() {
+        MongoOperationTimeoutException pkix = new MongoOperationTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSocketWriteException: Exception sending message}, caused by {javax.net.ssl.SSLHandshakeException: PKIX path building failed}}]");
+        MongoOperationTimeoutException peerUnverified = new MongoOperationTimeoutException("Timed out while waiting for a server that matches ReadPreferenceServerSelector{readPreference=primary}. "
+                + "Client view of cluster state is {type=UNKNOWN, servers=[{address=localhost:27017, type=UNKNOWN, state=CONNECTING, "
+                + "exception={com.mongodb.MongoSocketOpenException: Exception opening socket}, caused by {javax.net.ssl.SSLPeerUnverifiedException: Certificate does not match}}]");
+
+        assertThat(MongoCommons.isTransientFailure(pkix)).as("PKIX path").isFalse();
+        assertThat(MongoCommons.isTransientFailure(peerUnverified)).as("SSLPeerUnverifiedException").isFalse();
+    }
+
+    @Test
+    void an_operation_timeout_that_names_a_security_failure_is_not_transient_when_it_is_the_cause_of_a_wrapper() {
+        MongoOperationTimeoutException timeout = new MongoOperationTimeoutException("Timed out while waiting for a server. exception={com.mongodb.MongoSecurityException: Exception authenticating}");
+        RuntimeException wrapper = new RuntimeException("translated", timeout);
 
         assertThat(MongoCommons.isTransientFailure(wrapper)).isFalse();
     }

@@ -81,6 +81,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -310,20 +311,58 @@ public final class ChangeStreamSubscriptions {
      * shuts down. Lost history answers {@code false} and is never retried.
      */
     public boolean canResumeFrom(String collectionName, Checkpoint checkpoint, BooleanSupplier stillWanted) {
+        return retriedWhileWanted("whether collection " + collectionName + " can resume from checkpoint " + checkpoint.asString(), stillWanted,
+                () -> MongoCommons.canResumeFrom(collectionName, checkpoint, model::runCommand));
+    }
+
+    /**
+     * Asks MongoDB for the position a subscription started now would open at, with {@code hostInfo}. A transient
+     * failure, such as a lost connection, is retried with the model's retry strategy until it succeeds, the strategy
+     * gives up, the model shuts down, {@code stillWanted} answers {@code false} or the thread is interrupted, and then it
+     * is thrown, exactly as {@link #canResumeFrom(String, Checkpoint, BooleanSupplier)} does. Any other failure is
+     * thrown at once, except a command the server refuses, which answers {@code null} because the server won't say,
+     * as it does on a shared Atlas cluster.
+     *
+     * @param hostInfo asks the server for {@code hostInfo} and returns its reply
+     * @param refusal  the driver's refusal inside a failure, when the failure is one, since a template wraps it
+     * @return The operation time of the server, one increment on, or {@code null} when the server refuses the command
+     */
+    public @Nullable Checkpoint globalCheckpoint(BooleanSupplier stillWanted, Supplier<Document> hostInfo, Function<RuntimeException, @Nullable MongoCommandException> refusal) {
+        try {
+            // Increment by 1 to avoid clashing with an existing event, preventing duplicates in rare replay cases.
+            return retriedWhileWanted("for the global checkpoint", stillWanted,
+                    () -> new MongoOperationTimeCheckpoint(MongoCommons.getServerOperationTime(hostInfo.get(), 1)));
+        } catch (RuntimeException e) {
+            MongoCommandException refused = refusal.apply(e);
+            if (refused == null || MongoCommons.isTransientFailure(e)) {
+                throw e;
+            }
+            log.warn(MongoCommons.cannotFindGlobalCheckpointErrorMessage(refused));
+            // Happens when the server prohibits "hostInfo" (e.g. shared Atlas clusters). Null is the contract's
+            // answer for a problem this model cannot resolve.
+            return null;
+        }
+    }
+
+    // Asks MongoDB through call, as often as the retry strategy allows while the failure is transient and the call is
+    // still wanted. A failure that is thrown at once is logged without its stack trace, since the caller has it
+    private <T extends @Nullable Object> T retriedWhileWanted(String what, BooleanSupplier stillWanted, Supplier<T> call) {
         Predicate<Throwable> retried = RETRYABLE.and(MongoCommons::isTransientFailure).and(__ -> stillWanted.getAsBoolean() && !Thread.currentThread().isInterrupted());
-        Supplier<Boolean> probe = () -> {
+        Supplier<T> attempt = () -> {
             try {
-                return MongoCommons.canResumeFrom(collectionName, checkpoint, model::runCommand);
+                return call.get();
             } catch (RuntimeException e) {
                 if (shutdown) {
-                    log.debug("The model is shutting down, so asking MongoDB whether collection {} can resume from checkpoint {} stops with {}.", collectionName, checkpoint.asString(), e.getClass().getName(), e);
+                    log.debug("The model is shutting down, so asking MongoDB {} stops with {}.", what, e.getClass().getName(), e);
+                } else if (retried.test(e)) {
+                    log.warn("Asking MongoDB {} failed with {}: {}. The failure is transient, so it is asked again if the retry strategy retries.", what, e.getClass().getName(), e.getMessage(), e);
                 } else {
-                    log.warn("Asking MongoDB whether collection {} can resume from checkpoint {} failed with {}: {}. It is asked again only when the failure is transient and the retry strategy retries.", collectionName, checkpoint.asString(), e.getClass().getName(), e.getMessage(), e);
+                    log.warn("Asking MongoDB {} failed with {}: {}. The failure is not retried.", what, e.getClass().getName(), e.getMessage());
                 }
                 throw e;
             }
         };
-        return executeWithRetry(testedBeforeEachRetry(probe, retried), retried, retryStrategy).get();
+        return executeWithRetry(testedBeforeEachRetry(attempt, retried), retried, retryStrategy).get();
     }
 
     // The retry tests retried once an attempt fails, before its listeners and its backoff run, and tests nothing more
