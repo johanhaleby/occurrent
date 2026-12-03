@@ -80,14 +80,18 @@ While it waits, `isReadyForLiveDelivery(id)` answers `false` and `isCatchingUp(i
 
 **A Spring Boot startup that would wait forever fails instead.** A `@Projection` or `@Saga` with `source = PUSH` waits
 for its catch-up while the application context refreshes, unless its `startupMode` is `BACKGROUND`. That wait runs on
-the thread that refreshes the context, after every `@Bean` method that isn't `@Lazy` has run. A source built in one of
-those has made the call by then. A source built after the refresh, in an `ApplicationRunner` or an
-`ApplicationReadyEvent` listener, can't be built until the refresh is done, so the catch-up would wait forever and the
-application would never start. So before that wait the annotation registrars ask `isLiveFeedReady()`, and when it
-answers `false` the startup fails with an `IllegalStateException`. Its message names the id and the three setups that
-start: a `@Bean` method that isn't `@Lazy`, `startupMode = BACKGROUND`, or `occurrent.subscription.mode=manual` with
-`ManualStartPushSources.start(id)` called after the build. A `BACKGROUND` catch-up, a manual start and a subscription
-registered after the startup scan still wait, because the code that builds the source can still run while they do.
+the thread that refreshes the context, once the context has created its singletons, so `liveFeedReady()` has to have
+been called by then. A RabbitMQ or Kafka source built in a `@Bean` method that isn't `@Lazy` makes the call before that
+method returns. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener,
+can't be built until the refresh is done, so the catch-up would wait forever and the application would never start.
+So before that wait the annotation registrars ask `isLiveFeedReady()` once, and when it answers `false` the startup
+fails with an `IllegalStateException`. Its message names the id and the three setups that start: a `@Bean` method that
+isn't `@Lazy`, `startupMode = BACKGROUND`, or `occurrent.subscription.mode=manual` with `ManualStartPushSources.start(id)`
+called after the build. A feeder written by hand that makes the call from another thread makes it before its `@Bean`
+method returns, or uses `startupMode = BACKGROUND` or manual mode. The registrars ask the same question of a
+subscription registered on the refresh thread while those catch-ups run, by a bean a replay on that thread builds. A
+`BACKGROUND` catch-up, a manual start and a subscription registered once the refresh is done still wait, because the
+code that builds the source can still run while they do.
 
 With the fence, every order of the bind and the subscribe reads like the order in which the source is built first. A
 replay that starts after the bind reads every event stored before it, and every event stored later was published

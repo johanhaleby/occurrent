@@ -290,8 +290,8 @@ class ProjectionAnnotationRegistrar {
     }
 
 
-    // Catch up each domain-push feed once, after every projection is registered. heldBack is true on the run
-    // StartupSubscribes held back until the startup scan was done.
+    // Catch up each domain-push feed once, after every projection is registered. heldBack is true on a run
+    // StartupSubscribes held back.
     void catchUpCollectedFeeds(boolean heldBack) {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.

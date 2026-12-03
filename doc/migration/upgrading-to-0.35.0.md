@@ -5504,13 +5504,14 @@ published before its first poll. The 0.34.0 rule to build the source first now a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
 
 A `@Projection` or `@Saga` with `source = PUSH` waits for its catch-up while the application context refreshes, unless
-its `startupMode` is `BACKGROUND`. So build its source in a `@Bean` method that isn't `@Lazy`, which Spring runs during
-that refresh. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for
+its `startupMode` is `BACKGROUND`, and `liveFeedReady()` has to have been called by the time the context has created its
+singletons. A RabbitMQ or Kafka source built in a `@Bean` method that isn't `@Lazy` makes the call before that method
+returns. A source built after the refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for
 example, would keep the catch-up waiting forever, since the code that builds it can't run until the refresh is done.
 So the startup fails instead, with an `IllegalStateException` like this one:
 
 ```
-@Projection 'my-projection' can't start, because its catch-up waits for liveFeedReady() while the application context refreshes, and nothing has called it. ...
+@Projection 'my-projection' can't start, because its catch-up waits for liveFeedReady() while the application context refreshes, and nothing had called it by the time the context created its singletons. ...
 ```
 
 Such a source needs `startupMode = BACKGROUND` on the annotation, or `occurrent.subscription.mode=manual` with
@@ -5528,6 +5529,10 @@ pushModel.liveFeedReady();
 ```
 
 On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered.
+
+In a Spring Boot application, a feeder behind a `@Projection` or `@Saga` with `source = PUSH` makes the call before its
+`@Bean` method returns. One that makes it later, from a thread of its own, needs `startupMode = BACKGROUND` or
+`occurrent.subscription.mode=manual`, or the startup fails with the exception above.
 
 Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
 
