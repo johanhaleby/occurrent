@@ -23,6 +23,8 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.dsl.snapshot.Snapshot;
 import org.occurrent.dsl.snapshot.blocking.SnapshotStore;
 import org.occurrent.dsl.snapshot.internal.SnapshotMarkerVersionsFields;
+import org.occurrent.mongodb.deployment.internal.MongoTransientFailure;
+import org.occurrent.retry.RetryStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.MongoOperations;
@@ -30,8 +32,10 @@ import org.springframework.data.mongodb.core.convert.MongoConverter;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * A {@link SnapshotStore} backed by MongoDB. Each snapshot is stored as one document in the store's collection, keyed
@@ -39,6 +43,10 @@ import java.util.Optional;
  * schemaVersion}. A DCB snapshot stores its {@code markerVersions} and {@code highestFoldedPosition} instead of a
  * {@code version}, and a document with marker versions but no position is treated as unreadable. The state is serialized
  * with the same {@code MongoConverter} the rest of the application uses, so any type Spring Data can map is supported.
+ * <p>
+ * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
+ * that stepped down, is sent again with the {@link RetryStrategy} the store was given. Any other error reaches the
+ * caller at once. Reading, saving and deleting a snapshot give the same result when sent again.
  *
  * @param <S> The snapshot state type.
  */
@@ -56,24 +64,50 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
     private final MongoOperations mongoOperations;
     private final Class<S> stateType;
     private final String collectionName;
+    private final RetryStrategy retryStrategy;
 
     /**
-     * Create a MongoDB-backed snapshot store.
+     * Create a MongoDB-backed snapshot store that retries a failing call to MongoDB up to {@link #DEFAULT_MAX_ATTEMPTS}
+     * times, with exponential backoff from 100 ms up to 2 seconds, when the error is one a later attempt can pass. The
+     * attempts are bounded because a command waits for the store.
      *
      * @param mongoOperations The {@link MongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.
      * @param collectionName  The collection the snapshots are stored in.
      */
     public SpringMongoSnapshotStore(MongoOperations mongoOperations, Class<S> stateType, String collectionName) {
+        this(mongoOperations, stateType, collectionName, defaultRetryStrategy());
+    }
+
+    /**
+     * Create a MongoDB-backed snapshot store that retries a failing call to MongoDB with {@code retryStrategy}. Only an
+     * error a later attempt can pass is sent again, a network error, a server selection timeout, a primary that
+     * stepped down or a command that failed with a code MongoDB says passes on its own. A strategy built by
+     * {@link RetryStrategy#retry()} keeps its own {@code retryIf} as well, so it can narrow that set but not widen it.
+     * One you implement yourself decides on its own which errors to retry. Pass {@link RetryStrategy#none()} to have
+     * every error reach the caller on the first attempt.
+     *
+     * @param mongoOperations The {@link MongoOperations} used to read and write snapshot documents.
+     * @param stateType       The state type, needed to read the stored state back into an object.
+     * @param collectionName  The collection the snapshots are stored in.
+     * @param retryStrategy   The strategy used when a read, a write or a delete fails.
+     */
+    public SpringMongoSnapshotStore(MongoOperations mongoOperations, Class<S> stateType, String collectionName, RetryStrategy retryStrategy) {
+        this.retryStrategy = Objects.requireNonNull(retryStrategy, "retryStrategy cannot be null");
         this.mongoOperations = Objects.requireNonNull(mongoOperations, "mongoOperations cannot be null");
         this.stateType = Objects.requireNonNull(stateType, "stateType cannot be null");
         this.collectionName = Objects.requireNonNull(collectionName, "collectionName cannot be null");
     }
 
+    /**
+     * The number of attempts the default retry strategy makes, 10.
+     */
+    public static final int DEFAULT_MAX_ATTEMPTS = 10;
+
     @Override
     public Optional<Snapshot<S>> findLatest(String key) {
         Objects.requireNonNull(key, "key cannot be null");
-        Document document = mongoOperations.findById(key, Document.class, collectionName);
+        Document document = retried(() -> mongoOperations.findById(key, Document.class, collectionName));
         if (document == null) {
             return Optional.empty();
         }
@@ -112,7 +146,7 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
             // POJO or record becomes a sub-document, so simple states round-trip instead of being lost.
             document.append(STATE, mongoOperations.getConverter().convertToMongoType(state));
         }
-        mongoOperations.save(document, collectionName);
+        retried(() -> mongoOperations.save(document, collectionName));
     }
 
     @SuppressWarnings("unchecked")
@@ -130,6 +164,14 @@ public final class SpringMongoSnapshotStore<S extends @Nullable Object> implemen
     @Override
     public void delete(String key) {
         Objects.requireNonNull(key, "key cannot be null");
-        mongoOperations.remove(Query.query(Criteria.where("_id").is(key)), collectionName);
+        retried(() -> mongoOperations.remove(Query.query(Criteria.where("_id").is(key)), collectionName));
+    }
+
+    private <T extends @Nullable Object> T retried(Supplier<T> mongoOperation) {
+        return retryStrategy.execute(mongoOperation, MongoTransientFailure::isTransient);
+    }
+
+    static RetryStrategy.Retry defaultRetryStrategy() {
+        return RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(DEFAULT_MAX_ATTEMPTS);
     }
 }

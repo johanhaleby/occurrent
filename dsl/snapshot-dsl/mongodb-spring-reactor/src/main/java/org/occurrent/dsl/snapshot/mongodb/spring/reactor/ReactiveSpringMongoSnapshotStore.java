@@ -23,6 +23,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.dsl.snapshot.Snapshot;
 import org.occurrent.dsl.snapshot.reactor.ReactiveSnapshotStore;
 import org.occurrent.dsl.snapshot.internal.SnapshotMarkerVersionsFields;
+import org.occurrent.mongodb.deployment.internal.MongoTransientFailure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
@@ -30,7 +31,9 @@ import org.springframework.data.mongodb.core.convert.MongoConverter;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import reactor.core.publisher.Mono;
+import reactor.util.retry.Retry;
 
+import java.time.Duration;
 import java.util.Objects;
 
 /**
@@ -41,6 +44,10 @@ import java.util.Objects;
  * document with marker versions but no position is treated as unreadable. The state is (de)serialized with the same
  * {@code MongoConverter} the rest of the application uses, so a scalar (a number, string, enum) and a POJO or record
  * both round-trip.
+ * <p>
+ * A read, a write or a delete that fails with an error a later attempt can pass, such as a lost connection or a primary
+ * that stepped down, is sent again with the {@link Retry} the store was given. Any other error fails the {@code Mono}
+ * at once. Reading, saving and deleting a snapshot give the same result when sent again.
  *
  * @param <S> The snapshot state type.
  */
@@ -58,15 +65,40 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
     private final ReactiveMongoOperations mongoOperations;
     private final Class<S> stateType;
     private final String collectionName;
+    private final Retry retry;
 
     /**
-     * Create a reactive MongoDB-backed snapshot store.
+     * The number of attempts the default retry makes, 10.
+     */
+    public static final int DEFAULT_MAX_ATTEMPTS = 10;
+
+    /**
+     * Create a reactive MongoDB-backed snapshot store that retries a failing call to MongoDB up to
+     * {@link #DEFAULT_MAX_ATTEMPTS} times, with exponential backoff from 100 ms up to 2 seconds, when the error is one
+     * a later attempt can pass. The attempts are bounded because a command waits for the store.
      *
      * @param mongoOperations The {@link ReactiveMongoOperations} used to read and write snapshot documents.
      * @param stateType       The state type, needed to read the stored state back into an object.
      * @param collectionName  The collection the snapshots are stored in.
      */
     public ReactiveSpringMongoSnapshotStore(ReactiveMongoOperations mongoOperations, Class<S> stateType, String collectionName) {
+        this(mongoOperations, stateType, collectionName, defaultRetry());
+    }
+
+    /**
+     * Create a reactive MongoDB-backed snapshot store that retries a failing call to MongoDB with {@code retry}. {@link Retry}
+     * rather than the blocking {@code RetryStrategy}, because this is the reactive stack. The retry decides on its own
+     * which errors to send again, so give it a filter that lets through only an error a later attempt can pass, as the
+     * default does, to keep a refused command from being sent again. Pass {@link Retry#max(long) Retry.max(0)} to have
+     * every error fail the {@code Mono} on the first attempt.
+     *
+     * @param mongoOperations The {@link ReactiveMongoOperations} used to read and write snapshot documents.
+     * @param stateType       The state type, needed to read the stored state back into an object.
+     * @param collectionName  The collection the snapshots are stored in.
+     * @param retry           The retry used when a read, a write or a delete fails.
+     */
+    public ReactiveSpringMongoSnapshotStore(ReactiveMongoOperations mongoOperations, Class<S> stateType, String collectionName, Retry retry) {
+        this.retry = Objects.requireNonNull(retry, "retry cannot be null");
         this.mongoOperations = Objects.requireNonNull(mongoOperations, "mongoOperations cannot be null");
         this.stateType = Objects.requireNonNull(stateType, "stateType cannot be null");
         this.collectionName = Objects.requireNonNull(collectionName, "collectionName cannot be null");
@@ -76,6 +108,7 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
     public Mono<Snapshot<S>> findLatest(String key) {
         Objects.requireNonNull(key, "key cannot be null");
         return mongoOperations.findById(key, Document.class, collectionName)
+                .retryWhen(retry)
                 .flatMap(document -> decodeSnapshot(key, document));
     }
 
@@ -118,13 +151,21 @@ public final class ReactiveSpringMongoSnapshotStore<S extends @Nullable Object> 
         if (state != null) {
             document.append(STATE, mongoOperations.getConverter().convertToMongoType(state));
         }
-        return mongoOperations.save(document, collectionName).then();
+        return mongoOperations.save(document, collectionName).retryWhen(retry).then();
     }
 
     @Override
     public Mono<Void> delete(String key) {
         Objects.requireNonNull(key, "key cannot be null");
-        return mongoOperations.remove(Query.query(Criteria.where("_id").is(key)), collectionName).then();
+        return mongoOperations.remove(Query.query(Criteria.where("_id").is(key)), collectionName).retryWhen(retry).then();
+    }
+
+    static Retry defaultRetry() {
+        return Retry.backoff(DEFAULT_MAX_ATTEMPTS - 1L, Duration.ofMillis(100))
+                .maxBackoff(Duration.ofSeconds(2))
+                .filter(MongoTransientFailure::isTransient)
+                // The failure itself, rather than reactor's wrapper, so a caller sees the MongoDB error
+                .onRetryExhaustedThrow((spec, signal) -> signal.failure());
     }
 
     @SuppressWarnings("unchecked")
