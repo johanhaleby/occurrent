@@ -226,10 +226,13 @@ Whether the stored checkpoint also covers the deliveries read before such a resu
 `restartsAt(..)`, the same check that decides whether a resume at a position stores its position, and it covers them
 only when the wrapped model reported the subscription as paused when the resume read the stored checkpoint. One that
 runs again by then gets `SubscriptionAlreadyRunningException` from the MongoDB models, which then deliver none of them
-again, so the resume handles a subscription that wasn't paused as it does an answer of `false`. When the subscription was paused and
-`restartsAt(..)` answers `true`, the wrapped model reads from the stored checkpoint again, and the resume stores nothing, so the model notes the
-checkpoint it read as stored and as the position of a resume. A quiet position handed out after the resume, or a
-delivery the resumed run reads, then saves as it would after a resume at a position.
+again, so the resume handles a subscription that wasn't paused as it does an answer of `false`. When the subscription
+was paused and `restartsAt(..)` answers `true`, the wrapped model reads from the stored checkpoint again, and the resume
+stores nothing, so the model notes the checkpoint it read as stored at the read, and as the position of a resume only
+once the wrapped model's resume returns. A quiet position handed out after the resume, or a delivery the resumed run
+reads, then saves as it would after a resume at a position. A subscription that runs again between the read and the
+wrapped model's resume gets `SubscriptionAlreadyRunningException` from the MongoDB models, and the checkpoint isn't
+noted as the position of a resume.
 
 When it answers `false`, the wrapped model may go on from the position it has read to. The MongoDB models do that for
 a checkpoint their change stream can't open at, such as a catch-up's `GlobalCheckpoint` or a time. A model that keeps
