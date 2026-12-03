@@ -21,11 +21,14 @@ import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.dsl.projection.Projection;
+import org.occurrent.dsl.view.MaterializedView;
+import org.occurrent.dsl.view.ReplayAware;
 import org.occurrent.dsl.view.ViewStateRepository;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
@@ -39,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
@@ -169,6 +173,116 @@ class DomainEventFeedLiveFeedReadyTest {
         assertThat(second.failure()).as("what the second catchUpAll() threw").isNull();
         assertThat(repo.get(PROJECTION_ID)).as("events the projection received").isEqualTo(1);
         assertThat(marker.exists(PROJECTION_ID)).as("marker once the replay has finished").isTrue();
+    }
+
+    @RepeatedTest(30)
+    void a_stop_followed_by_live_feed_ready_while_the_catch_up_waits_replays_nothing() throws InterruptedException {
+        // Given
+        store.write("stream", converter.toCloudEvents(List.of(new Counted("E"))));
+        ReplayCountingView view = new ReplayCountingView();
+        feed.register(PROJECTION_ID, view, Filter.type(converter.getCloudEventType(Counted.class)));
+        Caller catchUp = callOnAnotherThread(feed::catchUpAll);
+        awaitWaitingForTheLiveFeed(catchUp);
+
+        // When
+        feed.stopCatchUp();
+        feed.liveFeedReady();
+        catchUp.thread().join(Duration.ofSeconds(10));
+
+        // Then
+        assertThat(catchUp.hasReturned()).as("catchUpAll() returned after the stop").isTrue();
+        assertThat(catchUp.failure()).as("what catchUpAll() threw").isNull();
+        assertThat(view.replaysStarted()).as("replays started on the view").isZero();
+        assertThat(reader.reads()).as("reads of the event store").isZero();
+        assertThat(marker.exists(PROJECTION_ID)).as("marker").isFalse();
+    }
+
+    @Test
+    void an_interrupt_flag_set_before_catch_up_all_makes_it_throw_and_replay_nothing() {
+        // Given
+        store.write("stream", converter.toCloudEvents(List.of(new Counted("E1"), new Counted("E2"))));
+        feed.register(PROJECTION_ID, projection(), ViewStateRepository.create(repo::get, repo::put));
+        AtomicBoolean interruptedAfter = new AtomicBoolean();
+
+        // When
+        Caller catchUp = callOnAnotherThread(() -> {
+            Thread.currentThread().interrupt();
+            try {
+                feed.catchUpAll();
+            } finally {
+                interruptedAfter.set(Thread.currentThread().isInterrupted());
+            }
+        });
+
+        // Then
+        assertThrewBecauseInterrupted(catchUp, interruptedAfter);
+        assertNothingReplayedFor(HOLDS_FOR);
+        assertALaterCatchUpFoldsTheHistory();
+    }
+
+    @Test
+    void an_interrupt_while_catch_up_all_waits_makes_it_throw_and_replay_nothing() {
+        // Given
+        store.write("stream", converter.toCloudEvents(List.of(new Counted("E1"), new Counted("E2"))));
+        feed.register(PROJECTION_ID, projection(), ViewStateRepository.create(repo::get, repo::put));
+        AtomicBoolean interruptedAfter = new AtomicBoolean();
+        Caller catchUp = callOnAnotherThread(() -> {
+            try {
+                feed.catchUpAll();
+            } finally {
+                interruptedAfter.set(Thread.currentThread().isInterrupted());
+            }
+        });
+        awaitWaitingForTheLiveFeed(catchUp);
+
+        // When
+        catchUp.thread().interrupt();
+
+        // Then
+        assertThrewBecauseInterrupted(catchUp, interruptedAfter);
+        assertNothingReplayedFor(HOLDS_FOR);
+        assertALaterCatchUpFoldsTheHistory();
+    }
+
+    private void assertThrewBecauseInterrupted(Caller catchUp, AtomicBoolean interruptedAfter) {
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.hasReturned()).as("catchUpAll() ended after the interrupt").isTrue());
+        assertThat(catchUp.failure()).as("what catchUpAll() threw").isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(InterruptedException.class);
+        assertThat(interruptedAfter).as("interrupt flag still set on the catch-up thread").isTrue();
+    }
+
+    private void assertALaterCatchUpFoldsTheHistory() {
+        Caller later = callOnAnotherThread(feed::catchUpAll);
+        awaitWaitingForTheLiveFeed(later);
+        feed.liveFeedReady();
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(later.hasReturned()).as("the later catchUpAll() returned once the live feed was ready").isTrue());
+        assertThat(later.failure()).as("what the later catchUpAll() threw").isNull();
+        assertThat(repo.get(PROJECTION_ID)).as("events the projection received").isEqualTo(2);
+        assertThat(marker.exists(PROJECTION_ID)).as("marker once the replay has finished").isTrue();
+    }
+
+    private static final class ReplayCountingView implements MaterializedView<Counted>, ReplayAware {
+        private final AtomicInteger replaysStarted = new AtomicInteger();
+
+        int replaysStarted() {
+            return replaysStarted.get();
+        }
+
+        @Override
+        public void update(Counted event) {
+        }
+
+        @Override
+        public void replayStarted() {
+            replaysStarted.incrementAndGet();
+        }
+
+        @Override
+        public void replayCompleted() {
+        }
+
+        @Override
+        public void replayAbandoned() {
+        }
     }
 
     private void assertNothingReplayedFor(Duration duration) {

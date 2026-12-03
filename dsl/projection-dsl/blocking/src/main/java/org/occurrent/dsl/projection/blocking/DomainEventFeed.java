@@ -206,8 +206,9 @@ public final class DomainEventFeed<E> {
      * {@link #register}. Calling it again does nothing.
      * <p>
      * {@link #catchUpAll()} and {@link #catchUp(String)} don't read the store until this call, so a source built after
-     * the catch-up was asked for still gets every event the replay doesn't read. {@link #goLive(String)} doesn't wait
-     * for it.
+     * the catch-up was asked for still gets every event the replay doesn't read. A {@code KafkaDomainEventSource}
+     * whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records published
+     * before its first poll, as its builder's javadoc says. {@link #goLive(String)} doesn't wait for it.
      */
     public void liveFeedReady() {
         liveFeedFence.open();
@@ -545,8 +546,11 @@ public final class DomainEventFeed<E> {
      * projection is registered and the live feed is wired.
      * <p>
      * It doesn't read the store until {@link #liveFeedReady()} has been called, and until then waits on the calling
-     * thread and logs a warning every 10 seconds that names that method. {@link #stopCatchUp()} ends the wait without
-     * a replay or a marker.
+     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
+     * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop.
+     * When the thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
+     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
+     * failure and leaves the thread interrupted, so a later call replays the history.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -571,7 +575,8 @@ public final class DomainEventFeed<E> {
     /**
      * Run the one-time catch-up of the projection registered under {@code id}. Use this over {@link #catchUpAll()}
      * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently. It waits
-     * for {@link #liveFeedReady()} as {@link #catchUpAll()} does.
+     * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop or an interrupt ends that wait the same
+     * way.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
      * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
@@ -631,7 +636,8 @@ public final class DomainEventFeed<E> {
      * replay that started before the feed went live throws rather than returning, so its listener does not
      * acknowledge the event, and so does one waiting on a catch-up that has not started yet. One waiting on a replay
      * started after {@link #goLive(String)} returns normally, since the feed still applies the events that arrived
-     * while that replay ran. A catch-up still waiting for {@link #liveFeedReady()} stops waiting and replays nothing.
+     * while that replay ran. A catch-up still waiting for {@link #liveFeedReady()} stops waiting and replays nothing,
+     * even when {@link #liveFeedReady()} is called right after this.
      * <p>
      * Stopping is what a caller cannot do for itself. Backgrounding is not, since a caller that wants the replay off
      * its own thread can run {@link #catchUpAll()} on a thread it owns, which is what the Spring starter does for
