@@ -164,7 +164,10 @@ class StreamCatchupListenerCancelAsTheReplayRunsAgainTest {
     }
 
     private void assertThatTheListenerCancelledXOnTheSecondTellAndTheCancelReturned(CompletableFuture<Void> subscribed) {
-        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(catchupStarts).as("the times the listener of x was told that a replay starts").hasValue(2));
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(subscribed).as("whether the subscribe of x threw").isNotCompletedExceptionally();
+            assertThat(catchupStarts).as("the times the listener of x was told that a replay starts").hasValue(2);
+        });
         assertThat(subscribed).as("whether the subscribe of x returned").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
         assertThat(cancelOutcome).as("whether the cancel of x that the listener of x makes once the subscribe of x has returned, returned").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS).as("what the cancel of x made by the listener threw").isNull();
     }
