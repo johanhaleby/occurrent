@@ -241,6 +241,9 @@ other sections compile fine and behave differently, so read them first.
 - [A recording callback that throws fails only its own event on a blocking catch-up](#a-recording-callback-that-throws-fails-only-its-own-event-on-a-blocking-catch-up).
   A throw from `alreadyDeliveredByReplay(..)` for a held event fails that event alone, where 0.34.0 failed the whole
   catch-up. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A feeder you write yourself behind a blocking catch-up calls `liveFeedReady()` once, or the catch-up replays
+  nothing and logs a warning. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -338,6 +341,9 @@ other sections compile fine and behave differently, so read them first.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A source built after its catch-up started no longer loses an event published before the source bound its queue.
+  Nothing to change when you use the shipped sources. Compiles unchanged.
 
 #### Kafka
 
@@ -5479,3 +5485,45 @@ read every one of them as the class that type maps back to. Rename one of the cl
 events get a type of their own. The events already stored under the shared type can't be told apart by their type.
 
 There is no OpenRewrite recipe, since the fix depends on where your event classes live and what is already stored.
+
+## A blocking catch-up waits for its live feed before it replays
+
+A blocking `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a blocking `DomainEventFeed` or
+`CatchupProjectionFeed`, no longer read the event store until whatever feeds the model or the feed has called
+`liveFeedReady()` on it. In 0.34.0 a RabbitMQ source built after the catch-up had started reading could lose an
+event. The event was stored after the replay's last read and published before the source bound its queue, so it
+reached neither the replay nor the queue. With another queue bound to its routing key, the publish succeeded and
+nothing was logged. Once the catch-up had written its marker, a restart didn't replay the event either.
+
+`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
+call when they are built, so code that only uses them has nothing to change. A source built after the catch-up's
+`subscribe`, `catchUp` or `catchUpAll`, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener for example,
+no longer loses events. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
+subscription on a `PushSubscriptionModel` with no catch-up in front.
+
+A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
+client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
+
+```java
+PushSubscriptionModel pushModel = new PushSubscriptionModel(DataFieldReader.refusing());
+CatchupThenPushSubscriptionModel catchupThenPush = new CatchupThenPushSubscriptionModel(eventStore, pushModel, checkpointStorage);
+// Once your feeder can hand events to pushModel
+pushModel.liveFeedReady();
+```
+
+On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered.
+
+Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
+
+```
+The catch-up of subscription my-projection is still waiting for liveFeedReady() on the PushSubscriptionModel it wraps, and replays nothing until it is called. ...
+```
+
+Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so an
+application that waits for the catch-up at startup waits until the call is made. On a `CatchupProjectionFeed` or `DomainEventFeed`,
+`catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)` or `shutdown()` on
+the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker. With `declareTopology(false)`
+on a RabbitMQ source, the source doesn't create the queue or its bindings, so create them before the source is built.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
+[ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
