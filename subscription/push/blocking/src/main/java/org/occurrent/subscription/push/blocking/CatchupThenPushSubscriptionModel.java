@@ -306,22 +306,26 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // wrap only a BlockingHandover.PreDispatchRefusalException as RoutingAction.Refusal, never every
         // IllegalStateException the call could throw, since the handler itself can throw one too (deliverOutsideLock
         // runs it inside this same try), and a handler that genuinely ran must report DELIVERED, not
-        // NOT_DELIVERABLE, whatever it threw. Route (unobserved) and routeReportingMatch (observed) both unwrap
-        // Refusal back to the original cause before it ever reaches a caller, so accept(..) still throws the plain
-        // IllegalStateException a catch-up failure always has, whether or not a PushObserver is configured.
+        // NOT_DELIVERABLE, whatever it threw, unless this handover threw it after its catch-up failed for good.
+        // Route (unobserved) and routeReportingMatch (observed) both unwrap Refusal back to the original cause before
+        // it ever reaches a caller, so accept(..) still throws the plain IllegalStateException a catch-up failure
+        // always has, whether or not a PushObserver is configured.
         // acceptOrDefer(..) goes through routeRedeliverable, which returns the refusal's outcome instead,
         // REFUSED for a failed catch-up.
         RoutingSubscribeAction routingAction = (cloudEvent, bufferIfNotLive) -> {
                     try {
                         return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
                     } catch (BlockingHandover.PreDispatchRefusalException e) {
-                        if (!e.refusedCallTo(handover)) {
+                        if (!e.refusedCallTo(handover) && !(e.thrownBy(handover) && handover.refusesPermanently())) {
                             // Refused a call made from the handler or from CatchupListener.alreadyDeliveredByReplay,
-                            // into a different handover or back into this handover.
-                            // This registration ran, so its own outcome is DELIVERED and the exception propagates as
-                            // any other handler failure would.
+                            // into a different handover, or back into this handover while its catch-up has not failed
+                            // for good. This registration ran, so its own outcome is DELIVERED and the exception
+                            // propagates as any other handler failure would.
                             throw e;
                         }
+                        // Either this handover refused the call before running the handler, or its catch-up has failed
+                        // for good and it refused a call back into it. A source stops on REFUSED in both cases, also
+                        // after the handler ran, rather than commit the event
                         throw new RegisteringSubscribable.RoutingAction.Refusal(e, handover.refusesPermanently());
                     }
                 };

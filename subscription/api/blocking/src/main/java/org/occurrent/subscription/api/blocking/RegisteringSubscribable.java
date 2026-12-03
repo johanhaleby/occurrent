@@ -102,7 +102,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * <p>
      * Dispatch, in this class, means handing the event to the handler behind the action. Calling the action is not
      * dispatch, since the action may refuse the event, or decline it, before it gets that far, so a
-     * {@link Refusal} is decided before dispatch.
+     * {@link Refusal} is decided before dispatch, except a permanent one, which an action may also throw after its
+     * handler ran.
      * <p>
      * Public so a same-package-but-not-a-subclass caller reached through a {@code protected} pass-through, the
      * shape {@link org.occurrent.subscription.push.blocking.PushSubscriptionModel} exposes to
@@ -122,18 +123,19 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          *         propagates instead).
          * @throws Refusal to report a refusal decided before any dispatch was attempted (an engine-level guard,
          *                 not a handler running at all), so {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)}
-         *                 can tell it apart from a handler that threw after genuinely being invoked. Any other
-         *                 unchecked exception this method throws is taken to mean the opposite: dispatch was
-         *                 attempted and the handler behind it failed.
+         *                 can tell it apart from a handler that threw after genuinely being invoked. A permanent
+         *                 refusal may also be thrown after the handler ran. Any other unchecked exception this
+         *                 method throws is taken to mean the opposite, that dispatch was attempted and the handler
+         *                 behind it failed.
          */
         boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 
         /**
          * Thrown by {@link #route(CloudEvent, boolean)} to report a refusal decided before any dispatch was
-         * attempted, wrapping the real failure as {@link #getCause()}. {@code routeReportingMatch} never reports
-         * {@link RoutingOutcome#DELIVERED} for one of these, and rethrows the wrapped cause unchanged, exactly as
-         * it would have propagated without this wrapper. {@code routeRedeliverable} reports it the same way and
-         * returns instead of throwing.
+         * attempted, or a permanent one after its handler ran, wrapping the real failure as {@link #getCause()}.
+         * {@code routeReportingMatch} never reports {@link RoutingOutcome#DELIVERED} for one of these, and rethrows
+         * the wrapped cause unchanged, exactly as it would have propagated without this wrapper.
+         * {@code routeRedeliverable} reports it the same way and returns instead of throwing.
          * <p>
          * {@code permanent} is the action's promise about its own refusal, and it decides which outcome is
          * reported. Pass {@code true} only when offering the same event to this same registration again is certain
@@ -603,10 +605,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link RoutingOutcome#DEFERRED} instead.
      * <p>
      * A {@link RoutingAction.Refusal} is a third thing again. The action was reached but refused before attempting
-     * any dispatch, so it is never {@link RoutingOutcome#DELIVERED}, and the wrapped cause propagates once
-     * {@code matchObserver} has been told. Which outcome is reported comes from the refusal itself,
-     * {@link RoutingOutcome#REFUSED} when the action promises refusing is permanent for that registration and
-     * {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
+     * any dispatch, or refused permanently after its handler ran, so it is never {@link RoutingOutcome#DELIVERED},
+     * and the wrapped cause propagates once {@code matchObserver} has been told. Which outcome is reported comes from
+     * the refusal itself, {@link RoutingOutcome#REFUSED} when the action promises refusing is permanent for that
+     * registration and {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
      * <p>
      * Restricted to {@link Consumers#ONE} because sharing one evaluation across more than one registration would
      * mean deciding every registration's eligibility before offering the event to any of them, changing which
@@ -687,7 +689,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                 try {
                     landed = registration.action().route(cloudEvent, bufferIfNotLive);
                 } catch (RoutingAction.Refusal refusal) {
-                    // Decided before any dispatch was attempted, never a delivery, so this is never DELIVERED. The
+                    // Decided before any dispatch was attempted, or permanent and thrown after it. Never DELIVERED. The
                     // action's own promise about whether refusing is permanent picks REFUSED or NOT_DELIVERABLE.
                     // The wrapped cause is what the caller sees, unchanged, unless the caller takes the outcome instead.
                     if (!throwRefusal) {

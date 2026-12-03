@@ -36,7 +36,9 @@ import org.occurrent.subscription.RoutingOutcome;
  * the registration's action ran and neither refused the event before attempting it nor declined it by returning
  * {@code false}, independent of whether that action then succeeds or throws a {@link RuntimeException} or an
  * {@link AssertionError}. An action that declined the event that way reports {@link RoutingOutcome#DEFERRED}
- * instead, which the paragraph on {@code acceptOrDefer(...)} below describes. It is
+ * instead, which the paragraph on {@code acceptOrDefer(...)} below describes. If the handler feeds an event back
+ * into a {@link CatchupThenPushSubscriptionModel} whose catch-up has failed for good and lets the refusal escape,
+ * the outcome is {@link RoutingOutcome#REFUSED} although the handler ran. It is
  * {@link RoutingOutcome#FILTERED} when that same subscription evaluated the event and declined it, and
  * {@link RoutingOutcome#UNAVAILABLE} when there was no running, unpaused subscription for the event to reach at
  * all, whether because nothing is registered, the model is stopped, or the subscription is paused.

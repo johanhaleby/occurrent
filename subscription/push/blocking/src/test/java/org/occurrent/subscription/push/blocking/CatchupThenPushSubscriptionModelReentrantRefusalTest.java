@@ -23,6 +23,9 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointWriteCondition;
+import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.CatchupListener;
@@ -35,10 +38,14 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,7 +54,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 /**
  * When the handler of an event feeds a second event back into the same catch-up, and the catch-up refuses that second
  * event, the handler ran. The refusal is then that handler's failure and the first event is reported DELIVERED. Only a
- * call the catch-up refuses before its handler runs is reported as a refusal.
+ * call the catch-up refuses before its handler runs is reported as a refusal, unless the catch-up has failed for good,
+ * which acceptOrDefer reports as REFUSED whether or not the handler ran.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupThenPushSubscriptionModelReentrantRefusalTest {
@@ -151,6 +159,60 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         assertThat(outcomeOf(replayed)).containsExactly(RoutingOutcome.DELIVERED);
     }
 
+    @Test
+    void a_handler_whose_reentrant_accept_is_refused_after_the_catch_up_failed_for_good_reports_refused_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+        CloudEvent second = event("2");
+        CountDownLatch handlerStarted = new CountDownLatch(1);
+        AtomicReference<Throwable> escaped = new AtomicReference<>();
+        AtomicReference<Boolean> readyWhileHandlerRuns = new AtomicReference<>();
+        // The marker write is held until the handler runs, then fails, so the handover is live while the handler runs
+        CheckpointStorage failingMarker = new CheckpointStorage() {
+            @Override
+            public Checkpoint read(String subscriptionId) {
+                return null;
+            }
+
+            @Override
+            public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+                await(handlerStarted);
+                throw new IllegalStateException("marker write failed");
+            }
+
+            @Override
+            public OptionalLong writeVersion(String subscriptionId) {
+                return OptionalLong.empty();
+            }
+
+            @Override
+            public void delete(String subscriptionId) {
+            }
+
+            @Override
+            public boolean exists(String subscriptionId) {
+                return false;
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, failingMarker);
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            readyWhileHandlerRuns.set(model.isReadyForLiveDelivery("sub"));
+            handlerStarted.countDown();
+            awaitUntil(() -> !model.isReadyForLiveDelivery("sub"));
+            feedBack(second, escaped);
+        });
+        // Live is reached before the marker write, which is held, so this call is delivered rather than deferred
+        awaitUntil(() -> model.isReadyForLiveDelivery("sub"));
+
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        Throwable thrown = catchThrowable(() -> outcome.set(liveFeed.acceptOrDefer(first)));
+
+        assertThat(thrown).isNull();
+        assertThat(outcome).hasValue(RoutingOutcome.REFUSED);
+        assertThat(readyWhileHandlerRuns).hasValue(true);
+        assertThat(escaped.get()).isInstanceOf(PreDispatchRefusalException.class);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.REFUSED);
+    }
+
     private void subscribeLive(Consumer<CloudEvent> handler) throws Exception {
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, null);
         assertThat(model.subscribe("sub", null, StartAt.subscriptionModelDefault(), handler::accept)
@@ -163,6 +225,27 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         } catch (Throwable t) {
             escaped.set(t);
             throw t;
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for the latch");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void awaitUntil(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Timed out waiting for the condition");
+            }
+            Thread.yield();
         }
     }
 
