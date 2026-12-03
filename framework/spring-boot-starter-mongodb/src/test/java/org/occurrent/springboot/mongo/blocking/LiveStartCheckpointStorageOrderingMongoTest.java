@@ -19,6 +19,7 @@ package org.occurrent.springboot.mongo.blocking;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import org.bson.Document;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
@@ -44,6 +45,7 @@ import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModelConfig;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
+import org.occurrent.subscription.mongodb.nativedriver.blocking.NativeMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubscriptionModel;
 import org.occurrent.subscription.util.predicate.EveryN;
@@ -89,8 +91,8 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
 
 /**
  * The start boundary is pinned as a first checkpoint only over a checkpoint storage the MongoDB starter knows orders it,
- * which is {@link SpringMongoCheckpointStorage}. The boundary is read when the event store bean is created, long before
- * the subscription registers. A checkpoint another node stored in between can only be told apart from one stored before
+ * which are {@link SpringMongoCheckpointStorage} and {@link NativeMongoCheckpointStorage}. The boundary is read when the
+ * event store bean is created, long before the subscription registers. A checkpoint another node stored in between can only be told apart from one stored before
  * by a storage that compares the two by position. Over any other storage, a pin would keep the checkpoint the other
  * node stored after the boundary was read, and the events between the two positions would reach no node. A first start
  * over such a storage begins where it did in 0.34.0, at the position its subscription model records when it subscribes,
@@ -201,6 +203,22 @@ class LiveStartCheckpointStorageOrderingMongoTest {
         try (ConfigurableApplicationContext context = boot(node, newDatabase(), OwnCollectionStorageConfiguration.class, DefaultStartHandlerConfiguration.class)) {
             await().atMost(WAIT_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(node.received).as("events the node received").contains("written-before-registration"));
 
+            Checkpoint boundary = requireNonNull(node.liveStartCheckpoint, "the checkpoint the starter made of the live start");
+            assertThat(node.savedPositions).as("positions saved for the subscription, the first one the pinned boundary").first().isEqualTo(boundary.asString());
+        }
+    }
+
+    @Test
+    void a_first_start_at_default_over_a_native_mongo_checkpoint_storage_declared_by_the_application_pins_the_boundary_and_receives_the_event_written_before_registration() {
+        // Given
+        Node node = new Node();
+        node.eventWrittenBeforeRegistration = "written-before-registration";
+
+        // When
+        try (ConfigurableApplicationContext context = boot(node, newDatabase(), NativeOwnCollectionStorageConfiguration.class, DefaultStartHandlerConfiguration.class)) {
+            await().atMost(WAIT_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(node.received).as("events the node received").contains("written-before-registration"));
+
+            // Then
             Checkpoint boundary = requireNonNull(node.liveStartCheckpoint, "the checkpoint the starter made of the live start");
             assertThat(node.savedPositions).as("positions saved for the subscription, the first one the pinned boundary").first().isEqualTo(boundary.asString());
         }
@@ -374,6 +392,26 @@ class LiveStartCheckpointStorageOrderingMongoTest {
     }
 
     /**
+     * A {@link NativeMongoCheckpointStorage} that records what is saved.
+     */
+    static final class RecordingNativeMongoCheckpointStorage extends NativeMongoCheckpointStorage {
+        private final Node node;
+
+        RecordingNativeMongoCheckpointStorage(MongoDatabase database, String collection, Node node) {
+            super(database, collection);
+            this.node = node;
+        }
+
+        @Override
+        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            if (SUBSCRIPTION_ID.equals(subscriptionId)) {
+                node.savedPositions.add(checkpoint.asString());
+            }
+            return super.save(subscriptionId, checkpoint, condition);
+        }
+    }
+
+    /**
      * Records the live start the starter turns into a checkpoint, and leaves the answer to whether a storage orders it to
      * the starter.
      */
@@ -471,6 +509,16 @@ class LiveStartCheckpointStorageOrderingMongoTest {
         @Bean
         SpringMongoCheckpointStorage ownCollectionCheckpointStorage(Node node, MongoTemplate mongoTemplate) {
             RecordingSpringMongoCheckpointStorage storage = new RecordingSpringMongoCheckpointStorage(mongoTemplate, "the-applications-own-checkpoints", node);
+            node.storage = storage;
+            return storage;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class NativeOwnCollectionStorageConfiguration {
+        @Bean
+        NativeMongoCheckpointStorage nativeOwnCollectionCheckpointStorage(Node node, MongoTemplate mongoTemplate) {
+            RecordingNativeMongoCheckpointStorage storage = new RecordingNativeMongoCheckpointStorage(mongoTemplate.getDb(), "the-applications-own-native-checkpoints", node);
             node.storage = storage;
             return storage;
         }
