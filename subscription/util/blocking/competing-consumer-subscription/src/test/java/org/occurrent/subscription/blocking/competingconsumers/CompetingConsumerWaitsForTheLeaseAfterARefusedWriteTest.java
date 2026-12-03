@@ -118,6 +118,27 @@ class CompetingConsumerWaitsForTheLeaseAfterARefusedWriteTest {
     }
 
     @Test
+    void an_error_from_asking_the_wrapped_model_whether_it_holds_the_subscription_is_thrown_with_the_refusal_suppressed_after_the_registration_is_given_up() {
+        // Given a wrapped model that refuses the subscribe and fails with an Error when asked whether it holds the subscription
+        AssertionError cannotSay = new AssertionError("cannot say");
+        refusing.refusal = refusalOf(THIS_NODES_VERSION + 1, THIS_NODES_CONDITION);
+        refusing.paused = () -> {
+            throw cannotSay;
+        };
+
+        // When
+        Throwable thrown = catchThrowable(this::subscribe);
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("thrown by subscribe").isSameAs(cannotSay),
+                () -> assertThat(thrown.getSuppressed()).as("suppressed by the error").contains(refusing.refusal),
+                () -> assertThat(strategy.registrations).as("registered as a candidate for the lease").isEmpty(),
+                () -> assertThat(strategy.holders).as("holders of the lease").isEmpty()
+        );
+    }
+
+    @Test
     void a_refusal_is_thrown_when_the_model_is_shut_down_while_the_subscribe_is_being_made() {
         refusing.refusal = refusalOf(THIS_NODES_VERSION + 1, THIS_NODES_CONDITION);
         refusing.whileBeingMade = () -> model.shutdown();
@@ -239,11 +260,12 @@ class CompetingConsumerWaitsForTheLeaseAfterARefusedWriteTest {
     }
 
     // Refuses every subscribe with refusal, after running whileBeingMade on a thread of its own. What it answers to
-    // isRunning is up to runs, and by default nothing runs
+    // isRunning and isPaused is up to runs and paused, and by default nothing runs or is paused
     private final class Refusing implements CheckpointAwareSubscriptionModel {
         volatile @Nullable CheckpointWriteConditionNotFulfilledException refusal;
         volatile @Nullable Runnable whileBeingMade;
         volatile java.util.function.BooleanSupplier runs = () -> false;
+        volatile java.util.function.BooleanSupplier paused = () -> false;
 
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
@@ -283,7 +305,7 @@ class CompetingConsumerWaitsForTheLeaseAfterARefusedWriteTest {
 
         @Override
         public boolean isPaused(String subscriptionId) {
-            return false;
+            return paused.getAsBoolean();
         }
 
         @Override
