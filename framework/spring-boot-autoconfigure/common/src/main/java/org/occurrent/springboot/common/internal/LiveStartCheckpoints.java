@@ -29,7 +29,9 @@ import org.occurrent.subscription.Checkpoint;
  * checkpoint storage whether a checkpoint is stored. Only a storage that compares the checkpoint this returns with one
  * another node stored in between keeps the earlier of the two. The store starter knows which storages do that, so
  * {@link #ordersCheckpointsIn(Object)} asks it, and a first start over any other storage starts where it did before.
- * A write a {@code @PostConstruct} method makes directly to the event store before the subscription registers is then
+ * The blocking MongoDB starter answers {@code true} for {@code NativeMongoCheckpointStorage} and
+ * {@code SpringMongoCheckpointStorage}, which declare it with {@code OrdersFirstCheckpointsByOperationTime}, and the
+ * reactive one for {@code ReactorCheckpointStorage}, a subclass included. A write a {@code @PostConstruct} method makes directly to the event store before the subscription registers is then
  * missed on a first start, as in 0.34.0, on a single node as much as on several.
  */
 @FunctionalInterface

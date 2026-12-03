@@ -71,6 +71,7 @@ import org.occurrent.subscription.blocking.durable.DurableSubscriptionModelConfi
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
+import org.occurrent.subscription.mongodb.internal.OrdersFirstCheckpointsByOperationTime;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoLeaseCompetingConsumerStrategy;
@@ -122,12 +123,13 @@ public class OccurrentMongoAutoConfiguration<E> {
 
     /**
      * Turns the live start a MongoDB event store reports into the operation-time checkpoint an annotated subscription's
-     * first start is pinned to. A {@link SpringMongoCheckpointStorage} compares operation-time checkpoints, so two
-     * nodes that pin the same subscription at the same moment keep the earlier position. Over any other checkpoint
-     * storage the starter stores no first checkpoint and a first start begins where it did in 0.34.0, since such a storage would keep a
-     * checkpoint another node stored after the live start was read. A write a {@code @PostConstruct} method makes
-     * directly to the event store before the subscription registers is then missed on a first start, on a single node
-     * as much as on several.
+     * first start is pinned to. {@link SpringMongoCheckpointStorage} and {@code NativeMongoCheckpointStorage} compare
+     * operation-time checkpoints, so two nodes that pin the same subscription at the same moment keep the earlier
+     * position. Each declares that with {@link OrdersFirstCheckpointsByOperationTime}, which a subclass inherits. Over
+     * any other checkpoint storage the starter stores no first checkpoint and a first start begins where it did in
+     * 0.34.0, since such a storage would keep a checkpoint another node stored after the live start was read. A write a
+     * {@code @PostConstruct} method makes directly to the event store before the subscription registers is then missed
+     * on a first start, on a single node as much as on several.
      */
     @Bean
     LiveStartCheckpoints occurrentMongoLiveStartCheckpoints() {
@@ -140,7 +142,7 @@ public class OccurrentMongoAutoConfiguration<E> {
 
             @Override
             public boolean ordersCheckpointsIn(Object checkpointStorage) {
-                return checkpointStorage instanceof SpringMongoCheckpointStorage;
+                return checkpointStorage instanceof OrdersFirstCheckpointsByOperationTime;
             }
         };
     }

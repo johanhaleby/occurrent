@@ -144,7 +144,7 @@ write back. Closing it for a cancel on another node needs the model to pass the 
 save of a new checkpoint, a change to the `CheckpointStorage` save contract that this decision doesn't make.
 
 A checkpoint storage that can't compare positions, such as `SpringRedisCheckpointStorage`, would keep the stored
-checkpoint. So the Spring Boot starters store a live start only over the MongoDB storage of the starter, as
+checkpoint. So the Spring Boot starters store a live start only over a MongoDB checkpoint storage, as
 [ADR 172](0172-how-the-spring-boot-starters-find-and-start-annotated-handlers.md) records, and a subscription over any
 other storage starts as in 0.34.0. A write a `@PostConstruct` method
 makes directly to the event store before the subscription registers is then missed on a first start, as in 0.34.0, on
