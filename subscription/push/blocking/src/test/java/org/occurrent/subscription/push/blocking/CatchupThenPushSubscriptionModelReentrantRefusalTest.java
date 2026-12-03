@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -55,7 +56,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * When the handler of an event feeds a second event back into the same catch-up, and the catch-up refuses that second
  * event, the handler ran. The refusal is then that handler's failure and the first event is reported DELIVERED. Only a
  * call the catch-up refuses before its handler runs is reported as a refusal, unless the catch-up has failed for good,
- * which acceptOrDefer reports as REFUSED whether or not the handler ran.
+ * which acceptOrDefer reports as REFUSED also when the handler threw something else, or the subscription was cancelled while the
+ * handler ran, which it reports as NOT_DELIVERABLE.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupThenPushSubscriptionModelReentrantRefusalTest {
@@ -167,32 +169,7 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         AtomicReference<Throwable> escaped = new AtomicReference<>();
         AtomicReference<Boolean> readyWhileHandlerRuns = new AtomicReference<>();
         // The marker write is held until the handler runs, then fails, so the handover is live while the handler runs
-        CheckpointStorage failingMarker = new CheckpointStorage() {
-            @Override
-            public Checkpoint read(String subscriptionId) {
-                return null;
-            }
-
-            @Override
-            public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-                await(handlerStarted);
-                throw new IllegalStateException("marker write failed");
-            }
-
-            @Override
-            public OptionalLong writeVersion(String subscriptionId) {
-                return OptionalLong.empty();
-            }
-
-            @Override
-            public void delete(String subscriptionId) {
-            }
-
-            @Override
-            public boolean exists(String subscriptionId) {
-                return false;
-            }
-        };
+        CheckpointStorage failingMarker = markerStorage(handlerStarted, false);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, failingMarker);
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
             readyWhileHandlerRuns.set(model.isReadyForLiveDelivery("sub"));
@@ -211,6 +188,142 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         assertThat(readyWhileHandlerRuns).hasValue(true);
         assertThat(escaped.get()).isInstanceOf(PreDispatchRefusalException.class);
         assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.REFUSED);
+    }
+
+    @Test
+    void a_handler_that_wraps_the_refusal_of_its_reentrant_accept_after_the_catch_up_failed_for_good_reports_refused_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+        AtomicReference<PreDispatchRefusalException> caught = new AtomicReference<>();
+
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        Throwable thrown = catchThrowable(() -> outcome.set(offerWhileCatchUpFailsForGood(first, caught, refusal -> new IllegalStateException("wrapped", refusal))));
+
+        assertThat(thrown).isNull();
+        assertThat(outcome).hasValue(RoutingOutcome.REFUSED);
+        assertThat(caught.get()).isNotNull();
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.REFUSED);
+    }
+
+    @Test
+    void a_handler_that_throws_its_own_exception_after_its_reentrant_accept_was_refused_after_the_catch_up_failed_for_good_reports_refused_from_accept_or_defer() throws Exception {
+        CloudEvent first = event("1");
+        AtomicReference<PreDispatchRefusalException> caught = new AtomicReference<>();
+
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        Throwable thrown = catchThrowable(() -> outcome.set(offerWhileCatchUpFailsForGood(first, caught, refusal -> new IllegalArgumentException("own"))));
+
+        assertThat(thrown).isNull();
+        assertThat(outcome).hasValue(RoutingOutcome.REFUSED);
+        assertThat(caught.get()).isNotNull();
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.REFUSED);
+    }
+
+    @Test
+    void a_handler_of_a_cancelled_and_resubscribed_subscription_whose_old_handover_failed_for_good_reports_not_deliverable_and_leaves_the_new_subscription_live() throws Exception {
+        CloudEvent first = event("1");
+        CloudEvent second = event("2");
+        CloudEvent third = event("3");
+        CountDownLatch oldHandlerStarted = new CountDownLatch(1);
+        CountDownLatch oldHandlerFedBack = new CountDownLatch(1);
+        CountDownLatch releaseOldHandler = new CountDownLatch(1);
+        AtomicReference<Throwable> kept = new AtomicReference<>();
+        List<CloudEvent> newHandlerEvents = new CopyOnWriteArrayList<>();
+        // Only the first marker write fails, so the subscription made after the cancel reaches live
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, markerStorage(oldHandlerStarted, true));
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            oldHandlerStarted.countDown();
+            awaitUntil(() -> !model.isReadyForLiveDelivery("sub"));
+            try {
+                liveFeed.accept(second);
+            } catch (PreDispatchRefusalException refusal) {
+                kept.set(refusal);
+            }
+            oldHandlerFedBack.countDown();
+            await(releaseOldHandler);
+            throw (PreDispatchRefusalException) kept.get();
+        });
+        awaitUntil(() -> model.isReadyForLiveDelivery("sub"));
+        AtomicReference<RoutingOutcome> outcome = new AtomicReference<>();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread oldCall = new Thread(() -> {
+            try {
+                outcome.set(liveFeed.acceptOrDefer(first));
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        oldCall.setDaemon(true);
+        oldCall.start();
+        await(oldHandlerFedBack);
+
+        model.cancelSubscription("sub");
+        assertThat(model.subscribe("sub", null, StartAt.subscriptionModelDefault(), newHandlerEvents::add)
+                .waitUntilStarted(Duration.ofSeconds(5))).isTrue();
+        releaseOldHandler.countDown();
+        oldCall.join(TimeUnit.SECONDS.toMillis(10));
+
+        assertThat(oldCall.isAlive()).as("the call the old handler runs in did not return in time").isFalse();
+        assertThat(kept.get()).isInstanceOf(PreDispatchRefusalException.class);
+        assertThat(thrown).hasValue(null);
+        assertThat(outcome).hasValue(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(outcomeOf(first)).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(liveFeed.acceptOrDefer(third)).isEqualTo(RoutingOutcome.DELIVERED);
+        assertThat(newHandlerEvents).containsExactly(third);
+    }
+
+    // The handler feeds a second event back once the catch-up has failed for good, keeps the refusal it gets and throws what mapped says
+    private RoutingOutcome offerWhileCatchUpFailsForGood(CloudEvent first, AtomicReference<PreDispatchRefusalException> caught,
+                                                         Function<PreDispatchRefusalException, RuntimeException> mapped) {
+        CloudEvent second = event("2");
+        CountDownLatch handlerStarted = new CountDownLatch(1);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), liveFeed, markerStorage(handlerStarted, false));
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            handlerStarted.countDown();
+            awaitUntil(() -> !model.isReadyForLiveDelivery("sub"));
+            try {
+                liveFeed.accept(second);
+            } catch (PreDispatchRefusalException refusal) {
+                caught.set(refusal);
+                throw mapped.apply(refusal);
+            }
+        });
+        // Live is reached before the marker write, which is held, so this call is delivered rather than deferred
+        awaitUntil(() -> model.isReadyForLiveDelivery("sub"));
+        return liveFeed.acceptOrDefer(first);
+    }
+
+    // The first save waits for the handler to start and then fails, later saves succeed when onlyTheFirstFails
+    private static CheckpointStorage markerStorage(CountDownLatch handlerStarted, boolean onlyTheFirstFails) {
+        AtomicInteger saves = new AtomicInteger();
+        return new CheckpointStorage() {
+            @Override
+            public Checkpoint read(String subscriptionId) {
+                return null;
+            }
+
+            @Override
+            public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+                if (saves.getAndIncrement() > 0 && onlyTheFirstFails) {
+                    return checkpoint;
+                }
+                await(handlerStarted);
+                throw new IllegalStateException("marker write failed");
+            }
+
+            @Override
+            public OptionalLong writeVersion(String subscriptionId) {
+                return OptionalLong.empty();
+            }
+
+            @Override
+            public void delete(String subscriptionId) {
+            }
+
+            @Override
+            public boolean exists(String subscriptionId) {
+                return false;
+            }
+        };
     }
 
     private void subscribeLive(Consumer<CloudEvent> handler) throws Exception {

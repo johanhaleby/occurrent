@@ -176,7 +176,10 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * policy.
      * <p>
      * It throws instead of returning only when the handler throws or the subscription's filter throws, in each case
-     * with that failure. {@link #accept(CloudEvent)} still throws for a failed catch-up.
+     * with that failure. With a {@code CatchupThenPushSubscriptionModel} in front, a {@link RuntimeException} from the
+     * handler is not thrown when the catch-up has failed for good, which returns {@link RoutingOutcome#REFUSED}, or
+     * when the subscription was cancelled while the handler ran, which returns {@link RoutingOutcome#NOT_DELIVERABLE}.
+     * {@link #accept(CloudEvent)} still throws for a failed catch-up.
      * <p>
      * Always evaluates the full routing decision, even when this model was built with no {@link PushObserver},
      * rather than taking {@link #accept(CloudEvent)}'s fast path for that case. A configured {@link PushObserver} is

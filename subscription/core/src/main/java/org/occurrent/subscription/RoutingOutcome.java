@@ -87,7 +87,8 @@ public enum RoutingOutcome {
      * model's {@code acceptOrDefer(..)} returns this refusal without throwing its cause.
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
-     * refused an event that handler fed back into the same engine while handling the reported event.
+     * refused an event that handler fed back into the same engine while handling the reported event. A blocking one
+     * reports it when its handler threw and the subscription was cancelled while the handler ran.
      */
     NOT_DELIVERABLE,
 
@@ -144,7 +145,7 @@ public enum RoutingOutcome {
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
      * refused an event that handler fed back into the same engine while handling the reported event, and its refusal
-     * is permanent.
+     * is permanent. A blocking one reports it when its handler threw after the catch-up had failed for good.
      */
     REFUSED;
 
