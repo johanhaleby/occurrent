@@ -140,6 +140,26 @@ class GenericDcbApplicationServiceConverterTypeTest {
     }
 
     @Test
+    void refuses_to_append_when_the_converter_writes_a_blank_type_and_writes_nothing() {
+        var applicationService = serviceWith(new FixedTypeConverter(""));
+        AtomicInteger decisions = new AtomicInteger();
+
+        StepVerifier.create(applicationService.execute(DcbCriteria.tags(TAG), events -> {
+                    decisions.incrementAndGet();
+                    return List.of(new OrderPlaced("1"));
+                }))
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("\"\"")
+                        .hasMessageContaining("which is blank")
+                        .hasMessageContaining("Nothing was written"))
+                .verify();
+
+        assertThat(decisions).hasValue(1);
+        assertThat(requireNonNull(eventStore.read(DcbCriteria.all()).block()).events()).isEmpty();
+    }
+
+    @Test
     void appends_when_the_converter_writes_a_type_without_whitespace_around_it() {
         var applicationService = serviceWith(new FixedTypeConverter("OrderPlaced"));
 

@@ -5359,8 +5359,8 @@ The blocking and the reactor `GenericDcbApplicationService` now compare each con
 `getCloudEventType` of its class before they append. When one differs, `execute` throws an `IllegalStateException`
 that names the class and both types, and writes none of the events. It also throws when the converter returns another
 number of CloudEvents than it was given domain events.
-It also throws when a type the converter writes has whitespace around it, since `DcbCriterion` refuses such a type and
-no criterion could name the event.
+It also throws when a type the converter writes is blank or has whitespace around it, since `DcbCriterion` refuses such
+a type and no criterion could name the event.
 
 ### What to do
 
