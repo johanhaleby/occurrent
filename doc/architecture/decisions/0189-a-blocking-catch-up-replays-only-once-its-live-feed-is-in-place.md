@@ -62,13 +62,13 @@ so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is 
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
 whether the attempt still owns its id, every 50 ms. After a stopped wait the subscription is in the state a stopped
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
-again. A cancel removes the launcher. On the feed, a `stopCatchUp()` made after the `catchUp()` ends the wait, and
-one made before it doesn't, so a later `catchUp()` on the same feed still replays. The annotation registrar's
-`close()` therefore stops every catch-up it started that hasn't ended again every 50 ms until its 5 second deadline,
-whichever one it is waiting for, and once more at that deadline. A catch-up whose `catchUp()` started after the first
-stop still ends, even while another one is stuck in its fold. `close()` doesn't stop one whose thread makes its
-`catchUp()` call after that deadline, more than 5 seconds after the registrar checked that it isn't closing. The wait asks once more after the
-fence opens, so a stop made just before `liveFeedReady()` still ends it without a replay.
+again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only
+a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
+annotation registrar's `close()` marks the registrar as closing before it stops the catch-ups it started, and each of
+those catch-ups reads the mark again right after `catchUp()` has counted the stops. A catch-up that started just before
+`close()` either sees the mark and returns without waiting, reading the store or replaying, or counted the stops before
+`close()` made its stop, which then ends it. So `close()` stops each catch-up once. The wait asks once more after the fence opens, so a stop made
+just before `liveFeedReady()` still ends it without a replay.
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread

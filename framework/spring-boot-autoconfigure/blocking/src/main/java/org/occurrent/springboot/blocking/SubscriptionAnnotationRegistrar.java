@@ -432,11 +432,12 @@ class SubscriptionAnnotationRegistrar {
         boolean shouldWaitUntilStarted = mayBlockForReplay && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode()) && SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext);
 
         DcbSubscriptions<E> dcbSubscriptions = applicationContext.getBean(DcbSubscriptions.class);
+        BackgroundStartup.refuseDcbUnderCatchupThenPush("@DcbSubscription", id, dcbSubscriptions.subscriptionModel());
         startPositionSupport.applyStartupWorkarounds();
 
         return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
             var subscription = dcbSubscriptions.subscribeWithMetadata(id, criteria, startAt, consumer);
-            if (shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp("@DcbSubscription", id, dcbSubscriptions.subscriptionModel())) {
+            if (shouldWaitUntilStarted) {
                 subscription.waitUntilStarted();
             }
         });

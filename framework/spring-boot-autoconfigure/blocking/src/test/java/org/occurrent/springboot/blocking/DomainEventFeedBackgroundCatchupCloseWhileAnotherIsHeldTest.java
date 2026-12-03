@@ -53,16 +53,15 @@ import static org.mockito.ArgumentMatchers.anyString;
 
 /**
  * A {@code close()} that waits for one background domain-feed catch-up held in its fold for the whole shutdown timeout
- * still has to end another that asked its feed for the replay only after the first stop of the close. That catch-up
- * takes the stop count of its feed after the stop, so the stop doesn't reach it, and it waits for
- * {@code liveFeedReady()} on a feed that never gets it. Only a stop made after it asked ends it, so the close has to
- * stop it again while it waits for the first.
+ * still has to end another that asked its feed for the replay only after the stop of the close. That catch-up takes
+ * the stop count of its feed after the stop, so the stop doesn't reach it. It ends because {@code close()} sets
+ * {@code closing} before the stop and the feed reads {@code closing} again right after it takes its stop count.
  * <p>
  * Two catch-ups are held, and neither hold is a wait the test relies on to time the assertion. The late one is held
  * between the registrar's {@code closing} check and its wait, in {@code recordCatchingUp(id)} through a Mockito spy of
  * the status bean, as {@link DomainEventFeedBackgroundCatchupCloseRaceTest} does. The test lets it go once the closing
- * thread waits for the first, which it does only after its first stop. The first is held in the fold of its
- * projection, on a latch that ignores interrupts, until the test ends.
+ * thread waits for the first, which it does only after its stop. The first is held in the fold of its projection, on a
+ * latch that ignores interrupts, until the test ends.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -103,7 +102,7 @@ class DomainEventFeedBackgroundCatchupCloseWhileAnotherIsHeldTest {
             Thread late = lateThread.get();
             Thread closer = new Thread(context::close, "closing-the-context");
             closer.start();
-            // close() stops every catch-up before it waits for the first, so a close that waits has made the stop that came too early
+            // close() stops every catch-up before it waits for the first, so a close that waits has made its stop
             await("close() to have stopped the catch-ups and be waiting for the first").atMost(20, SECONDS)
                     .until(() -> Arrays.stream(closer.getStackTrace()).anyMatch(frame -> frame.getClassName().equals("java.util.concurrent.FutureTask")));
 

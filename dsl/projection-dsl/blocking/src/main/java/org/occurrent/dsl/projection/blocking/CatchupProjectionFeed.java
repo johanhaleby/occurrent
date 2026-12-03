@@ -33,6 +33,7 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
+import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.slf4j.Logger;
@@ -432,6 +433,11 @@ public final class CatchupProjectionFeed<E> {
      */
     public void catchUp() {
         long stopsWhenAsked = stops.get();
+        // Asked after the count is taken, so the code running this catch-up, which withdraws it before it stops it,
+        // never has its stop missed. Either the withdrawal is seen here or the stop is newer than the count.
+        if (!CatchUpWanted.stillWanted()) {
+            return;
+        }
         // A catch-up asked for on a feed whose catch-up had already failed still replays, the way the handover runs
         // one, so only a failure recorded during the wait ends it, such as one of a replay goLive() ran
         boolean refusedWhenAsked = handover.refusesPermanently();

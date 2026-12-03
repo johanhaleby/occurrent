@@ -124,6 +124,8 @@ other sections compile fine and behave differently, so read them first.
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
   Compiles unchanged.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -329,6 +331,10 @@ other sections compile fine and behave differently, so read them first.
 - [The MongoDB starter adds two health contributors for competing consumers](#the-mongodb-starter-adds-two-health-contributors-for-competing-consumers).
   With Spring Boot Actuator, `/actuator/health` is down when a competing consumer subscription was given up or keeps
   failing, or when the lease refresh keeps failing. Compiles unchanged.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, on a `ManualStartSubscriptionModel` or a
+  `CompetingConsumerSubscriptionModel` around a `CatchupThenPushSubscriptionModel` throws
+  `UnsupportedSubscriptionFilterException` at startup. Compiles unchanged.
 
 ### Brokers
 
@@ -5502,9 +5508,9 @@ events. A Kafka source whose `auto.offset.reset` is set to `latest` is the excep
 published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
 subscription on a `PushSubscriptionModel` with no catch-up in front.
 
-A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription`, `@DcbSubscription` or `@Snapshot` that would wait
-for its catch-up, and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and
-logs a warning like this one:
+A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
+and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
+this one:
 
 ```
 @Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
@@ -5514,6 +5520,10 @@ Waiting would hold the startup for good when the source is built after the appli
 `ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
 method that isn't `@Lazy` makes the call before that method returns, so its subscriptions still wait for their
 catch-up at startup.
+
+A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, can't run on a `CatchupThenPushSubscriptionModel`, so it
+never catches up in the background this way. It fails the startup instead, see
+[A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
 
 A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
 client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
@@ -5548,3 +5558,17 @@ the queue or its bindings, so create them before the source is built.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
+
+## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
+
+The blocking Spring Boot starter throws `UnsupportedSubscriptionFilterException` when it registers a
+`@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, whose subscription model wraps a
+`CatchupThenPushSubscriptionModel`. A `ManualStartSubscriptionModel` or a `CompetingConsumerSubscriptionModel` around
+it, in either order, is refused this way, and so is any other `SubscriptionModelWrapper` around it.
+
+A `CatchupThenPushSubscriptionModel` can't replay a DCB subscription, and refuses one when it's asked to subscribe it.
+Without a wrapper, that refusal fails the startup. A wrapper could put the subscribe off until the subscription was
+started or the node took its lease, so in 0.34.0 the application could start with a handler that never ran.
+
+Run the DCB subscription on a subscription model without a `CatchupThenPushSubscriptionModel` in it. The code compiles
+unchanged, and there is no OpenRewrite recipe, since the fix is in which subscription model you configure.

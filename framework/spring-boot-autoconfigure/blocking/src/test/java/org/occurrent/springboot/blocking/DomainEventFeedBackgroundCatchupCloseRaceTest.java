@@ -37,24 +37,25 @@ import static org.mockito.ArgumentMatchers.anyString;
 
 /**
  * A {@code close()} that comes after the background catch-up has passed its {@code closing} check but before it has
- * begun to wait for {@code liveFeedReady()}, on a feed that never gets it. The first stop of the close is then spent
- * on a thread that isn't waiting yet, so the catch-up has to be stopped again, or the close waits out the whole
+ * begun to wait for {@code liveFeedReady()}, on a feed that never gets it. The stop of the close comes while the
+ * thread isn't waiting yet, and the catch-up still ends, because {@code close()} sets {@code closing} before it stops
+ * and the feed reads {@code closing} again right after it takes its stop count. Otherwise the close waits out the whole
  * shutdown timeout for a thread nothing will end.
  * <p>
  * The thread is held between the check and the wait in {@code recordCatchingUp(id)}, the one call the registrar makes
  * on it after the check, through a Mockito spy of the status bean. The spy lets it go once the closing thread waits
- * for it, which that thread does only after its first stop. No hook is needed in production code.
+ * for it, which that thread does only after its stop.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
 class DomainEventFeedBackgroundCatchupCloseRaceTest {
 
-    // The shutdown timeout is 5 seconds, and a stop that is repeated ends the thread within a few 50 ms intervals. 2
-    // seconds is far from both, so a slow machine doesn't fail this and a close that gave up on the thread does.
+    // The shutdown timeout is 5 seconds and a catch-up that sees closing ends at once. 2 seconds is far from both, so a
+    // slow machine doesn't fail this and a close that gave up on the thread does.
     private static final Duration MUST_CLOSE_WITHIN = Duration.ofSeconds(2);
 
     @Test
-    void a_close_that_lands_before_a_background_catch_up_waits_for_live_feed_ready_stops_it_again_and_returns_well_before_the_shutdown_timeout() throws InterruptedException {
+    void a_close_that_lands_before_a_background_catch_up_waits_for_live_feed_ready_ends_it_and_returns_well_before_the_shutdown_timeout() throws InterruptedException {
         // Given
         AtomicReference<Thread> catchUpThread = new AtomicReference<>();
         CountDownLatch release = new CountDownLatch(1);
@@ -81,7 +82,7 @@ class DomainEventFeedBackgroundCatchupCloseRaceTest {
             Thread thread = catchUpThread.get();
             Thread closer = new Thread(context::close, "closing-the-context");
             closer.start();
-            // close() stops the catch-up before it waits for it, so a close that waits has made the stop that came too early
+            // close() stops the catch-up before it waits for it, so a close that waits has made its stop
             await("close() to have stopped the catch-up and be waiting for it").atMost(20, SECONDS)
                     .until(() -> Arrays.stream(closer.getStackTrace()).anyMatch(frame -> frame.getClassName().equals("java.util.concurrent.FutureTask")));
 

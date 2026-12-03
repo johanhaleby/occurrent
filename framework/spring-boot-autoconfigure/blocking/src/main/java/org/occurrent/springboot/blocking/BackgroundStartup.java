@@ -18,6 +18,8 @@ package org.occurrent.springboot.blocking;
 
 import org.occurrent.annotation.StartupMode;
 import org.occurrent.springboot.common.internal.StartupSubscribes;
+import org.occurrent.subscription.DcbSubscriptionFilter;
+import org.occurrent.subscription.UnsupportedSubscriptionFilterException;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.internal.LostStartHold;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
@@ -53,6 +55,24 @@ final class BackgroundStartup {
     // or a wrapper around one, whose liveFeedReady() hasn't been called
     static boolean waitsForCatchUp(String annotation, String id, Object subscriptionModel) {
         return waitsForCatchUp(annotation, id, isLiveFeedReady(subscriptionModel));
+    }
+
+    // A CatchupThenPushSubscriptionModel refuses a DCB subscription when it is asked to subscribe one, since it can't
+    // replay a DCB filter. Asked directly, it refuses during the startup. A ManualStartSubscriptionModel or a
+    // CompetingConsumerSubscriptionModel around it can put that subscribe off until the subscription is started or
+    // takes its lease, long after the startup, so the refusal would come only then and the handler would never run.
+    // Refused here at registration instead, with the exception the model throws for the filter.
+    static void refuseDcbUnderCatchupThenPush(String annotation, String id, Object subscriptionModel) {
+        Object model = subscriptionModel;
+        while (model instanceof SubscriptionModelWrapper wrapper) {
+            model = wrapper.getWrappedSubscriptionModel();
+            if (model instanceof CatchupThenPushSubscriptionModel) {
+                throw new UnsupportedSubscriptionFilterException(DcbSubscriptionFilter.class, ("%s '%s' is a DCB subscription, "
+                        + "and its %s wraps a CatchupThenPushSubscriptionModel, which can't replay a DCB subscription. "
+                        + "Run it on a subscription model without a CatchupThenPushSubscriptionModel.")
+                        .formatted(annotation, id, subscriptionModel.getClass().getSimpleName()));
+            }
+        }
     }
 
     private static boolean isLiveFeedReady(Object subscriptionModel) {
