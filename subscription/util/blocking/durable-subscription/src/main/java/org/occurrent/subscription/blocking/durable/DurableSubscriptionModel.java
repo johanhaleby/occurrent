@@ -1407,6 +1407,9 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             // Exception, since a storage written in Kotlin can throw a checked exception
             log.warn("Could not store this node's write version with the checkpoint {} that subscription {} starts at. It " +
                      "starts there anyway.", startAt.asString(), subscriptionId, e);
+        } finally {
+            // Numbered as every other write of the id, so a prepared resume whose read began before it returned sees it
+            wroteTo(subscriptionId);
         }
         return startAt;
     }
