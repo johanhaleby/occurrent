@@ -5385,8 +5385,7 @@ still stripped as before.
 
 Remove the whitespace from the type you pass in, or from the converter or type mapper that returns it. Events already
 stored with a padded or blank type were never read by a criterion that names a type, and still aren't. A criterion with
-tags only reads them as before. A criterion that names a type reads them only once the stored type is rewritten to one
-that isn't blank and has no whitespace around it.
+tags only reads them as before.
 
 ## A derived event type filter no longer names a declared interface or abstract class
 
