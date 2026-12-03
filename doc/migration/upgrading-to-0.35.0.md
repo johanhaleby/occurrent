@@ -348,6 +348,10 @@ other sections compile fine and behave differently, so read them first.
 - [The reactive `executeAndReturnState` emits a non-null state](#the-reactive-executeandreturnstate-emits-a-non-null-state).
   The emitted state is declared non-null. Breaks the build only for a Kotlin `Mono<State?>` written by hand.
 
+- [The snapshot stores and PositionBackfill retry a failing MongoDB call](#the-snapshot-stores-and-positionbackfill-retry-a-failing-mongodb-call).
+  `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
+  default, where 0.34.0 failed on the first one. Compiles unchanged.
+
 ### The rewrite recipe
 
 Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and then move the dependency to 0.35.0.
@@ -5257,3 +5261,24 @@ change what one reports, declare your own `HealthContributor` bean named `compet
 to code of your own. The
 code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes. See
 [ADR 183](../architecture/decisions/0183-a-competing-consumer-reports-its-status-and-the-mongodb-starter-turns-it-into-health.md).
+
+## The snapshot stores and PositionBackfill retry a failing MongoDB call
+
+`SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` accepted no retry strategy in 0.34.0, so the
+first failing call to MongoDB, for example during a failover, reached the caller. In 0.35.0 each retries a call that fails
+with a failure that can pass on its own, such as a lost connection, a server selection timeout or a primary that stepped down.
+A refused command or a failed login is not retried.
+
+The snapshot stores try a call up to 10 times with a backoff from 100 milliseconds to 2 seconds, about 11 seconds in all.
+`PositionBackfill` retries until MongoDB answers, because it is a one-off job that should survive a failover.
+A retried call in `PositionBackfill` can reserve a position that it then does not use, so the positions can have gaps. It never reuses one.
+
+### Who is affected
+
+Code that built one of the three with the old constructor and relied on the first failure reaching it, for example a
+command that fails fast while MongoDB is down. A save to a snapshot store can now take up to about 11 seconds to fail.
+
+### What to do
+
+Pass your own strategy to the new constructor. `RetryStrategy.none()` gives the 0.34.0 behaviour, and the reactive store takes a
+`reactor.util.retry.Retry`. Nothing else changes, and nothing stored changes.
