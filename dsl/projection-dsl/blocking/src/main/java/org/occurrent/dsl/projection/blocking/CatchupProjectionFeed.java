@@ -366,8 +366,11 @@ public final class CatchupProjectionFeed<E> {
      * after wiring the live feed, so events arriving during the replay are captured.
      * <p>
      * It doesn't read the store until {@link #liveFeedReady()} has been called. Until then it waits on the calling
-     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} ends the wait without
-     * a replay or a marker, and so does an interrupt, which stays on the thread. A later {@code catchUp()} waits again.
+     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
+     * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop.
+     * When the thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
+     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, writes no
+     * marker, records no failure and leaves the thread interrupted. A later {@code catchUp()} waits again.
      * A call the view makes from its fold waits too, so a feeder that delivers events without having called
      * {@link #liveFeedReady()} holds the fold until it does. See ADR 189.
      * <p>
@@ -438,10 +441,11 @@ public final class CatchupProjectionFeed<E> {
                 return;
             }
         } catch (InterruptedException e) {
-            log.warn("The catch-up of projection feed {} was interrupted while it waited for liveFeedReady() and "
-                    + "replayed nothing. A later catchUp() replays the history.", id);
+            // Thrown rather than returned, so a caller that records a returned catch-up as live, or retries only a
+            // thrown one, never takes this for a replay that ran. The handover was not entered, so nothing is recorded.
             Thread.currentThread().interrupt();
-            return;
+            throw new IllegalStateException("The catch-up of projection feed " + id + " was interrupted while it "
+                    + "waited for liveFeedReady() and replayed nothing. A later catchUp() replays the history.", e);
         }
         handover.catchUp(new BlockingHandover.Source<>() {
             @Override
