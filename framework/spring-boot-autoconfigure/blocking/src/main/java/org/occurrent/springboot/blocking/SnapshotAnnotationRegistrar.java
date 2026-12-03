@@ -195,6 +195,7 @@ class SnapshotAnnotationRegistrar {
         DcbStartAt startAt = startPositionSupport.generateDcbStartAt(id, annotation.startAt(), annotation.startAtGlobalPosition(), annotation.resumeBehavior());
         startPositionSupport.applyStartupWorkarounds();
         DcbSubscriptions<E> dcbSubscriptions = applicationContext.getBean(DcbSubscriptions.class);
+        BackgroundStartup.refuseDcbUnderCatchupThenPush("@Snapshot", id, dcbSubscriptions.subscriptionModel());
         BiConsumer<DcbEventMetadata, E> fold = (dcbMetadata, event) -> {
             SnapshotSupport.DcbBase<S> base = SnapshotSupport.resolveDcbBase(store.findLatest(key), schemaVersion, view::initialState);
             DcbEventStream read;
@@ -223,8 +224,7 @@ class SnapshotAnnotationRegistrar {
         boolean replaysHistory = annotation.startAtGlobalPosition() >= 0 || annotation.startAt() == org.occurrent.annotation.StartPosition.BEGINNING;
         BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
             var subscription = dcbSubscriptions.subscribeWithMetadata(id, criteria, startAt, fold);
-            if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())
-                    && BackgroundStartup.waitsForCatchUp("@Snapshot", id, dcbSubscriptions.subscriptionModel())) {
+            if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())) {
                 subscription.waitUntilStarted();
             }
         });

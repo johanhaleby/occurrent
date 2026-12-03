@@ -59,7 +59,7 @@ import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
-import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
+import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
@@ -96,10 +96,6 @@ class ProjectionAnnotationRegistrar {
     // Long enough for a replay to notice the stop at its next event, short enough that a parked fold cannot hold a
     // closing context open.
     private static final Duration SHUTDOWN_CATCHUP_TIMEOUT = Duration.ofSeconds(5);
-    // How often close() stops again every catch-up it is still waiting for. A wait for liveFeedReady() checks for a
-    // stop this often too, so a catch-up asked for after close()'s first stop and before its deadline leaves that wait
-    // within twice this.
-    private static final Duration RESTOP_INTERVAL = Duration.ofMillis(LiveFeedFence.CHECK_INTERVAL_MILLIS);
     // How often a background domain-feed catch-up that failed on an interrupt is retried, and how long it waits before
     // the first retry. Each retry waits twice as long as the one before it. The same values as
     // CatchupThenPushSubscriptionModel uses.
@@ -203,36 +199,38 @@ class ProjectionAnnotationRegistrar {
         while ((polled = backgroundCatchUps.poll()) != null) {
             draining.add(polled);
         }
+        // One stop is enough. Each catch-up reads closing again after its feed has taken the stop count it compares
+        // against, see whileNotClosing, so either it sees closing set above or this stop is newer than its count.
         draining.forEach(background -> background.stop().run());
-        // A catch-up that read closing before it was set and asks the feed for its replay only after the stop above
-        // ignores that stop, and would wait for liveFeedReady() for good. Every one that hasn't ended is stopped
-        // again after each wait, whichever one the wait was on, so one stuck in its fold can't leave another waiting
-        // unstopped. The last of those stops comes at the deadline, or right after an interrupt ends the wait.
-        List<BackgroundCatchUp> unfinished = new ArrayList<>(draining);
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
-        boolean interrupted = false;
-        while (!unfinished.isEmpty() && !interrupted) {
+        for (BackgroundCatchUp background : draining) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
                 break;
             }
             try {
-                unfinished.getFirst().task().get(Math.min(remaining, RESTOP_INTERVAL.toNanos()), TimeUnit.NANOSECONDS);
+                background.task().get(remaining, TimeUnit.NANOSECONDS);
             } catch (TimeoutException e) {
-                // Stopped again below
+                break;
             } catch (InterruptedException e) {
-                interrupted = true;
+                Thread.currentThread().interrupt();
+                break;
             } catch (CancellationException | ExecutionException e) {
                 // A failure was already recorded and logged where it happened, and a shutdown has nowhere useful to
                 // put it. A cancellation is a registration that refused itself after this drain had taken its entry,
                 // which is the outcome this loop wanted anyway. Keep unwinding the rest.
             }
-            unfinished.removeIf(background -> background.task().isDone());
-            unfinished.forEach(background -> background.stop().run());
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
+    }
+
+    // Runs a domain-feed catch-up that a close() can withdraw. The check of closing before it is not enough on its own,
+    // because a feed's stop counts only for a catch-up that took its stop count before it, and the feed takes that
+    // count only once the catch-up is under way. A catch-up that passed that check just before close() set closing
+    // and takes its count after close()'s stop would wait for liveFeedReady() for good, or replay into a store the
+    // context has torn down. The feed reads closing again right after it takes the count, and close() sets closing
+    // before it stops, so either the feed sees closing and returns or close()'s stop is newer than the count.
+    private void whileNotClosing(Runnable work) {
+        CatchUpWanted.askedDuring(() -> !closing, work);
     }
 
     // Take one entry out of a queue close() drains and stop it. Stopping happens whether or not the removal found
@@ -254,7 +252,7 @@ class ProjectionAnnotationRegistrar {
     // from a finished one.
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop) {
         FutureTask<Void> task = new FutureTask<>(() -> {
-            work.run();
+            whileNotClosing(work);
             return null;
         });
         BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop);
@@ -345,7 +343,7 @@ class ProjectionAnnotationRegistrar {
                 if (closing) {
                     return null;
                 }
-                work.run();
+                whileNotClosing(work);
             } catch (Throwable e) {
                 // Throwable rather than RuntimeException and Error, because a projection written in Kotlin can throw a
                 // checked exception from its fold without declaring it. Nobody joins this task except close(), so one
@@ -667,13 +665,13 @@ class ProjectionAnnotationRegistrar {
             // Resolved before wrapping the view, so the recording phase (when recordAppliedAppends is set) comes
             // from the exact model this subscription runs on, not an independently resolved bean of the same type.
             DcbSubscriptions<E> dcbSubscriptions = applicationContext.getBean(DcbSubscriptions.class);
+            BackgroundStartup.refuseDcbUnderCatchupThenPush("@Projection", id, dcbSubscriptions.subscriptionModel());
             MaterializedView<E> materializedView = wrapForRecordingIfNeeded(annotation, id, resolvedView, dcbSubscriptions.subscriptionModel());
             DcbStartAt startAt = startPositionSupport.generateDcbStartAt(id, annotation.startAt(), annotation.startAtGlobalPosition(), annotation.resumeBehavior());
             startPositionSupport.applyStartupWorkarounds();
             BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
                 var subscription = dcbSubscriptions.subscribeWithMetadata(id, dcbProjection.criteria(), startAt, (dcbMetadata, event) -> materializedView.update(dcbMetadata.eventMetadata(), event));
-                if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())
-                        && BackgroundStartup.waitsForCatchUp("@Projection", id, dcbSubscriptions.subscriptionModel())) {
+                if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext) && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode())) {
                     subscription.waitUntilStarted();
                 }
             });
