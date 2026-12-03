@@ -101,6 +101,11 @@
             <artifactId>assertj-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- Captures this model's own log, so the once-per-outage retention warning is asserted rather than assumed. -->
         <dependency>
             <groupId>ch.qos.logback</groupId>

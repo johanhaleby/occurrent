@@ -116,6 +116,7 @@ class CatchupThenPushReadinessAmbiguousIdTest {
         // The healthy model has nothing to replay and reaches live immediately.
         BlockingQueue<CloudEvent> healthyReceived = new LinkedBlockingQueue<>();
         PushSubscriptionModel healthyLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        healthyLiveFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel healthyWrapper = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), healthyLiveFeed, null);
         healthyWrapper.subscribe("orders", null, StartAt.subscriptionModelDefault(), healthyReceived::add)
                 .waitUntilStarted(Duration.ofSeconds(5));

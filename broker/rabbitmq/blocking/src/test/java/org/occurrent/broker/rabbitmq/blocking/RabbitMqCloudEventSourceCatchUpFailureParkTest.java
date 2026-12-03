@@ -61,6 +61,8 @@ class RabbitMqCloudEventSourceCatchUpFailureParkTest extends RabbitMqTestSupport
         adminChannel.queueBind(parkingQueue, parkingExchange, "#");
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The catch-up runs before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);

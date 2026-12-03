@@ -142,6 +142,8 @@ class KafkaBrokerAutoConfigurationIntegrationTest {
                         }
                     };
                     PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(), deferredCounter);
+                    // The replay is parked before the source is built, so the feed is declared ready up front
+                    liveFeed.liveFeedReady();
                     InMemoryEventStore store = new InMemoryEventStore();
                     store.write("s1", List.of(CloudEventBuilder.v1()
                             .withId("historical")
