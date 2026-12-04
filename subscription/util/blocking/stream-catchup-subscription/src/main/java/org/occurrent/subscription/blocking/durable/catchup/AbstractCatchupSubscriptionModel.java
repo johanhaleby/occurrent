@@ -1755,7 +1755,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * Runs a parked replay again and passes any other subscription to the live delegate. When this model is stopped and
      * the subscription is paused, this first starts the model without resuming anything else, as resuming a
-     * subscription starts the live delegate, so a subscription made afterwards replays at once.
+     * subscription starts the live delegate, so a subscription made afterwards replays at once. It starts the model
+     * the same way when a replay of the subscription that a {@link #stop()} missed or gave up on still runs, so that
+     * replay goes on instead of parking.
      * <p>
      * When the position stored for the subscription is one a catch-up replays from, such as the position another
      * node's catch-up stored while it replayed, this replays from there before the live delegate resumes it, as
@@ -1860,9 +1862,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         long shutdownsBegunBefore = shutdownsBegun(this);
         boolean started = false;
+        boolean startsFirst = false;
         while (true) {
-            // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
-            if (startsTheModel(subscriptionId, mayStart, started)) {
+            // Started with no claim held, since a start that fails parks the replays of other ids under their claims
+            if (startsFirst) {
                 start(false);
                 started = true;
             }
@@ -1871,18 +1874,23 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
                 }
-                // A subscribe that held the claim can have parked its replay since the read above, on a model still
-                // stopped. The claim is given back then, and the model starts as it would have, had the park come first
-                if (startsTheModel(subscriptionId, mayStart, started)) {
-                    continue;
-                }
                 // A resume a stopReplay() came after leaves a replay parked or owing its park as it is, as that
                 // stopReplay() would have left the replay the resume started
                 boolean parks = owed != null && owed.parksOn(this);
+                // parks follows a stop since the start's turn, which leaves mayStart false, so such a resume starts nothing
                 if (!parks) {
-                    // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
+                    // Decided under the handover lock, which every park holds, so the replay stays parked or running as
+                    // found here. The model is started first when it is stopped, since the claim and this lock are
+                    // given back for the start, and once it runs and the owed park is cleared, a running replay goes on
                     try (HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
-                        clearTheParkOwedBy(subscriptionId);
+                        startsFirst = startsTheModel(subscriptionId, mayStart, started);
+                        if (!startsFirst) {
+                            // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
+                            clearTheParkOwedBy(subscriptionId);
+                        }
+                    }
+                    if (startsFirst) {
+                        continue;
                     }
                 }
                 // A pause asked during a replay is taken off in replayToResume, and by the relaunch of a parked replay
@@ -1913,9 +1921,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
-    // Whether a resume that hasn't started this model yet starts it, which it does once per resume
+    // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
+    // stop missed or gave up on still runs, since that replay parks once it finds the model stopped
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && stopped && isPaused(subscriptionId);
+        return mayStart && !started && stopped && (isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+    }
+
+    // Whether this model, rather than another child of the same dispatcher, runs a replay for the subscription. A
+    // cancelled replay that has not returned yet doesn't count
+    boolean runsAReplayOfItsOwn(String subscriptionId) {
+        CatchupAttempt running = currentAttempt.get(subscriptionId);
+        return running != null && running.owner == this && !running.abandoned();
     }
 
     /**

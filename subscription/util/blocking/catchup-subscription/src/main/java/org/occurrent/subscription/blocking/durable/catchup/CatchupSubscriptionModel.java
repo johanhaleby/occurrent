@@ -562,7 +562,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * Runs a replay a stop parked, or that was subscribed while this model was stopped, and passes any other
      * subscription to the live delegate. When this model is stopped and the subscription is paused, this first starts
      * the model without resuming anything else, as resuming a subscription starts the live delegate, so a subscription
-     * made afterwards replays at once, whichever mode it uses.
+     * made afterwards replays at once, whichever mode it uses. It starts the model the same way when a replay of the
+     * subscription that a {@link #stop()} missed or gave up on still runs on a stopped catch-up, so that replay goes on
+     * instead of parking.
      * <p>
      * When the position stored for the subscription is one a catch-up replays from, such as the position another
      * node's catch-up stored while it replayed, the catch-up the subscription was made through replays from there
@@ -661,9 +663,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         long shutdownsBegunBefore = anyCatchupModel().shutdownsBegun(this);
         boolean started = false;
+        boolean startsFirst = false;
         while (true) {
-            // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
-            if (startsTheChildren(subscriptionId, mayStart, started)) {
+            // Started with no claim held, since a start that fails parks the replays of other ids under their claims
+            if (startsFirst) {
                 start(false);
                 started = true;
             }
@@ -673,18 +676,22 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
                     return null;
                 }
-                // A subscribe that held the claim can have parked its replay since the read above, on a child still
-                // stopped. The claim is given back then, and the children start as they would have, had the park come first
-                if (startsTheChildren(subscriptionId, mayStart, started)) {
-                    continue;
-                }
                 // A child a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
                 // would have left the replay the resume started
                 Predicate<AbstractCatchupSubscriptionModel> parks = model -> owed != null && owed.parksOn(model);
-                // On every child parks answers false for, a replay a stop gave up on goes on once this resume is asked, as
-                // one it runs again does
+                // Decided under the handover lock the children share, which every park holds, so the replay stays parked
+                // or running as found here. The children are started first when one is stopped, since the claim and this
+                // lock are given back for the start, and once they run and the owed park is cleared on every child parks
+                // answers false for, a running replay goes on there
                 try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
-                    presentCatchupModels().filter(parks.negate()).forEach(model -> model.clearTheParkOwedBy(subscriptionId));
+                    startsFirst = startsTheChildren(subscriptionId, mayStart, started);
+                    if (!startsFirst) {
+                        // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
+                        presentCatchupModels().filter(parks.negate()).forEach(model -> model.clearTheParkOwedBy(subscriptionId));
+                    }
+                }
+                if (startsFirst) {
+                    continue;
                 }
                 AbstractCatchupSubscriptionModel parkedIn = presentCatchupModels().filter(model -> model.hasParkedReplay(subscriptionId)).findFirst().orElse(null);
                 if (parkedIn != null) {
@@ -721,9 +728,12 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
     }
 
-    // Whether a resume that hasn't started the children yet starts them, which it does once per resume
+    // Whether a resume that hasn't started the children yet starts them, which it does once per resume. Also when a
+    // replay a stop missed or gave up on still runs on a stopped child, since that replay parks once it finds the child
+    // stopped
     private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && presentCatchupModels().anyMatch(model -> model.stopped) && isPaused(subscriptionId);
+        return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped) && isPaused(subscriptionId)
+                || presentCatchupModels().anyMatch(model -> model.stopped && model.runsAReplayOfItsOwn(subscriptionId)));
     }
 
     /**
