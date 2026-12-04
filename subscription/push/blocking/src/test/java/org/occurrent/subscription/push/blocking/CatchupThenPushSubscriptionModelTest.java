@@ -1378,7 +1378,7 @@ class CatchupThenPushSubscriptionModelTest {
     /**
      * The last {@code keepReplaying()} check sits at the end of the drain, right before the handover goes live, so a
      * replay can only lose its ownership after it from there on. {@code markCaughtUp()} has run by then, and the
-     * window left for a stale completion is the one before {@code completeUnlessAStopReached}, which the model exposes a
+     * window left for a stale completion is the one before {@code completeIfStillOwned}, which the model exposes a
      * hook for. Parking the old replay there reproduces it.
      */
     @Test
@@ -1438,7 +1438,7 @@ class CatchupThenPushSubscriptionModelTest {
     }
 
     /**
-     * Adversarial verification of {@code completeUnlessAStopReached}: its ownership check runs under the model's own
+     * Adversarial verification of {@code completeIfStillOwned}: its ownership check runs under the model's own
      * monitor, the same one {@code cancelSubscription} and {@code launchReplay}'s registering put use, purely to
      * make the check-then-write atomic with those two. Nothing in the guarded completion calls back into
      * {@link org.occurrent.subscription.api.blocking.internal.BlockingHandover}'s own lock, and nothing that holds
@@ -1467,8 +1467,8 @@ class CatchupThenPushSubscriptionModelTest {
         CountDownLatch go = new CountDownLatch(1);
 
         // Unblocks the parked fold, so the pre-existing replay thread runs the post-loop keepReplaying() check,
-        // drains, and reaches markIfStillOwned and then completeUnlessAStopReached, each acquiring the model's
-        // monitor.
+        // drains, and reaches both completeIfStillOwned call sites (markCaughtUp, then the forget-plus-pending-pause
+        // completion), each acquiring the model's monitor.
         Thread releaseTrigger = new Thread(() -> {
             bothReady.countDown();
             awaitLatch(go);
@@ -1493,9 +1493,9 @@ class CatchupThenPushSubscriptionModelTest {
         releaseTrigger.join(5_000);
         cancelAndResubscribe.join(5_000);
 
-        assertThat(releaseTrigger.isAlive()).as("no deadlock between completeUnlessAStopReached and a concurrent "
+        assertThat(releaseTrigger.isAlive()).as("no deadlock between completeIfStillOwned and a concurrent "
                 + "cancelSubscription/subscribe racing for the model's monitor").isFalse();
-        assertThat(cancelAndResubscribe.isAlive()).as("no deadlock between completeUnlessAStopReached and a concurrent "
+        assertThat(cancelAndResubscribe.isAlive()).as("no deadlock between completeIfStillOwned and a concurrent "
                 + "cancelSubscription/subscribe racing for the model's monitor").isFalse();
 
         // Sane and live either way, regardless of which side won the race.
@@ -1510,7 +1510,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     /**
      * Adversarial verification of the failure path: an old replay that throws after a same-id cancel-and-resubscribe
-     * only ever reaches the unguarded, by-identity {@code forget(..)} call, never {@code completeUnlessAStopReached}, since
+     * only ever reaches the unguarded, by-identity {@code forget(..)} call, never {@code completeIfStillOwned}, since
      * the failure branch neither writes the catch-up marker nor consumes a pending pause. This confirms that leaves
      * every id-keyed write belonging to the NEW subscription untouched: its {@code replayingSubscriptions} entry,
      * its pending pause, and the live feed's own pause state.
@@ -1577,8 +1577,8 @@ class CatchupThenPushSubscriptionModelTest {
 
     /**
      * Adversarial verification that relaunching a legitimately interrupted replay still works normally after a
-     * stale, same-id replay's late completion was refused at both of its ownership checks, {@code markIfStillOwned}
-     * for the marker write and {@code completeUnlessAStopReached} after catchUp(..) returns. A cancel blocked inside its
+     * stale, same-id replay's late completion was refused on both {@code completeIfStillOwned} call sites
+     * (the marker write, and the forget-plus-pending-pause after catchUp(..) returns). A cancel blocked inside its
      * marker delete holds the id's marker lock while the entry that says the old replay owns the id is still there,
      * so the old replay passes its last check and waits for the lock. Ownership moves when the delete returns, which
      * is after that check and before the marker write. The old replay is then parked before its completion, and the

@@ -737,23 +737,6 @@ public final class BlockingHandover<T, K> {
     }
 
     /**
-     * Take a live handover out of live ahead of a {@link #catchUp(Source)} that is about to replay its history again,
-     * the way that catch-up does when it starts. From here on a payload fed through {@link #accept(Object)} or
-     * {@link #acceptReportingDelivery(Object)} buffers and one fed through {@link #acceptIfLive(Object)} is refused,
-     * until that catch-up delivers the buffer and goes live, so no payload reaches the consumer ahead of history the
-     * catch-up has not read yet. Does nothing to a handover that is not live.
-     * <p>
-     * Waits for nothing. A live delivery already running ends on its own, and the next {@link #catchUp(Source)} waits
-     * for it before it replays. A drain still running goes live at its end only when its source still answers
-     * {@link Source#keepReplaying()} with {@code true}, so call this once that source answers {@code false}.
-     */
-    public void leaveLiveUntilNextCatchUp() {
-        synchronized (lock) {
-            live = false;
-        }
-    }
-
-    /**
      * Run the one-time catch-up: replay the source's history (unless already caught up), then drain the buffered live
      * payloads and go live, then mark the catch-up complete.
      * <p>

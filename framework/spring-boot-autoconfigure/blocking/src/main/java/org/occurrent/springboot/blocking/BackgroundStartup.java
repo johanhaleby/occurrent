@@ -91,7 +91,7 @@ final class BackgroundStartup {
     // Follows the wrapped models down to a CatchupThenPushSubscriptionModel, or null when there's none. A wrapper can
     // report itself or an earlier wrapper, so the walk ends at the first model it has seen before. A chain that loops
     // has no CatchupThenPushSubscriptionModel in it, since that model wraps nothing
-    static @Nullable CatchupThenPushSubscriptionModel catchupThenPushIn(Object subscriptionModel) {
+    private static @Nullable CatchupThenPushSubscriptionModel catchupThenPushIn(Object subscriptionModel) {
         Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         Object model = subscriptionModel;
         while (seen.add(model)) {
