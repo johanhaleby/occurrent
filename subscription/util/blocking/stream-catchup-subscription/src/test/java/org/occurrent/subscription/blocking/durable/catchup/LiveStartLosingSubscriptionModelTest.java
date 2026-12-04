@@ -546,6 +546,70 @@ class LiveStartLosingSubscriptionModelTest {
         }
     }
 
+    /**
+     * A pause made while the gap is written takes the place of the open that writes it, so that open loses nothing and the
+     * checkpoint it was given stays resumable for the open that takes its place.
+     */
+    @Test
+    @Timeout(60)
+    void a_pause_while_the_gap_is_written_leaves_the_checkpoint_the_open_was_given_resumable() {
+        // Given a model of its own that opens on the calling thread and loses the next open it makes, whose gap write pauses the subscription
+        String pausedId = "paused-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicReference<@Nullable LiveStartLosingSubscriptionModel> pausing = new AtomicReference<>();
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> pausing.get().pauseSubscription(pausedId));
+        pausing.set(model);
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is opened at that checkpoint, so the pause takes the open's place before it ends
+            model.subscribe(pausedId, null, StartAt.checkpoint(HELD_AT), action());
+
+            // Then the open the pause took the place of lost nothing
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint the open was given can be resumed from").isTrue();
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open the pause took the place of").isEmpty();
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(0);
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A restart after a loss reports that it is still current only while nothing took its place, so a pause made while an
+     * earlier listener is told about the restart makes the answer a later listener gets false.
+     */
+    @Test
+    @Timeout(60)
+    void a_listener_told_of_a_restart_a_pause_took_the_place_of_is_told_it_is_no_longer_current() throws Exception {
+        // Given a model of its own that restarts after the loss, whose first listener pauses the subscription when told of the restart
+        String restartedId = "restarted-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicReference<@Nullable Boolean> stillCurrent = new AtomicReference<>();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        });
+        try {
+            model.addHistoryLossListener(new RestartListener(() -> model.pauseSubscription(restartedId)));
+            model.addHistoryLossListener(new RestartListener(() -> {
+            }, stillCurrentAnswer -> stillCurrent.set(stillCurrentAnswer.getAsBoolean())));
+
+            // When the subscription is opened at a checkpoint whose live start is lost
+            CountDownLatch openEnded = new CountDownLatch(1);
+            model.afterTheNextOpenEnds(openEnded::countDown);
+            model.subscribe(restartedId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
+
+            // Then the second listener was told that the restart is no longer current
+            assertThat(stillCurrent.get()).as("what the second listener was told about whether the restart is still current").isFalse();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
     // Holds the first open of a subscribe at HELD_AT while step runs, then lets it go and waits for it to end
     private void holdTheFirstOpenWhile(LiveStartLosingSubscriptionModel model, String subscriptionId, Runnable step) throws InterruptedException {
         holdTheFirstOpenWhile(model, subscriptionId, StartAt.checkpoint(HELD_AT), step);
@@ -578,6 +642,24 @@ class LiveStartLosingSubscriptionModelTest {
 
         @Override
         public void restartingAfterHistoryLoss(String subscriptionId, Checkpoint restartedFrom, BooleanSupplier stillCurrent) {
+        }
+    }
+
+    private record RestartListener(Runnable whenTold, Consumer<BooleanSupplier> askingStillCurrent) implements HistoryLossListener {
+        RestartListener(Runnable whenTold) {
+            this(whenTold, stillCurrent -> {
+            });
+        }
+
+        @Override
+        public HistoryLossHandling handleHistoryLoss(String subscriptionId, Checkpoint lostFrom) {
+            return HistoryLossHandling.leaveToSubscriptionModel();
+        }
+
+        @Override
+        public void restartingAfterHistoryLoss(String subscriptionId, Checkpoint restartedFrom, BooleanSupplier stillCurrent) {
+            whenTold.run();
+            askingStillCurrent.accept(stillCurrent);
         }
     }
 

@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Opens asynchronously like a MongoDB subscription model, and loses the first live start it opens after running
@@ -266,9 +267,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                     .toList();
         }
         resumedThere.forEach(entry -> {
-            lostLiveStarts.add(lostFrom);
             try {
-                historyLost(entry.getKey(), entry.getValue(), lostFrom);
+                if (whileCurrent(entry.getKey(), entry.getValue(), () -> lostLiveStarts.add(lostFrom)) != null) {
+                    historyLost(entry.getKey(), entry.getValue(), lostFrom);
+                }
             } finally {
                 forgottenUnlessSettled(entry.getKey(), entry.getValue());
             }
@@ -495,21 +497,26 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
     }
 
-    // Settles the subscription with change unless something took the open's place
-    private boolean settled(String subscriptionId, Opening open, Runnable change) {
+    // Every change an open makes once accepted goes through here, its restart and a late report's included, so an open
+    // that a pause, a cancel or a resume took the place of changes nothing. Checked under the lock the change is made
+    // under, after any callback that can block. Null once something took the open's place
+    private <T> @Nullable T whileCurrent(String subscriptionId, Opening open, Supplier<T> publish) {
         synchronized (opening) {
-            if (!opening.remove(subscriptionId, open)) {
-                return false;
-            }
-            change.run();
-            return true;
+            return opening.get(subscriptionId) == open ? publish.get() : null;
         }
     }
 
+    // Settles the subscription with change unless something took the open's place
+    private boolean settled(String subscriptionId, Opening open, Runnable change) {
+        return whileCurrent(subscriptionId, open, () -> {
+            opening.remove(subscriptionId);
+            change.run();
+            return true;
+        }) != null;
+    }
+
     private boolean isCurrent(String subscriptionId, Opening open) {
-        synchronized (opening) {
-            return opening.get(subscriptionId) == open;
-        }
+        return whileCurrent(subscriptionId, open, () -> true) != null;
     }
 
     private void open(String subscriptionId, Opening open, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, OpenHandle handle) {
@@ -520,35 +527,50 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         if (!isCurrent(subscriptionId, open)) {
             return;
         }
+        // A pause or a cancel can take the open's place while the function runs, as on a MongoDB subscription model, and
+        // the open then publishes nothing of what it read
         StartAt resolved = startAt.get(new SubscriptionModelContext(InMemorySubscriptionModel.class));
         if (resolved instanceof StartAtCheckpoint position) {
             Checkpoint at = position.checkpoint;
-            boolean writesInTheGap = false;
-            synchronized (opening) {
-                // Only an open still in flight loses its live start. One that a pause or a cancel took the place of
-                // while a hook ran loses nothing, and the next open loses its own live start instead
-                if (opening.get(subscriptionId) == open) {
-                    if (losesTheNextOpen.compareAndSet(true, false)) {
-                        writesInTheGap = true;
-                    } else if (losesEveryOpen) {
-                        lost.add(at);
-                    }
+            // Only an open still in flight loses its live start. One that a pause or a cancel took the place of while a
+            // hook ran loses nothing, and the next open loses its own live start instead
+            Boolean writesInTheGap = whileCurrent(subscriptionId, open, () -> {
+                if (losesTheNextOpen.compareAndSet(true, false)) {
+                    return true;
                 }
+                if (losesEveryOpen) {
+                    lost.add(at);
+                }
+                return false;
+            });
+            if (writesInTheGap == null) {
+                return;
             }
             if (writesInTheGap) {
                 // Lost only once the gap is written, so an open or a resume probe at this checkpoint meanwhile finds it
                 // still there, and a gap write that throws loses nothing
                 writtenInTheGap.run();
-                lost.add(at);
             }
-            if (lost.contains(at)) {
-                lostLiveStarts.add(at);
+            // Checked again once the gap is written, so an open that a pause or a cancel took the place of meanwhile
+            // marks nothing lost
+            Boolean losesItsLiveStart = whileCurrent(subscriptionId, open, () -> {
+                if (writesInTheGap) {
+                    lost.add(at);
+                }
+                return lost.contains(at) && lostLiveStarts.add(at);
+            });
+            if (losesItsLiveStart == null) {
+                return;
+            }
+            if (losesItsLiveStart) {
                 historyLost(subscriptionId, open, at);
                 return;
             }
-            openedAt.add(at);
         }
         settled(subscriptionId, open, () -> {
+            if (resolved instanceof StartAtCheckpoint position) {
+                openedAt.add(position.checkpoint);
+            }
             goesLive(subscriptionId, open, filter, action);
             handle.opened.countDown();
         });
@@ -609,19 +631,14 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         for (HistoryLossListener listener : listeners) {
             if (listener.handleHistoryLoss(subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver takeOver) {
                 if (firstTakeOverHeld.compareAndSet(true, false)) {
-                    synchronized (opening) {
-                        if (opening.get(subscriptionId) == open) {
-                            open.heldAtTheLoss = heldAtTheLoss;
-                        }
-                    }
+                    whileCurrent(subscriptionId, open, () -> open.heldAtTheLoss = heldAtTheLoss);
                     try {
                         beforeTheFirstTakeOverIsHeldPaused.run();
                     } finally {
-                        synchronized (opening) {
-                            if (opening.get(subscriptionId) == open) {
-                                open.heldAtTheLoss = null;
-                            }
-                        }
+                        whileCurrent(subscriptionId, open, () -> {
+                            open.heldAtTheLoss = null;
+                            return true;
+                        });
                     }
                 }
                 boolean heldPaused = settled(subscriptionId, open, () -> {
@@ -644,16 +661,18 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             }
         }
         if (restartSubscriptionsOnHistoryLost) {
-            Checkpoint present;
-            synchronized (opening) {
-                if (opening.get(subscriptionId) != open) {
-                    return;
-                }
-                present = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
-                restartedFromThePresent.add(present);
+            Checkpoint present = whileCurrent(subscriptionId, open, () -> {
+                Checkpoint restartedFrom = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
+                restartedFromThePresent.add(restartedFrom);
+                return restartedFrom;
+            });
+            if (present == null) {
+                return;
             }
+            // DurableSubscriptionModel asks this under the per-id lock its resume holds too, so it stores nothing for a
+            // restart that a resume took the place of after the check above. ChangeStreamSubscriptions passes the same check
             for (HistoryLossListener listener : listeners) {
-                listener.restartingAfterHistoryLoss(subscriptionId, present, () -> true);
+                listener.restartingAfterHistoryLoss(subscriptionId, present, () -> isCurrent(subscriptionId, open));
             }
             settled(subscriptionId, open, () -> {
                 goesLiveFromThePresent(subscriptionId, open);
