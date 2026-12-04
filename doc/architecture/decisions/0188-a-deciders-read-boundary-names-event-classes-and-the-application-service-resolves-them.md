@@ -111,8 +111,12 @@ the type strings that converter's `getCloudEventType` returns. They are the stri
 getter returns the type the converter's conversion writes. A `GenericCloudEventConverter` built with the two-argument
 constructor doesn't promise that, since its getter is the simple class name whatever its conversion writes, and the
 three-argument constructor is where its user gives the getter. They are exactly the strings the converter returns
-at resolution. A result with surrounding whitespace is refused, which the consequences below spell out. A
-`CloudEventTypeMapper` is optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users
+at resolution. The service checks that the getter and the conversion agree when it appends. Both DCB services
+compare the type the converter writes for each event with `getCloudEventType` for the event's class, and refuse the
+append, writing nothing, when they differ (#1625). A converter whose getter disagrees with its conversion therefore
+fails on its first DCB append instead of under-scoping a read or an append condition. A result with surrounding
+whitespace is refused, which the consequences below spell out. A `CloudEventTypeMapper` is optional for a
+`GenericCloudEventConverter`, so binding to the mapper would leave its users
 without class-based boundaries.
 
 **`DcbDecider` holds a `Function<C, DecisionBoundary<E>>`, named `boundary`.** `from`, `create`, Kotlin's
@@ -121,7 +125,10 @@ without class-based boundaries.
 `DcbCriteria` and throws for a class-based one. The component is renamed so that Kotlin `inline` bodies compiled
 against 0.34.0, which call `criteria()`, get the deprecated function rather than a `DecisionBoundary` cast to the wrong
 type. The canonical constructor and record patterns change, and an OpenRewrite recipe rewrites
-`new DcbDecider<>(...)` to `DcbDecider.from(...)`.
+`new DcbDecider<>(...)` to `DcbDecider.from(...)` for callers that rebuild. The old and the new canonical constructor
+erase to the same JVM descriptor, so a library compiled against 0.34.0 still links and passes a function that returns
+`DcbCriteria`. The path that runs a decider lifts a `DcbCriteria` it gets back from the boundary function with
+`DecisionBoundary.of`, so that library keeps working without a rebuild.
 
 Three alternatives were rejected.
 
