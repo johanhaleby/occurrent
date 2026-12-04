@@ -29,9 +29,9 @@ import kotlin.reflect.KClass
 /**
  * Builds [DcbCriteria] from domain event classes rather than raw CloudEvent type strings.
  *
- * A [DcbCriterion] matches on the CloudEvent type string produced at write time by the configured
- * [CloudEventTypeMapper] (or [CloudEventConverter]). This builder resolves each supplied class to that type string
- * through [CloudEventTypeGetter.getCloudEventType], so the criteria match the same string the events were written with.
+ * A [DcbCriterion] matches on the CloudEvent type string an event was written with. This builder resolves each supplied
+ * class to a type string through [CloudEventTypeGetter.getCloudEventType], so a criterion reads the events of that class
+ * only when the configured [CloudEventTypeMapper] (or [CloudEventConverter]) writes them with the type it returns.
  *
  * Java callers use the `Class`-based [type] and [types]. Kotlin callers can use the reified [type] / [types] (the base
  * event type is inferred from the builder), or the [KClass] forms. The tag- and combinator-oriented methods ([tags],
@@ -106,8 +106,9 @@ class DcbCriteriaBuilder<E : Any> private constructor(
         return if (boundary != null) boundary.types(mapped) else DcbCriteria.types(mapped)
     }
 
+    @Suppress("UNCHECKED_CAST")
     private fun expandedCloudEventTypes(declaredTypes: Set<Class<out E>>): List<String> =
-        EventTypeExpansion.expand(declaredTypes, ::cannotBuildCriterionOn).map { typeGetter.getCloudEventType(it) }
+        EventTypeExpansion.cloudEventTypes(declaredTypes, { typeGetter.getCloudEventType(it as Class<out E>) }, ::cannotBuildCriterionOn)
 
     /** A criterion matching events containing all the supplied DCB tags (all-of). */
     fun tags(first: Tag, vararg rest: Tag): DcbCriterion =

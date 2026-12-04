@@ -69,7 +69,7 @@ enum class EnumWithoutBodies(private val label: String) : BodilessEnumRoot {
 class DcbCriteriaBuilderTypeExpansionTest {
 
     @Test
-    fun type_expands_a_sealed_supertype_to_every_concrete_type_it_permits() {
+    fun type_expands_a_sealed_supertype_to_itself_and_every_concrete_type_it_permits() {
         val builder = DcbCriteriaBuilder(simpleNameConverter<OrderEvent>())
 
         val criterion = builder.type(OrderEvent::class.java)
@@ -86,6 +86,55 @@ class DcbCriteriaBuilderTypeExpansionTest {
         val criterion = builder.types(OrderPlaced::class.java, OrderEvent::class.java)
 
         assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("OrderPlaced", "OrderEvent", "OrderCancelled")))
+    }
+
+    @Test
+    fun type_on_a_sealed_interface_a_converter_throws_for_fails_naming_the_interface() {
+        val failure = IllegalStateException("no type for OrderEvent")
+
+        assertThatThrownBy { DcbCriteriaBuilder(throwingFor(OrderEvent::class.java, failure)).type(OrderEvent::class.java) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(OrderEvent::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun types_on_a_sealed_interface_a_converter_throws_for_fails_naming_the_interface() {
+        val failure = IllegalStateException("no type for OrderEvent")
+
+        assertThatThrownBy { DcbCriteriaBuilder(throwingFor(OrderEvent::class.java, failure)).types(OrderPlaced::class.java, OrderEvent::class.java) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(OrderEvent::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun type_on_a_sealed_interface_a_converter_maps_names_the_interface_itself_so_events_stored_under_it_match() {
+        val converter = object : CloudEventConverter<OrderEvent> {
+            override fun toCloudEvent(domainEvent: OrderEvent): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun toDomainEvent(cloudEvent: CloudEvent): OrderEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun getCloudEventType(type: Class<out OrderEvent>): String = "order." + type.simpleName
+        }
+
+        val criterion = DcbCriteriaBuilder(converter).type(OrderEvent::class.java)
+
+        assertThat(criterion).isEqualTo(DcbCriteria.types(listOf("order.OrderEvent", "order.OrderPlaced", "order.OrderCancelled")))
+    }
+
+    @Test
+    fun type_on_a_sealed_interface_propagates_an_error_the_converter_throws_for_it() {
+        val failure = AssertionError("fatal")
+
+        assertThatThrownBy { DcbCriteriaBuilder(throwingFor(OrderEvent::class.java, failure)).type(OrderEvent::class.java) }
+            .isSameAs(failure)
+    }
+
+    @Test
+    fun type_propagates_an_exception_the_converter_throws_for_a_concrete_type_unchanged() {
+        val failure = IllegalStateException("no type for OrderCancelled")
+
+        assertThatThrownBy { DcbCriteriaBuilder(throwingFor(OrderCancelled::class.java, failure)).type(OrderEvent::class.java) }
+            .isSameAs(failure)
     }
 
     @Test
@@ -189,6 +238,19 @@ class DcbCriteriaBuilderTypeExpansionTest {
     }
 
     @Test
+    fun type_keeps_a_converter_type_with_whitespace_around_it_as_written() {
+        val converter = object : CloudEventConverter<OrderEvent> {
+            override fun toCloudEvent(domainEvent: OrderEvent): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun toDomainEvent(cloudEvent: CloudEvent): OrderEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun getCloudEventType(type: Class<out OrderEvent>): String = type.simpleName + " "
+        }
+
+        val criterion = DcbCriteriaBuilder(converter).type(OrderPlaced::class.java)
+
+        assertThat((criterion as DcbCriterion).types()).containsExactly("OrderPlaced ")
+    }
+
+    @Test
     fun type_on_a_boundary_that_already_excludes_one_of_the_expanded_concrete_types_throws() {
         // Given: excludingTypes("OrderCancelled") on the boundary, and OrderEvent expands to include OrderCancelled.
         // A criterion cannot both include and exclude the same type, so DcbCriterion refuses to build one, the same
@@ -208,4 +270,11 @@ private fun <E : Any> simpleNameConverter(): CloudEventConverter<E> = object : C
     override fun toCloudEvent(domainEvent: E): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
     override fun toDomainEvent(cloudEvent: CloudEvent): E = throw UnsupportedOperationException("not needed for these tests")
     override fun getCloudEventType(type: Class<out E>): String = type.simpleName
+}
+
+/** Maps every type to its simple name except [failing], which it throws [failure] for. */
+private fun throwingFor(failing: Class<*>, failure: Throwable): CloudEventConverter<OrderEvent> = object : CloudEventConverter<OrderEvent> {
+    override fun toCloudEvent(domainEvent: OrderEvent): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+    override fun toDomainEvent(cloudEvent: CloudEvent): OrderEvent = throw UnsupportedOperationException("not needed for these tests")
+    override fun getCloudEventType(type: Class<out OrderEvent>): String = if (type == failing) throw failure else type.simpleName
 }

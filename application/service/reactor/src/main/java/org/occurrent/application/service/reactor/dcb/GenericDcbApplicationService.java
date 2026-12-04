@@ -23,6 +23,7 @@ import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.service.ExecutorScope;
 import org.occurrent.application.service.dcb.TagGenerator;
 import org.occurrent.application.service.internal.FailureAfterWrite;
+import org.occurrent.application.service.internal.WrittenEventTypes;
 import org.occurrent.application.service.reactor.ReactiveSynchronousEventDispatcher;
 import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.eventstore.api.dcb.*;
@@ -45,6 +46,11 @@ import java.util.function.Function;
  * It coordinates a reactive {@link DcbEventStore}, a {@link CloudEventConverter}, and a {@link TagGenerator} so
  * application code keeps domain decisions expressed in domain events while DCB metadata is applied at the CloudEvent
  * boundary. Storage stream placement is configured on the {@link DcbEventStore}.
+ * <p>
+ * The converter's {@link CloudEventConverter#getCloudEventType(Class)} must return the CloudEvent type its
+ * {@link CloudEventConverter#toCloudEvent(Object)} writes for that class, since a DCB criterion built from a class reads
+ * by that type. {@code execute} signals an {@link IllegalStateException} when a converted event has another type, or a
+ * blank type, before it writes any of the events.
  */
 @NullMarked
 public class GenericDcbApplicationService<E> implements DcbApplicationService<E> {
@@ -163,6 +169,7 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                             return Mono.empty();
                         }
                         List<CloudEvent> cloudEvents = cloudEventConverter.toCloudEvents(newDomainEvents);
+                        WrittenEventTypes.requireTypesTheConverterGives(newDomainEvents, cloudEvents, this::cloudEventTypeOf);
                         List<CloudEvent> taggedEvents = addTags(options.tagGenerator(), newDomainEvents, cloudEvents);
                         writeCheck.check(taggedEvents);
                         return Mono.just(new Decision<>(eventStream, newDomainEvents, taggedEvents));
@@ -283,6 +290,11 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             dcbEvents.add(DcbCloudEvents.withTags(cloudEvents.get(i), effective.tags(domainEvents.get(i))));
         }
         return dcbEvents;
+    }
+
+    @SuppressWarnings("unchecked")
+    private String cloudEventTypeOf(E domainEvent) {
+        return cloudEventConverter.getCloudEventType((Class<? extends E>) domainEvent.getClass());
     }
 
     /**

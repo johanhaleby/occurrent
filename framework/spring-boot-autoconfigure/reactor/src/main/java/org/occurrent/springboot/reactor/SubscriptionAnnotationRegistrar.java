@@ -465,7 +465,7 @@ class SubscriptionAnnotationRegistrar {
             parameters = HandlerScan.analyzeParameters(method, HandlerScan.implementationClassOf(bean), SubscriptionAnnotations::isDcbMetadataParameter, false);
             Class<E> specifiedEventType = (Class<E>) SubscriptionAnnotations.eventTypeOf(parameters);
             List<Class<E>> domainEventTypesToSubscribeTo = SubscriptionAnnotations.resolveDomainEventTypes(id, bean, method, specifiedEventType, annotation.eventTypes(), "@DcbSubscription");
-            List<String> cloudEventTypes = domainEventTypesToSubscribeTo.stream().map(cloudEventConverter::getCloudEventType).toList();
+            List<String> cloudEventTypes = SubscriptionAnnotations.cloudEventTypesOf(domainEventTypesToSubscribeTo, cloudEventConverter);
             List<Tag> tags = new ArrayList<>();
             for (String tag : annotation.tags()) {
                 try {

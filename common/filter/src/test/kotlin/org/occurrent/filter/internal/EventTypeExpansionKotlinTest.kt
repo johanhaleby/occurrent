@@ -22,12 +22,20 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.DisplayNameGeneration
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores
 import org.junit.jupiter.api.Test
+import org.occurrent.condition.Condition
+import org.occurrent.filter.Filter
 
 sealed interface KotlinOrderEvent
 
 data class KotlinOrderPlaced(val orderId: String) : KotlinOrderEvent
 
 data class KotlinPaymentReserved(val orderId: String) : KotlinOrderEvent
+
+sealed class KotlinSealedRoot
+
+class KotlinSealedLeaf : KotlinSealedRoot()
+
+class KotlinOtherSealedLeaf : KotlinSealedRoot()
 
 sealed interface KotlinPartlyOpenEvent
 
@@ -209,4 +217,116 @@ class EventTypeExpansionKotlinTest {
         assertThat(initializedByTheWalk).isFalse()
         assertThat(expanded).containsExactly(KotlinBodilessPaymentEvent::class.java)
     }
+
+    @Test
+    fun `a Kotlin sealed class expands into itself and its subclasses`() {
+        val expanded = EventTypeExpansion.expand<KotlinSealedRoot>(setOf(KotlinSealedRoot::class.java)) { type -> IllegalArgumentException("${type.name} cannot be expanded") }
+
+        assertThat(expanded).containsExactlyInAnyOrder(
+            KotlinSealedRoot::class.java,
+            KotlinSealedLeaf::class.java,
+            KotlinOtherSealedLeaf::class.java
+        )
+    }
+
+    @Test
+    fun `cloud event types include the type of a declared Kotlin sealed interface when the converter maps it`() {
+        val types = EventTypeExpansion.cloudEventTypes<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), { it.simpleName }, refusal)
+
+        assertThat(types).containsExactlyInAnyOrder("KotlinOrderEvent", "KotlinOrderPlaced", "KotlinPaymentReserved")
+    }
+
+    @Test
+    fun `cloud event types include the type of a declared Kotlin sealed class when the converter maps it`() {
+        val types = EventTypeExpansion.cloudEventTypes<KotlinSealedRoot>(setOf(KotlinSealedRoot::class.java), { it.simpleName }, refusal)
+
+        assertThat(types).containsExactlyInAnyOrder("KotlinSealedRoot", "KotlinSealedLeaf", "KotlinOtherSealedLeaf")
+    }
+
+    @Test
+    fun `cloud event types fail naming a declared Kotlin sealed root the converter throws for`() {
+        val failure = IllegalStateException("no cloud event type for KotlinOrderEvent")
+
+        assertThatThrownBy { EventTypeExpansion.cloudEventTypes<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), throwingFor(KotlinOrderEvent::class.java, failure), refusal) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(KotlinOrderEvent::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun `cloud event types fail naming a declared Kotlin sealed class the converter throws for on every type`() {
+        val failure = IllegalStateException("no type for anything")
+        val converter = { _: Class<*> -> throw failure }
+
+        assertThatThrownBy { EventTypeExpansion.cloudEventTypes<KotlinSealedRoot>(setOf(KotlinSealedRoot::class.java), converter, refusal) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(KotlinSealedRoot::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun `cloud event types propagate an exception thrown for a concrete Kotlin class unchanged`() {
+        val failure = IllegalStateException("no type for KotlinPaymentReserved")
+
+        assertThatThrownBy { EventTypeExpansion.cloudEventTypes<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), throwingFor(KotlinPaymentReserved::class.java, failure), refusal) }
+            .isSameAs(failure)
+    }
+
+    @Test
+    fun `cloud event types propagate an Error thrown for a Kotlin sealed root unchanged`() {
+        val failure = AssertionError("fatal")
+
+        assertThatThrownBy { EventTypeExpansion.cloudEventTypes<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), throwingFor(KotlinOrderEvent::class.java, failure), refusal) }
+            .isSameAs(failure)
+    }
+
+    @Test
+    fun `cloud event types include the type of a Kotlin enum whose constants all have bodies`() {
+        val types = EventTypeExpansion.cloudEventTypes<Any>(setOf(KotlinPaymentEvent::class.java), { it.name }, refusal)
+
+        assertThat(types).containsExactlyInAnyOrder(
+            KotlinPaymentEvent::class.java.name,
+            KotlinPaymentEvent.Reserved.javaClass.name,
+            KotlinPaymentEvent.Settled.javaClass.name
+        )
+    }
+
+    @Test
+    fun `deriveFilter names a declared Kotlin sealed root along with its concrete types`() {
+        val filter = EventTypeExpansion.deriveFilter<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), { it.simpleName }, refusal)
+
+        assertThat(filter).isEqualTo(Filter.type(Condition.or(listOf(Condition.eq("KotlinOrderEvent"), Condition.eq("KotlinOrderPlaced"), Condition.eq("KotlinPaymentReserved")))))
+    }
+
+    @Test
+    fun `deriveFilter fails naming a declared Kotlin sealed root the converter throws for`() {
+        val failure = IllegalStateException("no cloud event type for KotlinOrderEvent")
+
+        assertThatThrownBy { EventTypeExpansion.deriveFilter<KotlinOrderEvent>(setOf(KotlinOrderEvent::class.java), throwingFor(KotlinOrderEvent::class.java, failure), refusal) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(KotlinOrderEvent::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun `deriveFilter names a Kotlin enum whose constants all have bodies`() {
+        val filter = EventTypeExpansion.deriveFilter<Any>(setOf(KotlinPaymentEvent::class.java), { it.name }, refusal)
+
+        assertThat(filter).isEqualTo(
+            Filter.type(
+                Condition.or(
+                    listOf(
+                        Condition.eq(KotlinPaymentEvent::class.java.name),
+                        Condition.eq(KotlinPaymentEvent.Reserved.javaClass.name),
+                        Condition.eq(KotlinPaymentEvent.Settled.javaClass.name)
+                    )
+                )
+            )
+        )
+    }
+
+    private val refusal = { type: Class<*> -> IllegalArgumentException("${type.name} cannot be expanded") }
+
+    private fun throwingFor(failing: Class<*>, failure: Throwable): (Class<*>) -> String =
+        { type -> if (type == failing) throw failure else type.simpleName }
 }

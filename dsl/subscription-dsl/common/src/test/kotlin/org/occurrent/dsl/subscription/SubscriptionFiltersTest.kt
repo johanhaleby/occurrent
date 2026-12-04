@@ -42,7 +42,7 @@ abstract class ReopenedBase : ReopenedEvent
 
 /**
  * [filterFromEventTypes] derives its filter through `EventTypeExpansion.deriveFilter`, so a declared sealed type asks
- * for every concrete type it permits (ADR 126).
+ * for itself and every concrete type it permits (ADR 126).
  */
 @DisplayName("SubscriptionFilters")
 @DisplayNameGeneration(ReplaceUnderscores::class)
@@ -63,7 +63,7 @@ class SubscriptionFiltersTest {
     }
 
     @Test
-    fun `a declared sealed type asks for every concrete type it permits`() {
+    fun `a declared sealed type asks for itself and every concrete type it permits`() {
         val filter = filterFromEventTypes(converter<OrderEvent>(), arrayOf(OrderEvent::class))
 
         assertThat(filter).isEqualTo(
@@ -72,11 +72,44 @@ class SubscriptionFiltersTest {
     }
 
     @Test
+    fun `a declared sealed type the converter throws for fails naming the sealed type`() {
+        val failure = IllegalStateException("no type for OrderEvent")
+
+        assertThatThrownBy { filterFromEventTypes(throwingFor(OrderEvent::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(OrderEvent::class.java.name)
+            .cause.isSameAs(failure)
+    }
+
+    @Test
+    fun `an exception the converter throws for a concrete type propagates unchanged`() {
+        val failure = IllegalStateException("no type for PaymentReserved")
+
+        assertThatThrownBy { filterFromEventTypes(throwingFor(PaymentReserved::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isSameAs(failure)
+    }
+
+    @Test
+    fun `an error the converter throws for a declared sealed type propagates unchanged`() {
+        val failure = AssertionError("fatal")
+
+        assertThatThrownBy { filterFromEventTypes(throwingFor(OrderEvent::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isSameAs(failure)
+    }
+
+    @Test
     fun `a declared sealed type reopened below it is refused`() {
         assertThatThrownBy { filterFromEventTypes(converter<ReopenedEvent>(), arrayOf(ReopenedEvent::class)) }
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining(ReopenedEvent::class.java.name)
     }
+
+    /** Maps every type to its simple name except [failing], which it throws [failure] for. */
+    private fun throwingFor(failing: Class<*>, failure: Throwable): CloudEventConverter<OrderEvent> =
+        object : CloudEventConverter<OrderEvent> by converter<OrderEvent>() {
+            override fun getCloudEventType(type: Class<out OrderEvent>): String =
+                if (type == failing) throw failure else type.simpleName
+        }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */
     private fun <E : Any> converter(): CloudEventConverter<E> = object : CloudEventConverter<E> {

@@ -30,7 +30,8 @@ import static java.util.stream.Collectors.toUnmodifiableSet;
  * <p>
  * {@code types} match CloudEvent types as any-of. {@code tags} match DCB tags as
  * all-of. {@code excludedTypes} removes matching events whose CloudEvent type is
- * present in that set.
+ * present in that set. A type matches an event's type exactly as written, whitespace included, and a blank type is
+ * refused with an {@link IllegalArgumentException}.
  * <p>
  * Build it through {@link DcbCriteria#type(String)}, {@link DcbCriteria#types(String, String...)}, or
  * {@link DcbCriteria#tags(Tag, Tag...)} and refine it fluently, for example
@@ -49,8 +50,8 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
         requireNonNull(excludedTypes, "Excluded types cannot be null");
         types = copyWithoutNulls(types, "Type cannot be null");
         excludedTypes = copyWithoutNulls(excludedTypes, "Excluded type cannot be null");
-        types = stripAndValidate(types, "Types");
-        excludedTypes = stripAndValidate(excludedTypes, "Excluded types");
+        refuseBlank(types, "Types");
+        refuseBlank(excludedTypes, "Excluded types");
         // Canonicalize criterion tags the same way stored tags are canonicalized (dedup, sorted), so a criterion can
         // never carry a tag that no stored event could match.
         tags = DcbCloudEvents.canonicalizeTags(tags);
@@ -140,11 +141,10 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
                 .collect(toUnmodifiableSet());
     }
 
-    private static Set<String> stripAndValidate(Set<String> values, String name) {
-        Set<String> stripped = values.stream().map(String::strip).collect(toUnmodifiableSet());
-        if (stripped.stream().anyMatch(String::isEmpty)) {
+    // A store matches a type exactly and an append may write one with whitespace around it, so a type is kept as written
+    private static void refuseBlank(Set<String> values, String name) {
+        if (values.stream().anyMatch(String::isBlank)) {
             throw new IllegalArgumentException(name + " cannot contain blank values");
         }
-        return stripped;
     }
 }

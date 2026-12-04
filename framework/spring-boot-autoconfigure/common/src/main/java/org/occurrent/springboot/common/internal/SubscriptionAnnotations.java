@@ -165,17 +165,26 @@ public final class SubscriptionAnnotations {
         Class<E> specifiedEventType = (Class<E>) eventTypeOf(parameters);
         List<Class<E>> domainEventTypes = resolveDomainEventTypes(id, bean, method, specifiedEventType, eventTypesSpecifiedInAnnotation, annotationName);
 
+        List<String> cloudEventTypes = cloudEventTypesOf(domainEventTypes, cloudEventConverter);
         Filter filter;
-        if (domainEventTypes.size() == 1) {
-            filter = Filter.type(cloudEventConverter.getCloudEventType(domainEventTypes.get(0)));
+        if (cloudEventTypes.size() == 1) {
+            filter = Filter.type(cloudEventTypes.get(0));
         } else {
-            List<Filter> typeFilters = domainEventTypes.stream()
-                    .map(cloudEventConverter::getCloudEventType)
+            List<Filter> typeFilters = cloudEventTypes.stream()
                     .map(Filter::type)
                     .toList();
             filter = new Filter.CompositionFilter(OR, typeFilters);
         }
         return new ResolvedTypeFilter(parameters, filter);
+    }
+
+    /**
+     * The CloudEvent types of what {@link #resolveDomainEventTypes} returned, through
+     * {@link EventTypeExpansion#cloudEventTypesOf}.
+     */
+    @SuppressWarnings("unchecked")
+    public static <E> List<String> cloudEventTypesOf(List<Class<E>> domainEventTypes, CloudEventConverter<E> cloudEventConverter) {
+        return EventTypeExpansion.cloudEventTypesOf(domainEventTypes, type -> cloudEventConverter.getCloudEventType((Class<E>) type));
     }
 
     public static DcbCriteria buildDcbCriteria(List<String> cloudEventTypes, List<Tag> tags) {

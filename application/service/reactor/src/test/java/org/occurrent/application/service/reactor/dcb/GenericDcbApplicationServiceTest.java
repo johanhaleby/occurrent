@@ -88,12 +88,12 @@ class GenericDcbApplicationServiceTest {
 
     @Test
     void reads_by_dcb_query_and_appends_with_tags_from_domain_events() {
-        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameDefined", "name:1")), Set.of(Tag.parse("name:1"))))).block();
+        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new NameDefined("name:1")), Set.of(Tag.parse("name:1"))))).block();
         GenericDcbApplicationService<DomainEvent> applicationService = new GenericDcbApplicationService<>(eventStore, converter(), event -> Set.of(Tag.parse(event.name())));
 
         DcbAppendResult result = applicationService.execute(tags(Tag.parse("name:1")), events -> {
             assertThat(events).extracting(DomainEvent::type).containsExactly("NameDefined");
-            return List.of(new DomainEvent("NameChanged", "name:1"));
+            return List.of(new NameChanged("name:1"));
         }).block();
 
         assertThat(requireNonNull(result).eventCount()).isEqualTo(1);
@@ -123,7 +123,7 @@ class GenericDcbApplicationServiceTest {
                     assertThat(events).extracting(DomainEvent::type).containsExactly("NameDefined");
                     sideEffectInvocations.incrementAndGet();
                 })),
-                events -> List.of(new DomainEvent("NameDefined", "name:1"))).block();
+                events -> List.of(new NameDefined("name:1"))).block();
 
         assertThat(sideEffectInvocations).hasValue(1);
     }
@@ -142,8 +142,8 @@ class GenericDcbApplicationServiceTest {
 
     @Test
     void retries_from_a_fresh_dcb_read_when_append_condition_detects_a_conflict() {
-        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameDefined", "name:1")), Set.of(Tag.parse("name:1"))))).block();
-        CloudEvent conflictingEvent = DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameChangedByOther", "name:1")), Set.of(Tag.parse("name:1")));
+        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new NameDefined("name:1")), Set.of(Tag.parse("name:1"))))).block();
+        CloudEvent conflictingEvent = DcbCloudEvents.withTags(converter().toCloudEvent(new NameChangedByOther("name:1")), Set.of(Tag.parse("name:1")));
         ConflictingOnceDcbEventStore conflictingStore = new ConflictingOnceDcbEventStore(eventStore, conflictingEvent);
         AtomicInteger attempts = new AtomicInteger();
         GenericDcbApplicationService<DomainEvent> applicationService = new GenericDcbApplicationService<>(conflictingStore, converter(), event -> Set.of(Tag.parse(event.name())));
@@ -155,7 +155,7 @@ class GenericDcbApplicationServiceTest {
             } else {
                 assertThat(events).extracting(DomainEvent::type).containsExactly("NameDefined", "NameChangedByOther");
             }
-            return List.of(new DomainEvent("NameChangedByService", "name:1"));
+            return List.of(new NameChangedByService("name:1"));
         }).block();
 
         assertThat(result).isNotNull();
@@ -167,8 +167,8 @@ class GenericDcbApplicationServiceTest {
 
     @Test
     void runs_the_side_effect_once_even_when_the_append_retries_after_a_conflict() {
-        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameDefined", "name:1")), Set.of(Tag.parse("name:1"))))).block();
-        CloudEvent conflictingEvent = DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameChangedByOther", "name:1")), Set.of(Tag.parse("name:1")));
+        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new NameDefined("name:1")), Set.of(Tag.parse("name:1"))))).block();
+        CloudEvent conflictingEvent = DcbCloudEvents.withTags(converter().toCloudEvent(new NameChangedByOther("name:1")), Set.of(Tag.parse("name:1")));
         ConflictingOnceDcbEventStore conflictingStore = new ConflictingOnceDcbEventStore(eventStore, conflictingEvent);
         AtomicInteger attempts = new AtomicInteger();
         AtomicInteger sideEffectInvocations = new AtomicInteger();
@@ -178,7 +178,7 @@ class GenericDcbApplicationServiceTest {
                 DcbExecuteOptions.<DomainEvent>options().sideEffect(events -> Mono.fromRunnable(sideEffectInvocations::incrementAndGet)),
                 events -> {
                     attempts.incrementAndGet();
-                    return List.of(new DomainEvent("NameChangedByService", "name:1"));
+                    return List.of(new NameChangedByService("name:1"));
                 }).block();
 
         // The decider runs twice (the first append conflicts, the second succeeds), but the side-effect is composed
@@ -189,14 +189,14 @@ class GenericDcbApplicationServiceTest {
 
     @Test
     void rethrows_the_condition_failure_when_the_retries_are_exhausted() {
-        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new DomainEvent("NameDefined", "name:1")), Set.of(Tag.parse("name:1"))))).block();
+        eventStore.append(List.of(DcbCloudEvents.withTags(converter().toCloudEvent(new NameDefined("name:1")), Set.of(Tag.parse("name:1"))))).block();
         AlwaysConflictingDcbEventStore conflictingStore = new AlwaysConflictingDcbEventStore(eventStore, converter());
         AtomicInteger attempts = new AtomicInteger();
         GenericDcbApplicationService<DomainEvent> applicationService = new GenericDcbApplicationService<>(conflictingStore, converter(), event -> Set.of(Tag.parse(event.name())));
 
         StepVerifier.create(applicationService.execute(tags(Tag.parse("name:1")), events -> {
                     attempts.incrementAndGet();
-                    return List.of(new DomainEvent("NameChangedByService", "name:1"));
+                    return List.of(new NameChangedByService("name:1"));
                 }))
                 .expectError(DcbAppendConditionNotFulfilledException.class)
                 .verify();
@@ -221,17 +221,41 @@ class GenericDcbApplicationServiceTest {
 
             @Override
             public DomainEvent toDomainEvent(CloudEvent cloudEvent) {
-                return new DomainEvent(cloudEvent.getType(), new String(requireNonNull(cloudEvent.getData()).toBytes(), UTF_8));
+                String name = new String(requireNonNull(cloudEvent.getData()).toBytes(), UTF_8);
+                return switch (cloudEvent.getType()) {
+                    case "NameDefined" -> new NameDefined(name);
+                    case "NameChanged" -> new NameChanged(name);
+                    case "NameChangedByOther" -> new NameChangedByOther(name);
+                    case "NameChangedByService" -> new NameChangedByService(name);
+                    default -> throw new IllegalArgumentException(cloudEvent.getType());
+                };
             }
 
             @Override
             public String getCloudEventType(Class<? extends DomainEvent> type) {
-                return type.getName();
+                return type.getSimpleName();
             }
         };
     }
 
-    private record DomainEvent(String type, String name) {
+    private interface DomainEvent {
+        String name();
+
+        default String type() {
+            return getClass().getSimpleName();
+        }
+    }
+
+    private record NameDefined(String name) implements DomainEvent {
+    }
+
+    private record NameChanged(String name) implements DomainEvent {
+    }
+
+    private record NameChangedByOther(String name) implements DomainEvent {
+    }
+
+    private record NameChangedByService(String name) implements DomainEvent {
     }
 
     /**
@@ -293,7 +317,7 @@ class GenericDcbApplicationServiceTest {
 
         @Override
         public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
-            CloudEvent interloper = DcbCloudEvents.withTags(converter.toCloudEvent(new DomainEvent("NameChangedByOther", "name:1")), Set.of(Tag.parse("name:1")));
+            CloudEvent interloper = DcbCloudEvents.withTags(converter.toCloudEvent(new NameChangedByOther("name:1")), Set.of(Tag.parse("name:1")));
             return delegate.append(List.of(interloper)).then(delegate.append(events, condition));
         }
     }

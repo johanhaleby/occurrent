@@ -401,6 +401,30 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
+    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
+        runner.withAllowBeanDefinitionOverriding(true)
+                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ThrowingForInterfacesCloudEventConverter::new)
+                .withBean(RawBoundedSubscription.class, RawBoundedSubscription::new).run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("getCloudEventType threw for " + OrderEvent.class.getName())
+                            .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + OrderEvent.class.getName());
+                });
+    }
+
+    @Test
+    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
+        runner.withAllowBeanDefinitionOverriding(true)
+                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ThrowingForInterfacesCloudEventConverter::new)
+                .withBean(RawBoundedDcb.class).run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("getCloudEventType threw for " + OrderEvent.class.getName())
+                            .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + OrderEvent.class.getName());
+                });
+    }
+
+    @Test
     void a_raw_subclass_of_an_unbounded_generic_handler_keeps_failing_startup() {
         runner.withBean(RawUnboundedSubscription.class, RawUnboundedSubscription::new).run(context -> {
             assertThat(context).hasFailed();
@@ -2632,6 +2656,17 @@ class InheritedHandlerRegistrationTest {
     }
 
     record TestEvent() {
+    }
+
+    /** Throws for an interface, the way a mapper keyed on concrete types does for a sealed supertype. */
+    static class ThrowingForInterfacesCloudEventConverter extends NoopCloudEventConverter {
+        @Override
+        public String getCloudEventType(Class<? extends TestEvent> type) {
+            if (type.isInterface()) {
+                throw new IllegalStateException("No CloudEvent type for " + type.getName());
+            }
+            return super.getCloudEventType(type);
+        }
     }
 
     static class NoopCloudEventConverter implements CloudEventConverter<TestEvent> {

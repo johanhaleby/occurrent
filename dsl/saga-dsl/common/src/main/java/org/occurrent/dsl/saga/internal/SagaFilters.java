@@ -21,6 +21,7 @@ import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.condition.Condition;
 import org.occurrent.dsl.saga.Saga;
 import org.occurrent.filter.Filter;
+import org.occurrent.filter.internal.EventTypeExpansion;
 
 import java.util.List;
 
@@ -58,9 +59,11 @@ public final class SagaFilters {
         return base.and(narrowing);
     }
 
+    @SuppressWarnings("unchecked")
     private static <E> Filter derivedFrom(CloudEventConverter<E> cloudEventConverter, Saga<E, ?, ?> saga) {
-        List<Condition<String>> typeConditions = saga.eventTypes().stream()
-                .map(type -> Condition.eq(cloudEventConverter.getCloudEventType(type)))
+        List<Condition<String>> typeConditions = EventTypeExpansion.cloudEventTypesOf(saga.eventTypes(),
+                        type -> cloudEventConverter.getCloudEventType((Class<? extends E>) type)).stream()
+                .map(Condition::eq)
                 .toList();
         return switch (typeConditions.size()) {
             case 0 -> Filter.all();

@@ -305,7 +305,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         AtomicBoolean sideEffectRan = new AtomicBoolean();
         Thread subscriber = Thread.currentThread();
 
-        var written = completesWithinTheTimeout(applicationService.execute(UUID.randomUUID().toString(), ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.stop(); })), events -> List.of(new TestEvent("NameDefined"))));
+        var written = completesWithinTheTimeout(applicationService.execute(UUID.randomUUID().toString(), ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.stop(); })), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(eventStore.streams.values().stream().flatMap(List::stream).map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -320,7 +320,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         AtomicBoolean sideEffectRan = new AtomicBoolean();
         Thread subscriber = Thread.currentThread();
 
-        var written = completesWithinTheTimeout(applicationService.execute(UUID.randomUUID().toString(), ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.pauseSubscription("p"); })), events -> List.of(new TestEvent("NameDefined"))));
+        var written = completesWithinTheTimeout(applicationService.execute(UUID.randomUUID().toString(), ExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.pauseSubscription("p"); })), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(eventStore.streams.values().stream().flatMap(List::stream).map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -335,7 +335,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         AtomicBoolean sideEffectRan = new AtomicBoolean();
         Thread subscriber = Thread.currentThread();
 
-        var written = completesWithinTheTimeout(dcbApplicationService.execute(tags(TAG), DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.stop(); })), events -> List.of(new TestEvent("NameDefined"))));
+        var written = completesWithinTheTimeout(dcbApplicationService.execute(tags(TAG), DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.stop(); })), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(dcbEventStore.events.stream().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -350,7 +350,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         AtomicBoolean sideEffectRan = new AtomicBoolean();
         Thread subscriber = Thread.currentThread();
 
-        var written = completesWithinTheTimeout(dcbApplicationService.execute(tags(TAG), DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.pauseSubscription("p"); })), events -> List.of(new TestEvent("NameDefined"))));
+        var written = completesWithinTheTimeout(dcbApplicationService.execute(tags(TAG), DcbExecuteOptions.<TestEvent>options().sideEffect(newEvents -> onAnotherThreadOnceTheSubscriberWaits(subscriber, () -> { sideEffectRan.set(true); model.pauseSubscription("p"); })), events -> List.of(new NameDefined())));
 
         assertThat(written).as("what execute returned").isNotNull();
         assertThat(dcbEventStore.events.stream().map(CloudEvent::getType).toList()).as("the events stored").containsExactly("NameDefined");
@@ -465,11 +465,11 @@ class SynchronousSubscriptionModelWriteWindowTest {
     }
 
     private Mono<WriteResult> write(String type) {
-        return applicationService.execute(UUID.randomUUID().toString(), events -> List.of(new TestEvent(type)));
+        return applicationService.execute(UUID.randomUUID().toString(), events -> List.of(testEvent(type)));
     }
 
     private Mono<DcbAppendResult> dcbWrite(String type) {
-        return dcbApplicationService.execute(tags(TAG), events -> List.of(new TestEvent(type)));
+        return dcbApplicationService.execute(tags(TAG), events -> List.of(testEvent(type)));
     }
 
     // Runs a pause or a stop chained after a write, and tells when it returned and on which thread it ran, so a test
@@ -654,7 +654,24 @@ class SynchronousSubscriptionModelWriteWindowTest {
         }
     }
 
-    private record TestEvent(String type) {
+    private interface TestEvent {
+        default String type() {
+            return getClass().getSimpleName();
+        }
+    }
+
+    private record NameDefined() implements TestEvent {
+    }
+
+    private record NameWasChanged() implements TestEvent {
+    }
+
+    private static TestEvent testEvent(String type) {
+        return switch (type) {
+            case "NameDefined" -> new NameDefined();
+            case "NameWasChanged" -> new NameWasChanged();
+            default -> throw new IllegalArgumentException(type);
+        };
     }
 
     private static final class TestEventConverter implements CloudEventConverter<TestEvent> {
@@ -669,12 +686,12 @@ class SynchronousSubscriptionModelWriteWindowTest {
 
         @Override
         public TestEvent toDomainEvent(CloudEvent cloudEvent) {
-            return new TestEvent(cloudEvent.getType());
+            return testEvent(cloudEvent.getType());
         }
 
         @Override
         public String getCloudEventType(Class<? extends TestEvent> type) {
-            throw new UnsupportedOperationException();
+            return type.getSimpleName();
         }
     }
 }

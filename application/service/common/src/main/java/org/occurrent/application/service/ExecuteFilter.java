@@ -175,9 +175,11 @@ public interface ExecuteFilter<E> {
         return declared;
     }
 
+    @SuppressWarnings("unchecked")
     private static <E> List<String> resolveCloudEventTypes(Set<Class<? extends E>> eventTypes, CloudEventTypeGetter<? super E> cloudEventTypeGetter) {
         Objects.requireNonNull(cloudEventTypeGetter, "cloudEventTypeGetter cannot be null");
-        return eventTypes.stream().map(cloudEventTypeGetter::getCloudEventType).distinct().toList();
+        return EventTypeExpansion.cloudEventTypesOf(eventTypes, type -> cloudEventTypeGetter.getCloudEventType((Class<? extends E>) type))
+                .stream().distinct().toList();
     }
 
     private static IllegalArgumentException cannotFilterOn(Class<?> eventType) {

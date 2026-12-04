@@ -82,7 +82,7 @@ class GenericDcbApplicationServiceFailureAfterWriteTest {
     @BeforeEach
     void initialize() {
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
-        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent);
+        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
         inMemoryEventStore = new InMemoryEventStore();
         eventStore = new FailingReReadEventStore(inMemoryEventStore);
     }

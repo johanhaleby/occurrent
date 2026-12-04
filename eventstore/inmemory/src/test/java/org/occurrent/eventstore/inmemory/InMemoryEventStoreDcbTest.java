@@ -46,6 +46,7 @@ import static org.occurrent.eventstore.api.SortBy.SortDirection.ASCENDING;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
 import static org.occurrent.eventstore.api.dcb.DcbCriteria.all;
 import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
+import static org.occurrent.eventstore.api.dcb.DcbCriteria.type;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class InMemoryEventStoreDcbTest {
@@ -131,6 +132,17 @@ class InMemoryEventStoreDcbTest {
         assertThatThrownBy(() -> eventStore.read(tags(tag("name:1")), DcbReadOptions.afterVersions(saved)))
                 .isExactlyInstanceOf(DcbSnapshotInvalidException.class)
                 .hasMessageContaining("differs from the saved epoch");
+    }
+
+    @Test
+    void a_type_with_whitespace_around_it_matches_only_that_exact_type_in_a_criterion_and_an_excluded_type() {
+        InMemoryEventStore eventStore = new InMemoryEventStore();
+        eventStore.append(List.of(taggedEvent("OrderPlaced ", "order:1")));
+
+        assertThat(eventStore.read(type("OrderPlaced ")).events()).extracting(CloudEvent::getType).containsExactly("OrderPlaced ");
+        assertThat(eventStore.read(type("OrderPlaced")).events()).isEmpty();
+        assertThat(eventStore.read(tags(tag("order:1")).excludingTypes("OrderPlaced ")).events()).isEmpty();
+        assertThat(eventStore.read(tags(tag("order:1")).excludingTypes("OrderPlaced")).events()).extracting(CloudEvent::getType).containsExactly("OrderPlaced ");
     }
 
     private static Tag tag(String canonical) {

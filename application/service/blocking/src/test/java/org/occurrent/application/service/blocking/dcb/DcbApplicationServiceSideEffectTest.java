@@ -51,7 +51,7 @@ class DcbApplicationServiceSideEffectTest {
     @BeforeEach
     void initialize_application_service() {
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
-        CloudEventConverter<DomainEvent> cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent);
+        CloudEventConverter<DomainEvent> cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
         eventStore = new InMemoryEventStore();
         applicationService = new GenericDcbApplicationService<>(eventStore, cloudEventConverter, event -> Set.of(Tag.parse("name:1")));
     }

@@ -122,7 +122,7 @@ class ReactiveGenericDcbApplicationServiceFailureAfterWriteTest {
         mongoEventStore = new ReactorMongoEventStore(mongoTemplate, config);
         eventStore = new InterferingEventStore(mongoEventStore);
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
-        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent);
+        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
     }
 
     @AfterEach

@@ -95,7 +95,7 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
                 .build();
         eventStore = new ReactorMongoEventStore(mongoTemplate, config);
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
-        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent);
+        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
     }
 
     @AfterEach

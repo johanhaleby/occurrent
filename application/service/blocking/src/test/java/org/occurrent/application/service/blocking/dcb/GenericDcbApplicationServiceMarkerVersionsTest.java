@@ -614,7 +614,8 @@ class GenericDcbApplicationServiceMarkerVersionsTest {
 
             @Override
             public String getCloudEventType(Class<? extends DomainEvent> type) {
-                return type.getName();
+                // Every event of this fixture is written as Changed
+                return "Changed";
             }
         };
     }

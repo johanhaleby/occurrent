@@ -54,7 +54,7 @@ class GenericDcbApplicationServiceSynchronousSubscriptionsTest {
     @BeforeEach
     void initialize() {
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
-        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent);
+        cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
         eventStore = new InMemoryEventStore();
     }
 

@@ -21,19 +21,29 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.condition.Condition;
+import org.occurrent.filter.Filter;
+import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.annotation.Snapshot;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.dsl.snapshot.SnapshotView;
 import org.occurrent.dsl.snapshot.blocking.SnapshotStore;
+import org.mockito.Answers;
+import org.occurrent.dsl.subscription.blocking.Subscriptions;
+import org.occurrent.eventstore.api.blocking.EventStore;
+import org.occurrent.springboot.common.OccurrentProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.NestedExceptionUtils;
 
 import java.net.URI;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 
 /**
  * A {@code @Snapshot} factory method's derived filter goes through {@code EventTypeExpansion.deriveFilter} (ADR 126),
@@ -109,6 +119,113 @@ class SnapshotFilterExpansionTest {
             return SnapshotView.<TestState, ReopenedEvent>builder(new TestState())
                     .on(ReopenedEvent.class, (state, event) -> state)
                     .build();
+        }
+    }
+
+
+    sealed interface PlacedOrPaid permits Placed, Paid {
+    }
+
+    record Placed() implements PlacedOrPaid {
+    }
+
+    record Paid() implements PlacedOrPaid {
+    }
+
+    @Test
+    void a_snapshot_registered_on_a_sealed_event_type_subscribes_to_the_sealed_type_when_the_converter_maps_it() {
+        runnerWith(new SimpleNameConverter()).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(subscribedFilter(context.getBean(Subscriptions.class), "sealed-snapshot"))
+                    .isEqualTo(AgnosticSubscriptionFilter.filter(Filter.type(Condition.or(List.of(
+                            Condition.eq("PlacedOrPaid"), Condition.eq("Placed"), Condition.eq("Paid"))))));
+        });
+    }
+
+    @Test
+    void a_snapshot_registered_on_a_sealed_event_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
+        runnerWith(new ThrowingForInterfacesConverter()).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure())
+                    .hasStackTraceContaining("getCloudEventType threw for " + PlacedOrPaid.class.getName())
+                    .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + PlacedOrPaid.class.getName());
+        });
+    }
+
+    private static ApplicationContextRunner runnerWith(CloudEventConverter<PlacedOrPaid> converter) {
+        return new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean("cloudEventConverter", CloudEventConverter.class, () -> converter)
+                .withUserConfiguration(StoreConfiguration.class, SealedSnapshotConfiguration.class, SubscriptionsConfiguration.class);
+    }
+
+    private static Object subscribedFilter(Subscriptions<?> subscriptions, String id) {
+        return mockingDetails(subscriptions).getInvocations().stream()
+                .filter(invocation -> invocation.getMethod().getName().equals("subscribe") && id.equals(invocation.getRawArguments()[0]))
+                .map(invocation -> invocation.getRawArguments()[1])
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No subscription was made under id " + id));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class SubscriptionsConfiguration {
+        @SuppressWarnings("unchecked")
+        @Bean
+        Subscriptions<PlacedOrPaid> subscriptions() {
+            return mock(Subscriptions.class, Answers.RETURNS_MOCKS);
+        }
+
+        @SuppressWarnings("unchecked")
+        @Bean
+        EventStore eventStore() {
+            return mock(EventStore.class);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class SealedSnapshotConfiguration {
+        @Bean
+        SealedSnapshot sealedSnapshot() {
+            return new SealedSnapshot();
+        }
+    }
+
+    static class SealedSnapshot {
+        @Snapshot(id = "sealed-snapshot")
+        SnapshotView<TestState, PlacedOrPaid> snapshot() {
+            return SnapshotView.<TestState, PlacedOrPaid>builder(new TestState())
+                    .on(PlacedOrPaid.class, (state, event) -> state)
+                    .build();
+        }
+    }
+
+    /** Maps a type to its simple name. */
+    static class SimpleNameConverter implements CloudEventConverter<PlacedOrPaid> {
+        @Override
+        public CloudEvent toCloudEvent(PlacedOrPaid domainEvent) {
+            throw new UnsupportedOperationException("not needed for this test");
+        }
+
+        @Override
+        public PlacedOrPaid toDomainEvent(CloudEvent cloudEvent) {
+            throw new UnsupportedOperationException("not needed for this test");
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends PlacedOrPaid> type) {
+            return type.getSimpleName();
+        }
+    }
+
+    /** Throws for an interface, the way a mapper keyed on concrete types does for a sealed supertype. */
+    static class ThrowingForInterfacesConverter extends SimpleNameConverter {
+        @Override
+        public String getCloudEventType(Class<? extends PlacedOrPaid> type) {
+            if (type.isInterface()) {
+                throw new IllegalStateException("No CloudEvent type for " + type.getName());
+            }
+            return super.getCloudEventType(type);
         }
     }
 

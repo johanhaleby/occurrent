@@ -96,6 +96,47 @@ class SagaFiltersTest {
     }
 
     @Test
+    void names_a_declared_sealed_event_type_when_the_converter_maps_it() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+
+        Filter filter = SagaFilters.filterFor(CONVERTER, saga);
+
+        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
+                Condition.eq(typeOf(OrderEvent.class)),
+                Condition.eq(typeOf(OrderPlaced.class)),
+                Condition.eq(typeOf(PaymentReserved.class))))));
+    }
+
+    @Test
+    void fails_naming_a_declared_sealed_event_type_the_converter_throws_for() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
+
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(OrderEvent.class, failure), saga))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
+    }
+
+    @Test
+    void propagates_an_exception_the_converter_throws_for_a_concrete_event_type() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
+
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(PaymentReserved.class, failure), saga))
+                .isSameAs(failure);
+    }
+
+    @Test
+    void propagates_an_error_the_converter_throws_for_a_declared_sealed_event_type() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        AssertionError failure = new AssertionError("fatal");
+
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(OrderEvent.class, failure), saga))
+                .isSameAs(failure);
+    }
+
+    @Test
     void a_replacement_filter_is_used_as_the_base_instead_of_a_derived_one() {
         Filter replacement = Filter.subject("replacement");
         Saga<OrderEvent, String, OrderCommand> saga = orderPlacedOnly(replacement);
@@ -177,6 +218,14 @@ class SagaFiltersTest {
         return builder.build();
     }
 
+    private static Saga<OrderEvent, String, OrderCommand> sealedRootSaga() {
+        return Saga.<OrderEvent, String, OrderCommand>builder(null)
+                .correlateAll(OrderEvent::orderId)
+                .startsOn(OrderPlaced.class)
+                .evolve(OrderEvent.class, (state, e) -> state)
+                .build();
+    }
+
     private static Saga<OrderEvent, String, OrderCommand> orderPlacedAndPaymentReserved() {
         return Saga.<OrderEvent, String, OrderCommand>builder(null)
                 .correlateAll(OrderEvent::orderId)
@@ -226,8 +275,43 @@ class SagaFiltersTest {
         };
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
+    }
+
     private static String typeOf(Class<? extends OrderEvent> type) {
         return type.getSimpleName();
+    }
+
+    /** Maps every type to its simple name except {@code failingType}, which it throws {@code failure} for. */
+    private static final class ThrowingForConverter implements CloudEventConverter<OrderEvent> {
+
+        private final Class<?> failingType;
+        private final Throwable failure;
+
+        ThrowingForConverter(Class<?> failingType, Throwable failure) {
+            this.failingType = failingType;
+            this.failure = failure;
+        }
+
+        @Override
+        public CloudEvent toCloudEvent(OrderEvent event) {
+            return CONVERTER.toCloudEvent(event);
+        }
+
+        @Override
+        public OrderEvent toDomainEvent(CloudEvent cloudEvent) {
+            return CONVERTER.toDomainEvent(cloudEvent);
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends OrderEvent> type) {
+            if (type == failingType) {
+                throw SagaFiltersTest.<RuntimeException>sneakyThrow(failure);
+            }
+            return type.getSimpleName();
+        }
     }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */

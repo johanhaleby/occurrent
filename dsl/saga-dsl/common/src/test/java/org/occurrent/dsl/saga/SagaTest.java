@@ -930,7 +930,7 @@ class SagaTest {
         }
 
         @Test
-        void expands_a_sealed_event_type_the_caller_declared() {
+        void expands_a_sealed_event_type_the_caller_declared_and_keeps_the_sealed_type_itself() {
             Saga<OrderEvent, OrderState, OrderCommand> saga = Saga.create(
                     null,
                     OrderEvent::orderId,
@@ -939,7 +939,33 @@ class SagaTest {
                     (state, input) -> state,
                     (state, input) -> List.of());
 
-            assertThat(saga.eventTypes()).contains(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
+            assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
+        }
+
+        @Test
+        void a_builder_that_declares_a_sealed_event_type_reports_it_next_to_its_concrete_types() {
+            Saga<OrderEvent, OrderState, OrderCommand> saga = Saga.<OrderEvent, OrderState, OrderCommand>builder(null)
+                    .correlateAll(OrderEvent::orderId)
+                    .startsOn(OrderPlaced.class)
+                    .evolve(OrderEvent.class, (state, e) -> state)
+                    .build();
+
+            assertThat(saga.eventTypes()).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
+        }
+
+        @Test
+        void a_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_is_refused_for_the_sealed_type() {
+            Saga.Builder<OrderEvent, OrderState, OrderCommand> builder = Saga.<OrderEvent, OrderState, OrderCommand>builder(null)
+                    .correlate(OrderPlaced.class, OrderPlaced::orderId)
+                    .correlate(PaymentReserved.class, PaymentReserved::orderId)
+                    .correlate(PaymentFailed.class, PaymentFailed::orderId)
+                    .startsOn(OrderPlaced.class)
+                    .evolve(OrderEvent.class, (state, e) -> state);
+
+            assertThatThrownBy(builder::build)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(OrderEvent.class.getName())
+                    .hasMessageContaining("no correlation");
         }
 
         @Test

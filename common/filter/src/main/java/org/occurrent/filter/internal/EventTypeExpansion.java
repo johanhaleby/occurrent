@@ -20,6 +20,8 @@ import org.occurrent.condition.Condition;
 import org.occurrent.filter.Filter;
 
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -83,9 +85,44 @@ public final class EventTypeExpansion {
     }
 
     /**
-     * The plain {@link Filter} a caller's declared event types derive: {@link #expand} them and match every CloudEvent
-     * type the expansion names, one {@link Condition#eq} per type, combined with {@link Condition#or} when there is more
-     * than one. No declared types derives {@link Filter#all()}.
+     * The CloudEvent type of each type {@link #expand} returns for {@code declaredTypes}, through
+     * {@link #cloudEventTypesOf}, in the same order.
+     *
+     * @param cloudEventTypeOf the CloudEvent type string an event type is stored under
+     * @param cannotExpand     builds the exception to throw for a type that cannot be turned into a filter
+     */
+    public static <E> List<String> cloudEventTypes(Set<Class<? extends E>> declaredTypes,
+                                                   Function<Class<?>, String> cloudEventTypeOf,
+                                                   Function<Class<?>, RuntimeException> cannotExpand) {
+        requireNonNull(declaredTypes, "declaredTypes cannot be null");
+        requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
+        requireNonNull(cannotExpand, "cannotExpand cannot be null");
+        return cloudEventTypesOf(expand(declaredTypes, cannotExpand), cloudEventTypeOf);
+    }
+
+    /**
+     * The CloudEvent type of each of {@code types}, in the same order. Whatever {@code cloudEventTypeOf} throws fails
+     * the call. A {@link RuntimeException} for an interface or an abstract class, such as a declared sealed root, is
+     * wrapped in an {@link IllegalStateException} that names the type and what to change, with the original as the
+     * cause. Anything else propagates as it is.
+     *
+     * @param cloudEventTypeOf the CloudEvent type string an event type is stored under
+     */
+    public static List<String> cloudEventTypesOf(Collection<? extends Class<?>> types,
+                                                 Function<Class<?>, String> cloudEventTypeOf) {
+        requireNonNull(types, "types cannot be null");
+        requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
+        List<String> cloudEventTypes = new ArrayList<>(types.size());
+        for (Class<?> type : types) {
+            cloudEventTypes.add(isStoredUnderItsOwnName(type) ? cloudEventTypeOf.apply(type) : cloudEventTypeOfRoot(type, cloudEventTypeOf));
+        }
+        return Collections.unmodifiableList(cloudEventTypes);
+    }
+
+    /**
+     * The plain {@link Filter} a caller's declared event types derive, with one {@link Condition#eq} per type
+     * {@link #cloudEventTypes} gives, combined with {@link Condition#or} when there is more than one. No declared types
+     * derives {@link Filter#all()}.
      * <p>
      * This is the one step every caller that derives a filter from declared event types was hand-rolling its own copy
      * of, {@code expand} plus the branch on how many types it comes back with. A declared type whose concrete types
@@ -100,9 +137,8 @@ public final class EventTypeExpansion {
         requireNonNull(declaredTypes, "declaredTypes cannot be null");
         requireNonNull(cloudEventTypeOf, "cloudEventTypeOf cannot be null");
         requireNonNull(cannotExpand, "cannotExpand cannot be null");
-        Set<Class<? extends E>> expanded = expand(declaredTypes, cannotExpand);
-        List<Condition<String>> typeConditions = expanded.stream()
-                .map(type -> Condition.eq(cloudEventTypeOf.apply(type)))
+        List<Condition<String>> typeConditions = cloudEventTypes(declaredTypes, cloudEventTypeOf, cannotExpand).stream()
+                .map(Condition::eq)
                 .toList();
         return switch (typeConditions.size()) {
             case 0 -> Filter.all();
@@ -230,6 +266,21 @@ public final class EventTypeExpansion {
             foundAll &= collect((Class<? extends E>) permitted, concrete, visited);
         }
         return foundAll;
+    }
+
+    // Fails as 0.34.0 did and keeps the converter's exception as the cause. Leaving the root's type out instead would
+    // let a converter that fails for a moment narrow the filter. A subscription could then store a checkpoint past the
+    // events stored under that type, and a DCB append condition could miss a concurrent append of it.
+    private static String cloudEventTypeOfRoot(Class<?> root, Function<Class<?>, String> cloudEventTypeOf) {
+        try {
+            return cloudEventTypeOf.apply(root);
+        } catch (RuntimeException e) {
+            String name = root.getSimpleName();
+            throw new IllegalStateException("getCloudEventType threw for " + root.getName() + ". A filter derived from "
+                    + name + " names the CloudEvent type of " + name + " as well as those of its concrete event types. "
+                    + "Return a CloudEvent type for " + name + " from getCloudEventType. If events were already stored "
+                    + "under a CloudEvent type for " + name + ", return that type, so the filter keeps naming it.", e);
+        }
     }
 
     // An array is final and not an interface, so it has to be ruled out by name rather than by its modifiers.

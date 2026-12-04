@@ -120,6 +120,10 @@ other sections compile fine and behave differently, so read them first.
   `markerVersionsCommitTimeout`.
 - [The default transaction executors retry on a MongoDB error label](#the-default-transaction-executors-retry-on-a-mongodb-error-label).
   A duplicate key from a write made outside the transaction is no longer retried.
+- [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
+  `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
+- [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
+  Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -5336,3 +5340,57 @@ such beans each of them fails at startup. If you do declare one, name it with `s
 a script needs its own entry point that uses the four-argument constructor with a strategy that has a limit, for example
 `RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)`. Nothing else
 changes, and nothing stored changes.
+
+## A DCB append whose converter writes another type than `getCloudEventType` returns is refused
+
+A DCB criterion built from a class with `DcbCriteriaBuilder` reads by the CloudEvent type the
+converter's `getCloudEventType` returns for that class. A converter whose `toCloudEvent` writes another type, such as a
+two-argument `GenericCloudEventConverter` whose writer stores `Class.getName()` while its getter defaults to
+`Class.getSimpleName()`, wrote events those criteria never read. The decision ran without them, and the append condition
+didn't see another command append the same type, with no error.
+
+The blocking and the reactor `GenericDcbApplicationService` now compare each converted event's type with
+`getCloudEventType` of its class before they append. When one differs, `execute` throws an `IllegalStateException`
+that names the class and both types, and writes none of the events. It also throws when the converter returns another
+number of CloudEvents than it was given domain events.
+It also throws when a type the converter writes is blank, since `DcbCriterion` refuses a blank type and no criterion
+could name the event.
+
+The check runs on every append, whatever the command's criteria, so a command whose criteria name only tags or type
+strings you wrote yourself is refused too. `execute` calls `getCloudEventType` for the class of every event it appends,
+so a `getCloudEventType` that throws for such a class makes `execute` fail with that exception.
+
+The DCB services refuse a two-argument `GenericCloudEventConverter` whose writer stores another type than
+`Class.getSimpleName()`, since the getter of that constructor returns the simple name.
+
+They also refuse a converter or type mapper that gives instances of one class different types, for example a mapper
+whose `getCloudEventType(event)` reads a field of the event, or a `toCloudEvent` that writes a type stored in a field of the event.
+`getCloudEventType` of the class can return only one of those types, so a criterion built from the class would read
+only the events written under that one. A stream application service and a read of an event stream don't check the
+type and are unaffected.
+
+### What to do
+
+Make `getCloudEventType` return the type `toCloudEvent` writes. With a `GenericCloudEventConverter`, pass the function
+your writer uses to the three-argument constructor, for example `Class::getName` next to a writer that stores
+`getClass().getName()`. Events already stored under the type your writer used keep matching, since the getter now
+returns that type. There is no OpenRewrite recipe, since the fix depends on what your converter writes.
+
+For a converter that gives instances of one class different types, give each class one type, or use it only with a
+stream application service. Events already stored under the class's other types keep those types, so a criterion that
+should read them names them itself, for example with `DcbCriteria.types(..)`.
+
+A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
+id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
+finds the position it stored under the old id. The fix does not replay the events that subscription missed while its
+getter and writer disagreed, and whether it receives them depends on where it starts under its new id.
+
+A converter that writes a blank type already agrees with its getter, and the append still throws. Make `toCloudEvent`
+and `getCloudEventType` return a type that isn't blank.
+
+## A DCB criterion matches a type as written
+
+`DcbCriterion` now matches a type and an excluded type exactly as written, where 0.34.0 stripped the whitespace around
+them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.
+
+Pass each type and excluded type exactly as the events are stored under it. A criterion that relied on the stripping, such as `DcbCriteria.type("TicketSold ")` for events stored as `TicketSold`, now reads none of them, so remove its whitespace before or with the upgrade, and old and new nodes then read the same events.

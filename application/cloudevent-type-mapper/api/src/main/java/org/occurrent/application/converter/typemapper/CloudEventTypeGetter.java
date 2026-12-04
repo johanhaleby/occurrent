@@ -32,6 +32,12 @@ public interface CloudEventTypeGetter<T> {
 
     /**
      * Get the cloud event type from a Java instance.
+     * <p>
+     * {@code JacksonCloudEventConverter} and {@code XStreamCloudEventConverter} write an event under the type this method
+     * returns. A read built from a class, such as a derived filter, a subscription or a DCB criterion, then sees the
+     * event only when this method returns what {@link #getCloudEventType(Class)} returns for the event's class. Both
+     * {@code GenericDcbApplicationService} implementations refuse to append an event where the two differ, and write
+     * none of the events of that append.
      *
      * @param event An instance of a domain event
      * @return The cloud event type of the domain event (cannot be {@code null})
