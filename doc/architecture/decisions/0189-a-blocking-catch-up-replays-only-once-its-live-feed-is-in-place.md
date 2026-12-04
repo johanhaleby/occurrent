@@ -89,7 +89,13 @@ call. Nothing takes the mark back, since what the replay read of the history can
 feed dropped. Under `start(true)` the replay that stops launches a new one, which waits again. A `resumeSubscription(id)`
 that finds the marked replay still holding the id takes the id from it and launches a new one, which reads the history
 once the marked one has ended, so the two never call the handler at the same time. That covers a marked replay that
-has already decided to leave too, which would otherwise leave under `start(false)` with nothing to launch it again. The
+has already decided to leave too, which would otherwise leave under `start(false)` with nothing to launch it again. A
+replay the stop reached after its last check goes live, and its marker check can skip the write, so going live proves
+nothing. It ends as a stopped replay does, with its launcher kept, and the new replay skips the history only when
+the marker that one began writing before the stop reached it stands. Applying an event twice is acceptable here and
+skipping one is not. The new replay takes no lock under the model's monitor, and reads the marker on the id's own lock
+on its own thread, so a marker write held up by a slow store holds up no lifecycle call. A `cancelSubscription(id)`
+waits for that write and deletes the marker on the same lock, and takes the monitor only once it has. The
 handler check had the same gap before this decision, and the mark closes it too. The feed needs no mark, since
 `stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a stop ended is never
 recorded live. The annotation registrar records one that returns as live only when the feed answers
@@ -125,7 +131,9 @@ subscription model. When it answers `false`, the start doesn't wait, the catch-u
 the call is made, and the registrar logs one warning that names the id and `liveFeedReady()`. A source built after the
 refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener, can't be built until the refresh is done,
 so a wait there would hold the startup for good. `liveFeedReady()` can't be undone, so a `true` answer stays true. A
-startup waits for the source at all because the fence is before the replay's first read. Moving the fence after the
+push `@Saga` that catches up in the background fires its timers only while the model answers
+`isReadyForLiveDelivery(id)`, so it fires none before its catch-up has gone live and none once that catch-up has
+failed, when its registration stays to refuse every live event. A startup waits for the source at all because the fence is before the replay's first read. Moving the fence after the
 history was considered and left for a later change.
 
 With the fence, every order of the bind and the subscribe reads like the order in which the source is built first. A

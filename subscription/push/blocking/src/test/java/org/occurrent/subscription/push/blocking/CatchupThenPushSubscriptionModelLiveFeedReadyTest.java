@@ -328,6 +328,70 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
         assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the new replay has finished").isTrue();
     }
 
+    @Test
+    void a_resume_while_a_stopped_replay_that_went_live_still_holds_the_id_replays_the_event_the_stopped_live_feed_dropped() {
+        // Given
+        PushSubscriptionModel unmarkedFeed = new PushSubscriptionModel();
+        InMemoryEventStore unmarkedStore = new InMemoryEventStore(unmarkedFeed::accept);
+        // No marker, so nothing can tell the new replay that the history is already applied
+        CatchupThenPushSubscriptionModel unmarked = new CatchupThenPushSubscriptionModel(unmarkedStore, unmarkedFeed, null);
+        try {
+            unmarkedFeed.liveFeedReady();
+            unmarkedStore.write("stream", List.of(event("A")));
+            AtomicBoolean firstCompletion = new AtomicBoolean(true);
+            // On the replay thread once its handover went live, so the stop arrives after its last check
+            unmarked.runBeforeCompletingCatchup(() -> {
+                if (firstCompletion.compareAndSet(true, false)) {
+                    unmarked.stop();
+                    unmarkedStore.write("stream", List.of(event("E")));
+                    unmarked.start(false);
+                    unmarked.resumeSubscription(SUBSCRIPTION_ID);
+                }
+            });
+
+            // When
+            unmarked.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+            // Then
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received").containsExactly("A", "A", "E"));
+        } finally {
+            unmarked.shutdown();
+        }
+    }
+
+    @Test
+    void a_resume_after_a_stopped_replay_that_went_live_has_ended_replays_the_event_the_stopped_live_feed_dropped() {
+        // Given
+        PushSubscriptionModel unmarkedFeed = new PushSubscriptionModel();
+        InMemoryEventStore unmarkedStore = new InMemoryEventStore(unmarkedFeed::accept);
+        // No marker, so nothing can tell the new replay that the history is already applied
+        CatchupThenPushSubscriptionModel unmarked = new CatchupThenPushSubscriptionModel(unmarkedStore, unmarkedFeed, null);
+        try {
+            unmarkedFeed.liveFeedReady();
+            unmarkedStore.write("stream", List.of(event("A")));
+            AtomicBoolean firstCompletion = new AtomicBoolean(true);
+            // On the replay thread once its handover went live, so the stop arrives after its last check
+            unmarked.runBeforeCompletingCatchup(() -> {
+                if (firstCompletion.compareAndSet(true, false)) {
+                    unmarked.stop();
+                    unmarkedStore.write("stream", List.of(event("E")));
+                    unmarked.start(false);
+                }
+            });
+            Subscription stoppedReplay = unmarked.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+            stoppedReplay.waitUntilStarted(Duration.ofSeconds(10));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(unmarked.isCatchingUp(SUBSCRIPTION_ID)).as("stopped replay catching up").isFalse());
+
+            // When
+            unmarked.resumeSubscription(SUBSCRIPTION_ID);
+
+            // Then
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received").containsExactly("A", "A", "E"));
+        } finally {
+            unmarked.shutdown();
+        }
+    }
+
     private static boolean awaitLatch(CountDownLatch latch) {
         try {
             return latch.await(10, SECONDS);
