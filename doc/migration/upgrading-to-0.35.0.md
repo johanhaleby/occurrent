@@ -4510,7 +4510,7 @@ the subscriber's action that is under way.
 * Past the second, the call returns all the same and logs a `WARN` naming the subscription. After a cancel the replay
   hands the action no further event. After a stop it hands it none until `start(true)` or `resumeSubscription(id)`
   runs the replay again. On a started `StreamCatchupSubscriptionModel`, `relaunchParkedReplays()` runs the parked
-  replays again. On a stopped one it parks them again and returns normally. A `start(..)` that returns normally lets replays run again
+  replays again. On a stopped one it parks them again. Its javadoc says what it throws. A `start(..)` that returns normally lets replays run again
   after a `stop()`, and `resumeReplay()` does after a `stopReplay()`, until the next `stop()` or `stopReplay()`. The
   next one can come from inside the call, such as a `stopReplay()` the wrapped subscription model makes from inside its
   `start(..)`. From inside the action, `start(false)` and `resumeReplay()` take effect only once the action has
