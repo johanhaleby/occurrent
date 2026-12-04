@@ -435,11 +435,11 @@ public final class CatchupProjectionFeed<E> {
         catchUp(() -> true);
     }
 
-    // Package-private: DomainEventFeed passes whether its feed is still wanted, see CatchUpWanted
+    // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted
     void catchUp(BooleanSupplier stillWanted) {
         long stopsWhenAsked = stops.get();
-        // Asked after the count is taken, so code that withdraws the feed before it stops it never has its stop missed.
-        // Either the withdrawal is seen here or the stop is newer than the count
+        // Asked after the count is taken, so code that withdraws the registration before it stops the feed never has its
+        // stop missed. Either the withdrawal is seen here or the stop is newer than the count
         if (!stillWanted.getAsBoolean()) {
             return;
         }

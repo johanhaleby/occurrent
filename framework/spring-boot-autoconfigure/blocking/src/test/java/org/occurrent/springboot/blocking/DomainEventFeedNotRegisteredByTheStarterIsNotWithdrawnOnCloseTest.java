@@ -26,7 +26,10 @@ import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
+import org.occurrent.dsl.projection.blocking.Projections;
+import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.dsl.view.ViewStateRepository;
+import org.occurrent.filter.Filter;
 import org.occurrent.springboot.blocking.DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest.ReadCountingReader;
 import org.occurrent.springboot.blocking.DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest.TestEvent;
 import org.occurrent.springboot.common.OccurrentProperties;
@@ -48,10 +51,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code DomainEventFeed} the application keeps past the context is the application's own, so a context that never
  * put a projection on it must leave it replaying.
  * <p>
- * Two ways the registrar ends up without having registered on the feed. Under {@code occurrent.subscription.mode=manual}
- * the registration runs only inside {@code start(id)}, which nothing calls here. And a feed that already has the
- * application's own projection refuses the registrar's, which fails the context's startup. After the context has
- * closed, the application's projection on the feed applies the replayed history in both.
+ * Three ways the registrar ends up without having registered on the feed. Under {@code occurrent.subscription.mode=manual}
+ * the registration runs only inside {@code start(id)}, which nothing calls here. A feed that already has the
+ * application's own projection refuses the registrar's, which fails the context's startup. And the same happens when
+ * the application registered the very {@code MaterializedView} object the registrar resolves as its store. After the
+ * context has closed, the application's projection on the feed applies the replayed history in all three.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -109,6 +113,36 @@ class DomainEventFeedNotRegisteredByTheStarterIsNotWithdrawnOnCloseTest {
                 .containsEntry("k", 2);
     }
 
+    @Test
+    void a_feed_that_refused_the_registrar_because_the_application_registered_the_same_view_still_replays_for_the_application_after_the_failed_context_closed() {
+        // Given
+        ReadCountingReader reader = new ReadCountingReader();
+        DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter(), TestEvent::id);
+        Map<String, Integer> applicationView = new ConcurrentHashMap<>();
+        MaterializedView<TestEvent> view = Projections.materializedView(countingProjection(),
+                ViewStateRepository.create(applicationView::get, applicationView::put), "application-projection");
+        feed.register("application-projection", view, Filter.type("TestEvent"));
+
+        // When the context resolves that same view as the registrar's store, so the feed refuses the registration
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, PushCatchupStatusImpl::new)
+                .withBean(FeedHolder.class, () -> new FeedHolder(feed))
+                .withBean(ViewHolder.class, () -> new ViewHolder(view))
+                .withUserConfiguration(KeptFeedAndViewConfiguration.class)
+                .run(context -> {
+                    assertThat(context).as("context whose registrar's store is the view the application already registered").hasFailed();
+                    assertThat(context.getStartupFailure()).as("startup failure of the context")
+                            .hasStackTraceContaining("already feeds projection 'application-projection', so 'registrar-projection' was refused");
+                });
+        feed.liveFeedReady();
+        feed.catchUpAll();
+
+        // Then
+        assertThat(applicationView).as("view of the application's own registration of the same view after catchUpAll() on a feed the failed context could not register on")
+                .containsEntry("k", 2);
+    }
+
     private static org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> countingProjection() {
         return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
                 .id(event -> "k")
@@ -161,6 +195,35 @@ class DomainEventFeedNotRegisteredByTheStarterIsNotWithdrawnOnCloseTest {
         @Bean(destroyMethod = "")
         DomainEventFeed<TestEvent> keptFeed(FeedHolder holder) {
             return holder.feed();
+        }
+
+        @Bean
+        RegistrarProjection registrarProjection() {
+            return new RegistrarProjection();
+        }
+    }
+
+    record ViewHolder(MaterializedView<TestEvent> view) {
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class KeptFeedAndViewConfiguration {
+
+        @Bean
+        CloudEventConverter<TestEvent> cloudEventConverter() {
+            return converter();
+        }
+
+        @Bean(destroyMethod = "")
+        DomainEventFeed<TestEvent> keptFeed(FeedHolder holder) {
+            return holder.feed();
+        }
+
+        // The application registered this view on the feed itself, and it is the unique MaterializedView the registrar resolves
+        @Bean(destroyMethod = "")
+        MaterializedView<TestEvent> keptView(ViewHolder holder) {
+            return holder.view();
         }
 
         @Bean
