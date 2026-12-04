@@ -40,7 +40,6 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
-import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.springframework.beans.factory.BeanCreationException;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -130,8 +129,7 @@ class FirstPositionCanBeOverwrittenLiveStartTest {
             assertThat(storage.saves.getFirst().subscriptionId()).isEqualTo("pinning-handler");
             assertThat(storage.saves.getFirst().position()).isEqualTo(GlobalCheckpoint.of(Long.parseLong(BOUNDARY)).asString());
             assertThat(storage.saves.getFirst().condition()).isEqualTo(CheckpointWriteCondition.any());
-            assertThat(startOf(context, "pinning-handler").get(ANY_MODEL)).as("the registration starts at the checkpoint the pin settled")
-                    .isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class, started -> assertThat(started.checkpoint).isEqualTo(GlobalCheckpoint.of(Long.parseLong(BOUNDARY))));
+            assertThat(startOf(context, "pinning-handler").isDefault()).as("the registration starts at the model default").isTrue();
         });
     }
 
@@ -144,8 +142,7 @@ class FirstPositionCanBeOverwrittenLiveStartTest {
             assertThat(storage.saves).hasSize(1);
             assertThat(storage.saves.getFirst().subscriptionId()).isEqualTo("other-handler");
             assertThat(storage.saves.getFirst().condition()).isEqualTo(CheckpointWriteCondition.ifAbsent());
-            assertThat(startOf(context, "other-handler").get(ANY_MODEL)).as("the registration starts at the checkpoint the pin settled")
-                    .isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class, started -> assertThat(started.checkpoint).isEqualTo(GlobalCheckpoint.of(Long.parseLong(BOUNDARY))));
+            assertThat(startOf(context, "other-handler").isDefault()).isTrue();
         });
     }
 
@@ -347,23 +344,8 @@ class FirstPositionCanBeOverwrittenLiveStartTest {
         }
 
         @Bean
-        DurableSubscriptionModel durableSubscriptionModel() {
-            return mock(DurableSubscriptionModel.class);
-        }
-
-        @Bean
         LiveStartCheckpoints liveStartCheckpoints() {
-            return new LiveStartCheckpoints() {
-                @Override
-                public Checkpoint checkpointOf(String liveStart) {
-                    return GlobalCheckpoint.of(Long.parseLong(liveStart));
-                }
-
-                @Override
-                public boolean ordersCheckpointsIn(Object checkpointStorage) {
-                    return checkpointStorage instanceof RecordingCheckpointStorage;
-                }
-            };
+            return liveStart -> GlobalCheckpoint.of(Long.parseLong(liveStart));
         }
 
         @Bean

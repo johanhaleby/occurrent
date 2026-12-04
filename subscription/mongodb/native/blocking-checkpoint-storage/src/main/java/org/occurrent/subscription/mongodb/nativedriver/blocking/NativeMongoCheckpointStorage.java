@@ -29,7 +29,6 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
-import org.occurrent.subscription.mongodb.internal.OrdersFirstCheckpointsByOperationTime;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -47,7 +46,7 @@ import static org.occurrent.subscription.mongodb.internal.MongoCommons.*;
  * A native sync Java MongoDB implementation of {@link CheckpointStorage} that stores {@link Checkpoint} in MongoDB.
  */
 @NullMarked
-public class NativeMongoCheckpointStorage implements CheckpointStorage, OrdersFirstCheckpointsByOperationTime {
+public class NativeMongoCheckpointStorage implements CheckpointStorage {
 
     private final MongoCollection<Document> checkpointCollection;
     private final RetryStrategy retryStrategy;

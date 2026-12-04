@@ -60,21 +60,16 @@ P_H either.
    whose `lineageOrigin` is later than the candidate's operation time as a later first position, and write the
    candidate over it. The two-argument one stores `positionMovedEarlier` with it, as for a later operation time. A
    stored checkpoint without `lineageOrigin` is compared as in 0.34.0.
-9. The blocking Spring Boot starter starts at the checkpoint the race settled when that checkpoint is the live start,
-   also when a checkpoint was stored when the subscription registered. When the race keeps the stored checkpoint, it
-   starts at the model default, as before.
-10. A subscribe of the blocking `DurableSubscriptionModel` at `StartAt.checkpoint(..)` of the stored checkpoint stores
+9. A subscribe of the blocking `DurableSubscriptionModel` at `StartAt.checkpoint(..)` of the stored checkpoint stores
     this node's version with it through `resolveFirstCheckpointRaceWithoutCreatingACheckpoint`, with that checkpoint
     as the candidate. That method orders the stored checkpoint and the candidate as the three-argument
-    `resolveFirstCheckpointRace` does, and writes nothing when nothing is stored. The starter subscribes that way
-    without `CompetingConsumerSubscriptionModel`, and without it the field item 1 stores would refuse B's own first
-    save. The model then starts from the checkpoint that call answers.
+    `resolveFirstCheckpointRace` does, and writes nothing when nothing is stored. The model then starts from the checkpoint that call answers.
     When another node's two-argument resolve wrote an earlier checkpoint between the model's read and the call, the
     call keeps that earlier one, and a start from the checkpoint the model read would let B's saves move the stored
     checkpoint past the events between the two. A subscribe of an id the model already runs or holds paused stores no
     version, since the wrapped model refuses it as a duplicate, and the version would remove the field while the running
     subscription saves from a later position.
-11. When the field refuses the `notOlderThan` save that `ReactorDurableSubscriptionModel` makes after a subscribe took
+10. When the field refuses the `notOlderThan` save that `ReactorDurableSubscriptionModel` makes after a subscribe took
     over the checkpoint delete of a cancel of the same id, the model logs a warning and saves the checkpoint once more
     with `any()`. A refusal with a newer stored version is handled as before.
 
@@ -91,12 +86,11 @@ log, until something pauses and resumes it.
 A save with `any()`, which a `DurableSubscriptionModel` without a version source writes, isn't refused and removes the
 field. Such a node has no fence against an older lease either. The reactor `ReactorDurableSubscriptionModel` saves an
 event's checkpoint with `any()`, except after a subscribe took over the checkpoint delete of a cancel of the same id.
-That save is `notOlderThan` the version the takeover writes, and without item 11 `ReactorMongoSubscriptionModel` would
+That save is `notOlderThan` the version the takeover writes, and without item 10 `ReactorMongoSubscriptionModel` would
 retry its delivery, and run the handler for the same event again, for as long as the field stays stored. The save with
 `any()` keeps the stored version, so the delete and the write back of the takeover are still refused. On the reactor
-stack B starts from P_B, the checkpoint the first-position race settled, also through the reactive Spring Boot
-starter, so B delivers the events between P_B and P_H. The blocking Spring Boot starter starts B from P_B the same
-way when the application defines a subscription model without `CompetingConsumerSubscriptionModel`. When B stops
+stack B starts from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and
+P_H. When B stops
 before it has delivered them all and a save of H's is the last one stored, B's next start resumes after P_H, and no
 node delivers the events between P_B and P_H that B hadn't reached. On the reactor stack 0.34.0 skips those events the
 same way, and
@@ -108,7 +102,7 @@ checkpoint once B holds the lease. With `occurrent.subscription.competing-consum
 starter's version source answers no version, so H saves with `any()`. H's next save then writes a position after P_H
 over P_B, and no node delivers the events between P_B and P_H.
 
-When a cancel on another node deletes the checkpoint between the model's read and the call of item 10, the call writes
+When a cancel on another node deletes the checkpoint between the model's read and the call of item 9, the call writes
 nothing. B then starts at its start checkpoint without a version, as in 0.34.0, and the first checkpoint save of an
 event B delivers stores the version. That save is of a resume token over nothing stored, so it stores no
 `lineageOrigin`, and the race below stays open for it. The call could store B's start checkpoint with its
@@ -144,11 +138,7 @@ write back. Closing it for a cancel on another node needs the model to pass the 
 save of a new checkpoint, a change to the `CheckpointStorage` save contract that this decision doesn't make.
 
 A checkpoint storage that can't compare positions, such as `SpringRedisCheckpointStorage`, would keep the stored
-checkpoint. So the Spring Boot starters store a live start only over a MongoDB checkpoint storage, as
-[ADR 172](0172-how-the-spring-boot-starters-find-and-start-annotated-handlers.md) records, and a subscription over any
-other storage starts as in 0.34.0. A write a `@PostConstruct` method
-makes directly to the event store before the subscription registers is then missed on a first start, as in 0.34.0, on
-a single node as much as on several.
+checkpoint.
 
 The `notOlderThan` contract of the MongoDB storages, released in 0.33.0, refuses a write it allowed before. The
 two-argument `resolveFirstCheckpointRace`, released in 0.34.0, now writes over a stored resume token or generic

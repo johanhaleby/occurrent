@@ -4330,25 +4330,10 @@ is when it subscribes, which is once the startup scan is done, in these cases:
 - It would store that position as its first checkpoint, which every live start but `NOW` with
   `resumeBehavior = SAME_AS_START_AT` does, and Spring can't pick one `CheckpointStorage` bean, as it does with a
   single one or a `@Primary` one among several.
-- It would store that position as its first checkpoint, and the `CheckpointStorage` Spring picks isn't a MongoDB
-  checkpoint storage, `SpringMongoCheckpointStorage` or `NativeMongoCheckpointStorage` on the blocking starter or
-  `ReactorCheckpointStorage` on the reactive one, a subclass included. Another storage, such as
-  `SpringRedisCheckpointStorage`, would keep a checkpoint
-  another node stored after this node read where the event store was, and the handler would skip the events between
-  the two.
 
 Such a handler misses an event written directly to the event store while the scan runs, for example from the
 `@PostConstruct` method of a bean the scan creates. In 0.34.0 it subscribed as the scan registered it, so it got that
-event when the bean was created after it had subscribed. Over a checkpoint storage other than those MongoDB
-checkpoint storages, a write a `@PostConstruct` method makes directly to the event store before the handler registers is missed
-on a first start, as in 0.34.0, on a single node as much as on several.
-
-A handler whose subscription model isn't a durable one, such as a `CatchupThenPushSubscriptionModel` you declare,
-gets no first checkpoint either and starts as in 0.34.0, except at `NOW` with `resumeBehavior = SAME_AS_START_AT`. On
-the blocking starter that's a model with no `DurableSubscriptionModel` behind its wrappers, and on the reactive starter
-it's a model that isn't a `ReactorDurableSubscriptionModel`. `CatchupThenPushSubscriptionModel` refuses every start but its default
-and reads any checkpoint stored under the id as a finished catch-up. With nothing stored, it replays the history on
-its first start.
+event when the bean was created after it had subscribed.
 
 The starter writes that first checkpoint with `CheckpointWriteCondition.ifAbsent()`. A `CheckpointStorage` of your own
 that answers `false` from `evaluatesWriteConditionsFor` fails startup instead, unless

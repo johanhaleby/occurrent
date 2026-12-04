@@ -241,19 +241,11 @@ class LiveStartFirstCheckpointRaceMongoTest {
         public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
             if (bean instanceof LiveStartCheckpoints starter) {
                 Node node = node();
-                return new LiveStartCheckpoints() {
-                    @Override
-                    public @Nullable Checkpoint checkpointOf(String liveStart) {
-                        @Nullable Checkpoint checkpoint = starter.checkpointOf(liveStart);
-                        node.liveStart = liveStart;
-                        node.liveStartCheckpoint = checkpoint;
-                        return checkpoint;
-                    }
-
-                    @Override
-                    public boolean ordersCheckpointsIn(Object checkpointStorage) {
-                        return starter.ordersCheckpointsIn(checkpointStorage);
-                    }
+                return (LiveStartCheckpoints) liveStart -> {
+                    @Nullable Checkpoint checkpoint = starter.checkpointOf(liveStart);
+                    node.liveStart = liveStart;
+                    node.liveStartCheckpoint = checkpoint;
+                    return checkpoint;
                 };
             }
             if (bean instanceof CheckpointStorage storage) {
