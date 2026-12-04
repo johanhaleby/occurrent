@@ -122,8 +122,8 @@ other sections compile fine and behave differently, so read them first.
   A duplicate key from a write made outside the transaction is no longer retried.
 - [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
-- [A DCB criterion refuses a type with whitespace around it](#a-dcb-criterion-refuses-a-type-with-whitespace-around-it).
-  It throws `IllegalArgumentException` instead of stripping the type. Compiles unchanged.
+- [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
+  Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -5387,15 +5387,7 @@ getter and writer disagreed, and whether it receives them depends on where it st
 A converter that writes a blank type already agrees with its getter, and the append still throws. Make `toCloudEvent`
 and `getCloudEventType` return a type that isn't blank.
 
-## A DCB criterion refuses a type with whitespace around it
+## A DCB criterion matches a type as written
 
-`DcbCriterion` stripped whitespace from around each type and excluded type, while every store compares an event's type
-exactly. A converter that wrote `"OrderPlaced "` got a criterion for `"OrderPlaced"`, which never read its own events.
-`DcbCriteria.type(..)`, `types(..)`, `excludingTypes(..)` and `DcbCriteriaBuilder` now throw an
-`IllegalArgumentException` that quotes the type instead. A type without whitespace around it is unaffected, and tags are
-still stripped as before.
-
-### What to do
-
-Remove the whitespace from the type you pass to the criterion. Events already stored with a padded or blank type were
-never read by a criterion that names a type, and still aren't. A criterion with tags only reads them as before.
+`DcbCriterion` now matches a type and an excluded type exactly as written, where 0.34.0 stripped the whitespace around
+them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.

@@ -111,30 +111,28 @@ class DcbCriteriaTest {
     }
 
     @Test
-    void a_type_with_whitespace_around_it_is_refused_instead_of_stripped() {
-        assertThatThrownBy(() -> DcbCriteria.type(" OrderPlaced"))
-                .isExactlyInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("whitespace around it")
-                .hasMessageContaining("\" OrderPlaced\"");
+    void a_type_with_whitespace_around_it_is_kept_as_written() {
+        assertThat(DcbCriteria.type(" OrderPlaced").types()).containsExactly(" OrderPlaced");
     }
 
     @Test
-    void a_padded_type_among_several_is_refused() {
-        assertThatThrownBy(() -> DcbCriteria.types("A", "B\t"))
-                .isExactlyInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("whitespace around it")
-                .hasMessageContaining("\"B\t\"");
-        assertThatThrownBy(() -> DcbCriteria.types(List.of("A", " B ")))
-                .isExactlyInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("whitespace around it");
+    void a_padded_type_among_several_is_kept_as_written() {
+        assertThat(DcbCriteria.types("A", "B\t").types()).containsExactlyInAnyOrder("A", "B\t");
+        assertThat(DcbCriteria.types(List.of("A", " B ")).types()).containsExactlyInAnyOrder("A", " B ");
     }
 
     @Test
-    void an_excluded_type_with_whitespace_around_it_is_refused_instead_of_stripped() {
-        assertThatThrownBy(() -> DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("OrderPlaced "))
-                .isExactlyInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("whitespace around it")
-                .hasMessageContaining("\"OrderPlaced \"");
+    void an_excluded_type_with_whitespace_around_it_is_kept_as_written() {
+        DcbCriterion criterion = DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("OrderPlaced ");
+
+        assertThat(criterion.excludedTypes()).containsExactly("OrderPlaced ");
+    }
+
+    @Test
+    void a_padded_type_is_not_the_same_type_as_the_unpadded_one() {
+        assertThat(DcbCriteria.type("OrderPlaced ")).isNotEqualTo(DcbCriteria.type("OrderPlaced"));
+        assertThat(DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("OrderPlaced "))
+                .isNotEqualTo(DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("OrderPlaced"));
     }
 
     @Test
@@ -142,6 +140,13 @@ class DcbCriteriaTest {
         assertThatThrownBy(() -> DcbCriteria.type(" "))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Types cannot contain blank values");
+    }
+
+    @Test
+    void a_blank_excluded_type_is_refused_as_blank() {
+        assertThatThrownBy(() -> DcbCriteria.tags(Tag.of("a", "1")).excludingTypes("\t"))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Excluded types cannot contain blank values");
     }
 
     @Test

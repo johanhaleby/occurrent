@@ -238,6 +238,19 @@ class DcbCriteriaBuilderTypeExpansionTest {
     }
 
     @Test
+    fun type_keeps_a_converter_type_with_whitespace_around_it_as_written() {
+        val converter = object : CloudEventConverter<OrderEvent> {
+            override fun toCloudEvent(domainEvent: OrderEvent): CloudEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun toDomainEvent(cloudEvent: CloudEvent): OrderEvent = throw UnsupportedOperationException("not needed for these tests")
+            override fun getCloudEventType(type: Class<out OrderEvent>): String = type.simpleName + " "
+        }
+
+        val criterion = DcbCriteriaBuilder(converter).type(OrderPlaced::class.java)
+
+        assertThat((criterion as DcbCriterion).types()).containsExactly("OrderPlaced ")
+    }
+
+    @Test
     fun type_on_a_boundary_that_already_excludes_one_of_the_expanded_concrete_types_throws() {
         // Given: excludingTypes("OrderCancelled") on the boundary, and OrderEvent expands to include OrderCancelled.
         // A criterion cannot both include and exclude the same type, so DcbCriterion refuses to build one, the same
