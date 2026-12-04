@@ -67,13 +67,19 @@ final class BackgroundStartup {
     // CompetingConsumerSubscriptionModel around it can put that subscribe off until the subscription is started or
     // takes its lease, long after the startup, so the refusal would come only then and the handler would never run.
     // Refused here at registration instead, with the exception the model throws for the filter.
+    // Every wrapped model is looked at, also past a CatchupThenPushSubscriptionModel subclass that is a wrapper too, and
+    // the walk ends at the first wrapper it has seen before
     static void refuseDcbUnderCatchupThenPush(String annotation, String id, Object subscriptionModel) {
-        @Nullable CatchupThenPushSubscriptionModel catchUp = catchupThenPushIn(subscriptionModel);
-        if (catchUp != null && catchUp != subscriptionModel) {
-            throw new UnsupportedSubscriptionFilterException(DcbSubscriptionFilter.class, ("%s '%s' is a DCB subscription, "
-                    + "and its %s wraps a CatchupThenPushSubscriptionModel, which can't replay a DCB subscription. "
-                    + "Run it on a subscription model without a CatchupThenPushSubscriptionModel.")
-                    .formatted(annotation, id, subscriptionModel.getClass().getSimpleName()));
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Object model = subscriptionModel;
+        while (model instanceof SubscriptionModelWrapper wrapper && seen.add(model)) {
+            model = wrapper.getWrappedSubscriptionModel();
+            if (model instanceof CatchupThenPushSubscriptionModel) {
+                throw new UnsupportedSubscriptionFilterException(DcbSubscriptionFilter.class, ("%s '%s' is a DCB subscription, "
+                        + "and its %s wraps a CatchupThenPushSubscriptionModel, which can't replay a DCB subscription. "
+                        + "Run it on a subscription model without a CatchupThenPushSubscriptionModel.")
+                        .formatted(annotation, id, subscriptionModel.getClass().getSimpleName()));
+            }
         }
     }
 

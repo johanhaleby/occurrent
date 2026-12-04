@@ -17,63 +17,48 @@
 package org.occurrent.subscription.api.blocking.internal;
 
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
 
-import java.util.function.BooleanSupplier;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * Internal, not part of the public API. Lets the code that runs a blocking catch-up on the current thread withdraw it.
- * {@code CatchupProjectionFeed.catchUp()} asks right after it has counted the stops made so far, and when the answer
- * is {@code false} it returns without waiting for {@code liveFeedReady()}, reading the store or replaying, as a stopped
- * catch-up does. A stop made before that count doesn't stop the catch-up, so code that withdraws a catch-up before it
- * stops it always ends it. Either the feed sees the withdrawal, or the stop is newer than the count. The Spring Boot
- * starter withdraws the catch-ups it runs once its context begins to close.
+ * Internal, not part of the public API. Lets the code that owns a blocking feed withdraw every catch-up of that feed
+ * for good. {@code DomainEventFeed} asks right after its catch-up has counted the stops made so far, and when the feed
+ * is withdrawn the catch-up returns without waiting for {@code liveFeedReady()}, reading the store or replaying, as a
+ * stopped catch-up does. A stop made before that count doesn't stop the catch-up, so code that withdraws a feed before
+ * it stops it always ends the catch-up. Either the catch-up sees the withdrawal, or the stop is newer than the count.
+ * The Spring Boot starter withdraws the feeds it registered projections on once its context begins to close.
  * <p>
- * Read on the thread that runs the catch-up, and only by the first {@code catchUp()} that thread reaches inside
- * {@link #askedDuring(BooleanSupplier, Runnable)}. That call takes the question for as long as it runs, so a
- * {@code catchUp()} that a fold or callback calls, on the same feed or another, is asked nothing. So the code that
- * asks wraps only the call to the feed it runs. A catch-up nothing asked it for is always wanted.
+ * Asked of the feed rather than the thread, so a catch-up of a withdrawn feed is refused whoever asks for it and on
+ * whatever thread, a fold or callback of that feed included, and a catch-up of another feed is not. Feeds are compared
+ * by identity and held weakly, so a withdrawn feed can still be collected.
  */
 @NullMarked
 public final class CatchUpWanted {
 
-    private static final ThreadLocal<@Nullable BooleanSupplier> WANTED = new ThreadLocal<>();
+    // Locked on every add and read, so a withdrawal is seen by every read that comes after it
+    private static final Set<Object> WITHDRAWN = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
     private CatchUpWanted() {
     }
 
     /**
-     * Runs {@code catchUp} with {@code stillWanted} asked on this thread, and puts back what was asked before once
-     * {@code catchUp} returns or throws.
+     * Withdraws every catch-up of {@code feed} that asks after this call, whenever it was asked for. Calling it again
+     * does nothing.
+     *
+     * @param feed A feed whose {@code equals} is identity, such as a {@code DomainEventFeed}.
      */
-    public static void askedDuring(BooleanSupplier stillWanted, Runnable catchUp) {
-        requireNonNull(stillWanted, "stillWanted cannot be null");
-        requireNonNull(catchUp, "catchUp cannot be null");
-        @Nullable BooleanSupplier before = WANTED.get();
-        WANTED.set(stillWanted);
-        try {
-            catchUp.run();
-        } finally {
-            if (before == null) {
-                WANTED.remove();
-            } else {
-                WANTED.set(before);
-            }
-        }
+    public static void withdraw(Object feed) {
+        WITHDRAWN.add(requireNonNull(feed, "feed cannot be null"));
     }
 
     /**
-     * Takes the question off this thread, so code that {@code catchUp} calls while it runs is asked nothing.
-     * {@link #askedDuring(BooleanSupplier, Runnable)} puts back what was asked before once it returns.
-     *
-     * @return {@code false} when the code that runs the catch-up on this thread has withdrawn it, {@code true}
-     * otherwise.
+     * @return {@code false} once {@link #withdraw(Object)} has been called for {@code feed}, {@code true} otherwise.
      */
-    public static boolean takeStillWanted() {
-        @Nullable BooleanSupplier stillWanted = WANTED.get();
-        WANTED.remove();
-        return stillWanted == null || stillWanted.getAsBoolean();
+    public static boolean stillWanted(Object feed) {
+        return !WITHDRAWN.contains(requireNonNull(feed, "feed cannot be null"));
     }
 }

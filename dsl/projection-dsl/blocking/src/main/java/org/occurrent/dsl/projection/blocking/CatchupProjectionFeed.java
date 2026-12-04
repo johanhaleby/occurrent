@@ -33,7 +33,6 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
-import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.slf4j.Logger;
@@ -41,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -432,11 +432,15 @@ public final class CatchupProjectionFeed<E> {
      * without a {@link CheckpointStorage} for that marker replays without end.
      */
     public void catchUp() {
+        catchUp(() -> true);
+    }
+
+    // Package-private: DomainEventFeed passes whether its feed is still wanted, see CatchUpWanted
+    void catchUp(BooleanSupplier stillWanted) {
         long stopsWhenAsked = stops.get();
-        // Asked after the count is taken, so the code running this catch-up, which withdraws it before it stops it,
-        // never has its stop missed. Either the withdrawal is seen here or the stop is newer than the count. The answer is
-        // taken off the thread, so a catch-up the view's code asks for while this catch-up runs is asked nothing
-        if (!CatchUpWanted.takeStillWanted()) {
+        // Asked after the count is taken, so code that withdraws the feed before it stops it never has its stop missed.
+        // Either the withdrawal is seen here or the stop is newer than the count
+        if (!stillWanted.getAsBoolean()) {
             return;
         }
         // A catch-up asked for on a feed whose catch-up had already failed still replays, the way the handover runs

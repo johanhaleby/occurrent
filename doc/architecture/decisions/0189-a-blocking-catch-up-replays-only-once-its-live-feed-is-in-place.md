@@ -64,10 +64,12 @@ whether the attempt still owns its id, every 50 ms. After a stopped wait the sub
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
 again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only
 a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
-annotation registrar's `close()` marks the registrar as closing before it stops the catch-ups it started, and each of
-those catch-ups reads the mark again right after `catchUp()` has counted the stops. A catch-up that started just before
-`close()` either sees the mark and returns without waiting, reading the store or replaying, or counted the stops before
-`close()` made its stop, which then ends it. So `close()` stops each catch-up once. The wait asks once more after the fence opens, so a stop made
+annotation registrar's `close()` withdraws every `DomainEventFeed` it registered a catching-up `@Projection` on before
+it stops the catch-ups it started, and every catch-up of such a feed asks whether the feed is withdrawn right after
+`catchUp()` has counted the stops. That holds whoever asks for the catch-up and on whatever thread, the projection's own
+fold included, while a catch-up of a feed the application built itself is not withdrawn. A catch-up that started just
+before `close()` either sees the withdrawal and returns without waiting, reading the store or replaying, or counted the
+stops before `close()` made its stop, which then ends it. So `close()` stops each catch-up once. The wait asks once more after the fence opens, so a stop made
 just before `liveFeedReady()` still ends it without a replay.
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an

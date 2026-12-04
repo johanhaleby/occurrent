@@ -50,10 +50,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * The withdrawal a {@code close()} makes of the background catch-ups it runs reaches only the catch-up of the feed the
- * registrar runs, not one that the projection's fold calls on another {@code DomainEventFeed}. That feed belongs to
- * code of the application, which did not ask the registrar for its catch-up, so it replays its history and goes live
- * after the close began.
+ * The withdrawal a {@code close()} makes reaches every catch-up of the feeds the registrar registered a
+ * {@code @Projection} on, and not one of a {@code DomainEventFeed} the application built itself. That feed belongs to
+ * code of the application, which did not ask the registrar for its catch-up, so a catch-up that the projection's fold
+ * calls on it replays its history and goes live after the close began.
  * <p>
  * The first feed's projection is held in its fold on a latch that ignores interrupts, and the test releases it once
  * {@code close()} waits for that catch-up, which it does only after it began. The fold then calls

@@ -16,6 +16,8 @@
 
 package org.occurrent.springboot.blocking;
 
+import io.cloudevents.CloudEvent;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
@@ -36,10 +38,14 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.springboot.blocking.LiveFeedReadyStartupFixture.SupportConfiguration;
 import org.occurrent.springboot.blocking.LiveFeedReadyStartupFixture.TestEvent;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedSubscriptionFilterException;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscriptionModel;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
@@ -48,6 +54,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -107,6 +114,19 @@ class DcbOnACatchupThenPushModelFailsAtStartupTest {
                 });
     }
 
+    @Test
+    void a_dcb_subscription_on_a_catch_up_then_push_model_subclass_that_wraps_another_catch_up_then_push_model_fails_the_context_start() {
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withUserConfiguration(SupportConfiguration.class, DcbSubscriptionConfiguration.class)
+                .withBean(SubscriptionModel.class, CatchupThenPushModelThatWrapsAnother::new)
+                .withBean(DcbSubscriptions.class, () -> dcbSubscriptionsOn(new CatchupThenPushModelThatWrapsAnother()))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(causesOf(context.getStartupFailure())).anyMatch(UnsupportedSubscriptionFilterException.class::isInstance);
+                });
+    }
+
     private static Stream<Throwable> causesOf(Throwable failure) {
         return Stream.iterate(failure, Objects::nonNull, Throwable::getCause);
     }
@@ -136,6 +156,32 @@ class DcbOnACatchupThenPushModelFailsAtStartupTest {
 
     private static CatchupThenPushSubscriptionModel catchupModel() {
         return new CatchupThenPushSubscriptionModel(historyOf("history"), new PushSubscriptionModel(), null);
+    }
+
+    // Hands every subscribe to a ManualStartSubscriptionModel around the model it wraps, so a DCB subscription is refused
+    // only when it is started, long after the startup
+    static class CatchupThenPushModelThatWrapsAnother extends CatchupThenPushSubscriptionModel implements SubscriptionModelWrapper {
+        private final CatchupThenPushSubscriptionModel wrapped = catchupModel();
+        private final SubscriptionModel subscribesWhenStarted = ManualStartSubscriptionModel.stoppedByDefault(wrapped);
+
+        CatchupThenPushModelThatWrapsAnother() {
+            super(historyOf("history"), new PushSubscriptionModel(), null);
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return subscribesWhenStarted.subscribe(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
+        public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return subscribesWhenStarted.subscribePaused(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
+        public SubscriptionModel getWrappedSubscriptionModel() {
+            return wrapped;
+        }
     }
 
     enum Composition {
