@@ -17,6 +17,7 @@
 package org.occurrent.springboot.common.internal;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.springboot.common.PushCatchupStatus;
 
 import java.util.Collections;
@@ -45,6 +46,8 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     // Ids whose state has to be recorded instead: a failure, which no model reports, and the DomainEventFeed path,
     // which has no model to ask.
     private final Map<String, CatchupStatus> recorded = new LinkedHashMap<>();
+    // For an id recorded NotStarted, what to ask whether it has gone live since through a catch-up nothing recorded
+    private final Map<String, BooleanSupplier> liveOnceReady = new LinkedHashMap<>();
 
     /**
      * Track {@code id} by asking the model it runs on where it is. Public only because the annotation processors that
@@ -103,11 +106,15 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     }
 
     /**
-     * Record that the catch-up of {@code id} ended without going live, for a feed that cannot be asked, such as one a
-     * stop ended. Processor-facing, see {@link #register}.
+     * Record that the catch-up of {@code id} ended without going live, such as one a stop ended. Processor-facing, see
+     * {@link #register}. A later catch-up that the processor doesn't run, one the application calls on the feed
+     * itself, isn't recorded, so {@code live} is asked instead, and {@link #of} answers {@link Live} once it does.
+     *
+     * @param live Answers whether the feed takes live events now, normally its {@code isReadyForLiveDelivery()}.
      */
-    public void recordNotStarted(String id) {
-        record(id, new NotStarted(id));
+    public void recordNotStarted(String id, BooleanSupplier live) {
+        Objects.requireNonNull(live, "live cannot be null");
+        record(id, new NotStarted(id), live);
     }
 
     /**
@@ -121,9 +128,18 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     }
 
     private void record(String id, CatchupStatus status) {
+        record(id, status, null);
+    }
+
+    private void record(String id, CatchupStatus status, @Nullable BooleanSupplier live) {
         Objects.requireNonNull(id, "id cannot be null");
         synchronized (lock) {
             recorded.put(id, status);
+            if (live == null) {
+                liveOnceReady.remove(id);
+            } else {
+                liveOnceReady.put(id, live);
+            }
         }
     }
 
@@ -131,17 +147,24 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     public CatchupStatus of(String id) {
         Objects.requireNonNull(id, "id cannot be null");
         final Liveness asked;
+        final CatchupStatus recordedStatus;
+        final @Nullable BooleanSupplier live;
         synchronized (lock) {
-            CatchupStatus recordedStatus = recorded.get(id);
+            recordedStatus = recorded.get(id);
             // A failure wins over anything a model would say. It is terminal, and a model forgets a replay that
             // failed, so asking would report the id as Live.
             if (recordedStatus instanceof Failed) {
                 return recordedStatus;
             }
             asked = liveness.get(id);
-            if (asked == null) {
-                return recordedStatus == null ? new Unknown(id) : recordedStatus;
+            live = liveOnceReady.get(id);
+        }
+        if (asked == null) {
+            if (recordedStatus == null) {
+                return new Unknown(id);
             }
+            // Asked outside the lock for the reason below
+            return live != null && live.getAsBoolean() ? new Live(id) : recordedStatus;
         }
         // Asked outside the lock, since these read a subscription model and holding this lock across them would tie
         // every reader of this bean to whatever that model synchronizes on.

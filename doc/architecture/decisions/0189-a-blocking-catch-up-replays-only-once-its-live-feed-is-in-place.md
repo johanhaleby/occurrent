@@ -85,11 +85,17 @@ application's to stop with `stopCatchUp()`. The wait asks once more after the fe
 50 ms, so a `stop()` and a `start(false)` can both come between two asks. A stopped flag alone can't see that, since
 the start clears it. `CatchupThenPushSubscriptionModel.stop()` marks every replay in flight, and a marked replay stops
 at its next check, in the wait, before an event, before it goes live or before it writes its marker, with no handler
-call. Only `resumeSubscription(id)` takes the mark back, and under `start(true)` the replay that stops launches a new
-one, which waits again. The handler check had the same gap before this decision, and the mark closes it too. The feed
-needs no mark, since `stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a
-stop ended is never recorded live. The annotation registrar records one that returns as live only when the feed
-answers `isReadyForLiveDelivery()`, and as `NotStarted` otherwise, which is what a stopped subscription model reports.
+call. Nothing takes the mark back, since what the replay read of the history can predate an event the stopped live
+feed dropped. Under `start(true)` the replay that stops launches a new one, which waits again. A `resumeSubscription(id)`
+that finds the marked replay still holding the id takes the id from it and launches a new one, which reads the history
+once the marked one has ended, so the two never call the handler at the same time. That covers a marked replay that
+has already decided to leave too, which would otherwise leave under `start(false)` with nothing to launch it again. The
+handler check had the same gap before this decision, and the mark closes it too. The feed needs no mark, since
+`stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a stop ended is never
+recorded live. The annotation registrar records one that returns as live only when the feed answers
+`isReadyForLiveDelivery()`, and as `NotStarted` otherwise, which is what a stopped subscription model reports. It asks
+the feed again whenever the status is read, so a later `catchUp(id)`, `catchUpAll()` or `goLive(id)` the application
+calls on the feed reads `Live` once the feed has gone live.
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread

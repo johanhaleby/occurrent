@@ -51,7 +51,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
@@ -164,6 +163,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     private interface RoutingSubscribeAction extends RegisteringSubscribable.RoutingAction {
     }
 
+    // Launches a subscription's replay. A replay launched in place of one a stop reached is given that one, and waits
+    // for it to end before it reads anything.
+    private interface ReplayLauncher {
+        Future<Boolean> launch(@Nullable Future<Boolean> stoppedReplay);
+    }
+
     private static final Logger log = LoggerFactory.getLogger(CatchupThenPushSubscriptionModel.class);
 
     // How often in a row a replay that failed on an interrupt is retried when no attempt reads further into the
@@ -185,10 +190,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Set by stop(), cleared by start(...). Read by the replay so stopping the model interrupts a replay in flight, not
     // just the live feed the replay has not handed over to yet.
     private volatile boolean stopped = false;
-    // Every replay a stop() found in flight, kept until it ends or a resumeSubscription(id) takes it back. The flag
-    // above can't tell a replay a stop reached from one launched after it, since a start(..) clears it, so a replay
-    // parked between two checks, in its wait for liveFeedReady() or in a slow handler, would otherwise run on after a
-    // stop() and a start(false) that both came while it was parked. Added and removed under the monitor.
+    // Every replay a stop() found in flight, kept until it ends or a resumeSubscription(id) takes its id. Nothing takes
+    // the mark back, since the replay's read of the history can predate an event the stopped live feed dropped. The
+    // flag above can't tell a replay a stop reached from one launched after it, since a start(..) clears it, so a
+    // replay parked between two checks, in its wait for liveFeedReady() or in a slow handler, would otherwise run on
+    // after a stop() and a start(false) that both came while it was parked. Added and removed under the monitor.
     private final Set<Future<Boolean>> replaysAStopReached = ConcurrentHashMap.newKeySet();
     // Whether the most recent start(..) asked for subscriptions to be resumed automatically. A replay that a stop
     // interrupted relaunches itself only when that answer is yes, since start(false) means the operator wants to
@@ -213,7 +219,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // interrupted and those given up after failing on an interrupt, which start(true) and resumeSubscription bring
     // back. Without this a stop during a replay was permanent, because the replay is the only thing that reaches the
     // handover (ADR 104).
-    private final ConcurrentMap<String, Supplier<Future<Boolean>>> interruptibleReplays = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, ReplayLauncher> interruptibleReplays = new ConcurrentHashMap<>();
     // The handover backing each subscription id currently registered here, so isReadyForLiveDelivery(String) can ask
     // the one component that actually owns the buffer rather than track readiness separately. Populated once, in
     // subscribe(), and kept for the id's whole lifetime (a stop-then-relaunch reuses the same handover), removed only
@@ -236,6 +242,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Runs inside a lifecycle call that found no marker lock for its id, before it moves the id. Exists so a test
     // can stand there, which nothing outside this model can.
     private volatile Runnable betweenMarkerLockLookupAndAction = () -> {
+    };
+    // Runs when a stopped replay has decided to leave and still holds its id. Exists so a test can stand there, which
+    // nothing outside this model can.
+    private volatile Runnable beforeLeavingStoppedReplay = () -> {
     };
 
     /**
@@ -357,8 +367,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // cancelSubscription(id) immediately followed by a subscribe(id, ...) never lets the old replay's completion
         // evict the new subscription's launcher out from under it, silently leaving that subscription un-relaunchable
         // by a later stop() plus start(true).
-        AtomicReference<Supplier<Future<Boolean>>> ownLaunch = new AtomicReference<>();
-        Supplier<Future<Boolean>> launch = () -> launchReplay(subscriptionId, handover, replayFilter, ownLaunch);
+        AtomicReference<ReplayLauncher> ownLaunch = new AtomicReference<>();
+        ReplayLauncher launch = stoppedReplay -> launchReplay(subscriptionId, handover, replayFilter, ownLaunch, stoppedReplay);
         ownLaunch.set(launch);
         final Future<Boolean> replay;
         // Held across the live-feed registration and everything this subscribe installs, so a cancelSubscription
@@ -372,7 +382,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             interruptibleReplays.put(subscriptionId, launch);
             // A launcher with nothing replaying is what relaunchInterruptedReplay runs, so a replay held back here
             // runs on a resume or a start(true) as an interrupted one does
-            replay = holdPaused ? CompletableFuture.completedFuture(false) : launch.get();
+            replay = holdPaused ? CompletableFuture.completedFuture(false) : launch.launch(null);
         }
         return new CatchingUpSubscription(subscriptionId, replay);
     }
@@ -417,8 +427,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Starts one replay for subscriptionId and returns its handle. Called by subscribe, and again by start(true) or
     // resumeSubscription for a replay that a stop interrupted or that was given up after failing on an interrupt.
+    // stoppedReplay is the replay a stop reached that resumeSubscription launches this replay in place of, null
+    // otherwise.
     private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,
-                                          AtomicReference<Supplier<Future<Boolean>>> ownLaunch) {
+                                          AtomicReference<ReplayLauncher> ownLaunch, @Nullable Future<Boolean> stoppedReplay) {
         // The task needs to name itself to forget(), so the entry it removes is its own rather than whatever holds
         // the id by then. Without that, a cancel followed by a re-subscribe of the same id lets this replay keep
         // going against the new subscription's entry and then delete it, silently killing the new subscription.
@@ -490,14 +502,25 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // An event published before the bind would otherwise reach neither the replay nor the queue (ADR 189).
             while (true) {
                 try {
+                    // First, so this replay and the one a stop reached never call the handler at the same time
+                    if (stoppedReplay != null && wentLive(stoppedReplay)) {
+                        // It got past its last check before the stop reached it, so the history is applied and
+                        // replaying it again would apply it twice
+                        completeIfStillOwned(subscriptionId, self.get(), () -> {
+                            forget(subscriptionId, self.get());
+                            applyPendingPauseIfAny(subscriptionId);
+                        });
+                        return true;
+                    }
                     if (!awaitLiveFeedReady(subscriptionId, handover, self.get()) && !handover.refusesPermanently()) {
                         return leaveStoppedReplay(subscriptionId, self.get());
                     }
                     break;
                 } catch (InterruptedException e) {
                     // Nothing in this model interrupts a replay thread, so this came from outside. Retried and given up
-                    // like a replay that fails on an interrupt, and a wait reads nothing, so it never counts as
-                    // getting further. The interrupt is put back on every outcome but a retry.
+                    // like a replay that fails on an interrupt, and a wait, for the replay a stop reached or for
+                    // liveFeedReady(), reads nothing, so it never counts as getting further. The interrupt is put back
+                    // on every outcome but a retry.
                     interruptedFailures++;
                     switch (afterInterruptedFailure(subscriptionId, self.get(), ownLaunch.get(), interruptedFailures, e)) {
                         case RETRY -> {
@@ -623,7 +646,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // marker write is still running. Monitor first and the lock second, matching cancelSubscription.
             whileHoldingMarkerLock(subscriptionId, () -> replayingSubscriptions.put(subscriptionId, replay));
             // A replay launched while this model is stopped is one that stop reached too, so a start(false) that
-            // clears the flag before the replay's first check leaves it for resumeSubscription(id) as well
+            // clears the flag before the replay's first check doesn't let it run
             if (stopped) {
                 replaysAStopReached.add(replay);
             }
@@ -652,6 +675,17 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                         + "feeds the model is in place.", subscriptionId));
     }
 
+    // Waits on the replay's own thread for the replay a stop reached that this replay was launched in place of. True
+    // when that one went live before the stop reached it. False when it left or threw, and this replay then runs as
+    // any relaunched one does, which fails it at once on a handover that a failure left refusing for good.
+    private static boolean wentLive(Future<Boolean> stoppedReplay) throws InterruptedException {
+        try {
+            return stoppedReplay.get();
+        } catch (ExecutionException | CancellationException e) {
+            return false;
+        }
+    }
+
     // Stopped rather than failed, so the handover is intact, nothing is marked, and the registration is kept. The
     // launcher is kept too, so start(true) replays the whole history again, which is the answer
     // CatchupProjectionFeed.stopCatchUp() already records (ADR 104). Live events in the meantime are dropped rather
@@ -659,6 +693,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // entry last is what makes "launcher present, nothing replaying" mean stopped. The same holds for a replay stopped
     // while it waited for liveFeedReady(), whose relaunch waits again.
     private boolean leaveStoppedReplay(String subscriptionId, @Nullable Future<Boolean> replay) {
+        // Package-private and a no-op in production. Lets a test stand where this replay has decided to leave and
+        // still holds its id.
+        beforeLeavingStoppedReplay.run();
         // Under the monitor with the relaunch check, so a start(true) racing this either finds the entry still here
         // and leaves it alone, or finds it gone and relaunches. Without that the start could see a replay still
         // running, do nothing, and leave a launcher no one ever calls again.
@@ -706,7 +743,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 && (stopped || shuttingDown || !startResumesSubscriptionsAutomatically)) {
             return null;
         }
-        Supplier<Future<Boolean>> launch = interruptibleReplays.get(subscriptionId);
+        ReplayLauncher launch = interruptibleReplays.get(subscriptionId);
         if (launch == null || replayingSubscriptions.containsKey(subscriptionId)) {
             return null;
         }
@@ -716,7 +753,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (liveFeed.isPaused(subscriptionId)) {
             liveFeed.resumeSubscription(subscriptionId);
         }
-        return launch.get();
+        return launch.launch(null);
     }
 
     private enum AfterInterruptedFailure {RETRY, LEFT, GIVEN_UP}
@@ -732,7 +769,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // apply the history again and again. After that many failures in a row it is given up, with the launcher kept, so
     // the handle subscribe returned throws the failure and resumeSubscription or start(true) replays again.
     private AfterInterruptedFailure afterInterruptedFailure(String subscriptionId, @Nullable Future<Boolean> replay,
-                                                            @Nullable Supplier<Future<Boolean>> launch, int failures,
+                                                            @Nullable ReplayLauncher launch, int failures,
                                                             Throwable failure) {
         boolean retry = failures <= MAX_RETRIES_AFTER_INTERRUPTED_FAILURE;
         if (retry) {
@@ -851,6 +888,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         this.betweenPauseCheckAndPause = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // Package-private for the test that stands where the field describes.
+    void runBeforeLeavingStoppedReplay(Runnable hook) {
+        this.beforeLeavingStoppedReplay = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
     private boolean isAlreadyCaughtUp(String subscriptionId) {
         return catchupMarker != null && catchupMarker.exists(subscriptionId);
     }
@@ -874,9 +916,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     /**
      * Whether the replay for {@code subscriptionId} should keep going: the model is neither shutting down nor stopped,
-     * no stop has reached this replay since it launched or since a {@link #resumeSubscription(String)} took it back,
-     * and the subscription has not been cancelled out from under it. The wait for {@code liveFeedReady()}, each event,
-     * the go-live, the marker write and the retry after an interrupt all ask this.
+     * no stop has reached this replay since it launched, and it still holds its id, which a cancel or a
+     * {@link #resumeSubscription(String)} launching a fresh replay in its place takes from it. The wait for
+     * {@code liveFeedReady()}, each event, the go-live, the marker write and the retry after an interrupt all ask this.
      */
     private boolean shouldKeepReplaying(String subscriptionId, @Nullable Future<Boolean> replay) {
         return !shuttingDown && !stopped && replay != null && !replaysAStopReached.contains(replay)
@@ -940,7 +982,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * That holds for a replay the stop reached before it noticed, one waiting for
      * {@link PushSubscriptionModel#liveFeedReady()} or running a handler. It doesn't go on once it does notice, even
      * when this start came first. It stops at its next check without a handler call, a marker or going live, and
-     * under {@code start(true)} a new replay takes its place.
+     * under {@code start(true)} a new replay takes its place. Under {@code start(false)},
+     * {@link #resumeSubscription(String)} launches the new replay, which reads the history once the stopped one has
+     * ended, so an event the stopped live feed dropped is in what it reads.
      */
     @Override
     public synchronized void start(boolean resumeSubscriptionsAutomatically) {
@@ -1017,11 +1061,27 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     @Override
     public synchronized Subscription resumeSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        // A replay a stop reached that hasn't noticed yet is taken back, so it runs on as this resume asks. Left
-        // marked, it would leave once it noticed, and only a start(true) relaunches a replay that leaves on its own.
-        Future<Boolean> inFlight = replayingSubscriptions.get(subscriptionId);
-        if (inFlight != null) {
-            replaysAStopReached.remove(inFlight);
+        // A replay a stop reached never goes on, since what it read of the history can predate an event the stopped
+        // live feed dropped. One that still holds its id, because it hasn't noticed or is on its way out, gets a fresh
+        // replay in its place, which reads the history once that one has ended. Only a start(true) relaunches a replay
+        // that ends on its own, so under start(false) nothing else would launch one and the subscription would never
+        // catch up.
+        Future<Boolean> stoppedReplay = replayingSubscriptions.get(subscriptionId);
+        if (stoppedReplay != null && replaysAStopReached.contains(stoppedReplay)) {
+            pauseRequestedDuringReplay.remove(subscriptionId);
+            if (liveFeed.isPaused(subscriptionId)) {
+                liveFeed.resumeSubscription(subscriptionId);
+            }
+            ReplayLauncher launch = interruptibleReplays.get(subscriptionId);
+            if (launch == null) {
+                // Only a replay that went live or failed drops its launcher, so it got past its last check before the
+                // stop reached it or it threw, and its own handle answers which
+                return new CatchingUpSubscription(subscriptionId, stoppedReplay);
+            }
+            // Taking the id from it is what ends it, as a cancel does, so it calls no handler after the one it may be
+            // running, writes no marker and doesn't go live
+            forget(subscriptionId, stoppedReplay);
+            return new CatchingUpSubscription(subscriptionId, launch.launch(stoppedReplay));
         }
         Future<Boolean> relaunched = relaunchInterruptedReplay(subscriptionId);
         if (relaunched != null) {

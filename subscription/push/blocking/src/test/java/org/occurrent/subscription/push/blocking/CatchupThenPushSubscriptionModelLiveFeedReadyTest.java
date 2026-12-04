@@ -28,12 +28,15 @@ import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -261,6 +264,83 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received once the live feed was ready").containsExactly("E"));
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the replay has finished").isTrue());
         assertEventsStayFor(Duration.ofSeconds(1), "E");
+    }
+
+    @Test
+    void a_resume_after_a_stop_and_a_start_false_while_a_handler_runs_replays_the_history_with_the_event_the_stopped_live_feed_dropped() {
+        // Given
+        liveFeed.liveFeedReady();
+        store.write("stream", List.of(event("A")));
+        CountDownLatch handlerEntered = new CountDownLatch(1);
+        CountDownLatch handlerReleased = new CountDownLatch(1);
+        AtomicBoolean firstEvent = new AtomicBoolean(true);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> {
+            handled.add(e.getId());
+            if (firstEvent.compareAndSet(true, false)) {
+                handlerEntered.countDown();
+                awaitUninterruptibly(handlerReleased);
+            }
+        });
+        assertThat(awaitLatch(handlerEntered)).as("handler reached by the replay").isTrue();
+
+        // When
+        model.stop();
+        store.write("stream", List.of(event("E")));
+        model.start(false);
+        Subscription resumed = model.resumeSubscription(SUBSCRIPTION_ID);
+        handlerReleased.countDown();
+
+        // Then
+        resumed.waitUntilStarted(Duration.ofSeconds(10));
+        await().atMost(10, SECONDS).until(() -> model.isReadyForLiveDelivery(SUBSCRIPTION_ID));
+        // The stopped replay delivered A before it was stopped and calls no handler after that, so the fresh read gives A again, then E
+        assertThat(handled).as("events the handler received").containsExactly("A", "A", "E");
+        assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the new replay has finished").isTrue();
+    }
+
+    @Test
+    void a_resume_after_a_stop_and_a_start_false_while_the_stopped_replay_is_leaving_replays_the_history_once_the_live_feed_is_ready() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        CountDownLatch replayLeaving = new CountDownLatch(1);
+        CountDownLatch leaveReleased = new CountDownLatch(1);
+        AtomicBoolean firstLeave = new AtomicBoolean(true);
+        model.runBeforeLeavingStoppedReplay(() -> {
+            if (firstLeave.compareAndSet(true, false)) {
+                replayLeaving.countDown();
+                awaitUninterruptibly(leaveReleased);
+            }
+        });
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        model.stop();
+        assertThat(awaitLatch(replayLeaving)).as("stopped replay on its way out").isTrue();
+
+        // When
+        model.start(false);
+        Subscription resumed = model.resumeSubscription(SUBSCRIPTION_ID);
+        leaveReleased.countDown();
+        liveFeed.liveFeedReady();
+
+        // Then
+        assertThat(resumed.waitUntilStarted(Duration.ofSeconds(10))).as("replay the resume launched went live").isTrue();
+        assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("ready for live delivery once the new replay has finished").isTrue();
+        assertThat(handled).as("events the handler received").containsExactly("E");
+        assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the new replay has finished").isTrue();
+    }
+
+    private static boolean awaitLatch(CountDownLatch latch) {
+        try {
+            return latch.await(10, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        if (!awaitLatch(latch)) {
+            throw new IllegalStateException("latch not released in time");
+        }
     }
 
     private void assertNothingHandledNorMarkedFor(Duration duration) {

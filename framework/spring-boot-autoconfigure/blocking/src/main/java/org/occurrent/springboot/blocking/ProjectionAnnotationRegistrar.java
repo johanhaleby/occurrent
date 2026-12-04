@@ -474,12 +474,14 @@ class ProjectionAnnotationRegistrar {
     }
 
     // Wrap a domain-feed replay so an application can see where it is. A DomainEventFeed is not a subscription model,
-    // so unlike the push-model path there is nothing to ask afterwards and the state has to be recorded as it happens.
+    // so unlike the push-model path it can't say whether it is catching up, and the state has to be recorded as it
+    // happens.
     // A replay that throws records neither, leaving runInBackground to record the failure instead.
     // A catch-up that returns has gone live only when the feed says so. A stopCatchUp() ends one without a replay or
     // going live, also while it waits for liveFeedReady(), and so does the withdrawal close() makes. Such a catch-up is
     // recorded NotStarted, which is what a stopped subscription model reports too, so a readiness probe never routes
-    // traffic to a read model that hasn't caught up.
+    // traffic to a read model that hasn't caught up. The feed is asked again whenever the status is read, so a later
+    // catchUp(id), catchUpAll() or goLive(id) the application calls on the feed itself reads Live once it has gone live.
     private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Runnable replay) {
         return () -> {
             withPushCatchupStatus(status -> status.recordCatchingUp(id));
@@ -487,7 +489,7 @@ class ProjectionAnnotationRegistrar {
             if (feed.isReadyForLiveDelivery()) {
                 withPushCatchupStatus(status -> status.recordLive(id));
             } else {
-                withPushCatchupStatus(status -> status.recordNotStarted(id));
+                withPushCatchupStatus(status -> status.recordNotStarted(id, feed::isReadyForLiveDelivery));
             }
         };
     }
