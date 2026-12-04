@@ -256,9 +256,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // model lock on that thread. Exists for the same reason
     private volatile Runnable betweenTheHandedCallsAndTheLock = () -> {
     };
-    // Runs on the replay thread once hold has taken its attempt out of currentAttempt, before it puts the replay in
-    // parkedReplays, with the handover lock held. Exists for the same reason
-    private volatile Runnable betweenTheRemoveAndThePark = () -> {
+    // Runs on the replay thread once hold has moved its attempt from currentAttempt to parkedReplays, before
+    // parkIfStillCurrent asks whether the replay runs again itself, with the handover lock held. Exists for the same reason
+    private volatile Runnable betweenTheParkAndTheCheck = () -> {
     };
     // Runs on the thread of a stop once it has set stopped, before it lists currentAttempt to park the replays in it.
     // Exists for the same reason
@@ -4034,6 +4034,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Read before hold takes the attempt out of currentAttempt, so a stop whose list misses it counts after this
         long listingsBefore = owner.attemptListings();
         if (hold(subscriptionId, attempt)) {
+            owner.betweenTheParkAndTheCheck.run();
             // Read after the put, so a start that allows replays from here on finds this replay parked. A start(true)
             // moves relaunchesBegun before it lists the parked replays, and a resume of the subscription clears the
             // owed park under this lock, so neither leaves this replay parked
@@ -4064,19 +4065,38 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link CatchupListener} that then threw. Called with the handover lock held.
      */
     private boolean hold(String subscriptionId, CatchupAttempt attempt) {
-        if (!currentAttempt.remove(subscriptionId, attempt)) {
+        AbstractCatchupSubscriptionModel owner = attempt.owner;
+        if (currentAttempt.get(subscriptionId) != attempt) {
             return false;
         }
-        betweenTheRemoveAndThePark.run();
+        ParkedReplay parked = new ParkedReplay(attempt.replay, attempt.done);
+        owner.beforeThePark.run();
+        boolean held;
+        // The move from currentAttempt to parkedReplays is one step under the owner's lifecycleLock, the lock a stop
+        // lists currentAttempt under, so the stop either lists the replay and waits for this handover lock or finds it
+        // parked. The put comes first, so a read under no lock, such as isPaused for a resume, finds the replay in one
+        // or both, never in neither
+        synchronized (owner.lifecycleLock) {
+            held = !attempt.replay.cancelled;
+            if (held) {
+                owner.parkedReplays.put(subscriptionId, parked);
+            }
+            if (!currentAttempt.remove(subscriptionId, attempt)) {
+                if (held) {
+                    owner.parkedReplays.remove(subscriptionId, parked);
+                }
+                return false;
+            }
+        }
         runningCatchupSubscriptions.remove(subscriptionId);
-        if (attempt.replay.cancelled) {
+        if (!held) {
             // registerOrPark no longer finds the attempt the cancel ended, whose action or thread can still run
             waitForTheDroppedReplay(subscriptionId, attempt.done);
             return false;
         }
         // Set also when a shutdown cancels the handle instead, so the attempt's thread leaves the handle as the shutdown left it
         attempt.parked = true;
-        return attempt.owner.parkUnlessShuttingDown(subscriptionId, new ParkedReplay(attempt.replay, attempt.done));
+        return owner.keptUnlessShuttingDown(subscriptionId, parked);
     }
 
     // Package-private for the test that stands where the field describes. Not public, and not part of this model's
@@ -4096,8 +4116,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
-    void runBetweenTheRemoveAndThePark(Runnable hook) {
-        this.betweenTheRemoveAndThePark = Objects.requireNonNull(hook, "hook cannot be null");
+    void runBetweenTheParkAndTheCheck(Runnable hook) {
+        this.betweenTheParkAndTheCheck = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
@@ -7265,6 +7285,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private boolean parkUnlessShuttingDown(String subscriptionId, ParkedReplay parked) {
         beforeThePark.run();
         parkedReplays.put(subscriptionId, parked);
+        return keptUnlessShuttingDown(subscriptionId, parked);
+    }
+
+    // Read after the put, so a shutdown either finds the parked replay or is found here
+    private boolean keptUnlessShuttingDown(String subscriptionId, ParkedReplay parked) {
         if (shuttingDown) {
             parkedReplays.remove(subscriptionId, parked);
             parked.replay().result.cancel(false);

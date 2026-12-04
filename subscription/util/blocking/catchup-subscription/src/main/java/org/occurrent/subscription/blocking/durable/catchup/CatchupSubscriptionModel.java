@@ -401,10 +401,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         presentCatchupModels().forEach(model -> model.runBetweenStoppedAndTheList(hook));
     }
 
-    // Package-private for the test that stands where AbstractCatchupSubscriptionModel.runBetweenTheRemoveAndThePark
+    // Package-private for the test that stands where AbstractCatchupSubscriptionModel.runBetweenTheParkAndTheCheck
     // describes, on every child. Not public, and not part of its contract
-    void runBetweenTheRemoveAndThePark(Runnable hook) {
-        presentCatchupModels().forEach(model -> model.runBetweenTheRemoveAndThePark(hook));
+    void runBetweenTheParkAndTheCheck(Runnable hook) {
+        presentCatchupModels().forEach(model -> model.runBetweenTheParkAndTheCheck(hook));
     }
 
     // Package-private for the test that stands where
