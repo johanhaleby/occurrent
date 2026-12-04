@@ -1795,7 +1795,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * for other subscriptions doesn't hold it up, also when it never returns. When it waited for such calls and a {@code shutdown()} began meanwhile, it changes
      * nothing, and the {@code waitUntilStarted} of the handle it returns answers {@code false}. With none of those calls
      * pending it runs after a {@code shutdown()} that returned normally as it did in 0.34.0, and the live delegate
-     * resumes the subscription.
+     * resumes the subscription. When a {@code shutdown()} begins while it waits for a replay of the subscription to hand
+     * over or park, or for a cancelled replay to return, it resumes nothing, and {@code waitUntilStarted} answers
+     * {@code false} the same way.
      * While code a caller supplied, such as a {@code StartAt.dynamic} function, holds either wait up, the wait ends after
      * {@link #LIFECYCLE_WAIT} as {@link #runInTurn} describes, and this throws {@link IllegalStateException} and changes
      * nothing.
@@ -1883,6 +1885,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     // found here. The model is started first when it is stopped, since the claim and this lock are
                     // given back for the start, and once it runs and the owed park is cleared, a running replay goes on
                     try (HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
+                        // Asked again once the lock is held, since a shutdown() can clear the replays and shut the live
+                        // delegate down while this waits for it
+                        if (shutDownSince(this, shutdownsBegunBefore)) {
+                            return null;
+                        }
                         startsFirst = startsTheModel(subscriptionId, mayStart, started);
                         if (!startsFirst) {
                             // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
@@ -1910,8 +1917,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
                 awaitTheCancelledReplay(subscriptionId, whatChanged);
                 // Asked again after the StartAt.dynamic(..) function replayToResume asks, which can pause or cancel the
-                // subscription on this thread, since the claim is reentrant
-                if (owed != null && !owed.stillOwed(this)) {
+                // subscription on this thread, since the claim is reentrant. And whether a shutdown() began while this
+                // waited for a cancelled replay, or for the handover lock of a parked replay, since a shutdown() can
+                // shut the live delegate down meanwhile
+                if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
                 }
                 Subscription resumed = resumeTheLiveDelegateAsRead(read);
