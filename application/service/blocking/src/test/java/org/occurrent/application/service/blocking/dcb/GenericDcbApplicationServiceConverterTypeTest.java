@@ -84,22 +84,13 @@ class GenericDcbApplicationServiceConverterTypeTest {
     }
 
     @Test
-    void refuses_to_append_when_the_converter_writes_a_type_with_whitespace_around_it_and_writes_nothing() {
+    void appends_when_the_converter_writes_a_type_with_whitespace_around_it_that_getCloudEventType_returns() {
         var applicationService = serviceWith(new FixedTypeConverter("OrderPlaced "));
-        AtomicInteger decisions = new AtomicInteger();
 
-        assertThatThrownBy(() -> applicationService.execute(DcbCriteria.tags(TAG), events -> {
-            decisions.incrementAndGet();
-            return List.of(new OrderPlaced("1"));
-        }))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("\"OrderPlaced \"")
-                .hasMessageContaining("whitespace around it")
-                .hasMessageContaining("Nothing was written");
+        Optional<DcbAppendResult> result = applicationService.execute(DcbCriteria.tags(TAG), events -> List.of(new OrderPlaced("1")));
 
-        assertThat(decisions).hasValue(1);
-        assertThat(eventStore.read(DcbCriteria.all()).events()).isEmpty();
-        assertThat(eventStore.all()).isEmpty();
+        assertThat(result).isPresent();
+        assertThat(eventStore.read(DcbCriteria.all()).events()).extracting(CloudEvent::getType).containsExactly("OrderPlaced ");
     }
 
     @Test
@@ -182,26 +173,6 @@ class GenericDcbApplicationServiceConverterTypeTest {
                 .hasMessageContaining(OrderShipped.class.getName())
                 .hasMessageNotContaining(OrderPlaced.class.getName())
                 .hasMessageContaining("which is blank")
-                .hasMessageContaining("Nothing was written");
-
-        assertThat(decisions).hasValue(1);
-        assertThat(eventStore.read(DcbCriteria.all()).events()).isEmpty();
-        assertThat(eventStore.all()).isEmpty();
-    }
-
-    @Test
-    void refuses_to_append_when_only_a_later_event_is_converted_to_a_type_with_whitespace_around_it_and_writes_nothing() {
-        var applicationService = orderEventServiceWith(new PerClassTypeConverter("OrderShipped ", "OrderShipped "));
-        AtomicInteger decisions = new AtomicInteger();
-
-        assertThatThrownBy(() -> applicationService.execute(DcbCriteria.tags(TAG), events -> {
-            decisions.incrementAndGet();
-            return List.of(new OrderPlaced("1"), new OrderShipped("1"));
-        }))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(OrderShipped.class.getName())
-                .hasMessageNotContaining(OrderPlaced.class.getName())
-                .hasMessageContaining("whitespace around it")
                 .hasMessageContaining("Nothing was written");
 
         assertThat(decisions).hasValue(1);

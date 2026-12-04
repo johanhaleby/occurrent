@@ -52,7 +52,7 @@ import java.util.function.Supplier;
  * The converter's {@link CloudEventConverter#getCloudEventType(Class)} must return the CloudEvent type its
  * {@link CloudEventConverter#toCloudEvent(Object)} writes for that class, since a DCB criterion built from a class reads
  * by that type. {@code execute} refuses an append with an {@link IllegalStateException} when a converted event has
- * another type, or a blank type or one with whitespace around it, before it writes any of the events.
+ * another type, or a blank type, before it writes any of the events.
  */
 @NullMarked
 public class GenericDcbApplicationService<E> implements DcbApplicationService<E> {

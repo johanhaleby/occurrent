@@ -5353,8 +5353,8 @@ The blocking and the reactor `GenericDcbApplicationService` now compare each con
 `getCloudEventType` of its class before they append. When one differs, `execute` throws an `IllegalStateException`
 that names the class and both types, and writes none of the events. It also throws when the converter returns another
 number of CloudEvents than it was given domain events.
-It also throws when a type the converter writes is blank or has whitespace around it, since `DcbCriterion` refuses such
-a type and no criterion could name the event.
+It also throws when a type the converter writes is blank, since `DcbCriterion` refuses a blank type and no criterion
+could name the event.
 
 The check runs on every append, whatever the command's criteria, so a command whose criteria name only tags or type
 strings you wrote yourself is refused too. `execute` calls `getCloudEventType` for the class of every event it appends,
@@ -5384,9 +5384,8 @@ id, so changing what `getCloudEventType` returns gives that subscription a new i
 finds the position it stored under the old id. The fix does not replay the events that subscription missed while its
 getter and writer disagreed, and whether it receives them depends on where it starts under its new id.
 
-A converter that writes a blank type, or one with whitespace around it, already agrees with its getter, and the append still
-throws. Make `toCloudEvent` and `getCloudEventType` return a type that isn't blank and has no whitespace around it.
-[The next section](#a-dcb-criterion-refuses-a-type-with-whitespace-around-it) says what happens to the events already stored.
+A converter that writes a blank type already agrees with its getter, and the append still throws. Make `toCloudEvent`
+and `getCloudEventType` return a type that isn't blank.
 
 ## A DCB criterion refuses a type with whitespace around it
 
@@ -5398,6 +5397,5 @@ still stripped as before.
 
 ### What to do
 
-Remove the whitespace from the type you pass in, or from the converter or type mapper that returns it. Events already
-stored with a padded or blank type were never read by a criterion that names a type, and still aren't. A criterion with
-tags only reads them as before.
+Remove the whitespace from the type you pass to the criterion. Events already stored with a padded or blank type were
+never read by a criterion that names a type, and still aren't. A criterion with tags only reads them as before.
