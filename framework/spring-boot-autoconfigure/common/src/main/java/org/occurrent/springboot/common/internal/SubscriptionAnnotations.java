@@ -134,10 +134,10 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The parameters of a subscription handler plus the {@link Filter} that selects the events it subscribes to,
-     * resolved together from the annotated method.
+     * The parameters of a subscription handler plus the {@link Filter} that selects the events it subscribes to and
+     * the CloudEvent types that filter names, resolved together from the annotated method.
      */
-    public record ResolvedTypeFilter(List<HandlerParameter> parameters, Filter filter) {
+    public record ResolvedTypeFilter(List<HandlerParameter> parameters, Filter filter, List<String> cloudEventTypes) {
     }
 
     /**
@@ -175,7 +175,7 @@ public final class SubscriptionAnnotations {
                     .toList();
             filter = new Filter.CompositionFilter(OR, typeFilters);
         }
-        return new ResolvedTypeFilter(parameters, filter);
+        return new ResolvedTypeFilter(parameters, filter, cloudEventTypes);
     }
 
     /**
@@ -202,14 +202,28 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * Whether the handler can take {@code event}, meaning the event is an instance of the type its event parameter
-     * declares. The CloudEvent type filter alone does not settle it, because a {@code CloudEventTypeMapper} may map a
-     * whole sealed hierarchy onto one CloudEvent type. A handler for one subtype then gets its siblings too, each read
-     * back as its own class. A handler is invoked only with an event this accepts, and an event it refuses is skipped,
-     * so the subscription moves on to the next event instead of failing on a sibling the handler never takes.
+     * Returns the test a registrar runs on each event before it calls the handler, true for an event to skip. An event
+     * is skipped only when it is not an instance of the type the handler's event parameter declares and its class has
+     * a CloudEvent type that {@code subscribedCloudEventTypes} contains. That is a sibling of the handler's type that
+     * a {@code CloudEventTypeMapper} gave the same CloudEvent type, as it does when it maps a whole sealed hierarchy
+     * onto one type. A {@code null} and an event of any other class are not skipped. The handler is called, and when it
+     * can't take the event the call fails, so a durable subscription does not move past an event the handler never
+     * handled.
      */
-    public static boolean handles(List<HandlerParameter> parameters, Object event) {
-        return eventTypeOf(parameters).isInstance(event);
+    @SuppressWarnings("unchecked")
+    public static <E> Predicate<Object> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
+        Class<?> parameterType = eventTypeOf(parameters);
+        Set<String> subscribed = Set.copyOf(subscribedCloudEventTypes);
+        return event -> {
+            if (event == null || parameterType.isInstance(event)) {
+                return false;
+            }
+            try {
+                return subscribed.contains(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
+            } catch (RuntimeException classWithNoCloudEventType) {
+                return false;
+            }
+        };
     }
 
     /**
