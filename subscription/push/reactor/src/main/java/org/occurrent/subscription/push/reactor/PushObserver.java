@@ -27,7 +27,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * missing declared event type or a type-mapping typo can be told apart from a saga or projection that received an
  * event and chose not to act on it. {@code accept(...)} itself stays silent about all of these by design, see ADR
  * 104. A filter or an action that fails in a way this model does not catch skips this call entirely, and the
- * paragraph below names those failures.
+ * paragraph below names those failures. The action is what the model registers for a subscription, and the handler
+ * is the function a caller passes to {@code subscribe(..)}, which the action hands the event to.
  * <p>
  * The filter is run inside a catch of {@link RuntimeException} and {@link AssertionError}, and an action's failure
  * is caught whatever it is, apart from an {@link Error} other than an {@link AssertionError}. An undeclared checked
@@ -35,8 +36,19 @@ import org.occurrent.subscription.RoutingOutcome;
  * observer never told. Every other event reaches this call once, whether or not a handler ends up running.
  * {@code outcome} is {@link RoutingOutcome#DELIVERED}
  * only when the model is running, a currently registered, unpaused subscription's filter accepted the event, and
- * the action ran rather than refusing the event before attempting it, independent of whether that handler then
- * completes or errors, apart from the {@link Error} named above, which reports nothing at all. With a
+ * the action ran and neither refused the event before attempting it nor declined it by completing with
+ * {@code false}, independent of whether that handler then completes or errors, apart from the {@link Error} named
+ * above, which reports nothing at all. An action that declined the event that way reports
+ * {@link RoutingOutcome#DEFERRED} instead. Have the broker deliver that event again, and know the handler may already
+ * have run for it, so a handler with side effects has to tolerate running more than once for the same event. A
+ * {@link CatchupThenPushSubscriptionModel} in front declines an event it refuses rather than buffers while it
+ * replays, and the handler has not run for it then. It also declines an event after the handler has run for it,
+ * when a replay holds back what the handler wrote while handling that event. Once what the handler wrote is
+ * applied, that model adds the event's id and source to an in-memory set it keeps for that handover, and skips an
+ * offer whose id and source are in the set. The set holds the last {@code dedupCacheSize} entries added and drops
+ * the oldest first, so an offer after that many later events were added, after a restart, or to a new handover
+ * runs the handler again.
+ * With a
  * {@link CatchupThenPushSubscriptionModel} in front, an event written from inside its handler is reported
  * {@link RoutingOutcome#DELIVERED} once it is queued, before the handler has run for it. It is queued behind that
  * handler. When a replayed event's handler wrote it, it is applied after the rest of the replayed events and before
@@ -54,8 +66,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * {@link RoutingOutcome}'s values are kept apart rather than collapsed back into a single flag. Read that enum for
  * what each of them asks a caller to do next, since offering the event again, applying a failure policy and
  * stopping for good are three different answers. The outcome shares the same
- * filter evaluation the actual dispatch
- * decision is made from, so the two can never disagree, and no lifecycle transition landing between the evaluation
+ * filter evaluation the decision to call the
+ * action is made from, so the two can never disagree, and no lifecycle transition landing between the evaluation
  * and this call can change which outcome is reported.
  * <p>
  * A filter that throws while being evaluated (a supplied {@code DataFieldReader} can) never gets to answer whether
@@ -71,12 +83,14 @@ import org.occurrent.subscription.RoutingOutcome;
  * from being routed.
  * <p>
  * An {@link InterruptedException} is caught like any other, and the interrupt flag is set again on whichever
- * thread ran the observer. Which thread that is depends on the report. The ones decided before the registered
- * handler is dispatched, {@link RoutingOutcome#UNAVAILABLE}, {@link RoutingOutcome#FILTERED} and a filter
- * failure's {@link RoutingOutcome#NOT_DELIVERABLE}, run on the thread that subscribed. The ones decided after it,
- * {@link RoutingOutcome#DELIVERED}, {@link RoutingOutcome#DEFERRED} and a refusal's own outcome, run on whichever
- * thread that handler's {@link reactor.core.publisher.Mono} signalled on. In a batch, the subscription for one
- * event happens on the thread the event before it finished on.
+ * thread ran the observer. Which thread that is depends on what the report was decided from. The ones decided
+ * without calling the action, {@link RoutingOutcome#UNAVAILABLE}, {@link RoutingOutcome#FILTERED} and a filter
+ * failure's {@link RoutingOutcome#NOT_DELIVERABLE}, run on the thread that subscribed. So do the ones decided from
+ * an action that threw instead of returning a {@link reactor.core.publisher.Mono}, whether it threw a refusal or
+ * any other exception, since the error is raised as the model's {@code Mono} is subscribed to. The ones decided
+ * from the {@code Mono} the action returned, {@link RoutingOutcome#DELIVERED}, {@link RoutingOutcome#DEFERRED} and a
+ * refusal's own outcome, run on whichever thread that {@code Mono} signalled on. In a batch, the subscription for
+ * one event happens on the thread the event before it finished on.
  * <p>
  * A pooled worker clears a stray flag before its next task, so the caller may never see an interrupt the observer
  * raised. An observer that needs one to reach the caller has to record it itself.
@@ -91,8 +105,8 @@ import org.occurrent.subscription.RoutingOutcome;
  * <p>
  * The returned {@link reactor.core.publisher.Mono} from {@link PushSubscriptionModel#accept(CloudEvent)} is cold, so
  * "once per event" means once per subscription to it, not once per event handed to {@code accept(..)}. Subscribing
- * twice to the same {@code Mono} observes and, if eligible, dispatches the same event twice, the same way
- * {@code route(CloudEvent)} already re-dispatches on a resubscription.
+ * twice to the same {@code Mono} observes the event twice and, if eligible, calls its action twice, the same way
+ * {@code route(CloudEvent)} calls it again on a resubscription.
  * <p>
  * The default, {@link #noop()}, changes nothing for existing code, and {@link PushSubscriptionModel} skips both this
  * call and the match check entirely when no other observer is configured.

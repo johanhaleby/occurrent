@@ -87,22 +87,25 @@ public enum RoutingOutcome {
      * model's {@code acceptOrDefer(..)} returns this refusal without throwing its cause.
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
-     * refused an event that handler fed back into the same engine while handling the reported event.
+     * refused an event that handler fed back into the same engine while handling the reported event. A blocking one
+     * reports it when its handler threw a {@link RuntimeException} after the catch-up had failed for good, and the
+     * subscription was cancelled or the model shut down while the handler ran.
      */
     NOT_DELIVERABLE,
 
     /**
      * The event reached a registration whose target cannot accept it yet, a catch-up-then-live engine still
      * replaying, say. Never a stand-in for {@link #NOT_DELIVERABLE} or {@link #REFUSED}. Nothing here is broken,
-     * wrong, or permanently undeliverable, so a caller must redeliver rather than park or discard. Safe to retry
+     * wrong, or permanently undeliverable, so a caller must redeliver rather than park or discard. A caller may retry
      * arbitrarily many times, though a target that is stopped rather than merely replaying needs an operator to
-     * restart it, redelivery alone will not resolve that case. Each attempt is evaluated fresh and the underlying
-     * engine skips what it has already applied.
+     * restart it, redelivery alone will not resolve that case. Each attempt is evaluated fresh.
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when a
-     * replay holds back an event that handler fed back into the same engine while handling the reported event. The
-     * engine records the reported event as applied once the events fed back are applied, so a redelivery after that
-     * does not run the handler again.
+     * replay holds back an event that handler fed back into the same engine while handling the reported event.
+     * <p>
+     * The handler may already have run for a deferred event, and it can run again when the event is offered again, so
+     * a handler with side effects has to tolerate that. Which offers the target skips, and for how long, is the
+     * target's to say, so read the javadoc of the model or feed that reported this outcome.
      */
     DEFERRED,
 
@@ -143,7 +146,8 @@ public enum RoutingOutcome {
      * <p>
      * On the reactor stack a catch-up-then-live engine also reports this outcome after its handler has run, when it
      * refused an event that handler fed back into the same engine while handling the reported event, and its refusal
-     * is permanent.
+     * is permanent. A blocking one reports it when its handler threw a {@link RuntimeException} after the catch-up
+     * had failed for good, unless the subscription was cancelled or the model shut down while the handler ran.
      */
     REFUSED;
 

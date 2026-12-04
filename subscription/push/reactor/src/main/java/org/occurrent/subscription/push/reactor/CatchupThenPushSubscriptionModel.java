@@ -287,10 +287,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // lost. PushSubscriptionModel.accept(..), the write path, buffers through acceptReportingDelivery(..).
         // PushSubscriptionModel.acceptOrDefer(..), a broker path that can redeliver, uses acceptIfLive(..)
         // instead, which refuses a payload arriving before the handover is live rather than buffering it, reported
-        // as RoutingOutcome.DEFERRED. Only the dedicated pre-dispatch exception is wrapped as a Refusal, so
+        // as RoutingOutcome.DEFERRED. Only this handover's own pre-dispatch exception is wrapped as a Refusal, so
         // routeReportingMatch reports NOT_DELIVERABLE or REFUSED for it, whichever handover.refusesPermanently()
-        // decides, and DELIVERED for a handler's own exception, the same one-evaluation fix the blocking stack
-        // already has.
+        // decides, and DELIVERED for a handler's own exception. The blocking stack refuses any
+        // RuntimeException once its catch-up has failed for good, and reports REFUSED only while the handover is still
+        // registered for the id.
         RegisteringSubscribable.RoutingAction routingAction = (cloudEvent, bufferIfNotLive) ->
                 (bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent))
                 .onErrorMap(ReactiveHandover.PreDispatchRefusalException.class, e -> e.thrownBy(handover)
