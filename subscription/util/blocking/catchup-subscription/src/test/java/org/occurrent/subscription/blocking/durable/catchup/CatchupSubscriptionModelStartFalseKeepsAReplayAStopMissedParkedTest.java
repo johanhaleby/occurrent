@@ -197,11 +197,23 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(model.isPaused(X)).as("whether x reads as paused after start(true)").isFalse();
     }
 
+    // A fresh model has begun no relaunch, so the count a stop snapshots when it lists equals the count the replay reads
+    // afterwards whether or not the stop snapshots it. One stop and start(true) with no replay moves the count above that
+    // initial 0, so only a snapshot taken at the listing keeps the two apart. The one-shot hold of the stop is spent
+    // for the cycle and given back
+    private void beginARelaunchBeforeTheRace() {
+        stopHeld.set(true);
+        model.stop();
+        model.start(true);
+        stopHeld.set(false);
+    }
+
     // The replay of x is held in its action after its first event, or in the handover under its lock. A stop then sets
     // the stopped flag and is held before it lists the current attempts, and the replay reads the model as stopped and is
     // held between leaving the current attempts and its park. The stop comes back still held, so the caller releases it,
     // after which it lists no replay of x.
     private CompletableFuture<@Nullable Throwable> aStopThatMissesTheReplayOfX(List<CloudEvent> history, String parkedFrom) throws Exception {
+        beginARelaunchBeforeTheRace();
         boolean fromTheEnd = parkedFrom.equals("endReplayIfStillCurrent");
         if (fromTheEnd) {
             AtomicBoolean heldInTheHandover = new AtomicBoolean();
