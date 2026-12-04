@@ -173,7 +173,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         CompletableFuture<Boolean> resumeHeldUntilTheTakeoverWentLive = new CompletableFuture<>();
         storage.beforeEachRead = () -> {
             if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume") && !resumeHeldUntilTheTakeoverWentLive.isDone()) {
-                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isRunning(ID)));
+                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isLive(ID)));
             }
         };
         armed.set(true);
