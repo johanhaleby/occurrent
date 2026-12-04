@@ -354,14 +354,14 @@ class ProjectionAnnotationRegistrar {
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
             if (pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady())) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), pending.feed(), () -> pending.feed().catchUpAll()),
+                runTrackedOnThisThread(recordingProgress(pending.id(), () -> pending.feed().catchUpAll()),
                         pending.feed()::stopCatchUp);
             } else {
                 // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
                 // that wants the replay off its own thread can run catchUpAll() on a thread it owns. This is that
                 // caller: the registrar is what knows the startupMode, so it is what decides the threading.
                 runInBackground("occurrent-domain-feed-catchup", pending.id(),
-                        recordingProgress(pending.id(), pending.feed(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
+                        recordingProgress(pending.id(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
                                 pending.feed()::catchUpAll)), pending.feed()::stopCatchUp, true);
             }
         }
@@ -474,23 +474,13 @@ class ProjectionAnnotationRegistrar {
     }
 
     // Wrap a domain-feed replay so an application can see where it is. A DomainEventFeed is not a subscription model,
-    // so unlike the push-model path it can't say whether it is catching up, and the state has to be recorded as it
-    // happens.
+    // so unlike the push-model path there is nothing to ask afterwards and the state has to be recorded as it happens.
     // A replay that throws records neither, leaving runInBackground to record the failure instead.
-    // A catch-up that returns has gone live only when the feed says so. A stopCatchUp() ends one without a replay or
-    // going live, also while it waits for liveFeedReady(), and so does the withdrawal close() makes. Such a catch-up is
-    // recorded NotStarted, which is what a stopped subscription model reports too, so a readiness probe never routes
-    // traffic to a read model that hasn't caught up. The feed is asked again whenever the status is read, so a later
-    // catchUp(id), catchUpAll() or goLive(id) the application calls on the feed itself reads Live once it has gone live.
-    private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Runnable replay) {
+    private Runnable recordingProgress(String id, Runnable replay) {
         return () -> {
             withPushCatchupStatus(status -> status.recordCatchingUp(id));
             replay.run();
-            if (feed.isReadyForLiveDelivery()) {
-                withPushCatchupStatus(status -> status.recordLive(id));
-            } else {
-                withPushCatchupStatus(status -> status.recordNotStarted(id, feed::isReadyForLiveDelivery));
-            }
+            withPushCatchupStatus(status -> status.recordLive(id));
         };
     }
 
@@ -949,13 +939,13 @@ class ProjectionAnnotationRegistrar {
                 if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
                     // be called long after close() has returned.
-                    return runTrackedOnThisThread(recordingProgress(id, feed, () -> feed.catchUp(id)), feed::stopCatchUp);
+                    return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);
                 } else {
                     // Same treatment as auto mode, or startAll() would block for a full replay on a projection that
                     // asked for BACKGROUND, or for a liveFeedReady() call that may never come. Reported as started once the replay thread is running, which is what
                     // BACKGROUND asks for, and not reported at all when close() refused that thread.
                     return runInBackground("occurrent-domain-feed-catchup", id,
-                            recordingProgress(id, feed, retryingAfterInterruptedFailure(id, feed, () -> feed.catchUp(id))),
+                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, () -> feed.catchUp(id))),
                             feed::stopCatchUp, true);
                 }
             });

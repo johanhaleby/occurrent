@@ -55,13 +55,14 @@ the topology creates the queue and its bindings before the source is built. `Kaf
 
 **The wait sits in front of `BlockingHandover`.** `CatchupThenPushSubscriptionModel` waits on the replay's own thread,
 before `handover.catchUp(..)`, so the store head the replay records is read after the bind. `CatchupProjectionFeed`
-waits in `catchUp()` on the calling thread, before `handover.catchUp(..)`. `BlockingHandover` gains only
-`leaveLiveUntilNextCatchUp()`, which the next section uses, so the handover rules of ADRs 131, 177 and 187 apply
-unchanged once the wait is over.
+waits in `catchUp()` on the calling thread, before `handover.catchUp(..)`. Nothing inside `BlockingHandover` changes,
+so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is over.
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
-whether the attempt still owns its id, every 50 ms. After a stopped wait the subscription is in the state a stopped
+whether the attempt still owns its id, every 50 ms. A `start(..)`, `start(false)` included, made before the next ask
+overtakes the stop, and the replay runs once `liveFeedReady()` is called, as a replay a stop had not reached did in
+0.34.0. It loses no events. After a stopped wait the subscription is in the state a stopped
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
 again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only
 a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
@@ -82,44 +83,10 @@ of its own catch-ups once, and waits only for those. A catch-up the application 
 application's to stop with `stopCatchUp()`. The wait asks once more after the fence opens, so a stop made just before
 `liveFeedReady()` still ends it without a replay.
 
-**A stop that reaches a waiting catch-up ends it, whatever comes before the catch-up notices.** The wait asks every
-50 ms, so a `stop()` and a `start(false)` can both come between two asks. A stopped flag alone can't see that, since
-the start clears it. `CatchupThenPushSubscriptionModel.stop()` marks every replay in flight, and a marked replay stops
-at its next check, in the wait, before an event, before it goes live or before it writes its marker, with no handler
-call. Nothing takes the mark back, since what the replay read of the history can predate an event the stopped live
-feed dropped. Under `start(true)` the replay that stops launches a new one, which waits again. A `resumeSubscription(id)`
-that finds the marked replay still holding the id takes the id from it and launches a new one, which reads the history
-once the marked one has ended, so the two never call the handler at the same time. That covers a marked replay that
-has already decided to leave too, which would otherwise leave under `start(false)` with nothing to launch it again. A
-replay the stop reached after its last check goes live, and its marker check can skip the write, so going live proves
-nothing. It ends as a stopped replay does, with its launcher kept, and the new replay skips the history only when
-that one finished writing its marker before the stop reached it. The replay asks again once its write is done, and a
-write the stop reached first doesn't count, whatever the store holds. Until the new replay has read the history, its
-live events are buffered, or refused to a broker, rather than handed to the handler. `resumeSubscription(id)` and
-`start(true)` take the handover out of live with `leaveLiveUntilNextCatchUp()` before they unpause the registration,
-and a replay does the same before each `catchUp(..)`, so the handler gets an id's events in store order. Applying an
-event twice is acceptable here and skipping one is not. The handler check had the same gap before this decision, and
-the mark closes it too.
-
-**Each id has a lock of its own, taken before the model's monitor and never after it.** The first call that touches
-an id creates it, `cancelSubscription(id)` included, so a cancel and a first `subscribe` of the same id always meet on
-it. The replay reads the marker, writes it and asks again after the write on that lock, on its own thread.
-`cancelSubscription(id)` deletes the marker on it and takes the monitor only once it has, for the removal. So a slow
-store holds up a cancel of the same id and that id's replay, and no lifecycle call of another id. Nothing else takes
-the lock. The model calls no listener and no handler while it holds the monitor or a lock of an id, so a
-`CatchupListener` that calls back into the model waits for nothing the model holds. `catchupStarted` is called on the
-replay's own thread before anything it delivers, once the call for the replay that took the id before it has been
-made, and only while the replay still holds the id. The feed needs no mark, since
-`stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a stop ended is never
-recorded live. The annotation registrar records one that returns as live only when the feed answers
-`isReadyForLiveDelivery()`, and as `NotStarted` otherwise, which is what a stopped subscription model reports. It asks
-the feed again whenever the status is read, so a later `catchUp(id)`, `catchUpAll()` or `goLive(id)` the application
-calls on the feed reads `Live` once the feed has gone live.
-
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
-interrupted. The annotation registrar retries a `BACKGROUND` catch-up only when it throws on an interrupted thread, so
-a return would leave a catch-up that never replayed with no retry. On
+interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
+when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. On
 `CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
 retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
 
@@ -144,9 +111,7 @@ subscription model. When it answers `false`, the start doesn't wait, the catch-u
 the call is made, and the registrar logs one warning that names the id and `liveFeedReady()`. A source built after the
 refresh, in an `ApplicationRunner` or an `ApplicationReadyEvent` listener, can't be built until the refresh is done,
 so a wait there would hold the startup for good. `liveFeedReady()` can't be undone, so a `true` answer stays true. A
-push `@Saga` that catches up in the background fires its timers only while the model answers
-`isReadyForLiveDelivery(id)`, so it fires none before its catch-up has gone live and none once that catch-up has
-failed, when its registration stays to refuse every live event. A startup waits for the source at all because the fence is before the replay's first read. Moving the fence after the
+startup waits for the source at all because the fence is before the replay's first read. Moving the fence after the
 history was considered and left for a later change.
 
 With the fence, every order of the bind and the subscribe reads like the order in which the source is built first. A
