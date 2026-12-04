@@ -1919,6 +1919,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             return null;
                         }
                         startsFirst = startsTheModel(subscriptionId, mayStart, started);
+                        // And once the wrapped model has answered, since a shutdown() can shut the live delegate down
+                        // while it is asked
+                        if (shutDownSince(this, shutdownsBegunBefore)) {
+                            return null;
+                        }
                         if (!startsFirst) {
                             // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
                             clearTheParkOwedBy(subscriptionId);
@@ -1958,22 +1963,35 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
-    // stop missed or gave up on still runs, since that replay parks once it finds the model stopped
+    // stop missed or gave up on still runs, since that replay parks once it finds the model stopped. Decided from this
+    // model's own state first, so a resume of a running model asks the wrapped model nothing. The wrapped model's
+    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && stopped && (isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+        return mayStart && !started && stopped && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
     }
 
-    // Run once a resume that hasn't started this model gives up waiting for the claim, with the model lock held and the
-    // claim not. Starts a model startsTheModel says the resume starts, so a stopped model is started by the time the
-    // resume throws, as resumeSubscription(id) says, unless a shutdown() has begun since the resume began. Decided under
-    // the handover lock, as in resumeAlone. The wait for that lock and the wrapped model's isPaused(id) count as waits
-    // for one subscription, since the call that kept the claim can hold either up, so a shutdown() goes on past them
+    // Run once a resume that hasn't started this model gives up waiting for the claim, with the claim not held. Starts a
+    // model startsTheModel says the resume starts, so a stopped model is started by the time the resume throws, as
+    // resumeSubscription(id) says, unless a shutdown() has begun since the resume began. Starts nothing and waits for
+    // nothing more for a running model, or on a thread without the model lock, such as a CatchupListener's, which
+    // can't start it. Under the model lock the wait for the handover lock gives up after LIFECYCLE_WAIT, and the start
+    // waits for no other lifecycle call. Decided under the handover lock, as in resumeAlone. The wait for that lock and
+    // the wrapped model's isPaused(id) count as waits for one subscription, since the call that kept the claim can hold
+    // either up, so a shutdown() goes on past them
     private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
+        if (!mayStart || !stopped || !holdsTheModelLock() || shutDownSince(this, shutdownsBegunBefore)) {
+            return false;
+        }
         boolean starts;
         try (HandoverLock ignored = lockHandoverWithoutTheClaim(subscriptionId, NOTHING_CHANGED)) {
-            starts = !shutDownSince(this, shutdownsBegunBefore) && whileWaitingForOneSubscription(() -> startsTheModel(subscriptionId, mayStart, false));
+            starts = !shutDownSince(this, shutdownsBegunBefore) && startsTheModel(subscriptionId, mayStart, false);
         }
         return starts && startForTheResume(shutdownsBegunBefore);
+    }
+
+    // Whether this thread holds the model lock the children of a dispatcher share
+    boolean holdsTheModelLock() {
+        return modelLock.isHeldByCurrentThread();
     }
 
     // Whether this model, rather than another child of the same dispatcher, runs a replay for the subscription. A
@@ -2200,7 +2218,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // of it is under way the stored position alone decides, whatever the live delegate reports as paused
     private boolean mayReplayToResume(String subscriptionId, @Nullable Subscribed made) {
         return made != null && made.owner() == this && !shuttingDown
-               && (cancelsUnderWay.containsKey(subscriptionId) || getWrappedSubscriptionModel().isPaused(subscriptionId));
+               && (cancelsUnderWay.containsKey(subscriptionId) || liveDelegateIsPaused(subscriptionId));
+    }
+
+    // The wrapped model's isPaused(id), as a wait for one subscription, so a shutdown() waiting for the model lock shuts
+    // the live delegate down while a live delegate holds the call up
+    private boolean liveDelegateIsPaused(String subscriptionId) {
+        return whileWaitingForOneSubscription(() -> getWrappedSubscriptionModel().isPaused(subscriptionId));
     }
 
     /**
@@ -2873,7 +2897,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Whether takeOverIfAsked starts the takeover that made records. True once the live delegate holds the subscription
     // paused after this model answered that it takes it over, also before the live delegate has told this model
     private boolean takeOverIsDue(String subscriptionId, HandedOver made) {
-        return made.takingOver().get() || made.takeOverAsked().get() && getWrappedSubscriptionModel().isPaused(subscriptionId);
+        return made.takingOver().get() || made.takeOverAsked().get() && liveDelegateIsPaused(subscriptionId);
     }
 
     // Whether this model, rather than another child of the same dispatcher, runs or holds a replay for the subscription,
@@ -3272,14 +3296,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 : "The subscription stays paused meanwhile.";
     }
 
-    // Where the subscription is once no replay of this model resumes it, and what resumes it, for a log
+    // Where the subscription is once no replay of this model resumes it, and what resumes it, for a log. The live
+    // delegate is asked as a wait for one subscription, as in liveDelegateIsPaused
     private String whenNoReplayResumesIt(String subscriptionId) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         if (hasParkedReplay(subscriptionId)) {
             return "The subscription stays paused until it is resumed or start(true) is called on this model, which runs the replay it holds again.";
-        } else if (liveDelegate.isRunning(subscriptionId)) {
+        } else if (whileWaitingForOneSubscription(() -> liveDelegate.isRunning(subscriptionId))) {
             return "The subscription model runs the subscription.";
-        } else if (liveDelegate.isPaused(subscriptionId)) {
+        } else if (liveDelegateIsPaused(subscriptionId)) {
             return "The subscription model holds the subscription paused until it is resumed. Resuming it through the catch-up replays from the position stored for it when that is one the catch-up replays from, and otherwise resumes it where the subscription model holds it. If the subscription model loses that position again, cancel the subscription, which deletes any checkpoint stored for it, and subscribe it again. "
                    + SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT;
         }
