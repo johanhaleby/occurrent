@@ -479,8 +479,79 @@ class LiveStartLosingSubscriptionModelTest {
         }
     }
 
+    /**
+     * An open a cancel took the place of while its first open was held never evaluates the start position function,
+     * as the function saves the checkpoint the cancel deleted.
+     */
+    @Test
+    @Timeout(60)
+    void a_cancel_while_the_first_open_is_held_keeps_the_open_from_evaluating_the_start_position_function() throws Exception {
+        // Given a model of its own that keeps every open, and a start position function that counts its calls
+        String cancelledId = "cancelled-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        AtomicInteger evaluations = new AtomicInteger();
+        try {
+            // When the subscription is cancelled while its first open is held, and the open ends after the cancel
+            holdTheFirstOpenWhile(model, cancelledId, StartAt.dynamic(() -> {
+                evaluations.incrementAndGet();
+                return StartAt.now();
+            }), () -> model.cancelSubscription(cancelledId));
+
+            // Then the function never ran, and the subscription stays gone
+            assertThat(evaluations.get()).as("how often the start position function ran after the cancel").isZero();
+            assertThat(model.isRunning(cancelledId)).as("whether the cancelled subscription reads running").isFalse();
+            assertThat(model.isPaused(cancelledId)).as("whether the cancelled subscription reads paused").isFalse();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A subscribe for an id a pause took the place of the first open of is refused, and a resume of the original
+     * subscription then delivers to its action only.
+     */
+    @Test
+    @Timeout(60)
+    void a_subscribe_for_an_id_paused_while_its_first_open_was_held_is_refused_and_the_resume_delivers_to_the_original_only() throws Exception {
+        // Given a model of its own that keeps every open, and a subscription paused while its first open was held, with a subscribe for the same id made meanwhile
+        String pausedId = "paused-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        InMemoryEventStore store = new InMemoryEventStore(delegate);
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        CopyOnWriteArrayList<String> receivedByTheSecond = new CopyOnWriteArrayList<>();
+        AtomicReference<@Nullable Throwable> secondSubscribeThrew = new AtomicReference<>();
+        try {
+            holdTheFirstOpenWhile(model, pausedId, () -> {
+                model.pauseSubscription(pausedId);
+                secondSubscribeThrew.set(catchThrowable(() -> model.subscribe(pausedId, null, StartAt.now(), event -> receivedByTheSecond.add(event.getId()))));
+            });
+
+            assertThat(secondSubscribeThrew.get()).as("what the subscribe for a paused id threw").isInstanceOf(DuplicateSubscriptionIdException.class);
+            assertThat(model.isPaused(pausedId)).as("whether the subscription still reads paused").isTrue();
+
+            // When the original subscription is resumed, and an event is written
+            Subscription resumed = model.resumeSubscription(pausedId, StartAt.checkpoint(HELD_AT));
+            assertThat(resumed.waitUntilStarted(Duration.ofSeconds(15))).as("whether the handle of the resume started").isTrue();
+            String written = writeTo(store);
+
+            // Then only the original action got the event
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the original subscription got").contains(written));
+            assertThat(receivedByTheSecond).as("the events the refused subscribe got").isEmpty();
+            assertThat(model.isRunning(pausedId)).as("whether the resumed subscription reads running").isTrue();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
     // Holds the first open of a subscribe at HELD_AT while step runs, then lets it go and waits for it to end
     private void holdTheFirstOpenWhile(LiveStartLosingSubscriptionModel model, String subscriptionId, Runnable step) throws InterruptedException {
+        holdTheFirstOpenWhile(model, subscriptionId, StartAt.checkpoint(HELD_AT), step);
+    }
+
+    private void holdTheFirstOpenWhile(LiveStartLosingSubscriptionModel model, String subscriptionId, StartAt startAt, Runnable step) throws InterruptedException {
         CountDownLatch firstOpenHeld = new CountDownLatch(1);
         CountDownLatch releaseFirstOpen = new CountDownLatch(1);
         CountDownLatch firstOpenEnded = new CountDownLatch(1);
@@ -490,7 +561,7 @@ class LiveStartLosingSubscriptionModelTest {
         });
         model.afterTheNextOpenEnds(firstOpenEnded::countDown);
         try {
-            model.subscribe(subscriptionId, null, StartAt.checkpoint(HELD_AT), action());
+            model.subscribe(subscriptionId, null, startAt, action());
             assertThat(firstOpenHeld.await(15, TimeUnit.SECONDS)).as("whether the first open is in flight").isTrue();
             step.run();
         } finally {

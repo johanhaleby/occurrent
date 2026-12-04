@@ -397,8 +397,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         OpenHandle handle = new OpenHandle(subscriptionId);
         Opening open = new Opening(new Held(filter, action, startAt), handle, null);
         synchronized (opening) {
-            // Refused before the open in flight is replaced, as a MongoDB subscription model refuses an id it knows
-            if (opening.containsKey(subscriptionId)) {
+            // Refused before the open in flight is replaced, as a MongoDB subscription model refuses an id it knows,
+            // running or paused, whether the pause is held here or in the delegate
+            if (opening.containsKey(subscriptionId) || paused.containsKey(subscriptionId) || delegate.isRunning(subscriptionId) || delegate.isPaused(subscriptionId)) {
                 throw new DuplicateSubscriptionIdException(subscriptionId);
             }
             opening.put(subscriptionId, open);
@@ -514,6 +515,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private void open(String subscriptionId, Opening open, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, OpenHandle handle) {
         if (firstOpen.compareAndSet(true, false)) {
             beforeTheFirstOpen.run();
+        }
+        // An open a pause or a cancel took the place of while the hook ran writes nothing, the function included
+        if (!isCurrent(subscriptionId, open)) {
+            return;
         }
         StartAt resolved = startAt.get(new SubscriptionModelContext(InMemorySubscriptionModel.class));
         if (resolved instanceof StartAtCheckpoint position) {

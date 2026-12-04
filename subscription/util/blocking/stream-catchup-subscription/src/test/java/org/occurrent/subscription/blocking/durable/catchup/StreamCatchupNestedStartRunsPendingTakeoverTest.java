@@ -394,6 +394,8 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
             openHeld.countDown();
             holdUntil(letTheOpenGo);
         });
+        CountDownLatch pausedOpenEnded = new CountDownLatch(1);
+        liveModel.afterTheNextOpenEnds(pausedOpenEnded::countDown);
         try {
             catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
             assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the live delegate began opening the subscription").isTrue();
@@ -401,7 +403,7 @@ class StreamCatchupNestedStartRunsPendingTakeoverTest {
         } finally {
             letTheOpenGo.countDown();
         }
-        assertThat(waitUpTo(15_000, () -> !liveModel.openedAt.isEmpty())).as("whether the open went on").isTrue();
+        assertThat(pausedOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open the pause took the place of ended").isTrue();
 
         // When it is resumed, and an event is written while the open of the resume is in flight
         CountDownLatch resumedOpenHeld = new CountDownLatch(1);
