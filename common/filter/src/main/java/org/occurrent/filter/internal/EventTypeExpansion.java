@@ -279,9 +279,7 @@ public final class EventTypeExpansion {
             throw new IllegalStateException("getCloudEventType threw for " + root.getName() + ". A filter derived from "
                     + name + " names the CloudEvent type of " + name + " as well as those of its concrete event types. "
                     + "Return a CloudEvent type for " + name + " from getCloudEventType. If events were already stored "
-                    + "under a CloudEvent type for " + name + ", return that type, so the filter keeps naming it. Declare "
-                    + "the concrete event types instead of " + name + " only if no event was ever stored under a CloudEvent "
-                    + "type for " + name + ", since a filter derived from them leaves that type out.", e);
+                    + "under a CloudEvent type for " + name + ", return that type, so the filter keeps naming it.", e);
         }
     }
 
