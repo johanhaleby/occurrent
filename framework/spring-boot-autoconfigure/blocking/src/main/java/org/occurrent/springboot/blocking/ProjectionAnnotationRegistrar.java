@@ -123,8 +123,9 @@ class ProjectionAnnotationRegistrar {
     // occurrent.subscription.mode = manual these are added from whichever thread calls ManualStartPushSources.start,
     // which can run long after refresh and alongside close().
     private final Queue<BackgroundCatchUp> backgroundCatchUps = new ConcurrentLinkedQueue<>();
-    // Every DomainEventFeed a projection was registered on, withdrawn by close(), see withdrawnOnClose. Kept rather
-    // than drained, since a feed's catch-up can be asked for again long after its first one ended.
+    // Every DomainEventFeed this registrar registered a catching-up projection on, withdrawn by close(), see
+    // withdrawnOnClose. Kept rather than drained, since a feed's catch-up can be asked for again long after its first
+    // one ended.
     private final Queue<DomainEventFeed<?>> domainFeeds = new ConcurrentLinkedQueue<>();
     // Set by close(). A background catch-up checks it before starting, because stopping a feed only takes effect once
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
@@ -160,7 +161,8 @@ class ProjectionAnnotationRegistrar {
     }
 
     // Stop every catch-up this registrar started or created a model for, waiting for any replay still in flight to
-    // unwind, so no replay thread survives the context that owns the store it is folding into.
+    // unwind, so no replay thread it started survives the context that owns the store it is folding into. A catch-up
+    // the application started on a feed before close() withdrew it is not waited for, see withdrawnOnClose.
     void close() {
         // Stopped before the push models: a poll tick still in flight when shutdownNow() is called is interrupted,
         // and there is no in-flight replay of its own to wait for the way the push models below have. Setting
@@ -204,8 +206,9 @@ class ProjectionAnnotationRegistrar {
         while ((polled = backgroundCatchUps.poll()) != null) {
             draining.add(polled);
         }
-        // One stop is enough. Each catch-up asks whether its feed is withdrawn after it has taken the stop count it
-        // compares against, see withdrawnOnClose, so either it sees the withdrawal above or this stop is newer than its count.
+        // One stop is enough. Each catch-up drained here asks whether its feed is withdrawn after it has taken the stop
+        // count it compares against, see withdrawnOnClose, so either it sees the withdrawal above or this stop is newer
+        // than its count.
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
         for (BackgroundCatchUp background : draining) {
@@ -228,14 +231,19 @@ class ProjectionAnnotationRegistrar {
         }
     }
 
-    // Withdraws every catch-up of the feed once close() has begun. The check of closing before a catch-up is not enough
-    // on its own, because a feed's stop counts only for a catch-up that took its stop count before it, and the feed
-    // takes that count only once the catch-up is under way. A catch-up that passed that check just before close() set
-    // closing and takes its count after close()'s stop would wait for liveFeedReady() for good, or replay into a store
-    // the context has torn down. The feed asks whether it is withdrawn right after it takes the count, and close()
-    // withdraws it before it stops it, so either the feed sees the withdrawal or close()'s stop is newer than the count.
-    // Asked of the feed rather than the thread, so a catch-up that the feed's own fold or callback asks for after the
-    // stop is withdrawn too, and one of a feed this registrar never registered is not.
+    // Withdraws every catch-up of the feed once close() has begun. Called only once register() has returned, so a feed
+    // whose registration failed, or that a manual start(id) never registered on, is not withdrawn, since a projection
+    // on it is not this registrar's.
+    // The check of closing before a catch-up this registrar runs is not enough on its own, because a feed's stop counts
+    // only for a catch-up that took its stop count before it, and the feed takes that count only once the catch-up is
+    // under way. A catch-up that passed that check just before close() set closing and takes its count after close()'s
+    // stop would wait for liveFeedReady() for good, or replay into a store the context has torn down. The feed asks
+    // whether it is withdrawn right after it takes the count, and close() withdraws it before it stops it, so either
+    // the feed sees the withdrawal or close()'s stop is newer than the count.
+    // Asked of the feed rather than the thread, so a catch-up that the feed's own fold or the application asks for
+    // after the withdrawal returns at once too. One the application started before it is the application's to stop.
+    // close() waits only for the catch-ups it runs itself, and stops another only by stopping one of its own on the
+    // same feed.
     // Read after the add, the same order runTrackedOnThisThread uses, so a feed added after close() withdrew the others
     // is withdrawn here.
     private void withdrawnOnClose(DomainEventFeed<?> feed) {
@@ -869,12 +877,10 @@ class ProjectionAnnotationRegistrar {
         Filter eventFilter = ProjectionFilters.filterFor(converter, (Projection<?, E, ?>) projection);
         // Only read below where catchesUp is true, where a goLive() branch runs instead.
         boolean waitUntilStarted = SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode());
-        if (catchesUp) {
-            withdrawnOnClose(feed);
-        }
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             feed.register(id, materializedView, eventFilter);
             if (catchesUp) {
+                withdrawnOnClose(feed);
                 domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted));
             } else {
                 // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(). Live once the startup
@@ -901,7 +907,9 @@ class ProjectionAnnotationRegistrar {
                     feed.goLive(id);
                     withPushCatchupStatus(status -> status.recordLive(id));
                     return true;
-                } else if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
+                }
+                withdrawnOnClose(feed);
+                if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
                     // be called long after close() has returned.
                     return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);

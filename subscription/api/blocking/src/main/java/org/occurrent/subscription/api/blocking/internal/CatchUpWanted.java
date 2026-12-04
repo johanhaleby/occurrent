@@ -30,7 +30,8 @@ import static java.util.Objects.requireNonNull;
  * is withdrawn the catch-up returns without waiting for {@code liveFeedReady()}, reading the store or replaying, as a
  * stopped catch-up does. A stop made before that count doesn't stop the catch-up, so code that withdraws a feed before
  * it stops it always ends the catch-up. Either the catch-up sees the withdrawal, or the stop is newer than the count.
- * The Spring Boot starter withdraws the feeds it registered projections on once its context begins to close.
+ * The Spring Boot starter withdraws the feeds it registered a catching-up projection on as its context closes, and
+ * waits only for the catch-ups it ran itself.
  * <p>
  * Asked of the feed rather than the thread, so a catch-up of a withdrawn feed is refused whoever asks for it and on
  * whatever thread, a fold or callback of that feed included, and a catch-up of another feed is not. Feeds are compared

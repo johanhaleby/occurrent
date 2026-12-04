@@ -554,9 +554,10 @@ public final class DomainEventFeed<E> {
      * starts, it throws an {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays
      * nothing, records no failure and leaves the thread interrupted, so a later call replays the history.
      * <p>
-     * Once the Spring Boot starter that registered a {@code @Projection} on this feed has begun to close its context,
-     * this returns at once without a replay or a marker, whoever calls it and on whatever thread, the projection's own
-     * fold included.
+     * When the Spring Boot starter that registered a {@code @Projection} on this feed closes its context, it withdraws
+     * the feed, and a call made after that returns at once without a replay or a marker, whoever makes it and on
+     * whatever thread, the projection's own fold included. The starter doesn't wait for a call made before that unless
+     * the starter made it, so stop one of your own with {@link #stopCatchUp()}.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -578,7 +579,7 @@ public final class DomainEventFeed<E> {
         registeredProjection().catchupFeed().catchUp(this::catchUpStillWanted);
     }
 
-    // False once the Spring Boot starter that registered a projection on this feed has begun to close, see CatchUpWanted
+    // False once the Spring Boot starter that registered a projection on this feed has withdrawn it, see CatchUpWanted
     private boolean catchUpStillWanted() {
         return CatchUpWanted.stillWanted(this);
     }
@@ -587,7 +588,8 @@ public final class DomainEventFeed<E> {
      * Run the one-time catch-up of the projection registered under {@code id}. Use this over {@link #catchUpAll()}
      * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently. It waits
      * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop, a failure or an interrupt ends that wait
-     * the same way. Once the Spring Boot starter has begun to close, it returns at once as {@link #catchUpAll()} does.
+     * the same way. Once the Spring Boot starter has withdrawn this feed, it returns at once as {@link #catchUpAll()}
+     * does.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
      * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
