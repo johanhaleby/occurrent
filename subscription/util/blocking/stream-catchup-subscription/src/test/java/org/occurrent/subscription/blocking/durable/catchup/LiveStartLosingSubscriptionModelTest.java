@@ -225,6 +225,56 @@ class LiveStartLosingSubscriptionModelTest {
         }
     }
 
+    /**
+     * A cancel made while the first listener is still answering that it takes the lost position over removes the open
+     * before the takeover marks it. A pause made while the takeover is held then has nothing to hold, so the cancelled
+     * subscription stays gone and the task of the takeover doesn't run.
+     */
+    @Test
+    @Timeout(60)
+    void a_subscription_cancelled_while_the_listener_answers_that_it_takes_it_over_stays_gone_when_the_takeover_hook_pauses_it() throws Exception {
+        // Given a model of its own, since the one of the setup used up the hook, and a listener that holds its answer that it takes over
+        String cancelledId = "cancelled-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        });
+        try {
+            CountDownLatch listenerEntered = new CountDownLatch(1);
+            CountDownLatch releaseListener = new CountDownLatch(1);
+            AtomicBoolean afterPauseRan = new AtomicBoolean();
+            AtomicReference<@Nullable Throwable> pauseThrew = new AtomicReference<>();
+            CountDownLatch openEnded = new CountDownLatch(1);
+            model.addHistoryLossListener(new Answering(() -> {
+                listenerEntered.countDown();
+                holdUntil(releaseListener);
+                return HistoryLossHandling.takeOver(() -> afterPauseRan.set(true));
+            }));
+            model.afterTheNextOpenEnds(openEnded::countDown);
+            model.beforeTheFirstTakeOverIsHeldPaused(() -> {
+                try {
+                    model.pauseSubscription(cancelledId);
+                } catch (Throwable t) {
+                    pauseThrew.set(t);
+                }
+            });
+
+            // When the subscription is cancelled while the listener is answering, and the takeover then pauses it in its hook
+            model.subscribe(cancelledId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(listenerEntered.await(15, TimeUnit.SECONDS)).as("whether the listener was asked").isTrue();
+            model.cancelSubscription(cancelledId);
+            releaseListener.countDown();
+            assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
+
+            // Then the cancelled subscription reads neither paused nor running, the pause reported it unknown, and the task of the takeover didn't run
+            assertThat(model.isPaused(cancelledId)).as("whether the cancelled subscription reads paused").isFalse();
+            assertThat(model.isRunning(cancelledId)).as("whether the cancelled subscription reads running").isFalse();
+            assertThat(pauseThrew.get()).as("what the pause of the cancelled subscription threw").isInstanceOf(UnknownSubscriptionException.class);
+            assertThat(afterPauseRan).as("whether the task of the takeover ran").isFalse();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
     private record Answering(Supplier<HistoryLossHandling> answer) implements HistoryLossListener {
         @Override
         public HistoryLossHandling handleHistoryLoss(String subscriptionId, Checkpoint lostFrom) {
