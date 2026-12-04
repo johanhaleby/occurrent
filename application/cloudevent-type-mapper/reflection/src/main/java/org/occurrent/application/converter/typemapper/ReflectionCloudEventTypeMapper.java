@@ -83,9 +83,10 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
         };
     }
 
-    // An event's class is never an interface, abstract or an array, so no event is written under the type of one
+    // An event's class is never an interface or abstract, so no event is written under the type of one. An array class
+    // reports itself abstract, and an array can be an event, so it is checked
     private static boolean isWrittenUnderItsOwnType(Class<?> type) {
-        return !type.isInterface() && !type.isArray() && !Modifier.isAbstract(type.getModifiers());
+        return type.isArray() || (!type.isInterface() && !Modifier.isAbstract(type.getModifiers()));
     }
 
     private String simpleNameThatMapsBack(Class<?> type) {

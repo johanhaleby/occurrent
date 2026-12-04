@@ -21,6 +21,13 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.occurrent.application.converter.typemapper.simplemapping.mapped.StaticInitializationRecorder;
+import org.occurrent.application.converter.typemapper.simplemapping.mapped.StaticInitializationRecordingEvent;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Array;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -155,6 +162,94 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
     }
 
     @Nested
+    class Array_events {
+
+        @Test
+        void a_simple_mapper_refuses_an_array_of_a_mapped_class_because_its_name_maps_back_to_no_class() {
+            ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
+            Object event = Array.newInstance(MAPPED, 0);
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(event))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + MAPPED.arrayType().getName() + " the CloudEvent type \"MappedEvent[]\"")
+                    .hasMessageContaining("maps back to no class");
+        }
+
+        @Test
+        void a_simple_mapper_refuses_an_array_of_a_class_outside_the_mapped_package_because_its_name_maps_back_to_no_class() {
+            ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
+            Object event = new String[0];
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(event))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("the CloudEvent type \"String[]\"")
+                    .hasMessageContaining("maps back to no class");
+        }
+
+        @Test
+        void a_simple_mapper_with_a_function_returns_the_simple_name_of_an_array_class_the_function_returns_for_it() {
+            Class<?> arrayType = MAPPED.arrayType();
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> name.equals("MappedEvent[]") ? arrayType : null);
+            Object event = Array.newInstance(MAPPED, 0);
+
+            assertThat(mapper.getCloudEventType(event)).isEqualTo("MappedEvent[]");
+        }
+    }
+
+    @Nested
+    class Static_initialization {
+
+        @Test
+        void a_simple_mapper_of_a_package_does_not_initialize_the_event_class_it_gives_a_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
+
+            String cloudEventType = mapper.getCloudEventType(StaticInitializationRecordingEvent.class);
+
+            assertThat(cloudEventType).isEqualTo("StaticInitializationRecordingEvent");
+            assertThat(StaticInitializationRecorder.INITIALIZED).isFalse();
+        }
+    }
+
+    @Nested
+    class Another_class_loader {
+
+        // Stands in for the restart class loader of Spring Boot DevTools, which loads the application's classes
+        // child-first while the parent loads the library
+        private final Class<?> childCopyOfMapped = new ChildFirstClassLoader(MAPPED.getClassLoader(), MAPPED.getName()).loadChildCopy();
+
+        @Test
+        void the_child_copy_is_a_different_class_with_the_same_name_as_the_mapped_class() {
+            assertThat(childCopyOfMapped).isNotSameAs(MAPPED);
+            assertThat(childCopyOfMapped.getName()).isEqualTo(MAPPED.getName());
+            assertThat(childCopyOfMapped.getClassLoader()).isNotSameAs(MAPPED.getClassLoader());
+        }
+
+        @Test
+        void a_simple_mapper_of_a_package_maps_the_simple_name_back_to_the_parent_copy_not_the_child_copy() {
+            ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
+
+            assertThat(mapper.<Object>getDomainEventType(childCopyOfMapped.getSimpleName())).isSameAs(MAPPED);
+        }
+
+        @Test
+        void a_simple_mapper_of_a_package_refuses_the_child_copy_because_its_name_maps_back_to_the_parent_copy() {
+            ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(childCopyOfMapped))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + MAPPED.getName() + " the CloudEvent type \"MappedEvent\"")
+                    .hasMessageContaining("maps back to " + MAPPED.getName() + " from another class loader");
+        }
+
+        @Test
+        void a_simple_mapper_with_a_function_returns_the_simple_name_of_the_child_copy_when_the_function_returns_it() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> childCopyOfMapped);
+
+            assertThat(mapper.getCloudEventType(childCopyOfMapped)).isEqualTo("MappedEvent");
+        }
+    }
+
+    @Nested
     class Qualified_mapper {
 
         @Test
@@ -163,6 +258,53 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
 
             for (Class<?> type : new Class<?>[]{MAPPED, SAME_NAMED_IN_OTHER_PACKAGE, ONLY_IN_OTHER_PACKAGE, NESTED, OTHER_INTERFACE, OTHER_ABSTRACT_CLASS}) {
                 assertThat(mapper.getCloudEventType(type)).as("[CloudEvent type of %s]", type.getName()).isEqualTo(type.getName());
+            }
+        }
+    }
+
+    // Defines one class from its own bytes and delegates every other name to the parent
+    private static final class ChildFirstClassLoader extends ClassLoader {
+        private final String childFirstClassName;
+
+        ChildFirstClassLoader(ClassLoader parent, String childFirstClassName) {
+            super(parent);
+            this.childFirstClassName = childFirstClassName;
+        }
+
+        Class<?> loadChildCopy() {
+            try {
+                return loadClass(childFirstClassName);
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.equals(childFirstClassName)) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    byte[] bytes = bytesOfClassFile(name);
+                    loaded = defineClass(name, bytes, 0, bytes.length);
+                }
+                if (resolve) {
+                    resolveClass(loaded);
+                }
+                return loaded;
+            }
+        }
+
+        private byte[] bytesOfClassFile(String name) throws ClassNotFoundException {
+            try (InputStream classFile = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                if (classFile == null) {
+                    throw new ClassNotFoundException(name);
+                }
+                return classFile.readAllBytes();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
         }
     }

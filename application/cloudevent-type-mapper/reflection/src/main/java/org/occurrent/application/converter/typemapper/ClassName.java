@@ -53,7 +53,8 @@ public sealed interface ClassName {
         return simple(simpleName -> {
             try {
                 //noinspection unchecked
-                return (Class<T>) Class.forName(packageNameToUse + simpleName);
+                // Not initialized, since getCloudEventType looks the name up when a filter is derived from the class
+                return (Class<T>) Class.forName(packageNameToUse + simpleName, false, ClassName.class.getClassLoader());
             } catch (ClassNotFoundException e) {
                 throw new RuntimeException(e);
             }
