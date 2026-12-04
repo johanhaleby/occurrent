@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Array;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -158,6 +159,21 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("maps back to no class")
                     .hasCause(thrownByFunction);
+        }
+
+        @Test
+        void refuses_a_class_on_a_later_call_when_the_function_has_stopped_returning_the_class_for_its_simple_name() {
+            AtomicReference<Class<?>> answer = new AtomicReference<>(MAPPED);
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> answer.get());
+
+            assertThat(mapper.getCloudEventType(MAPPED)).isEqualTo("MappedEvent");
+
+            answer.set(SAME_NAMED_IN_OTHER_PACKAGE);
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(MAPPED))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + MAPPED.getName() + " the CloudEvent type \"MappedEvent\"")
+                    .hasMessageContaining("maps back to " + SAME_NAMED_IN_OTHER_PACKAGE.getName());
         }
     }
 

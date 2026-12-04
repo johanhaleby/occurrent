@@ -32,7 +32,8 @@ import java.util.function.Function;
  * {@link IllegalArgumentException}, because an event written under that name would be read back as another class, or
  * as none. That covers a class in another package than the one the mapper maps back to, a nested, local or anonymous
  * class, a class in the unnamed package, the same class loaded by another class loader, and a class the
- * {@code simple(Function)} function does not return for its simple name. When the lookup itself fails, that failure
+ * {@code simple(Function)} function does not return for its simple name. {@link #getCloudEventType} makes the check on
+ * every call, so a function whose answer changes is asked again each time. When the lookup itself fails, that failure
  * is the cause. An interface or an abstract class gets its simple name without the check, since no event is written
  * under its type. Use {@link #qualified()} when the event classes are not all top-level classes in one package.
  *
@@ -40,14 +41,6 @@ import java.util.function.Function;
  */
 public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T> {
     private final ClassName className;
-    // A class whose simple name maps back to it is looked up once. A class that fails is not recorded, so every call
-    // for it throws again
-    private final ClassValue<String> simpleNamesThatMapBack = new ClassValue<>() {
-        @Override
-        protected String computeValue(Class<?> type) {
-            return simpleNameThatMapsBack(type);
-        }
-    };
 
     public ReflectionCloudEventTypeMapper(ClassName className) {
         Objects.requireNonNull(className, ClassName.class.getSimpleName() + " cannot be null");
@@ -63,7 +56,7 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
     @Override
     public String getCloudEventType(Class<? extends T> type) {
         return switch (className) {
-            case ClassName.Simple<?> ignored -> isWrittenUnderItsOwnType(type) ? simpleNamesThatMapBack.get(type) : type.getSimpleName();
+            case ClassName.Simple<?> ignored -> isWrittenUnderItsOwnType(type) ? simpleNameThatMapsBack(type) : type.getSimpleName();
             case ClassName.Qualified ignored -> type.getName();
         };
     }

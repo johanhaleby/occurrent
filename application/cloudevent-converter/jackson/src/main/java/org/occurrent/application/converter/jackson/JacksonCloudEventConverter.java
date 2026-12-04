@@ -149,7 +149,7 @@ public class JacksonCloudEventConverter<T> implements CloudEventConverter<T> {
         }
 
         /**
-         * @param cloudEventTypeMapper A function that generates the cloud event type based on the domain event. By default, the "simple name" of the domain event is used.
+         * @param cloudEventTypeMapper A function that generates the cloud event type based on the domain event. By default, the fully qualified class name of the domain event is used.
          */
         public Builder<T> typeMapper(CloudEventTypeMapper<T> cloudEventTypeMapper) {
             this.cloudEventTypeMapper = cloudEventTypeMapper;
