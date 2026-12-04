@@ -29,7 +29,6 @@ import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
-import org.occurrent.subscription.mongodb.internal.OrdersFirstCheckpointsByOperationTime;
 import org.springframework.data.mongodb.core.MongoOperations;
 
 import java.time.Duration;
@@ -49,7 +48,7 @@ import static org.springframework.data.mongodb.core.query.Query.query;
  * A Spring implementation of {@link CheckpointStorage} that stores {@link Checkpoint} in MongoDB.
  */
 @NullMarked
-public class SpringMongoCheckpointStorage implements CheckpointStorage, OrdersFirstCheckpointsByOperationTime {
+public class SpringMongoCheckpointStorage implements CheckpointStorage {
 
     private final MongoOperations mongoOperations;
     private final String checkpointCollection;

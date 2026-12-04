@@ -142,9 +142,8 @@ import static org.occurrent.subscription.util.predicate.EveryN.everyEvent;
  * before the position that stored. A wrapped model that evaluates the start position again then starts from the
  * checkpoint stored.
  * <p>
- * A subscribe with {@link StartAt#checkpoint(Checkpoint)} of the checkpoint stored, which the Spring Boot starter
- * passes when it settled its start boundary without a competing consumer, also stores the version with that checkpoint
- * before it starts there, through
+ * A subscribe with {@link StartAt#checkpoint(Checkpoint)} of the checkpoint stored also stores the version with that
+ * checkpoint before it starts there, through
  * {@link CheckpointStorage#resolveFirstCheckpointRaceWithoutCreatingACheckpoint(String, Checkpoint, long)} with that
  * checkpoint as the position. Without it, a mark another node's first position left stored would refuse this node's
  * first save of a delivered event. The start is the caller's, so when the storage holds a newer write version or the
