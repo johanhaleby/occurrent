@@ -264,6 +264,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Exists for the same reason
     private volatile Runnable betweenStoppedAndTheList = () -> {
     };
+    // Runs on the thread that parks a replay, before it puts the replay in parkedReplays, with the handover lock held.
+    // Exists for the same reason
+    private volatile Runnable beforeThePark = () -> {
+    };
     // Runs on the replay thread in handOverUnderLock once the subscription is in handoversUnderWay, before the handover
     // asks whether to park. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheHandover = () -> {
@@ -1855,50 +1859,63 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return null;
         }
         long shutdownsBegunBefore = shutdownsBegun(this);
-        // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
-        boolean started = mayStart && stopped && isPaused(subscriptionId);
-        if (started) {
-            start(false);
-        }
-        try (Claim ignored = claim(subscriptionId, started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED)) {
-            // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-            if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
-                return null;
+        boolean started = false;
+        while (true) {
+            // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
+            if (startsTheModel(subscriptionId, mayStart, started)) {
+                start(false);
+                started = true;
             }
-            // A resume a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
-            // would have left the replay the resume started
-            boolean parks = owed != null && owed.parksOn(this);
-            if (!parks) {
-                // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
-                try (HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
-                    clearTheParkOwedBy(subscriptionId);
-                }
-            }
-            // A pause asked during a replay is taken off in replayToResume, and by the relaunch of a parked replay
-            if (hasParkedReplay(subscriptionId)) {
-                if (parks) {
+            try (Claim ignored = claim(subscriptionId, started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED)) {
+                // Asked again under the claim, which a pause or a cancel that takes the resume off holds
+                if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
                 }
-                Subscription relaunched = relaunchParkedReplay(subscriptionId, owed);
-                if (relaunched != null) {
-                    return relaunched;
+                // A subscribe that held the claim can have parked its replay since the read above, on a model still
+                // stopped. The claim is given back then, and the model starts as it would have, had the park come first
+                if (startsTheModel(subscriptionId, mayStart, started)) {
+                    continue;
                 }
+                // A resume a stopReplay() came after leaves a replay parked or owing its park as it is, as that
+                // stopReplay() would have left the replay the resume started
+                boolean parks = owed != null && owed.parksOn(this);
+                if (!parks) {
+                    // A replay a stop gave up on goes on once this resume is asked, as one it runs again does
+                    try (HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
+                        clearTheParkOwedBy(subscriptionId);
+                    }
+                }
+                // A pause asked during a replay is taken off in replayToResume, and by the relaunch of a parked replay
+                if (hasParkedReplay(subscriptionId)) {
+                    if (parks) {
+                        return null;
+                    }
+                    Subscription relaunched = relaunchParkedReplay(subscriptionId, owed);
+                    if (relaunched != null) {
+                        return relaunched;
+                    }
+                }
+                String whatChanged = started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED;
+                Subscription replaying = replayToResume(subscriptionId, whatChanged, read, parks, owed);
+                if (replaying != null) {
+                    return replaying;
+                }
+                awaitTheCancelledReplay(subscriptionId, whatChanged);
+                // Asked again after the StartAt.dynamic(..) function replayToResume asks, which can pause or cancel the
+                // subscription on this thread, since the claim is reentrant
+                if (owed != null && !owed.stillOwed(this)) {
+                    return null;
+                }
+                Subscription resumed = resumeTheLiveDelegateAsRead(read);
+                liveDelegateResumed();
+                return resumed;
             }
-            String whatChanged = started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED;
-            Subscription replaying = replayToResume(subscriptionId, whatChanged, read, parks, owed);
-            if (replaying != null) {
-                return replaying;
-            }
-            awaitTheCancelledReplay(subscriptionId, whatChanged);
-            // Asked again after the StartAt.dynamic(..) function replayToResume asks, which can pause or cancel the
-            // subscription on this thread, since the claim is reentrant
-            if (owed != null && !owed.stillOwed(this)) {
-                return null;
-            }
-            Subscription resumed = resumeTheLiveDelegateAsRead(read);
-            liveDelegateResumed();
-            return resumed;
         }
+    }
+
+    // Whether a resume that hasn't started this model yet starts it, which it does once per resume
+    private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
+        return mayStart && !started && stopped && isPaused(subscriptionId);
     }
 
     /**
@@ -4057,9 +4074,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             waitForTheDroppedReplay(subscriptionId, attempt.done);
             return false;
         }
+        // Set also when a shutdown cancels the handle instead, so the attempt's thread leaves the handle as the shutdown left it
         attempt.parked = true;
-        attempt.owner.parkedReplays.put(subscriptionId, new ParkedReplay(attempt.replay, attempt.done));
-        return true;
+        return attempt.owner.parkUnlessShuttingDown(subscriptionId, new ParkedReplay(attempt.replay, attempt.done));
     }
 
     // Package-private for the test that stands where the field describes. Not public, and not part of this model's
@@ -4086,6 +4103,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Package-private for the same reason as runBetweenHandoverLockAndAction
     void runBetweenStoppedAndTheList(Runnable hook) {
         this.betweenStoppedAndTheList = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBeforeThePark(Runnable hook) {
+        this.beforeThePark = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
@@ -7176,13 +7198,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             earlierAttemptsDone = CompletableFuture.allOf(earlierAttemptsDone, superseded.earlierAttemptsDone());
         }
         if ((stopped || holdPaused) && !shuttingDown) {
-            parkedReplays.put(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone));
-            // Asked again after the put, as parkIfStillCurrent does, so a start that allowed replays to run again
-            // before it does not leave this replay parked
-            if (holdPaused || stopped) {
+            ParkedReplay parked = new ParkedReplay(replay, earlierAttemptsDone);
+            // stopped asked again after the put, as parkIfStillCurrent does, so a start that allowed replays to run
+            // again before it does not leave this replay parked
+            if (!parkUnlessShuttingDown(subscriptionId, parked) || holdPaused || stopped) {
                 return null;
             }
-            parkedReplays.remove(subscriptionId);
+            parkedReplays.remove(subscriptionId, parked);
         }
         CatchupAttempt attempt = new CatchupAttempt(subscriptionId, this, replay, earlierAttemptsDone);
         // Sent here, inside the same lock that takes ownership of the id and before the attempt's thread starts, so
@@ -7207,7 +7229,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         if (owed != null && !owed.stillOwed(this)) {
             if (owed.recordKept(this)) {
-                parkedReplays.put(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone));
+                parkUnlessShuttingDown(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone));
             } else {
                 replay.cancelled = true;
                 replay.result.cancel(false);
@@ -7216,7 +7238,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return null;
         }
         if (!told) {
-            parkedReplays.put(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone));
+            parkUnlessShuttingDown(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone));
             return null;
         }
         runningCatchupSubscriptions.put(subscriptionId, true);
@@ -7226,9 +7248,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Parked here rather than by its thread, so the replay reads nothing from the store and a resume finds it parked
         if (attempt.owesAPark() && !shuttingDown) {
             ParkedReplay parked = new ParkedReplay(replay, earlierAttemptsDone);
-            parkedReplays.put(subscriptionId, parked);
-            // Asked again after the put, so a start(true) whose list of the parked replays missed it runs it
-            if (attempt.owesAPark()) {
+            // owesAPark asked again after the put, so a start(true) whose list of the parked replays missed it runs it
+            if (!parkUnlessShuttingDown(subscriptionId, parked) || attempt.owesAPark()) {
                 currentAttempt.remove(subscriptionId, attempt);
                 runningCatchupSubscriptions.remove(subscriptionId);
                 return null;
@@ -7236,6 +7257,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             parkedReplays.remove(subscriptionId, parked);
         }
         return attempt;
+    }
+
+    // Parks the replay and returns true, or cancels its handle and returns false once a shutdown has begun.
+    // markShuttingDown takes no handover lock, and writes shuttingDown before it cancels and clears the parked replays.
+    // This puts before it reads shuttingDown, so either the shutdown finds the parked replay or this finds the shutdown
+    private boolean parkUnlessShuttingDown(String subscriptionId, ParkedReplay parked) {
+        beforeThePark.run();
+        parkedReplays.put(subscriptionId, parked);
+        if (shuttingDown) {
+            parkedReplays.remove(subscriptionId, parked);
+            parked.replay().result.cancel(false);
+            return false;
+        }
+        return true;
     }
 
     // A stop that listed currentAttempt since listingsBefore, with no relaunchParkedReplays() begun since, may have

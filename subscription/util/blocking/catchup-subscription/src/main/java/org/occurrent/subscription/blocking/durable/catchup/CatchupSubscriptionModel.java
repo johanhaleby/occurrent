@@ -660,57 +660,70 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             return null;
         }
         long shutdownsBegunBefore = anyCatchupModel().shutdownsBegun(this);
-        // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
-        boolean started = mayStart && presentCatchupModels().anyMatch(model -> model.stopped) && isPaused(subscriptionId);
-        if (started) {
-            start(false);
-        }
-        String whatChanged = started ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : AbstractCatchupSubscriptionModel.NOTHING_CHANGED;
-        try (AbstractCatchupSubscriptionModel.Claim ignored = anyCatchupModel().claim(subscriptionId, whatChanged)) {
-            // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-            if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
-                return null;
+        boolean started = false;
+        while (true) {
+            // Started before the claim is taken, since a start that fails parks the replays of other ids under their claims
+            if (startsTheChildren(subscriptionId, mayStart, started)) {
+                start(false);
+                started = true;
             }
-            // A child a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
-            // would have left the replay the resume started
-            Predicate<AbstractCatchupSubscriptionModel> parks = model -> owed != null && owed.parksOn(model);
-            // On every child parks answers false for, a replay a stop gave up on goes on once this resume is asked, as one
-            // it runs again does
-            try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
-                presentCatchupModels().filter(parks.negate()).forEach(model -> model.clearTheParkOwedBy(subscriptionId));
-            }
-            AbstractCatchupSubscriptionModel parkedIn = presentCatchupModels().filter(model -> model.hasParkedReplay(subscriptionId)).findFirst().orElse(null);
-            if (parkedIn != null) {
-                if (parks.test(parkedIn)) {
+            String whatChanged = started ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : AbstractCatchupSubscriptionModel.NOTHING_CHANGED;
+            try (AbstractCatchupSubscriptionModel.Claim ignored = anyCatchupModel().claim(subscriptionId, whatChanged)) {
+                // Asked again under the claim, which a pause or a cancel that takes the resume off holds
+                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
                     return null;
                 }
-                Subscription relaunched = parkedIn.relaunchParkedReplay(subscriptionId, owed);
-                if (relaunched != null) {
-                    return relaunched;
+                // A subscribe that held the claim can have parked its replay since the read above, on a child still
+                // stopped. The claim is given back then, and the children start as they would have, had the park come first
+                if (startsTheChildren(subscriptionId, mayStart, started)) {
+                    continue;
                 }
-            }
-            // A pause asked during a replay is taken off under the handover lock the children share, so the replay's
-            // handover either applies the pause before this, and the live delegate then resumes the subscription, or
-            // finds no pause and hands over with the subscription running
-            try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
-                presentCatchupModels().forEach(model -> model.pauseRequestedDuringCatchup.remove(subscriptionId));
-                for (AbstractCatchupSubscriptionModel model : presentCatchupModels().toList()) {
-                    Subscription replaying = model.replayToResume(subscriptionId, whatChanged, read, parks.test(model), owed);
-                    if (replaying != null) {
-                        return replaying;
-                    }
-                    // Asked again after the StartAt.dynamic(..) function the child asked, which can pause or cancel the
-                    // subscription on this thread, since the claim is reentrant
-                    if (owed != null && !owed.stillOwed(anyCatchupModel())) {
+                // A child a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
+                // would have left the replay the resume started
+                Predicate<AbstractCatchupSubscriptionModel> parks = model -> owed != null && owed.parksOn(model);
+                // On every child parks answers false for, a replay a stop gave up on goes on once this resume is asked, as
+                // one it runs again does
+                try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
+                    presentCatchupModels().filter(parks.negate()).forEach(model -> model.clearTheParkOwedBy(subscriptionId));
+                }
+                AbstractCatchupSubscriptionModel parkedIn = presentCatchupModels().filter(model -> model.hasParkedReplay(subscriptionId)).findFirst().orElse(null);
+                if (parkedIn != null) {
+                    if (parks.test(parkedIn)) {
                         return null;
                     }
+                    Subscription relaunched = parkedIn.relaunchParkedReplay(subscriptionId, owed);
+                    if (relaunched != null) {
+                        return relaunched;
+                    }
                 }
+                // A pause asked during a replay is taken off under the handover lock the children share, so the replay's
+                // handover either applies the pause before this, and the live delegate then resumes the subscription, or
+                // finds no pause and hands over with the subscription running
+                try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
+                    presentCatchupModels().forEach(model -> model.pauseRequestedDuringCatchup.remove(subscriptionId));
+                    for (AbstractCatchupSubscriptionModel model : presentCatchupModels().toList()) {
+                        Subscription replaying = model.replayToResume(subscriptionId, whatChanged, read, parks.test(model), owed);
+                        if (replaying != null) {
+                            return replaying;
+                        }
+                        // Asked again after the StartAt.dynamic(..) function the child asked, which can pause or cancel
+                        // the subscription on this thread, since the claim is reentrant
+                        if (owed != null && !owed.stillOwed(anyCatchupModel())) {
+                            return null;
+                        }
+                    }
+                }
+                anyCatchupModel().awaitTheCancelledReplay(subscriptionId, whatChanged);
+                Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);
+                presentCatchupModels().forEach(AbstractCatchupSubscriptionModel::liveDelegateResumed);
+                return resumed;
             }
-            anyCatchupModel().awaitTheCancelledReplay(subscriptionId, whatChanged);
-            Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);
-            presentCatchupModels().forEach(AbstractCatchupSubscriptionModel::liveDelegateResumed);
-            return resumed;
         }
+    }
+
+    // Whether a resume that hasn't started the children yet starts them, which it does once per resume
+    private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
+        return mayStart && !started && presentCatchupModels().anyMatch(model -> model.stopped) && isPaused(subscriptionId);
     }
 
     /**
