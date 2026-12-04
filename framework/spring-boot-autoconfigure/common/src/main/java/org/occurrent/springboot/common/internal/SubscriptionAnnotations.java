@@ -205,14 +205,17 @@ public final class SubscriptionAnnotations {
     /**
      * Returns the test a registrar runs on each event and the metadata it was delivered with before it calls the
      * handler, true for an event to skip. An event is skipped only when it is not an instance of the type the handler's
-     * event parameter has, its class is a subtype of a sealed supertype of that type, and its class maps to exactly the
-     * {@link EventMetadata#getCloudEventType()} it was delivered under, a type that {@code subscribedCloudEventTypes}
-     * contains. That is a sibling of the handler's type that a {@code CloudEventTypeMapper} gave the same CloudEvent
-     * type, as it does when it maps a whole sealed hierarchy onto one type. A {@code null} event, {@code null} metadata,
-     * metadata with no CloudEvent type, and an event of any other class are not skipped. That includes a class outside the hierarchy that the mapper
-     * gave a subscribed type, such as a class with the same simple name in another package, and a sibling that maps to
-     * another type than the one delivered, as when a decoder disagrees with the mapper. {@link #bindArguments} then fails
-     * the call for any such class, so a durable subscription does not move past an event the handler never handled.
+     * event parameter has, its class is not a supertype of that type, its class is a subtype of a sealed supertype of
+     * that type, and its class maps to exactly the {@link EventMetadata#getCloudEventType()} it was delivered under, a
+     * type that {@code subscribedCloudEventTypes} contains. That is a sibling of the handler's type that a
+     * {@code CloudEventTypeMapper} gave the same CloudEvent type, as it does when it maps a whole sealed hierarchy onto
+     * one type. A {@code null} event, {@code null} metadata, metadata with no CloudEvent type, and an event of any other
+     * class are not skipped. That includes an instance of a supertype of the handler's type, since a decoder that reads
+     * no subtype returns one for an event stored as the handler's type. It also includes a class outside the hierarchy
+     * that the mapper gave a subscribed type, such as a class with the same simple name in another package, and a
+     * sibling that maps to another type than the one delivered, as when a decoder disagrees with the mapper.
+     * {@link #bindArguments} then fails the call for any such class, so a durable subscription does not move past an
+     * event the handler never handled.
      */
     @SuppressWarnings("unchecked")
     public static <E> BiPredicate<Object, EventMetadata> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
@@ -222,7 +225,7 @@ public final class SubscriptionAnnotations {
         return (event, eventMetadata) -> {
             String deliveredCloudEventType = eventMetadata == null ? null : eventMetadata.getCloudEventType();
             if (event == null || deliveredCloudEventType == null || !subscribed.contains(deliveredCloudEventType)
-                    || parameterType.isInstance(event) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
+                    || parameterType.isInstance(event) || event.getClass().isAssignableFrom(parameterType) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
                 return false;
             }
             try {

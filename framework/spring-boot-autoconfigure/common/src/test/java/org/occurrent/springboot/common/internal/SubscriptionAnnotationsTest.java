@@ -881,6 +881,41 @@ class SubscriptionAnnotationsTest {
         });
     }
 
+    static sealed class ConcreteBase permits ConcreteSub {
+    }
+
+    static final class ConcreteSub extends ConcreteBase {
+    }
+
+    private static final List<HandlerParameter> HANDLER_OF_CONCRETE_SUB = List.of(new HandlerParameter(ConcreteSub.class, HandlerParameterKind.EVENT));
+
+    /** Gives the concrete base and its subtype one CloudEvent type, as a mapper does that maps a whole hierarchy onto one type. */
+    private static CloudEventConverter<ConcreteBase> oneTypeForTheConcreteHierarchy() {
+        return new CloudEventConverter<>() {
+            @Override
+            public CloudEvent toCloudEvent(ConcreteBase domainEvent) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public ConcreteBase toDomainEvent(CloudEvent cloudEvent) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public String getCloudEventType(Class<? extends ConcreteBase> type) {
+                return ConcreteBase.class.getSimpleName();
+            }
+        };
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_an_instance_of_a_concrete_sealed_base_of_the_handlers_event_type_that_the_converter_gave_the_subscribed_cloudevent_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_CONCRETE_SUB, List.of("ConcreteBase"), oneTypeForTheConcreteHierarchy());
+
+        assertThat(skip.test(new ConcreteBase(), deliveredAs("ConcreteBase"))).isFalse();
+    }
+
     @Test
     void a_concrete_event_type_resolves_to_itself() {
         assertThat(resolveOrderEventTypes(OrderPlaced.class)).containsExactly(OrderPlaced.class);

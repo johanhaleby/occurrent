@@ -5427,7 +5427,8 @@ An interface or an abstract class, such as a sealed root a filter is derived fro
 a class whose `simple(Function)` function returns a superclass or interface of it other than `Object` for its
 name, such as a sealed interface that the converter reads into the concrete class the payload names. A concrete base
 class reads back as the subtype only with a polymorphic decoder, such as Jackson with `@JsonTypeInfo`, and a plain
-decoder reads it as the base. `qualified()` is unchanged.
+decoder reads it as the base, and a handler for the subtype then fails the delivery of that event rather than
+skipping it. `qualified()` is unchanged.
 
 ### What changes
 
