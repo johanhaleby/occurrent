@@ -6535,8 +6535,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * Calls {@code start}, which starts the live delegate for a {@code start(..)} of {@code model}, unless a
      * {@code shutdown()} of {@code model} is under way, or one has begun since that start read
-     * {@code shutdownsBegunBefore} from {@link #shutdownsBegun}. A shutdown under way has forgotten the catch-ups and
-     * shuts the live delegate down once this start has returned, so not starting it ends in the same state. One that
+     * {@code shutdownsBegunBefore} from {@link #shutdownsBegun}. A shutdown under way forgets the catch-ups and shuts
+     * the live delegate down once this start has returned, so not starting it ends in the same state. One that
      * began since and is no longer under way was made on this thread, from code the start ran before this, such as a
      * {@code StartAt.dynamic} function, since every other shutdown waits for the model lock the start holds. It has shut
      * the live delegate down, and starting it now would leave it running once the start has returned. A shutdown that
@@ -6596,7 +6596,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Runs a {@code shutdown()} of {@code model}. {@code forgetTheCatchups} forgets what the catch-ups hold and flags
-     * the model as shutting down, and {@code shutDownTheLiveDelegate} shuts the live delegate down.
+     * the model as shutting down, and {@code shutDownTheLiveDelegate} shuts the live delegate down. The shutdown counts
+     * as begun for {@link #shutDownSince} before {@code forgetTheCatchups} runs, so a start, a resume or the dispatcher
+     * that asks finds it from the moment the model is flagged, also while the catch-ups are being forgotten.
      * <p>
      * {@code forgetTheCatchups} runs at once on the calling thread, without the model lock, so a {@code start(..)} under
      * way resumes nothing once it finds the model flagged after the live delegate's start, and a call handed to the
@@ -6651,28 +6653,45 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * again. One that threw left the live delegate running, so the next {@code shutdown()} calls it again.
      */
     void shutDownInTurn(Object model, Runnable forgetTheCatchups, Runnable shutDownTheLiveDelegate) {
-        forgetTheCatchups.run();
-        ActionOnThread action = outermostActionOnTheCallingThread();
-        if (action == null && !replaysOrClaimsOnTheCallingThread()) {
-            shutDownTheLiveDelegateInTurn(model, shutDownTheLiveDelegate, true);
-            return;
+        // Counted before the catch-ups are forgotten and the model flagged, so shutDownSince answers true for every
+        // check a resume, a start or the dispatcher makes from the flag on. The count is given back once the live
+        // delegate's shutdown has run or been left to a start, in shutDownTheLiveDelegateInTurn
+        LiveDelegateCalls calls = liveDelegateCalls.computeIfAbsent(model, ignored -> new LiveDelegateCalls());
+        synchronized (calls) {
+            calls.shutdowns++;
+            calls.shutdownsBegun++;
         }
-        handToTheLifecycleThread(action, null, () -> shutDownTheLiveDelegateInTurn(model, shutDownTheLiveDelegate, false),
-                e -> logHandedCallThrew(model, "shutdown()", e));
+        boolean passedOn = false;
+        try {
+            forgetTheCatchups.run();
+            ActionOnThread action = outermostActionOnTheCallingThread();
+            if (action == null && !replaysOrClaimsOnTheCallingThread()) {
+                passedOn = true;
+                shutDownTheLiveDelegateInTurn(model, calls, shutDownTheLiveDelegate, true);
+                return;
+            }
+            handToTheLifecycleThread(action, null, () -> shutDownTheLiveDelegateInTurn(model, calls, shutDownTheLiveDelegate, false),
+                    e -> logHandedCallThrew(model, "shutdown()", e));
+            passedOn = true;
+        } finally {
+            if (!passedOn) {
+                synchronized (calls) {
+                    calls.shutdowns--;
+                }
+            }
+        }
     }
 
-    // A start that registers in the monitor before this does is ended without the lock, and one that registers after
-    // this sees the shutdown under way and doesn't start the live delegate, so neither leaves this waiting for good. On a
+    // Gives back the count shutDownInTurn took for this shutdown. A start that registers in the monitor before that count
+    // is ended without the lock, and one that registers after it sees the shutdown under way and doesn't start the live
+    // delegate, so neither leaves this waiting for good. On a
     // thread other than the lifecycle thread, the wait for the lock ends behind code a caller supplied or behind a wait
     // for one subscription, and this then hands the rest of the shutdown to a thread of its own and throws. The live
     // delegate is shut down without the lock only while a start is in its start(..) or the thread holding the lock has
     // waited a poll or more for one subscription
-    private void shutDownTheLiveDelegateInTurn(Object model, Runnable shutDownTheLiveDelegate, boolean givesUpBehindCallersCode) {
-        LiveDelegateCalls calls = liveDelegateCalls.computeIfAbsent(model, ignored -> new LiveDelegateCalls());
+    private void shutDownTheLiveDelegateInTurn(Object model, LiveDelegateCalls calls, Runnable shutDownTheLiveDelegate, boolean givesUpBehindCallersCode) {
         boolean aStartIsInTheLiveDelegate;
         synchronized (calls) {
-            calls.shutdowns++;
-            calls.shutdownsBegun++;
             aStartIsInTheLiveDelegate = calls.starts > 0;
         }
         boolean handedOver = false;
