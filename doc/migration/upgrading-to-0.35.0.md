@@ -4509,11 +4509,14 @@ the subscriber's action that is under way.
 * The public `cancelRunningCatchup(id)` and `stopReplay()` of `StreamCatchupSubscriptionModel` wait the same way.
 * Past the second, the call returns all the same and logs a `WARN` naming the subscription. After a cancel the replay
   hands the action no further event. After a stop it hands it none until `start(true)` or `resumeSubscription(id)`
-  runs the replay again. On a `StreamCatchupSubscriptionModel`, `relaunchParkedReplays()` runs it too, but only once
-  the model runs again. After a `stop()`, call `start(false)` first, and after a `stopReplay()`, call `resumeReplay()`
-  first. Make that call from outside the action and wait for it to return before you call `relaunchParkedReplays()`.
-  From inside the action, `start(false)` and `resumeReplay()` take effect only once the action has returned, so a
-  `relaunchParkedReplays()` made there runs while the model is still stopped.
+  runs the replay again. On a `StreamCatchupSubscriptionModel`, `relaunchParkedReplays()` runs the parked replays
+  again only while the model isn't stopped. On a stopped model it parks them again and doesn't throw for that, so
+  check `isPaused(id)` afterwards. It reads `true` while the subscription's replay stays parked, unless a
+  `resumeSubscription(id, startAt)` of it is under way. A `start(..)` that returns normally lets replays run again
+  after a `stop()`, and `resumeReplay()` does after a `stopReplay()`, until the next `stop()` or `stopReplay()`. The
+  next one can come from inside the call, such as a `stopReplay()` the wrapped subscription model makes from inside its
+  `start(..)`. From inside the action, `start(false)` and `resumeReplay()` take effect only once the action has
+  returned, so a `relaunchParkedReplays()` made there finds the model still stopped.
 * `stop()` and `stopReplay()` also wait for a replay that had already begun to hand its subscription over to the live
   delegate's `subscribe(..)`, so the live delegate has the subscription by the time they return, and after a `stop()`
   it reads as paused. That wait gives up after 10 seconds and throws `IllegalStateException`, with the model stopped
