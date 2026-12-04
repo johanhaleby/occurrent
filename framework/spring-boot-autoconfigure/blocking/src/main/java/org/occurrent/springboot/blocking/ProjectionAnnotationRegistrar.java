@@ -123,6 +123,9 @@ class ProjectionAnnotationRegistrar {
     // occurrent.subscription.mode = manual these are added from whichever thread calls ManualStartPushSources.start,
     // which can run long after refresh and alongside close().
     private final Queue<BackgroundCatchUp> backgroundCatchUps = new ConcurrentLinkedQueue<>();
+    // Every DomainEventFeed a projection was registered on, withdrawn by close(), see withdrawnOnClose. Kept rather
+    // than drained, since a feed's catch-up can be asked for again long after its first one ended.
+    private final Queue<DomainEventFeed<?>> domainFeeds = new ConcurrentLinkedQueue<>();
     // Set by close(). A background catch-up checks it before starting, because stopping a feed only takes effect once
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
     // catch-up itself and the replay would run into a closing store.
@@ -182,6 +185,8 @@ class ProjectionAnnotationRegistrar {
                 tickExecutorToClose.shutdownNow();
             }
         }
+        // Before anything is stopped, see withdrawnOnClose
+        domainFeeds.forEach(CatchUpWanted::withdraw);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
         // The models first, because their shutdown is what stops a push replay and so releases the watcher joined
@@ -199,8 +204,8 @@ class ProjectionAnnotationRegistrar {
         while ((polled = backgroundCatchUps.poll()) != null) {
             draining.add(polled);
         }
-        // One stop is enough. Each catch-up reads closing again after its feed has taken the stop count it compares
-        // against, see whileNotClosing, so either it sees closing set above or this stop is newer than its count.
+        // One stop is enough. Each catch-up asks whether its feed is withdrawn after it has taken the stop count it
+        // compares against, see withdrawnOnClose, so either it sees the withdrawal above or this stop is newer than its count.
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
         for (BackgroundCatchUp background : draining) {
@@ -223,17 +228,21 @@ class ProjectionAnnotationRegistrar {
         }
     }
 
-    // Wraps a domain-feed catch-up so that a close() can withdraw it. The check of closing before it is not enough on
-    // its own, because a feed's stop counts only for a catch-up that took its stop count before it, and the feed takes that
-    // count only once the catch-up is under way. A catch-up that passed that check just before close() set closing
-    // and takes its count after close()'s stop would wait for liveFeedReady() for good, or replay into a store the
-    // context has torn down. The feed reads closing again right after it takes the count, and close() sets closing
-    // before it stops, so either the feed sees closing and returns or close()'s stop is newer than the count.
-    // Put around the feed's own catchUpAll() or catchUp(id) and nothing else, and the feed's catchUp() takes the
-    // answer, so a catch-up that a fold or callback asks for, on this feed or another, runs as it would without this
-    // registrar.
-    private Runnable whileNotClosing(Runnable catchUp) {
-        return () -> CatchUpWanted.askedDuring(() -> !closing, catchUp);
+    // Withdraws every catch-up of the feed once close() has begun. The check of closing before a catch-up is not enough
+    // on its own, because a feed's stop counts only for a catch-up that took its stop count before it, and the feed
+    // takes that count only once the catch-up is under way. A catch-up that passed that check just before close() set
+    // closing and takes its count after close()'s stop would wait for liveFeedReady() for good, or replay into a store
+    // the context has torn down. The feed asks whether it is withdrawn right after it takes the count, and close()
+    // withdraws it before it stops it, so either the feed sees the withdrawal or close()'s stop is newer than the count.
+    // Asked of the feed rather than the thread, so a catch-up that the feed's own fold or callback asks for after the
+    // stop is withdrawn too, and one of a feed this registrar never registered is not.
+    // Read after the add, the same order runTrackedOnThisThread uses, so a feed added after close() withdrew the others
+    // is withdrawn here.
+    private void withdrawnOnClose(DomainEventFeed<?> feed) {
+        domainFeeds.add(feed);
+        if (closing) {
+            CatchUpWanted.withdraw(feed);
+        }
     }
 
     // Take one entry out of a queue close() drains and stop it. Stopping happens whether or not the removal found
@@ -315,7 +324,7 @@ class ProjectionAnnotationRegistrar {
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
             if (pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady())) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), whileNotClosing(() -> pending.feed().catchUpAll())),
+                runTrackedOnThisThread(recordingProgress(pending.id(), () -> pending.feed().catchUpAll()),
                         pending.feed()::stopCatchUp);
             } else {
                 // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
@@ -323,7 +332,7 @@ class ProjectionAnnotationRegistrar {
                 // caller: the registrar is what knows the startupMode, so it is what decides the threading.
                 runInBackground("occurrent-domain-feed-catchup", pending.id(),
                         recordingProgress(pending.id(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
-                                whileNotClosing(pending.feed()::catchUpAll))), pending.feed()::stopCatchUp, true);
+                                pending.feed()::catchUpAll)), pending.feed()::stopCatchUp, true);
             }
         }
     }
@@ -860,6 +869,9 @@ class ProjectionAnnotationRegistrar {
         Filter eventFilter = ProjectionFilters.filterFor(converter, (Projection<?, E, ?>) projection);
         // Only read below where catchesUp is true, where a goLive() branch runs instead.
         boolean waitUntilStarted = SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode());
+        if (catchesUp) {
+            withdrawnOnClose(feed);
+        }
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             feed.register(id, materializedView, eventFilter);
             if (catchesUp) {
@@ -892,13 +904,13 @@ class ProjectionAnnotationRegistrar {
                 } else if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
                     // be called long after close() has returned.
-                    return runTrackedOnThisThread(recordingProgress(id, whileNotClosing(() -> feed.catchUp(id))), feed::stopCatchUp);
+                    return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);
                 } else {
                     // Same treatment as auto mode, or startAll() would block for a full replay on a projection that
                     // asked for BACKGROUND, or for a liveFeedReady() call that may never come. Reported as started once the replay thread is running, which is what
                     // BACKGROUND asks for, and not reported at all when close() refused that thread.
                     return runInBackground("occurrent-domain-feed-catchup", id,
-                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, whileNotClosing(() -> feed.catchUp(id)))),
+                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, () -> feed.catchUp(id))),
                             feed::stopCatchUp, true);
                 }
             });
