@@ -202,6 +202,79 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
         assertNothingReplayedFor(HOLDS_FOR);
     }
 
+    @Test
+    void a_stop_and_a_start_false_while_the_replay_waits_leave_it_ended_when_the_live_feed_becomes_ready_until_a_resume() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        assertNothingReplayedFor(HOLDS_FOR);
+
+        // When
+        model.stop();
+        model.start(false);
+        liveFeed.liveFeedReady();
+
+        // Then
+        assertNothingHandledNorMarkedFor(Duration.ofSeconds(2));
+
+        // When
+        model.resumeSubscription(SUBSCRIPTION_ID);
+
+        // Then
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received after the resume").containsExactly("E"));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the replay has finished").isTrue());
+        assertEventsStayFor(Duration.ofSeconds(1), "E");
+    }
+
+    @Test
+    void a_stop_and_a_start_true_while_the_replay_waits_replay_the_history_once_when_the_live_feed_becomes_ready() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        assertNothingReplayedFor(HOLDS_FOR);
+
+        // When
+        model.stop();
+        model.start(true);
+        liveFeed.liveFeedReady();
+
+        // Then
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received once the live feed was ready").containsExactly("E"));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the replay has finished").isTrue());
+        assertEventsStayFor(Duration.ofSeconds(1), "E");
+    }
+
+    @Test
+    void a_resume_while_the_replay_still_waits_after_a_stop_and_a_start_false_replays_the_history_once() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        assertNothingReplayedFor(HOLDS_FOR);
+        model.stop();
+        model.start(false);
+
+        // When
+        model.resumeSubscription(SUBSCRIPTION_ID);
+        liveFeed.liveFeedReady();
+
+        // Then
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received once the live feed was ready").containsExactly("E"));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the replay has finished").isTrue());
+        assertEventsStayFor(Duration.ofSeconds(1), "E");
+    }
+
+    private void assertNothingHandledNorMarkedFor(Duration duration) {
+        await().during(duration).atMost(duration.plusSeconds(10)).untilAsserted(() -> {
+            assertThat(handled).as("events the handler received").isEmpty();
+            assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker").isFalse();
+        });
+    }
+
+    private void assertEventsStayFor(Duration duration, String... expected) {
+        await().during(duration).atMost(duration.plusSeconds(10)).untilAsserted(() ->
+                assertThat(handled).as("events the handler received").containsExactly(expected));
+    }
+
     private void assertNothingReplayedFor(Duration duration) {
         await().during(duration).atMost(duration.plusSeconds(10)).untilAsserted(() -> {
             assertThat(reader.reads()).as("reads of the event store").isZero();

@@ -103,6 +103,14 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     }
 
     /**
+     * Record that the catch-up of {@code id} ended without going live, for a feed that cannot be asked, such as one a
+     * stop ended. Processor-facing, see {@link #register}.
+     */
+    public void recordNotStarted(String id) {
+        record(id, new NotStarted(id));
+    }
+
+    /**
      * Record that the catch-up of {@code id} failed. Processor-facing, see {@link #register}. A second failure for the
      * same id replaces the first.
      */
