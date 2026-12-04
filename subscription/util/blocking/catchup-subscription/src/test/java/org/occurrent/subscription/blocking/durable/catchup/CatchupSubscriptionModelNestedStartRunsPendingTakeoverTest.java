@@ -34,6 +34,7 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -147,6 +148,45 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
         // Then
         assertThatBothStartsReturnedWithoutThrowing();
+        assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
+    }
+
+    /**
+     * The takeover that the nested start runs once the model lock is free goes live before the outer start's resume after
+     * its turn reads the stored checkpoint. That resume finds the live delegate already running the subscription, and the
+     * outer start returns normally.
+     */
+    @Test
+    @Timeout(60)
+    void a_start_nested_in_a_start_at_function_whose_takeover_goes_live_before_the_outer_start_resumes_returns_and_runs_the_takeover_once() throws Exception {
+        // Given a subscription whose start at function stops the model and starts it, a takeover that is asked for and pending, a model that is stopped, and a resume after the outer start's turn that is held until the takeover went live
+        AtomicBoolean armed = new AtomicBoolean();
+        catchup.subscribe(ID, null, StartAt.dynamic(() -> {
+            if (armed.get() && nestedStartMade.compareAndSet(false, true)) {
+                catchup.stop();
+                nestedStart();
+            }
+            return StartAt.checkpoint(GlobalCheckpoint.of(0));
+        }), action());
+        awaitTheTakeoverAsked();
+        catchup.stop();
+        CompletableFuture<Boolean> resumeHeldUntilTheTakeoverWentLive = new CompletableFuture<>();
+        storage.beforeEachRead = () -> {
+            if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume") && !resumeHeldUntilTheTakeoverWentLive.isDone()) {
+                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isLive(ID)));
+            }
+        };
+        armed.set(true);
+        String writtenWhilePending = write();
+
+        // When the model is started
+        startOffTheTestThread(true);
+
+        // Then
+        assertThat(resumeHeldUntilTheTakeoverWentLive).as("whether the takeover went live while the resume after the outer start's turn was held")
+                .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(true);
+        assertThatBothStartsReturnedWithoutThrowing();
+        assertThat(liveModel.resumesRefusedAsRunning).as("whether the outer start's resume was refused while the live delegate ran the subscription").containsExactly(true);
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
@@ -432,6 +472,15 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
     private static final class SavesRecordingStorage extends InMemoryCheckpointStorage {
         final List<Checkpoint> saves = new CopyOnWriteArrayList<>();
+        // Runs before every read, on the thread that reads
+        volatile Runnable beforeEachRead = () -> {
+        };
+
+        @Override
+        public @Nullable Checkpoint read(String subscriptionId) {
+            beforeEachRead.run();
+            return super.read(subscriptionId);
+        }
 
         @Override
         public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
