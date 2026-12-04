@@ -100,6 +100,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * this method runs rather than guessed beforehand, so a caller wrapping a catch-up-then-live engine can refuse
      * without buffering when {@code bufferIfNotLive} is {@code false} and report that refusal accurately.
      * <p>
+     * Dispatch, in this class, means handing the event to the handler behind the action. Calling the action is not
+     * dispatch, since the action may refuse the event, or decline it, before it gets that far. An action may throw
+     * a {@link Refusal} before dispatch or after its handler ran.
+     * <p>
      * Public so a same-package-but-not-a-subclass caller reached through a {@code protected} pass-through, the
      * shape {@link org.occurrent.subscription.push.blocking.PushSubscriptionModel} exposes to
      * {@code CatchupThenPushSubscriptionModel} for exactly this, can still name the type. The registration entry
@@ -116,20 +120,19 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          * @return {@code true} once {@code cloudEvent} has genuinely landed, {@code false} when this call declined
          *         to hand it over at all (never when it was accepted and then failed; an exception is how that
          *         propagates instead).
-         * @throws Refusal to report a refusal decided before any dispatch was attempted (an engine-level guard,
-         *                 not a handler running at all), so {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)}
-         *                 can tell it apart from a handler that threw after genuinely being invoked. Any other
-         *                 unchecked exception this method throws is taken to mean the opposite: dispatch was
-         *                 attempted and the handler behind it failed.
+         * @throws Refusal when the action refused the event, before any dispatch or after its handler threw, which
+         *                 {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} never reports as
+         *                 {@link RoutingOutcome#DELIVERED}. Any other unchecked exception this method throws is taken
+         *                 to mean that dispatch was attempted and the handler behind it failed.
          */
         boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 
         /**
          * Thrown by {@link #route(CloudEvent, boolean)} to report a refusal decided before any dispatch was
-         * attempted, wrapping the real failure as {@link #getCause()}. {@code routeReportingMatch} never reports
-         * {@link RoutingOutcome#DELIVERED} for one of these, and rethrows the wrapped cause unchanged, exactly as
-         * it would have propagated without this wrapper. {@code routeRedeliverable} reports it the same way and
-         * returns instead of throwing.
+         * attempted or after its handler ran, wrapping the real failure as {@link #getCause()}.
+         * {@code routeReportingMatch} never reports {@link RoutingOutcome#DELIVERED} for one of these, and rethrows
+         * the wrapped cause unchanged, exactly as it would have propagated without this wrapper.
+         * {@code routeRedeliverable} reports it the same way and returns instead of throwing.
          * <p>
          * {@code permanent} is the action's promise about its own refusal, and it decides which outcome is
          * reported. Pass {@code true} only when offering the same event to this same registration again is certain
@@ -564,7 +567,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
 
     /**
      * For a subclass declared {@link Consumers#ONE}: evaluate its at-most-one registration's eligibility exactly
-     * once, dispatch that registration's action if the matcher accepted, then tell {@code matchObserver} the
+     * once, call that registration's action if the matcher accepted, then tell {@code matchObserver} the
      * {@link RoutingOutcome}, deciding between {@link RoutingOutcome#DELIVERED} and {@link RoutingOutcome#DEFERRED}
      * from what the action itself reports rather than assuming delivery ahead of it.
      * <p>
@@ -582,10 +585,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * throwing matcher's exception still propagates to the caller once {@code matchObserver} has been told. A
      * matcher that fails any other way, an undeclared checked exception or an {@link Error} other than an
      * {@link AssertionError}, propagates without {@code matchObserver} being told at all, exactly as an action
-     * failing those two ways does. Whatever {@code matchObserver} itself then throws while being told,
+     * failing those two ways does. What {@code matchObserver} itself then throws while being told,
      * a checked exception included, is suppressed onto the matcher's original exception rather than replacing it,
-     * so a badly behaved {@code matchObserver} can never change which exception, or whose, a caller sees for a
-     * matcher that threw.
+     * except when it throws that same instance, which attaches nothing. A badly behaved {@code matchObserver} can
+     * therefore never change which exception, or whose, a caller sees for a matcher that threw.
      * <p>
      * A matched registration's {@link RoutingAction} throwing a {@link RuntimeException} other than a
      * {@link RoutingAction.Refusal}, or an {@link AssertionError}, is still reported
@@ -593,20 +596,20 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * invoked, which is what {@link RoutingOutcome#DELIVERED} has always meant regardless of what the action does
      * with the event afterward, and that exception then still propagates to the caller once {@code matchObserver}
      * has been told. An action that fails any other way, an undeclared checked exception or an {@link Error} other
-     * than an {@link AssertionError}, propagates without {@code matchObserver} being told at all. An engine-level
-     * refusal a {@link RoutingAction} makes deliberately, by
+     * than an {@link AssertionError}, propagates without {@code matchObserver} being told at all. An action that
+     * declines the event deliberately, by
      * returning {@code false} rather than throwing, is a different thing entirely and is what decides
      * {@link RoutingOutcome#DEFERRED} instead.
      * <p>
      * A {@link RoutingAction.Refusal} is a third thing again. The action was reached but refused before attempting
-     * any dispatch, so it is never {@link RoutingOutcome#DELIVERED}, and the wrapped cause propagates once
-     * {@code matchObserver} has been told. Which outcome is reported comes from the refusal itself,
-     * {@link RoutingOutcome#REFUSED} when the action promises refusing is permanent for that registration and
-     * {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
+     * any dispatch, or refused after its handler ran, so it is never {@link RoutingOutcome#DELIVERED},
+     * and the wrapped cause propagates once {@code matchObserver} has been told. Which outcome is reported comes from
+     * the refusal itself, {@link RoutingOutcome#REFUSED} when the action promises refusing is permanent for that
+     * registration and {@link RoutingOutcome#NOT_DELIVERABLE} when it does not.
      * <p>
      * Restricted to {@link Consumers#ONE} because sharing one evaluation across more than one registration would
-     * mean deciding every registration's eligibility before dispatching any of them, changing which registration's
-     * exception a caller sees first. With at most one registration that reordering cannot happen, which is what
+     * mean deciding every registration's eligibility before offering the event to any of them, changing which
+     * registration's exception a caller sees first. With at most one registration that reordering cannot happen, which is what
      * makes this safe where restructuring {@link #route(CloudEvent)} itself would not be.
      *
      * @param cloudEvent      The event to route.
@@ -615,9 +618,11 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * @param matchObserver   Told this event's {@link RoutingOutcome} at most once, after its registration's
      *                        action (if any) has run, whether that action returned or threw. The paragraphs above
      *                        name the four failures it is not told about at all, two from the matcher and the same
-     *                        two from the action. Whatever it throws is suppressed onto the exception this method
+     *                        two from the action. What it throws is suppressed onto the exception this method
      *                        is already propagating, a matcher that threw, an action that threw or a refusal, and
-     *                        propagates on its own when there is no such exception.
+     *                        propagates on its own when there is no such exception. When it throws the very
+     *                        instance that exception is, nothing is attached, since a throwable cannot suppress
+     *                        itself.
      *                        {@link RoutingOutcome#DELIVERED} arrives both ways.
      */
     protected final void routeReportingMatch(CloudEvent cloudEvent, boolean bufferIfNotLive, BiConsumer<CloudEvent, RoutingOutcome> matchObserver) {
@@ -681,12 +686,12 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                 try {
                     landed = registration.action().route(cloudEvent, bufferIfNotLive);
                 } catch (RoutingAction.Refusal refusal) {
-                    // Decided before any dispatch was attempted, never a delivery, so this is never DELIVERED. The
+                    // Decided before any dispatch was attempted, or after it. Never DELIVERED. The
                     // action's own promise about whether refusing is permanent picks REFUSED or NOT_DELIVERABLE.
                     // The wrapped cause is what the caller sees, unchanged, unless the caller takes the outcome instead.
                     if (!throwRefusal) {
                         // The outcome does not say why, so the cause is logged here instead
-                        log.debug("Subscription \"{}\" refused event {} before dispatch, reported as {}.",
+                        log.debug("Subscription \"{}\" refused event {}, reported as {}.",
                                 registration.id(), cloudEvent.getId(), refusal.outcome(), refusal.unwrap());
                         matchObserver.accept(cloudEvent, refusal.outcome());
                         return;

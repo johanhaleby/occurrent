@@ -302,26 +302,30 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // lost in the gap between the replay head and going live. Registers a delivery-reporting action rather than
         // a plain Consumer, so PushSubscriptionModel.accept(..) (the write path, bufferIfNotLive true) buffers during
         // the replay and waits while the catch-up delivers what it held, while PushSubscriptionModel.acceptOrDefer(..) (a broker path that can redeliver,
-        // bufferIfNotLive false) refuses instead of buffering, reported as RoutingOutcome.DEFERRED. Both branches
-        // wrap only a BlockingHandover.PreDispatchRefusalException as RoutingAction.Refusal, never every
-        // IllegalStateException the call could throw, since the handler itself can throw one too (deliverOutsideLock
-        // runs it inside this same try), and a handler that genuinely ran must report DELIVERED, not
-        // NOT_DELIVERABLE, whatever it threw. Route (unobserved) and routeReportingMatch (observed) both unwrap
-        // Refusal back to the original cause before it ever reaches a caller, so accept(..) still throws the plain
-        // IllegalStateException a catch-up failure always has, whether or not a PushObserver is configured.
-        // acceptOrDefer(..) goes through routeRedeliverable, which returns the refusal's outcome instead,
-        // REFUSED for a failed catch-up.
+        // bufferIfNotLive false) refuses instead of buffering, reported as RoutingOutcome.DEFERRED. A RuntimeException
+        // the call throws is reported as a RoutingAction.Refusal only in the two cases below. Anything else
+        // propagates as a handler failure, reported DELIVERED for a RuntimeException or an AssertionError. Route and
+        // routeReportingMatch unwrap the Refusal, so accept(..) throws what the call threw, whether or not a
+        // PushObserver is configured. acceptOrDefer(..) goes through routeRedeliverable, which returns the refusal's
+        // outcome instead.
         RoutingSubscribeAction routingAction = (cloudEvent, bufferIfNotLive) -> {
                     try {
                         return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
-                    } catch (BlockingHandover.PreDispatchRefusalException e) {
-                        if (!e.thrownBy(handover)) {
-                            // A different handover refused, which this handler reached by calling into it. This
-                            // registration ran, so its own outcome is DELIVERED and the exception propagates as
-                            // any other handler failure would.
-                            throw e;
+                    } catch (RuntimeException e) {
+                        if (handover.refusesPermanently()) {
+                            // The catch-up failed for good, before or while the handler ran, so any RuntimeException
+                            // is a refusal. REFUSED stops a source, so it's reported only while this handover is still
+                            // registered for the id, not after a cancel, a shutdown or a new subscribe
+                            boolean stillRegistered = handoversBySubscriptionId.get(subscriptionId) == handover;
+                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, stillRegistered);
                         }
-                        throw new RegisteringSubscribable.RoutingAction.Refusal(e, handover.refusesPermanently());
+                        if (e instanceof BlockingHandover.PreDispatchRefusalException refusal && refusal.refusedCallTo(handover)) {
+                            // Refused before the handler ran, so the event can be offered again
+                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
+                        }
+                        // The handler's own failure, reported DELIVERED, whether or not the subscription was cancelled
+                        // while it ran
+                        throw e;
                     }
                 };
 
