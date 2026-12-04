@@ -223,14 +223,17 @@ class ProjectionAnnotationRegistrar {
         }
     }
 
-    // Runs a domain-feed catch-up that a close() can withdraw. The check of closing before it is not enough on its own,
-    // because a feed's stop counts only for a catch-up that took its stop count before it, and the feed takes that
+    // Wraps a domain-feed catch-up so that a close() can withdraw it. The check of closing before it is not enough on
+    // its own, because a feed's stop counts only for a catch-up that took its stop count before it, and the feed takes that
     // count only once the catch-up is under way. A catch-up that passed that check just before close() set closing
     // and takes its count after close()'s stop would wait for liveFeedReady() for good, or replay into a store the
     // context has torn down. The feed reads closing again right after it takes the count, and close() sets closing
     // before it stops, so either the feed sees closing and returns or close()'s stop is newer than the count.
-    private void whileNotClosing(Runnable work) {
-        CatchUpWanted.askedDuring(() -> !closing, work);
+    // Put around the feed's own catchUpAll() or catchUp(id) and nothing else, and the feed's catchUp() takes the
+    // answer, so a catch-up that a fold or callback asks for, on this feed or another, runs as it would without this
+    // registrar.
+    private Runnable whileNotClosing(Runnable catchUp) {
+        return () -> CatchUpWanted.askedDuring(() -> !closing, catchUp);
     }
 
     // Take one entry out of a queue close() drains and stop it. Stopping happens whether or not the removal found
@@ -252,7 +255,7 @@ class ProjectionAnnotationRegistrar {
     // from a finished one.
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop) {
         FutureTask<Void> task = new FutureTask<>(() -> {
-            whileNotClosing(work);
+            work.run();
             return null;
         });
         BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop);
@@ -312,7 +315,7 @@ class ProjectionAnnotationRegistrar {
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
             if (pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady())) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), () -> pending.feed().catchUpAll()),
+                runTrackedOnThisThread(recordingProgress(pending.id(), whileNotClosing(() -> pending.feed().catchUpAll())),
                         pending.feed()::stopCatchUp);
             } else {
                 // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
@@ -320,7 +323,7 @@ class ProjectionAnnotationRegistrar {
                 // caller: the registrar is what knows the startupMode, so it is what decides the threading.
                 runInBackground("occurrent-domain-feed-catchup", pending.id(),
                         recordingProgress(pending.id(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
-                                pending.feed()::catchUpAll)), pending.feed()::stopCatchUp, true);
+                                whileNotClosing(pending.feed()::catchUpAll))), pending.feed()::stopCatchUp, true);
             }
         }
     }
@@ -343,7 +346,7 @@ class ProjectionAnnotationRegistrar {
                 if (closing) {
                     return null;
                 }
-                whileNotClosing(work);
+                work.run();
             } catch (Throwable e) {
                 // Throwable rather than RuntimeException and Error, because a projection written in Kotlin can throw a
                 // checked exception from its fold without declaring it. Nobody joins this task except close(), so one
@@ -889,13 +892,13 @@ class ProjectionAnnotationRegistrar {
                 } else if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
                     // be called long after close() has returned.
-                    return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);
+                    return runTrackedOnThisThread(recordingProgress(id, whileNotClosing(() -> feed.catchUp(id))), feed::stopCatchUp);
                 } else {
                     // Same treatment as auto mode, or startAll() would block for a full replay on a projection that
                     // asked for BACKGROUND, or for a liveFeedReady() call that may never come. Reported as started once the replay thread is running, which is what
                     // BACKGROUND asks for, and not reported at all when close() refused that thread.
                     return runInBackground("occurrent-domain-feed-catchup", id,
-                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, () -> feed.catchUp(id))),
+                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, whileNotClosing(() -> feed.catchUp(id)))),
                             feed::stopCatchUp, true);
                 }
             });
