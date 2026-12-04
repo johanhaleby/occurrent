@@ -19,6 +19,7 @@ package org.occurrent.subscription.blocking.durable.catchup;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.StartAtCheckpoint;
@@ -53,13 +54,13 @@ import java.util.function.Function;
  * started, and a resume returns the handle of the open it makes. A resume delivers what is written from the moment it
  * was accepted, as a MongoDB subscription model resumes at a position it read before the resume returned, and a resume
  * of a stopped model sets it running again. A resume while an earlier open is in flight throws
- * {@code SubscriptionAlreadyRunningException}. A pause or a cancel takes the place of an open in flight, as a MongoDB
- * subscription model's stops a run whose change stream is still opening. The pause holds the subscription at the
- * position that open was given and keeps what the delegate held back for it, which a resume at that position delivers
- * and a resume anywhere else drops. The handle of an open that a pause took the place of waits for a later open to go
- * live, and never answers once a cancel or an open that gives up forgets the subscription. A listener that takes the
- * subscription over gets it paused, otherwise it restarts from the present or is forgotten. A stop pauses every
- * subscription the delegate runs.
+ * {@code SubscriptionAlreadyRunningException}, and a subscribe throws {@code DuplicateSubscriptionIdException}. A pause
+ * or a cancel takes the place of an open in flight, as a MongoDB subscription model's stops a run whose change stream
+ * is still opening. The pause holds the subscription at the position that open was given and keeps what the delegate
+ * held back for it, which a resume at that position delivers and a resume anywhere else drops. The handle of an open
+ * that a pause took the place of waits for a later open to go live, and never answers once a cancel or an open that
+ * gives up forgets the subscription. A listener that takes the subscription over gets it paused, otherwise it restarts
+ * from the present or is forgotten. A stop pauses every subscription the delegate runs.
  * <p>
  * Counts the resumes it is asked for, and can hold the first open and the first pause until the test lets them go. It
  * can also hold the first takeover between its pause and what it runs after the pause, and resume a subscription
@@ -396,6 +397,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         OpenHandle handle = new OpenHandle(subscriptionId);
         Opening open = new Opening(new Held(filter, action, startAt), handle, null);
         synchronized (opening) {
+            // Refused before the open in flight is replaced, as a MongoDB subscription model refuses an id it knows
+            if (opening.containsKey(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
             opening.put(subscriptionId, open);
         }
         openAccepted(subscriptionId, open, () -> open(subscriptionId, open, filter, startAt, action, handle));
@@ -512,19 +517,29 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
         StartAt resolved = startAt.get(new SubscriptionModelContext(InMemorySubscriptionModel.class));
         if (resolved instanceof StartAtCheckpoint position) {
-            Checkpoint opening = position.checkpoint;
-            if (losesTheNextOpen.compareAndSet(true, false)) {
-                writtenInTheGap.run();
-                lost.add(opening);
-            } else if (losesEveryOpen) {
-                lost.add(opening);
+            Checkpoint at = position.checkpoint;
+            boolean writesInTheGap = false;
+            synchronized (opening) {
+                // Only an open still in flight loses its live start. One that a pause or a cancel took the place of
+                // while a hook ran loses nothing, and the next open loses its own live start instead
+                if (opening.get(subscriptionId) == open) {
+                    if (losesTheNextOpen.compareAndSet(true, false)) {
+                        writesInTheGap = true;
+                        lost.add(at);
+                    } else if (losesEveryOpen) {
+                        lost.add(at);
+                    }
+                }
             }
-            if (lost.contains(opening)) {
-                lostLiveStarts.add(opening);
-                historyLost(subscriptionId, open, opening);
+            if (writesInTheGap) {
+                writtenInTheGap.run();
+            }
+            if (lost.contains(at)) {
+                lostLiveStarts.add(at);
+                historyLost(subscriptionId, open, at);
                 return;
             }
-            openedAt.add(opening);
+            openedAt.add(at);
         }
         settled(subscriptionId, open, () -> {
             goesLive(subscriptionId, open, filter, action);
@@ -621,9 +636,15 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 return;
             }
         }
-        if (restartSubscriptionsOnHistoryLost && isCurrent(subscriptionId, open)) {
-            Checkpoint present = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
-            restartedFromThePresent.add(present);
+        if (restartSubscriptionsOnHistoryLost) {
+            Checkpoint present;
+            synchronized (opening) {
+                if (opening.get(subscriptionId) != open) {
+                    return;
+                }
+                present = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
+                restartedFromThePresent.add(present);
+            }
             for (HistoryLossListener listener : listeners) {
                 listener.restartingAfterHistoryLoss(subscriptionId, present, () -> true);
             }

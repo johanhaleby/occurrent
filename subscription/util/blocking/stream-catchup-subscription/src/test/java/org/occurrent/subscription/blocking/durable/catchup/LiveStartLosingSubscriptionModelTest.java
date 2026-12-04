@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
@@ -45,12 +46,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -275,6 +278,157 @@ class LiveStartLosingSubscriptionModelTest {
         }
     }
 
+    /**
+     * A pause made while the first open of a subscription is held takes that open's place, so the open doesn't lose the
+     * live start it was given. The loss goes to the resume at that checkpoint instead.
+     */
+    @Test
+    @Timeout(60)
+    void a_pause_while_the_first_open_is_held_leaves_the_loss_of_its_live_start_to_the_resume_at_that_checkpoint() throws Exception {
+        // Given a model of its own that loses the next open it makes, and a listener that counts the losses it is asked about
+        String pausedId = "paused-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicInteger writtenInTheGap = new AtomicInteger();
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, writtenInTheGap::incrementAndGet);
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is paused while its first open is held, and the open is then let go
+            holdTheFirstOpenWhile(model, pausedId, () -> model.pauseSubscription(pausedId));
+
+            // Then the open that the pause took the place of wrote nothing in the gap and lost nothing
+            assertThat(writtenInTheGap).as("how often the open the pause took the place of wrote in the gap").hasValue(0);
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open the pause took the place of").isEmpty();
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint the open was given can be resumed from").isTrue();
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(0);
+
+            // And the resume at that checkpoint is the open that loses it
+            CountDownLatch resumedOpenEnded = new CountDownLatch(1);
+            model.afterTheNextOpenEnds(resumedOpenEnded::countDown);
+            model.resumeSubscription(pausedId, StartAt.checkpoint(HELD_AT));
+            assertThat(resumedOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open of the resume ended").isTrue();
+            assertThat(writtenInTheGap).as("how often the open of the resume wrote in the gap").hasValue(1);
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open of the resume").containsExactly(HELD_AT);
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint can be resumed from after the resume lost it").isFalse();
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(1));
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A cancel made while the first open of a subscription is held takes that open's place, so the open doesn't lose the
+     * live start it was given. The loss goes to the next subscribe at that checkpoint instead.
+     */
+    @Test
+    @Timeout(60)
+    void a_cancel_while_the_first_open_is_held_leaves_the_loss_of_its_live_start_to_the_next_subscribe_at_that_checkpoint() throws Exception {
+        // Given a model of its own that loses the next open it makes, and a listener that counts the losses it is asked about
+        String cancelledId = "cancelled-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicInteger writtenInTheGap = new AtomicInteger();
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, writtenInTheGap::incrementAndGet);
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is cancelled while its first open is held, and the open is then let go
+            holdTheFirstOpenWhile(model, cancelledId, () -> model.cancelSubscription(cancelledId));
+
+            // Then the open that the cancel took the place of wrote nothing in the gap and lost nothing
+            assertThat(writtenInTheGap).as("how often the open the cancel took the place of wrote in the gap").hasValue(0);
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open the cancel took the place of").isEmpty();
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint the open was given can be resumed from").isTrue();
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(0);
+
+            // And the next subscribe at that checkpoint is the open that loses it
+            CountDownLatch nextOpenEnded = new CountDownLatch(1);
+            model.afterTheNextOpenEnds(nextOpenEnded::countDown);
+            model.subscribe(cancelledId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(nextOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open of the next subscribe ended").isTrue();
+            assertThat(writtenInTheGap).as("how often the open of the next subscribe wrote in the gap").hasValue(1);
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open of the next subscribe").containsExactly(HELD_AT);
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint can be resumed from after the next subscribe lost it").isFalse();
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(1));
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A subscribe for a subscription whose resumed open is still in flight is refused before it replaces that open. The
+     * resume keeps its open, so it goes live, its handle reads as started and what was written meanwhile is delivered once.
+     */
+    @Test
+    @Timeout(60)
+    void a_subscribe_while_a_resumed_open_is_in_flight_is_refused_and_the_resume_still_goes_live() throws Exception {
+        // Given a model of its own that keeps every open, and a subscription paused while its first open was held
+        String resumedId = "resumed-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        InMemoryEventStore store = new InMemoryEventStore(delegate);
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch resumedOpenHeld = new CountDownLatch(1);
+        CountDownLatch releaseResumedOpen = new CountDownLatch(1);
+        CountDownLatch resumedOpenEnded = new CountDownLatch(1);
+        try {
+            holdTheFirstOpenWhile(model, resumedId, () -> model.pauseSubscription(resumedId));
+            assertThat(model.isPaused(resumedId)).as("whether the subscription reads paused").isTrue();
+            model.beforeTheNextResumedOpen(() -> {
+                resumedOpenHeld.countDown();
+                holdUntil(releaseResumedOpen);
+            });
+            model.afterTheNextOpenEnds(resumedOpenEnded::countDown);
+            Subscription resumed = model.resumeSubscription(resumedId, StartAt.checkpoint(HELD_AT));
+            assertThat(resumedOpenHeld.await(15, TimeUnit.SECONDS)).as("whether the open of the resume is in flight").isTrue();
+
+            // When a subscribe for the same id is made, and an event is written, while the open of the resume is held
+            Throwable subscribeThrew = catchThrowable(() -> model.subscribe(resumedId, null, StartAt.checkpoint(HELD_AT), action()));
+            String written = writeTo(store);
+            releaseResumedOpen.countDown();
+
+            // Then the subscribe is refused, and the resume goes live and delivers what was written once
+            assertThat(subscribeThrew).as("what the subscribe for an id with an open in flight threw").isInstanceOf(DuplicateSubscriptionIdException.class);
+            assertThat(resumedOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the open of the resume ended").isTrue();
+            assertThat(resumed.waitUntilStarted(Duration.ofSeconds(15))).as("whether the handle of the resume started").isTrue();
+            assertThat(model.isRunning(resumedId)).as("whether the subscription reads running").isTrue();
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+            assertThat(received.stream().filter(written::equals).count()).as("how often the event written while the open was held was delivered, got " + received).isEqualTo(1);
+        } finally {
+            releaseResumedOpen.countDown();
+            delegate.shutdown();
+        }
+    }
+
+    // Holds the first open of a subscribe at HELD_AT while step runs, then lets it go and waits for it to end
+    private void holdTheFirstOpenWhile(LiveStartLosingSubscriptionModel model, String subscriptionId, Runnable step) throws InterruptedException {
+        CountDownLatch firstOpenHeld = new CountDownLatch(1);
+        CountDownLatch releaseFirstOpen = new CountDownLatch(1);
+        CountDownLatch firstOpenEnded = new CountDownLatch(1);
+        model.beforeTheFirstOpen(() -> {
+            firstOpenHeld.countDown();
+            holdUntil(releaseFirstOpen);
+        });
+        model.afterTheNextOpenEnds(firstOpenEnded::countDown);
+        try {
+            model.subscribe(subscriptionId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(firstOpenHeld.await(15, TimeUnit.SECONDS)).as("whether the first open is in flight").isTrue();
+            step.run();
+        } finally {
+            releaseFirstOpen.countDown();
+        }
+        assertThat(firstOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the first open ended").isTrue();
+    }
+
     private record Answering(Supplier<HistoryLossHandling> answer) implements HistoryLossListener {
         @Override
         public HistoryLossHandling handleHistoryLoss(String subscriptionId, Checkpoint lostFrom) {
@@ -291,8 +445,12 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     private String write() {
+        return writeTo(eventStore);
+    }
+
+    private static String writeTo(InMemoryEventStore store) {
         CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build();
-        eventStore.write(UUID.randomUUID().toString(), List.of(event));
+        store.write(UUID.randomUUID().toString(), List.of(event));
         return event.getId();
     }
 
