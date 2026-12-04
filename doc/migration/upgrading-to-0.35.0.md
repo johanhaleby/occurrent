@@ -5377,7 +5377,8 @@ your writer uses to the three-argument constructor, for example `Class::getName`
 returns that type. There is no OpenRewrite recipe, since the fix depends on what your converter writes.
 
 For a converter that gives instances of one class different types, give each class one type, or use it only with a
-stream application service.
+stream application service. Events already stored under the class's other types keep those types, so a criterion that
+should read them names them itself, for example with `DcbCriteria.types(..)`.
 
 A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
 id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
