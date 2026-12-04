@@ -183,11 +183,13 @@ public final class DomainEventFeed<E> {
      * @throws IllegalArgumentException if a projection is already registered on this feed
      */
     public void register(String id, MaterializedView<E> view, Filter replayFilter) {
+        // Taken before the reader runs, so a register(..) the reader makes on this thread doesn't take it
+        Object registrationKey = CatchUpWanted.registrationKey();
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
         CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options);
-        if (!feed.compareAndSet(null, new Registered<>(registering, view, replayFilter))) {
+        if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
@@ -527,16 +529,16 @@ public final class DomainEventFeed<E> {
     // there is only ever one filter here, and its own javadoc for why it is not turned into a matcher until then.
     // liveMatcher caches the outcome of that first build, one cache per registration since a new register() call
     // creates a new Registered with a fresh, empty cache.
-    // view is the object register(..) was given, which a catch-up names to CatchUpWanted
+    // key is the one the register(..) call that made this registration took, which a catch-up names to CatchUpWanted
     private static final class Registered<E> {
         private final CatchupProjectionFeed<E> catchupFeed;
-        private final MaterializedView<E> view;
+        private final Object key;
         private final Filter replayFilter;
         private final AtomicReference<@Nullable LiveMatcher> liveMatcher = new AtomicReference<>();
 
-        private Registered(CatchupProjectionFeed<E> catchupFeed, MaterializedView<E> view, Filter replayFilter) {
+        private Registered(CatchupProjectionFeed<E> catchupFeed, Object key, Filter replayFilter) {
             this.catchupFeed = catchupFeed;
-            this.view = view;
+            this.key = key;
             this.replayFilter = replayFilter;
         }
 
@@ -544,8 +546,8 @@ public final class DomainEventFeed<E> {
             return catchupFeed;
         }
 
-        private MaterializedView<E> view() {
-            return view;
+        private Object key() {
+            return key;
         }
     }
 
@@ -562,9 +564,10 @@ public final class DomainEventFeed<E> {
      * nothing, records no failure and leaves the thread interrupted, so a later call replays the history.
      * <p>
      * When the Spring Boot starter that registered a {@code @Projection} on this feed closes its context, it withdraws
-     * the feed, and a call made after that returns at once without a replay or a marker, whoever makes it and on
-     * whatever thread, the projection's own fold included. The starter doesn't wait for a call made before that unless
-     * the starter made it, so stop one of your own with {@link #stopCatchUp()}.
+     * that registration, and a call made after that returns at once without a replay or a marker, whoever makes it and
+     * on whatever thread, the projection's own fold included. A projection you registered yourself is never withdrawn,
+     * also when it is the same view the starter tried to register. The starter doesn't wait for a call made before the
+     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -587,17 +590,17 @@ public final class DomainEventFeed<E> {
         registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
     }
 
-    // False once the Spring Boot starter has withdrawn the view registered on this feed, see CatchUpWanted
+    // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
     private boolean catchUpStillWanted(Registered<E> registered) {
-        return CatchUpWanted.stillWanted(this, registered.view());
+        return CatchUpWanted.stillWanted(registered.key());
     }
 
     /**
      * Run the one-time catch-up of the projection registered under {@code id}. Use this over {@link #catchUpAll()}
      * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently. It waits
      * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop, a failure or an interrupt ends that wait
-     * the same way. Once the Spring Boot starter has withdrawn this feed, it returns at once as {@link #catchUpAll()}
-     * does.
+     * the same way. Once the Spring Boot starter has withdrawn the registration it made on this feed, it returns at once
+     * as {@link #catchUpAll()} does.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
      * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for

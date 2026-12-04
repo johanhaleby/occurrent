@@ -64,15 +64,17 @@ whether the attempt still owns its id, every 50 ms. After a stopped wait the sub
 replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
 again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only
 a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
-annotation registrar's `close()` withdraws every view it registered on a `DomainEventFeed` for a catching-up
-`@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the view registered
-on it is withdrawn right after `catchUp()` has counted the stops. The registrar adds the view to the ones `close()`
-withdraws before it calls `register(..)`, and holds no lock while `register(..)` runs, since `register(..)` calls the
-application's `PositionOrderedReader`. A reader that stalls doesn't hold up `close()`. A `close()` that runs while
-`register(..)` does, or from inside the reader, withdraws the view before the feed holds it. A feed whose registration
-failed, or one a manual `start(id)` never reached, holds another view or none, so none of its catch-ups is withdrawn.
-A catch-up asked for after the
-withdrawal returns without waiting, reading the store or replaying, whoever asks for it and on whatever thread, the
+annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
+`@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
+it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
+key, adds the key to the ones `close()` withdraws before it calls `register(..)`, and holds no lock while
+`register(..)` runs, since `register(..)` calls the application's `PositionOrderedReader`. The feed takes the key when
+`register(..)` starts and keeps it with the registration that call makes, so only that registration holds it. A
+reader that stalls doesn't hold up `close()`. A `close()` that runs while `register(..)` does, or from inside the
+reader, withdraws the key before the feed holds it. A `register(..)` that throws makes no registration, and the
+registrar takes its key back out. A registration the application made holds a key of its own, also when it is of the
+same view object, so none of its catch-ups is withdrawn, on a feed a manual `start(id)` never reached too. A catch-up
+asked for after the withdrawal returns without waiting, reading the store or replaying, whoever asks for it and on whatever thread, the
 projection's own fold included. A catch-up the registrar started just before `close()` either sees the withdrawal and
 returns the same way, or counted the stops before `close()` made its stop, which then ends it. So `close()` stops each
 of its own catch-ups once, and waits only for those. A catch-up the application started before the withdrawal is the
