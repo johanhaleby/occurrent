@@ -98,6 +98,44 @@ class DomainEventFeedBackgroundCatchupStopWhileWaitingTest {
                 });
     }
 
+    @Test
+    void a_catch_up_the_application_runs_on_the_feed_after_a_stopped_one_reads_live_and_folds_the_stored_events() {
+        AtomicReference<Thread> catchUpThread = new AtomicReference<>();
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        Mockito.doAnswer(invocation -> {
+            catchUpThread.set(Thread.currentThread());
+            return invocation.callRealMethod();
+        }).when(status).recordCatchingUp(anyString());
+
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .withUserConfiguration(StoppedWhileWaitingConfiguration.class)
+                .run(context -> {
+                    // Given
+                    assertThat(context).hasNotFailed();
+                    DomainEventFeed<?> feed = context.getBean(DomainEventFeed.class);
+                    await("the background catch-up thread to start").atMost(10, SECONDS).until(() -> catchUpThread.get() != null);
+                    Thread thread = catchUpThread.get();
+                    await("the catch-up to wait for liveFeedReady()").atMost(10, SECONDS)
+                            .until(() -> isIn(thread, "awaitOpen"));
+                    feed.stopCatchUp();
+                    await("the background catch-up thread to end").atMost(10, SECONDS).until(() -> !thread.isAlive());
+                    assertThat(status.of(ID)).as("status after the catch-up was stopped").isInstanceOf(PushCatchupStatus.NotStarted.class);
+
+                    // When
+                    feed.liveFeedReady();
+                    feed.catchUp(ID);
+
+                    // Then
+                    assertThat(status.of(ID)).as("status after the application caught the feed up").isInstanceOf(PushCatchupStatus.Live.class);
+                    assertThat(status.isCaughtUp(ID)).as("caught up after the application caught the feed up").isTrue();
+                    @SuppressWarnings("unchecked")
+                    ViewStateRepository<Integer, String> views = context.getBean(ViewStateRepository.class);
+                    assertThat(views.findById("k")).as("events the projection folded").contains(1);
+                });
+    }
+
     private static boolean isIn(Thread thread, String methodNameFragment) {
         return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().contains(methodNameFragment));
     }
