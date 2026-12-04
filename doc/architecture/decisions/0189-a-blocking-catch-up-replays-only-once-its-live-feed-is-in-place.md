@@ -66,11 +66,14 @@ again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops 
 a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
 annotation registrar's `close()` withdraws every `DomainEventFeed` it registered a catching-up `@Projection` on before
 it stops the catch-ups it started, and every catch-up of such a feed asks whether the feed is withdrawn right after
-`catchUp()` has counted the stops. That holds whoever asks for the catch-up and on whatever thread, the projection's own
-fold included, while a catch-up of a feed the application built itself is not withdrawn. A catch-up that started just
-before `close()` either sees the withdrawal and returns without waiting, reading the store or replaying, or counted the
-stops before `close()` made its stop, which then ends it. So `close()` stops each catch-up once. The wait asks once more after the fence opens, so a stop made
-just before `liveFeedReady()` still ends it without a replay.
+`catchUp()` has counted the stops. A feed counts as registered once `register(..)` has returned, so a feed whose
+registration failed, or one a manual `start(id)` never reached, is not withdrawn. A catch-up asked for after the
+withdrawal returns without waiting, reading the store or replaying, whoever asks for it and on whatever thread, the
+projection's own fold included. A catch-up the registrar started just before `close()` either sees the withdrawal and
+returns the same way, or counted the stops before `close()` made its stop, which then ends it. So `close()` stops each
+of its own catch-ups once, and waits only for those. A catch-up the application started before the withdrawal is the
+application's to stop with `stopCatchUp()`. The wait asks once more after the fence opens, so a stop made just before
+`liveFeedReady()` still ends it without a replay.
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
