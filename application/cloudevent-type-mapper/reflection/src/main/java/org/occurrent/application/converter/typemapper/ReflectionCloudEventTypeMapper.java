@@ -33,8 +33,9 @@ import java.util.function.Function;
  * as none. That covers a class in another package than the one the mapper maps back to, a nested, local or anonymous
  * class, a class in the unnamed package, the same class loaded by another class loader, and a class the
  * {@code simple(Function)} function does not return for its simple name. {@link #getCloudEventType} makes the check on
- * every call, so a function whose answer changes is asked again each time. When the lookup itself fails, that failure
- * is the cause. An interface or an abstract class gets its simple name without the check, since no event is written
+ * every call. The function must keep returning the same class for a type name for as long as events written under that
+ * name are stored, because a read asks it again for every event, and an answer that changes makes those events decode
+ * as the other class or fail. When the lookup itself fails, that failure is the cause. An interface or an abstract class gets its simple name without the check, since no event is written
  * under its type. Use {@link #qualified()} when the event classes are not all top-level classes in one package.
  *
  * @param <T> The base-type of your domain events
@@ -131,6 +132,10 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
      * {@code packageNameFromCloudEventType} with the simple name. {@link #getCloudEventType} throws an
      * {@link IllegalArgumentException} for a concrete class the function does not return for its simple name, which
      * includes a function that returns {@code null} or throws, as the class documentation describes.
+     * <p>
+     * The function must keep returning the same class for a type name for as long as events written under that name
+     * are stored. The mapper keeps no record of the types it wrote and a read asks the function again for every event,
+     * so an answer that changes makes those events decode as the other class or fail.
      *
      * @return An instance of {@link ReflectionCloudEventTypeMapper} that uses the simple name of a class as cloud event type
      */
