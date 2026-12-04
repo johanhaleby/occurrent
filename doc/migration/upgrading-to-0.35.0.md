@@ -5405,18 +5405,17 @@ Pass each type and excluded type exactly as the events are stored under it. A cr
 
 A simple `ReflectionCloudEventTypeMapper`, from `simple(Class)`, `simple(Function)` or
 `fromClassName(ClassName.simple(..))`, writes an event under the simple name of its class and reads it back by looking
-that name up. When the lookup returns neither the same class nor an interface or abstract class it implements or
-extends, `getCloudEventType` throws an
+that name up. When the lookup returns neither the same class nor a superclass or interface of it other than `Object`,
+`getCloudEventType` throws an
 `IllegalArgumentException` that names the class, the type and the class the type maps back to. 0.34.0 returned the
 simple name, so the event was written and then read back as another class, or couldn't be read.
 
 ### Who is affected
 
 An application whose simple mapper is given a concrete event class that is one of these, and whose simple name doesn't
-map back to an interface or abstract class it implements or extends:
+map back to a superclass or interface of it other than `Object`:
 
-- a class whose simple name maps back to a concrete superclass of it or to `Object`, since a converter then reads the
-  event back as that superclass
+- a class whose simple name maps back to `Object`
 - a class in another package than the one the mapper looks the name up in
 - a nested, local or anonymous class, such as a record declared inside a sealed interface
 - a class in the unnamed package
@@ -5425,8 +5424,10 @@ map back to an interface or abstract class it implements or extends:
   or throws for it
 
 An interface or an abstract class, such as a sealed root a filter is derived from, still gets its simple name. So does
-a class whose `simple(Function)` function returns an interface or abstract class it implements or extends for its
-name, such as a sealed interface that the converter reads into the concrete class the payload names. `qualified()` is unchanged.
+a class whose `simple(Function)` function returns a superclass or interface of it other than `Object` for its
+name, such as a sealed interface that the converter reads into the concrete class the payload names. A concrete base
+class reads back as the subtype only with a polymorphic decoder, such as Jackson with `@JsonTypeInfo`, and a plain
+decoder reads it as the base. `qualified()` is unchanged.
 
 ### What changes
 
