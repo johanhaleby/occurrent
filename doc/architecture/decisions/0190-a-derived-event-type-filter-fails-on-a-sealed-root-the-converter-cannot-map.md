@@ -27,9 +27,11 @@ type. AGENTS.md says no design may lose events, so I rejected it.
 A filter derived from a declared type names the CloudEvent type of the declared type and of every concrete type it
 covers, as in 0.34.0. Whatever `getCloudEventType` throws fails the derivation. When it throws a `RuntimeException` for
 an interface or an abstract class, such as a declared sealed root, the derivation throws an `IllegalStateException`
-with the converter's exception as the cause. Its message names the type and the two fixes, which are to return a
-CloudEvent type for it from `getCloudEventType` or to declare the concrete event types instead. An `Error`, and an
-exception for a concrete type, propagate as they are.
+with the converter's exception as the cause. Its message names the type and says to return a CloudEvent type for it
+from `getCloudEventType`, and to return the type events were already stored under for it if there are any. It says to
+declare the concrete event types instead only if no event was ever stored under a CloudEvent type for the root, because
+a filter derived from them leaves that type out, and a durable subscription with that filter would store a checkpoint
+past those events. An `Error`, and an exception for a concrete type, propagate as they are.
 
 `EventTypeExpansion.cloudEventTypesOf` wraps the exception, and every place that derives a filter maps its types
 through it.

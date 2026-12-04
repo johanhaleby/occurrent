@@ -657,13 +657,16 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void cloud_event_types_fail_naming_a_declared_sealed_interface_the_converter_throws_for() {
+    void cloud_event_types_fail_naming_a_declared_sealed_interface_the_converter_throws_for_and_when_declaring_the_concrete_types_is_safe() {
         IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
         assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), throwingFor(OrderEvent.class, failure), REFUSAL))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(OrderEvent.class.getName())
-                .hasMessageContaining("getCloudEventType")
+                .hasMessageContaining("Return a CloudEvent type for OrderEvent from getCloudEventType")
+                .hasMessageContaining("If events were already stored under a CloudEvent type for OrderEvent, return that type")
+                .hasMessageContaining("Declare the concrete event types instead of OrderEvent only if no event was ever stored under a CloudEvent type for OrderEvent")
+                .hasMessageContaining("leaves that type out")
                 .cause().isSameAs(failure);
     }
 

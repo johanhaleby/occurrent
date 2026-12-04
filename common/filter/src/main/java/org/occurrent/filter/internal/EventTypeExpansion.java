@@ -103,7 +103,7 @@ public final class EventTypeExpansion {
     /**
      * The CloudEvent type of each of {@code types}, in the same order. Whatever {@code cloudEventTypeOf} throws fails
      * the call. A {@link RuntimeException} for an interface or an abstract class, such as a declared sealed root, is
-     * wrapped in an {@link IllegalStateException} that names the type and the two fixes, with the original as the
+     * wrapped in an {@link IllegalStateException} that names the type and what to change, with the original as the
      * cause. Anything else propagates as it is.
      *
      * @param cloudEventTypeOf the CloudEvent type string an event type is stored under
@@ -278,8 +278,10 @@ public final class EventTypeExpansion {
             String name = root.getSimpleName();
             throw new IllegalStateException("getCloudEventType threw for " + root.getName() + ". A filter derived from "
                     + name + " names the CloudEvent type of " + name + " as well as those of its concrete event types. "
-                    + "Return a CloudEvent type for " + name + " from getCloudEventType, or declare the concrete event "
-                    + "types instead of " + name + ".", e);
+                    + "Return a CloudEvent type for " + name + " from getCloudEventType. If events were already stored "
+                    + "under a CloudEvent type for " + name + ", return that type, so the filter keeps naming it. Declare "
+                    + "the concrete event types instead of " + name + " only if no event was ever stored under a CloudEvent "
+                    + "type for " + name + ", since a filter derived from them leaves that type out.", e);
         }
     }
 
