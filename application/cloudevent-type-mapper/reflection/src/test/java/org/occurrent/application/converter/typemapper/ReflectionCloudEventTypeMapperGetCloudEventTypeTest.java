@@ -46,6 +46,13 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
     private static final Class<?> SEALED_LEAF = org.occurrent.application.converter.typemapper.simplemapping.mapped.SealedLeaf.class;
     private static final Class<?> OTHER_ABSTRACT_CLASS =org.occurrent.application.converter.typemapper.simplemapping.other.OtherAbstractRoot.class;
 
+    private static final Class<?> CONCRETE_BASE = org.occurrent.application.converter.typemapper.simplemapping.mapped.ConcreteBase.class;
+    private static final Class<?> EXTENDS_CONCRETE_BASE = org.occurrent.application.converter.typemapper.simplemapping.other.ConcreteBase.class;
+    private static final Class<?> ABSTRACT_BASE = org.occurrent.application.converter.typemapper.simplemapping.mapped.AbstractBase.class;
+    private static final Class<?> EXTENDS_ABSTRACT_BASE = org.occurrent.application.converter.typemapper.simplemapping.other.AbstractBase.class;
+    private static final Class<?> EVENT_CONTRACT = org.occurrent.application.converter.typemapper.simplemapping.mapped.EventContract.class;
+    private static final Class<?> IMPLEMENTS_EVENT_CONTRACT = org.occurrent.application.converter.typemapper.simplemapping.other.EventContract.class;
+
     private static ReflectionCloudEventTypeMapper<Object> simpleMapperOfTheMappedPackage() {
         return ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(MAPPED));
     }
@@ -112,6 +119,41 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
         }
 
         @Test
+        void refuses_a_class_that_extends_a_concrete_class_of_the_same_simple_name_in_the_mapped_package_and_names_both() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(CONCRETE_BASE));
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(EXTENDS_CONCRETE_BASE))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + EXTENDS_CONCRETE_BASE.getName() + " the CloudEvent type \"ConcreteBase\"")
+                    .hasMessageContaining("maps back to " + CONCRETE_BASE.getName())
+                    .hasMessageContaining("ReflectionCloudEventTypeMapper.qualified()");
+        }
+
+        @Test
+        void refuses_a_class_that_extends_a_concrete_class_of_the_same_simple_name_in_a_package_given_by_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(CONCRETE_BASE.getPackageName()));
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(EXTENDS_CONCRETE_BASE))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + EXTENDS_CONCRETE_BASE.getName() + " the CloudEvent type \"ConcreteBase\"")
+                    .hasMessageContaining("maps back to " + CONCRETE_BASE.getName());
+        }
+
+        @Test
+        void returns_the_simple_name_of_a_class_that_extends_an_abstract_class_of_the_same_simple_name_in_the_mapped_package() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(ABSTRACT_BASE));
+
+            assertThat(mapper.getCloudEventType(EXTENDS_ABSTRACT_BASE)).isEqualTo("AbstractBase");
+        }
+
+        @Test
+        void returns_the_simple_name_of_a_class_that_implements_an_interface_of_the_same_simple_name_in_the_mapped_package() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(EVENT_CONTRACT));
+
+            assertThat(mapper.getCloudEventType(IMPLEMENTS_EVENT_CONTRACT)).isEqualTo("EventContract");
+        }
+
+        @Test
         void refuses_again_on_every_call_for_a_class_it_refused() {
             ReflectionCloudEventTypeMapper<Object> mapper = simpleMapperOfTheMappedPackage();
 
@@ -150,6 +192,33 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
 
             assertThat(refusal).as("[the round-trip check's refusal]").isNull();
             assertThat(cloudEventType).hasValue("SealedLeaf");
+        }
+
+        @Test
+        void refuses_a_class_when_the_function_returns_a_concrete_superclass_for_its_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> CONCRETE_BASE);
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(EXTENDS_CONCRETE_BASE))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + EXTENDS_CONCRETE_BASE.getName() + " the CloudEvent type \"ConcreteBase\"")
+                    .hasMessageContaining("maps back to " + CONCRETE_BASE.getName());
+        }
+
+        @Test
+        void refuses_a_class_when_the_function_returns_Object_for_its_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> Object.class);
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(MAPPED))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + MAPPED.getName() + " the CloudEvent type \"MappedEvent\"")
+                    .hasMessageContaining("maps back to " + Object.class.getName());
+        }
+
+        @Test
+        void returns_the_simple_name_when_the_function_returns_an_abstract_root_of_the_class_for_its_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> ABSTRACT_BASE);
+
+            assertThat(mapper.getCloudEventType(EXTENDS_ABSTRACT_BASE)).isEqualTo("AbstractBase");
         }
 
         @Test

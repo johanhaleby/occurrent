@@ -16,6 +16,7 @@
 
 package org.occurrent.springboot.blocking;
 
+import io.cloudevents.core.builder.CloudEventBuilder;
 import kotlin.Unit;
 import kotlin.jvm.functions.Function2;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -83,19 +84,21 @@ class OneTypeForAHierarchyHandlerTest {
 
         Y sibling = new Y("sibling");
         X matching = new X("matching");
+        EventMetadata deliveredUnderTheHierarchysType = EventMetadata.from(CloudEventBuilder.v1()
+                .withId("1").withSource(URI.create("urn:occurrent:test")).withType(converter.getCloudEventType(X.class)).build());
         // A durable subscription does not reach the next event while the handler keeps failing the one before it.
-        Throwable failureOnTheSibling = deliver(consumer.getValue(), sibling);
+        Throwable failureOnTheSibling = deliver(consumer.getValue(), deliveredUnderTheHierarchysType, sibling);
         if (failureOnTheSibling == null) {
-            deliver(consumer.getValue(), matching);
+            deliver(consumer.getValue(), deliveredUnderTheHierarchysType, matching);
         }
 
         assertThat(bean.received).as("[events the handler received]").containsExactly(matching);
         assertThat(failureOnTheSibling).as("[failure of the sibling reaching the subscription]").isNull();
     }
 
-    private static Throwable deliver(Function2<EventMetadata, Object, Unit> consumer, Object event) {
+    private static Throwable deliver(Function2<EventMetadata, Object, Unit> consumer, EventMetadata metadata, Object event) {
         try {
-            consumer.invoke(null, event);
+            consumer.invoke(metadata, event);
             return null;
         } catch (Throwable failure) {
             return failure;

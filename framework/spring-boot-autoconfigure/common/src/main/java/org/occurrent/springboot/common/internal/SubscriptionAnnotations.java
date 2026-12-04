@@ -40,6 +40,7 @@ import org.springframework.util.ClassUtils;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.*;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -202,26 +203,30 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * Returns the test a registrar runs on each event before it calls the handler, true for an event to skip. An event
-     * is skipped only when it is not an instance of the type the handler's event parameter has, its class is a subtype
-     * of a sealed supertype of that type, and its class has a CloudEvent type that {@code subscribedCloudEventTypes}
+     * Returns the test a registrar runs on each event and the metadata it was delivered with before it calls the
+     * handler, true for an event to skip. An event is skipped only when it is not an instance of the type the handler's
+     * event parameter has, its class is a subtype of a sealed supertype of that type, and its class maps to exactly the
+     * {@link EventMetadata#getCloudEventType()} it was delivered under, a type that {@code subscribedCloudEventTypes}
      * contains. That is a sibling of the handler's type that a {@code CloudEventTypeMapper} gave the same CloudEvent
-     * type, as it does when it maps a whole sealed hierarchy onto one type. A {@code null} and an event of any other
-     * class are not skipped, including a class outside the hierarchy that the mapper gave a subscribed type, such as a
-     * class with the same simple name in another package. {@link #bindArguments} then fails the call for any such class,
-     * so a durable subscription does not move past an event the handler never handled.
+     * type, as it does when it maps a whole sealed hierarchy onto one type. A {@code null} event, {@code null} metadata,
+     * metadata with no CloudEvent type, and an event of any other class are not skipped. That includes a class outside the hierarchy that the mapper
+     * gave a subscribed type, such as a class with the same simple name in another package, and a sibling that maps to
+     * another type than the one delivered, as when a decoder disagrees with the mapper. {@link #bindArguments} then fails
+     * the call for any such class, so a durable subscription does not move past an event the handler never handled.
      */
     @SuppressWarnings("unchecked")
-    public static <E> Predicate<Object> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
+    public static <E> BiPredicate<Object, EventMetadata> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
         Class<?> parameterType = eventTypeOf(parameters);
         List<Class<?>> sealedSupertypes = sealedSupertypesOf(parameterType);
         Set<String> subscribed = Set.copyOf(subscribedCloudEventTypes);
-        return event -> {
-            if (event == null || parameterType.isInstance(event) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
+        return (event, eventMetadata) -> {
+            String deliveredCloudEventType = eventMetadata == null ? null : eventMetadata.getCloudEventType();
+            if (event == null || deliveredCloudEventType == null || !subscribed.contains(deliveredCloudEventType)
+                    || parameterType.isInstance(event) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
                 return false;
             }
             try {
-                return subscribed.contains(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
+                return deliveredCloudEventType.equals(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
             } catch (RuntimeException classWithNoCloudEventType) {
                 return false;
             }
@@ -254,9 +259,10 @@ public final class SubscriptionAnnotations {
      * gets the value read from {@code eventMetadata}. A {@code long} stream-version slot binds the boxed {@code Long}
      * through reflective unboxing.
      *
-     * @throws IllegalArgumentException when {@code event} is not null and not an instance of the event slot's type. That
-     *                                  type is the one {@link #resolveTypeFilter} resolved, so for {@code on(E event)}
-     *                                  on {@code Base<E>} it is the type the bean's class gives {@code E}, which a
+     * @throws IllegalArgumentException when {@code event} is not null and not an instance of the event slot's type, or
+     *                                  of its wrapper class when that type is primitive. That type is the one
+     *                                  {@link #resolveTypeFilter} resolved, so for {@code on(E event)} on
+     *                                  {@code Base<E>} it is the type the bean's class gives {@code E}, which a
      *                                  reflective call doesn't check, since the method takes the bound of {@code E}
      */
     public static Object[] bindArguments(List<HandlerParameter> parameters, @Nullable Object event, Object metadataArgument, EventMetadata eventMetadata) {
@@ -273,8 +279,9 @@ public final class SubscriptionAnnotations {
         return arguments;
     }
 
+    // A reflective call unboxes a wrapper into a primitive parameter, so an int parameter takes an Integer
     private static @Nullable Object requireInstanceOf(Class<?> eventType, @Nullable Object event) {
-        if (event != null && !eventType.isInstance(event)) {
+        if (event != null && !ClassUtils.resolvePrimitiveIfNecessary(eventType).isInstance(event)) {
             throw new IllegalArgumentException("The handler takes a %s, and an event of %s is not one, so the handler is not called."
                     .formatted(eventType.getName(), event.getClass().getName()));
         }

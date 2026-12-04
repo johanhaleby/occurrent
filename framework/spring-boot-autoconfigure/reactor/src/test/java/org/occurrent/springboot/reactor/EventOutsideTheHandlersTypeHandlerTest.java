@@ -16,6 +16,7 @@
 
 package org.occurrent.springboot.reactor;
 
+import io.cloudevents.core.builder.CloudEventBuilder;
 import kotlin.jvm.functions.Function2;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -44,7 +45,6 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
@@ -153,6 +153,34 @@ class EventOutsideTheHandlersTypeHandlerTest {
         assertThat(wiring.handler.received()).as("[events the handler received]").isEmpty();
     }
 
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(Path.class)
+    void a_sibling_delivered_under_another_subscribed_type_than_the_mapper_gives_it_is_not_skipped_and_fails_the_delivery(Path path) throws Exception {
+        Wiring wiring = wireCitrus(path);
+        assertThat(wiring.converter.getCloudEventType(Lemon.class))
+                .as("[the CloudEvent type of the second subscribed type]")
+                .isNotEqualTo(wiring.converter.getCloudEventType(Apple.class));
+
+        // The event was stored under Lemon's type and the decoder read it as an Apple, which the mapper gives the other
+        // subscribed type
+        Throwable failure = wiring.deliver(new Apple("decoded as the wrong sibling"), wiring.converter.getCloudEventType(Lemon.class));
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(failure.getCause()).as("[message of the cause]").hasMessageContaining(Apple.class.getName()).hasMessageContaining(Citrus.class.getName());
+        assertThat(wiring.handler.received()).as("[events the handler received]").isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(Path.class)
+    void a_sibling_delivered_under_the_subscribed_type_the_mapper_gives_it_is_skipped_for_a_handler_of_two_types(Path path) throws Exception {
+        Wiring wiring = wireCitrus(path);
+
+        Throwable failure = wiring.deliver(new Apple("sibling"), wiring.converter.getCloudEventType(Apple.class));
+
+        assertThat(failure).as("[failure reaching the subscription]").isNull();
+        assertThat(wiring.handler.received()).as("[events the handler received]").isEmpty();
+    }
+
     private static CloudEventConverter<Object> converter() {
         return new JacksonCloudEventConverter.Builder<Object>(new ObjectMapper(), URI.create("urn:occurrent:test"))
                 .typeMapper(new TypeMapper())
@@ -170,6 +198,13 @@ class EventOutsideTheHandlersTypeHandlerTest {
             return wire(path, new GenericDcbHandler(), GenericDcbBase.class.getDeclaredMethod("on", Root.class));
         }
         return wire(path, new GenericSubscriptionHandler(), GenericSubscriptionBase.class.getDeclaredMethod("on", Root.class));
+    }
+
+    // The handler takes Citrus, so it subscribes to the CloudEvent types of Citrus and Orange and of Lemon. Apple is a
+    // sibling in the sealed hierarchy that has the type of Orange.
+    private static Wiring wireCitrus(Path path) throws Exception {
+        Handler handler = path == Path.DCB ? new CitrusDcbHandler() : new CitrusSubscriptionHandler();
+        return wire(path, handler, handler.getClass().getDeclaredMethod("on", Citrus.class));
     }
 
     @SuppressWarnings("unchecked")
@@ -196,29 +231,47 @@ class EventOutsideTheHandlersTypeHandlerTest {
         if (path == Path.DCB) {
             ArgumentCaptor<BiFunction<DcbEventMetadata, Object, Mono<Void>>> consumer = ArgumentCaptor.forClass(BiFunction.class);
             verify(dcbSubscriptions).subscribeWithMetadata(eq("dcb-handler"), any(DcbCriteria.class), any(), consumer.capture());
-            return new Wiring(handler, converter, event -> consumer.getValue().apply(DcbEventMetadata.from(new EventMetadata(Map.of())), event).block());
+            return new Wiring(handler, converter, (event, cloudEventType) -> consumer.getValue().apply(DcbEventMetadata.from(deliveredAs(cloudEventType)), event).block());
         }
         ArgumentCaptor<Function2<EventMetadata, Object, Mono<Void>>> consumer = ArgumentCaptor.forClass(Function2.class);
         verify(subscriptions).subscribe(eq("subscription-handler"), any(AgnosticSubscriptionFilter.class), any(), consumer.capture());
-        return new Wiring(handler, converter, event -> consumer.getValue().invoke(null, event).block());
+        return new Wiring(handler, converter, (event, cloudEventType) -> consumer.getValue().invoke(deliveredAs(cloudEventType), event).block());
+    }
+
+    private static EventMetadata deliveredAs(String cloudEventType) {
+        return EventMetadata.from(CloudEventBuilder.v1().withId("1").withSource(URI.create("urn:occurrent:test")).withType(cloudEventType).build());
     }
 
     private record Wiring(Handler handler, CloudEventConverter<Object> converter, Delivery delivery) {
 
-        // The failure the consumer throws to the subscription, or null when it returns normally and acknowledges the event.
+        // Delivers the event under the CloudEvent type the converter gives its class, or the handler's type for a null and
+        // for a class the converter has no type for.
         Throwable deliver(Object event) {
+            return deliver(event, cloudEventTypeOf(event));
+        }
+
+        // The failure the consumer throws to the subscription, or null when it returns normally and acknowledges the event.
+        Throwable deliver(Object event, String deliveredCloudEventType) {
             try {
-                delivery.deliver(event);
+                delivery.deliver(event, deliveredCloudEventType);
                 return null;
             } catch (Throwable failure) {
                 return failure;
+            }
+        }
+
+        private String cloudEventTypeOf(Object event) {
+            try {
+                return converter.getCloudEventType(event == null ? X.class : event.getClass());
+            } catch (RuntimeException noCloudEventType) {
+                return converter.getCloudEventType(X.class);
             }
         }
     }
 
     @FunctionalInterface
     private interface Delivery {
-        void deliver(Object event);
+        void deliver(Object event, String deliveredCloudEventType);
     }
 
     sealed interface Root permits X, Y, Z {
@@ -231,6 +284,21 @@ class EventOutsideTheHandlersTypeHandlerTest {
     }
 
     record Z(String id) implements Root {
+    }
+
+    sealed interface Fruit permits Citrus, Apple {
+    }
+
+    sealed interface Citrus extends Fruit permits Orange, Lemon {
+    }
+
+    record Orange(String id) implements Citrus {
+    }
+
+    record Lemon(String id) implements Citrus {
+    }
+
+    record Apple(String id) implements Fruit {
     }
 
     // Not a Root, but it has the simple name of the handler's type.
@@ -279,6 +347,34 @@ class EventOutsideTheHandlersTypeHandlerTest {
         }
     }
 
+    static class CitrusSubscriptionHandler implements Handler {
+        private final List<Object> received = new ArrayList<>();
+
+        @Subscription(id = "subscription-handler")
+        void on(Citrus event) {
+            received.add(event);
+        }
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
+    static class CitrusDcbHandler implements Handler {
+        private final List<Object> received = new ArrayList<>();
+
+        @DcbSubscription(id = "dcb-handler")
+        void on(Citrus event) {
+            received.add(event);
+        }
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
     abstract static class GenericSubscriptionBase<E extends Root> implements Handler {
         private final List<Object> received = new ArrayList<>();
 
@@ -313,15 +409,15 @@ class EventOutsideTheHandlersTypeHandlerTest {
     static class GenericDcbHandler extends GenericDcbBase<X> {
     }
 
-    // X, Y and the class with X's simple name outside Root share one CloudEvent type, Z and the unrelated class have one of
-    // their own, and one class has none.
+    // X, Y, Orange, Apple and the class with X's simple name outside Root share one CloudEvent type, Z, Lemon and the
+    // unrelated class have one of their own, and one class has none.
     static class TypeMapper implements CloudEventTypeMapper<Object> {
         @Override
         public String getCloudEventType(Class<?> type) {
             if (type == WithoutCloudEventType.class) {
                 throw new IllegalStateException("No CloudEvent type for " + type.getName());
             }
-            if (type == Unrelated.class || type == Z.class) {
+            if (type == Unrelated.class || type == Z.class || type == Lemon.class) {
                 return type.getSimpleName();
             }
             return Root.class.getSimpleName();

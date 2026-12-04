@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -312,7 +313,7 @@ class SubscriptionAnnotationRegistrar {
         CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
         SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, subscription.eventTypes(), subscription.annotationName(), cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
-        Predicate<Object> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
@@ -339,7 +340,7 @@ class SubscriptionAnnotationRegistrar {
         CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
         SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@Subscription", cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
-        Predicate<Object> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
@@ -368,7 +369,7 @@ class SubscriptionAnnotationRegistrar {
         CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
         SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@SynchronousSubscription", cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
-        Predicate<Object> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter);
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
@@ -391,7 +392,7 @@ class SubscriptionAnnotationRegistrar {
         HandlerInvocation invocation = resolveHandlerInvocation(bean, handlerTarget, method);
         final DcbCriteria criteria;
         final List<SubscriptionAnnotations.HandlerParameter> parameters;
-        final Predicate<Object> skipsSibling;
+        final BiPredicate<Object, EventMetadata> skipsSibling;
         if (method.getParameterCount() >= 1) {
             CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
             parameters = HandlerScan.analyzeParameters(method, HandlerScan.implementationClassOf(bean), SubscriptionAnnotations::isDcbMetadataParameter, false);
@@ -439,13 +440,13 @@ class SubscriptionAnnotationRegistrar {
 
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
-    // A sibling in the sealed hierarchy of the handler's type that the type mapper gave a subscribed CloudEvent type is
-    // skipped, and returning normally acknowledges it like a handled event. Any other event of a class the handler doesn't
-    // take fails the call without calling the handler, and a null goes to the handler, so neither is acknowledged unless
-    // the handler returns normally. Arguments are bound inside the try so such a failure is wrapped like the argument
-    // mismatch of a reflective call.
-    private static void invoke(HandlerInvocation invocation, Predicate<Object> skipsSibling, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
-        if (skipsSibling.test(event)) {
+    // A sibling in the sealed hierarchy of the handler's type whose class the type mapper gives exactly the subscribed
+    // CloudEvent type it was delivered under is skipped, and returning normally acknowledges it like a handled event. Any
+    // other event of a class the handler doesn't take fails the call without calling the handler, and a null goes to the
+    // handler, so neither is acknowledged unless the handler returns normally. Arguments are bound inside the try so
+    // such a failure is wrapped like the argument mismatch of a reflective call.
+    private static void invoke(HandlerInvocation invocation, BiPredicate<Object, EventMetadata> skipsSibling, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
+        if (skipsSibling.test(event, eventMetadata)) {
             return;
         }
         Object target = invocation.target();

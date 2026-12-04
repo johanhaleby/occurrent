@@ -39,7 +39,7 @@ public sealed interface ClassName {
      * Use the simple name of a class to represent the cloud event type.
      * When getting the domain event type from the cloud event, prepend the {@code packageName}.
      * {@link ReflectionCloudEventTypeMapper#getCloudEventType} refuses a concrete event class that is not a top-level
-     * class in that package, unless the class of the same simple name there is a supertype of it.
+     * class in that package, unless it implements or extends an interface or abstract class of that simple name there.
      */
     static <T> Simple<T> simple(String packageName) {
         String packageNameBeforeDots = packageName == null ? "" : packageName.trim();
@@ -66,7 +66,7 @@ public sealed interface ClassName {
      * <p>
      * When getting the domain event type from the cloud event, prepend the {@code packageName} from the supplied {@code domainEventType}.
      * {@link ReflectionCloudEventTypeMapper#getCloudEventType} refuses a concrete event class that is not a top-level
-     * class in that package, unless the class of the same simple name there is a supertype of it.
+     * class in that package, unless it implements or extends an interface or abstract class of that simple name there.
      */
     static <T> Simple<T> simple(Class<?> domainEventType) {
         Objects.requireNonNull(domainEventType, "domainEventType cannot be null");
@@ -78,7 +78,7 @@ public sealed interface ClassName {
      * <p>
      * When getting the domain event type from the cloud event, prepend the {@code packageName} from the supplied {@code domainEventPackage}.
      * {@link ReflectionCloudEventTypeMapper#getCloudEventType} refuses a concrete event class that is not a top-level
-     * class in that package, unless the class of the same simple name there is a supertype of it.
+     * class in that package, unless it implements or extends an interface or abstract class of that simple name there.
      */
     static <T> Simple<T> simple(Package domainEventPackage) {
         Objects.requireNonNull(domainEventPackage, "domainEventPackage cannot be null");
@@ -90,7 +90,7 @@ public sealed interface ClassName {
      * to reconstructs the domain event type from the simple class name of the domain event type.
      *
      * {@link ReflectionCloudEventTypeMapper#getCloudEventType} refuses a concrete event class whose simple name the
-     * function maps to neither that class nor a supertype of it.
+     * function maps to neither that class nor an interface or abstract class it implements or extends.
      *
      * @param packageNameFromCloudEventType A function that returns the fully-qualified domain event class name from the simple domain event class name (i.e. the cloud event type).
      */
