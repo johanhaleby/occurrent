@@ -16,6 +16,7 @@
 
 package org.occurrent.springboot.blocking;
 
+import org.jspecify.annotations.Nullable;
 import org.occurrent.annotation.StartupMode;
 import org.occurrent.springboot.common.internal.StartupSubscribes;
 import org.occurrent.subscription.DcbSubscriptionFilter;
@@ -25,6 +26,10 @@ import org.occurrent.subscription.internal.LostStartHold;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 /**
  * Subscribes a subscription that asks for {@code startupMode = BACKGROUND} so that a position MongoDB no longer has the
@@ -63,27 +68,36 @@ final class BackgroundStartup {
     // takes its lease, long after the startup, so the refusal would come only then and the handler would never run.
     // Refused here at registration instead, with the exception the model throws for the filter.
     static void refuseDcbUnderCatchupThenPush(String annotation, String id, Object subscriptionModel) {
-        Object model = subscriptionModel;
-        while (model instanceof SubscriptionModelWrapper wrapper) {
-            model = wrapper.getWrappedSubscriptionModel();
-            if (model instanceof CatchupThenPushSubscriptionModel) {
-                throw new UnsupportedSubscriptionFilterException(DcbSubscriptionFilter.class, ("%s '%s' is a DCB subscription, "
-                        + "and its %s wraps a CatchupThenPushSubscriptionModel, which can't replay a DCB subscription. "
-                        + "Run it on a subscription model without a CatchupThenPushSubscriptionModel.")
-                        .formatted(annotation, id, subscriptionModel.getClass().getSimpleName()));
-            }
+        @Nullable CatchupThenPushSubscriptionModel catchUp = catchupThenPushIn(subscriptionModel);
+        if (catchUp != null && catchUp != subscriptionModel) {
+            throw new UnsupportedSubscriptionFilterException(DcbSubscriptionFilter.class, ("%s '%s' is a DCB subscription, "
+                    + "and its %s wraps a CatchupThenPushSubscriptionModel, which can't replay a DCB subscription. "
+                    + "Run it on a subscription model without a CatchupThenPushSubscriptionModel.")
+                    .formatted(annotation, id, subscriptionModel.getClass().getSimpleName()));
         }
     }
 
     private static boolean isLiveFeedReady(Object subscriptionModel) {
+        @Nullable CatchupThenPushSubscriptionModel catchUp = catchupThenPushIn(subscriptionModel);
+        return catchUp == null || catchUp.isLiveFeedReady();
+    }
+
+    // Follows the wrapped models down to a CatchupThenPushSubscriptionModel, or null when there's none. A wrapper can
+    // report itself or an earlier wrapper, so the walk ends at the first model it has seen before. A chain that loops
+    // has no CatchupThenPushSubscriptionModel in it, since that model wraps nothing
+    private static @Nullable CatchupThenPushSubscriptionModel catchupThenPushIn(Object subscriptionModel) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         Object model = subscriptionModel;
-        while (!(model instanceof CatchupThenPushSubscriptionModel catchUp)) {
+        while (seen.add(model)) {
+            if (model instanceof CatchupThenPushSubscriptionModel catchUp) {
+                return catchUp;
+            }
             if (!(model instanceof SubscriptionModelWrapper wrapper)) {
-                return true;
+                return null;
             }
             model = wrapper.getWrappedSubscriptionModel();
         }
-        return catchUp.isLiveFeedReady();
+        return null;
     }
 
     // Held back until the startup scan is done, see StartupSubscribes

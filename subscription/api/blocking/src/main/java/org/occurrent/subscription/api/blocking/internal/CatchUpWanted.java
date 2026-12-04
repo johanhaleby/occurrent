@@ -31,7 +31,10 @@ import static java.util.Objects.requireNonNull;
  * stops it always ends it. Either the feed sees the withdrawal, or the stop is newer than the count. The Spring Boot
  * starter withdraws the catch-ups it runs once its context begins to close.
  * <p>
- * Read on the thread that runs the catch-up. A catch-up nothing asked it for is always wanted.
+ * Read on the thread that runs the catch-up, and only by the first {@code catchUp()} that thread reaches inside
+ * {@link #askedDuring(BooleanSupplier, Runnable)}. That call takes the question for as long as it runs, so a
+ * {@code catchUp()} that a fold or callback calls, on the same feed or another, is asked nothing. So the code that
+ * asks wraps only the call to the feed it runs. A catch-up nothing asked it for is always wanted.
  */
 @NullMarked
 public final class CatchUpWanted {
@@ -62,11 +65,15 @@ public final class CatchUpWanted {
     }
 
     /**
+     * Takes the question off this thread, so code that {@code catchUp} calls while it runs is asked nothing.
+     * {@link #askedDuring(BooleanSupplier, Runnable)} puts back what was asked before once it returns.
+     *
      * @return {@code false} when the code that runs the catch-up on this thread has withdrawn it, {@code true}
      * otherwise.
      */
-    public static boolean stillWanted() {
+    public static boolean takeStillWanted() {
         @Nullable BooleanSupplier stillWanted = WANTED.get();
+        WANTED.remove();
         return stillWanted == null || stillWanted.getAsBoolean();
     }
 }
