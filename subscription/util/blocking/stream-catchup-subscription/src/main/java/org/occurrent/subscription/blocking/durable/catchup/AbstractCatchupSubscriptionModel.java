@@ -126,7 +126,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // resume of the live delegate after such a failed start. Checked by the replay loops so stop() interrupts an
     // in-flight replay, not just the delegate the replay has not registered with yet. Written only under lifecycleLock.
     protected volatile boolean stopped = false;
-    // How many relaunchParkedReplays() calls have begun, moved before each one lists the parked replays. Ends the park
+    // How many relaunchParkedReplays() calls have begun on a started model, moved before each one lists the parked
+    // replays. Ends the park
     // a stop that gave up left a replay owing, see CatchupAttempt.parkOwedSince, so a replay that parks after the list
     // was taken runs again itself
     private volatile long relaunchesBegun = 0;
@@ -4106,9 +4107,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     public void relaunchParkedReplays() {
         // Before the list is taken, so a replay that owed a park and parks after it finds the park no longer owed and
-        // runs again itself
+        // runs again itself. Not on a stopped model, which parks the replays again, so a start(false) after this leaves
+        // a replay that owes a park parked
         synchronized (lifecycleLock) {
-            relaunchesBegun++;
+            if (!stopped) {
+                relaunchesBegun++;
+            }
         }
         runEach(List.copyOf(parkedReplays.keySet()), subscriptionId -> {
             try (Claim ignored = claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
@@ -7155,8 +7159,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * A stop on another thread while the listener runs doesn't find the attempt, which is registered only once the
      * listener returns. The attempt then owes that stop's park, as one the stop found and gave up on does, so its
-     * replay parks before it lets an event through, and a {@code start(false)} after the stop leaves it parked. A
-     * {@code start(true)} or a resume of the subscription runs it.
+     * replay is parked here before its thread starts, and reads nothing from the store. A {@code start(false)} after
+     * the stop leaves it parked, and a {@code start(true)}, a resume of the subscription or a
+     * {@code relaunchParkedReplays()} on a started model runs it.
      */
     private @Nullable CatchupAttempt registerOrPark(String subscriptionId, ReplayState replay, CompletableFuture<Void> earlierAttemptsDone, boolean holdPaused,
                                                     @Nullable OwedResume owed) {
@@ -7218,12 +7223,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         currentAttempt.put(subscriptionId, attempt);
         // After the put, so a stop whose list missed this attempt counts before this
         oweTheParkOfAStopThatMissed(attempt, listingsBefore);
+        // Parked here rather than by its thread, so the replay reads nothing from the store and a resume finds it parked
+        if (attempt.owesAPark() && !shuttingDown) {
+            ParkedReplay parked = new ParkedReplay(replay, earlierAttemptsDone);
+            parkedReplays.put(subscriptionId, parked);
+            // Asked again after the put, so a start(true) whose list of the parked replays missed it runs it
+            if (attempt.owesAPark()) {
+                currentAttempt.remove(subscriptionId, attempt);
+                runningCatchupSubscriptions.remove(subscriptionId);
+                return null;
+            }
+            parkedReplays.remove(subscriptionId, parked);
+        }
         return attempt;
     }
 
     // A stop that listed currentAttempt since listingsBefore, with no relaunchParkedReplays() begun since, may have
     // missed attempt while its CatchupListener ran. The attempt then owes that stop's park, as one it listed and gave
-    // up on does, so its replay parks itself before it runs, and only a start(true) or a resume runs it
+    // up on does, so registerOrPark parks it, and only a start(true) or a resume runs it
     private void oweTheParkOfAStopThatMissed(CatchupAttempt attempt, long listingsBefore) {
         synchronized (lifecycleLock) {
             if (attemptListings != listingsBefore && relaunchesBegun == relaunchesBegunAtTheLastListing) {
