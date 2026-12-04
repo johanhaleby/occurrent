@@ -18,48 +18,75 @@ package org.occurrent.subscription.api.blocking.internal;
 
 import org.jspecify.annotations.NullMarked;
 
-import java.util.Collections;
-import java.util.Set;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.WeakHashMap;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * Internal, not part of the public API. Lets the code that owns a blocking feed withdraw every catch-up of that feed
- * for good. {@code DomainEventFeed} asks right after its catch-up has counted the stops made so far, and when the feed
- * is withdrawn the catch-up returns without waiting for {@code liveFeedReady()}, reading the store or replaying, as a
- * stopped catch-up does. A stop made before that count doesn't stop the catch-up, so code that withdraws a feed before
- * it stops it always ends the catch-up. Either the catch-up sees the withdrawal, or the stop is newer than the count.
- * The Spring Boot starter withdraws the feeds it registered a catching-up projection on as its context closes, and
- * waits only for the catch-ups it ran itself.
+ * Internal, not part of the public API. Lets the code that registers a view on a blocking feed withdraw every
+ * catch-up of that view on that feed for good. {@code DomainEventFeed} asks, naming itself and the view registered on
+ * it, right after its catch-up has counted the stops made so far, and when the two are withdrawn the catch-up returns
+ * without waiting for {@code liveFeedReady()}, reading the store or replaying, as a stopped catch-up does. A stop made
+ * before that count doesn't stop the catch-up, so code that withdraws a view before it stops the feed always ends the
+ * catch-up. Either the catch-up sees the withdrawal, or the stop is newer than the count.
+ * The Spring Boot starter withdraws each view it hands to a feed's {@code register(..)} for a catching-up projection as
+ * its context closes, and waits only for the catch-ups it ran itself.
  * <p>
- * Asked of the feed rather than the thread, so a catch-up of a withdrawn feed is refused whoever asks for it and on
- * whatever thread, a fold or callback of that feed included, and a catch-up of another feed is not. Feeds are compared
- * by identity and held weakly, so a withdrawn feed can still be collected.
+ * Naming the view as well as the feed is what lets the starter withdraw before {@code register(..)} has run, or while
+ * it runs. A feed whose registration failed, or never ran, holds another view or none, so none of its catch-ups is
+ * withdrawn. Asked of the feed and its view rather than the thread, so a catch-up of a withdrawn view is refused
+ * whoever asks for it and on whatever thread, a fold or callback of that feed included, and a catch-up of another feed
+ * is not. Feeds and views are compared by identity and held weakly, so either can still be collected.
  */
 @NullMarked
 public final class CatchUpWanted {
 
-    // Locked on every add and read, so a withdrawal is seen by every read that comes after it
-    private static final Set<Object> WITHDRAWN = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    // Locked on every add and read, so a withdrawal is seen by every read that comes after it. Views are compared with
+    // ==, since a view's own equals may not be identity.
+    private static final Map<Object, List<WeakReference<Object>>> WITHDRAWN = new WeakHashMap<>();
 
     private CatchUpWanted() {
     }
 
     /**
-     * Withdraws every catch-up of {@code feed} that asks after this call, whenever it was asked for. Calling it again
-     * does nothing.
+     * Withdraws every catch-up of {@code feed} that asks after this call while {@code view} is the view registered on
+     * it, whenever it was asked for. Calling it again does nothing.
      *
      * @param feed A feed whose {@code equals} is identity, such as a {@code DomainEventFeed}.
+     * @param view The view handed to the feed's {@code register(..)}.
      */
-    public static void withdraw(Object feed) {
-        WITHDRAWN.add(requireNonNull(feed, "feed cannot be null"));
+    public static void withdraw(Object feed, Object view) {
+        requireNonNull(feed, "feed cannot be null");
+        requireNonNull(view, "view cannot be null");
+        synchronized (WITHDRAWN) {
+            if (stillWanted(feed, view)) {
+                WITHDRAWN.computeIfAbsent(feed, __ -> new ArrayList<>()).add(new WeakReference<>(view));
+            }
+        }
     }
 
     /**
-     * @return {@code false} once {@link #withdraw(Object)} has been called for {@code feed}, {@code true} otherwise.
+     * @return {@code false} once {@link #withdraw(Object, Object)} has been called for {@code feed} and {@code view},
+     * {@code true} otherwise.
      */
-    public static boolean stillWanted(Object feed) {
-        return !WITHDRAWN.contains(requireNonNull(feed, "feed cannot be null"));
+    public static boolean stillWanted(Object feed, Object view) {
+        requireNonNull(feed, "feed cannot be null");
+        requireNonNull(view, "view cannot be null");
+        synchronized (WITHDRAWN) {
+            List<WeakReference<Object>> views = WITHDRAWN.get(feed);
+            if (views == null) {
+                return true;
+            }
+            for (WeakReference<Object> withdrawn : views) {
+                if (withdrawn.get() == view) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 }

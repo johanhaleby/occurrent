@@ -187,7 +187,7 @@ public final class DomainEventFeed<E> {
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
         CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options);
-        if (!feed.compareAndSet(null, new Registered<>(registering, replayFilter))) {
+        if (!feed.compareAndSet(null, new Registered<>(registering, view, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
@@ -527,18 +527,25 @@ public final class DomainEventFeed<E> {
     // there is only ever one filter here, and its own javadoc for why it is not turned into a matcher until then.
     // liveMatcher caches the outcome of that first build, one cache per registration since a new register() call
     // creates a new Registered with a fresh, empty cache.
+    // view is the object register(..) was given, which a catch-up names to CatchUpWanted
     private static final class Registered<E> {
         private final CatchupProjectionFeed<E> catchupFeed;
+        private final MaterializedView<E> view;
         private final Filter replayFilter;
         private final AtomicReference<@Nullable LiveMatcher> liveMatcher = new AtomicReference<>();
 
-        private Registered(CatchupProjectionFeed<E> catchupFeed, Filter replayFilter) {
+        private Registered(CatchupProjectionFeed<E> catchupFeed, MaterializedView<E> view, Filter replayFilter) {
             this.catchupFeed = catchupFeed;
+            this.view = view;
             this.replayFilter = replayFilter;
         }
 
         private CatchupProjectionFeed<E> catchupFeed() {
             return catchupFeed;
+        }
+
+        private MaterializedView<E> view() {
+            return view;
         }
     }
 
@@ -576,12 +583,13 @@ public final class DomainEventFeed<E> {
      *                               feed nobody registered on caught up "successfully" and then silently fed nothing.
      */
     public void catchUpAll() {
-        registeredProjection().catchupFeed().catchUp(this::catchUpStillWanted);
+        Registered<E> registered = registeredProjection();
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
     }
 
-    // False once the Spring Boot starter that registered a projection on this feed has withdrawn it, see CatchUpWanted
-    private boolean catchUpStillWanted() {
-        return CatchUpWanted.stillWanted(this);
+    // False once the Spring Boot starter has withdrawn the view registered on this feed, see CatchUpWanted
+    private boolean catchUpStillWanted(Registered<E> registered) {
+        return CatchUpWanted.stillWanted(this, registered.view());
     }
 
     /**
@@ -603,7 +611,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().catchUp(this::catchUpStillWanted);
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
     }
 
     /**
