@@ -16,10 +16,6 @@ outcomes rather than three. The decision itself is otherwise unchanged. See the 
 changes and section 3 of
 [the 0.34.0 upgrade guide](../../migration/upgrading-to-0.34.0.md#3-declaring-an-event-type-whose-concrete-subtypes-cannot-be-found-is-refused).
 
-Amended by [ADR 190](0190-a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cannot-map.md) from
-0.35.0, where a filter derived from the set leaves out the CloudEvent type of a declared sealed root when the converter
-throws a `RuntimeException` for it. `expand` returns only the concrete types, and `withSealedRoots` puts the root back.
-
 123 was the highest number claimed anywhere at write time, on `cdx33/u11-stepcondition-counters`, which is unmerged.
 The check covered every remote branch (47 of them) rather than `main` alone, because this repository has already had one
 collision from a number claimed on a branch that never merged. The audit ran again at the moment this file was written,

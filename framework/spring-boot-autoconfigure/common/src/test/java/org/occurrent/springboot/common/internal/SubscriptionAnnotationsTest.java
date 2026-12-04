@@ -612,13 +612,15 @@ class SubscriptionAnnotationsTest {
     }
 
     @Test
-    void a_sealed_event_type_resolves_to_itself_and_the_concrete_types_it_permits() {
+    void a_sealed_event_type_resolves_to_the_declared_type_and_the_concrete_types_it_permits() {
+        // The declared type used to be dropped, so an event stored under its own CloudEvent type never matched. That
+        // happens with a CloudEventTypeMapper that maps a hierarchy onto the type string it was declared with.
         assertThat(resolveOrderEventTypes())
                 .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
     }
 
     @Test
-    void a_sealed_event_type_listed_in_the_annotation_resolves_the_same_way() {
+    void a_sealed_event_type_listed_in_the_annotation_keeps_the_declared_type_too() {
         assertThat(resolveOrderEventTypes(OrderEvent.class))
                 .containsExactly(OrderEvent.class, OrderPlaced.class, PaymentReserved.class);
     }
@@ -630,41 +632,41 @@ class SubscriptionAnnotationsTest {
 
     @Test
     void the_type_filter_of_a_sealed_event_type_names_the_sealed_type_when_the_converter_maps_it() {
-        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(false));
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter());
 
         assertThat(resolved.filter()).isEqualTo(new Filter.CompositionFilter(OR, List.of(
                 Filter.type("OrderEvent"), Filter.type("OrderPlaced"), Filter.type("PaymentReserved"))));
     }
 
     @Test
-    void the_type_filter_of_a_sealed_event_type_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
-        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(true));
+    void the_type_filter_of_a_sealed_event_type_fails_naming_the_sealed_type_when_the_converter_throws_for_it() {
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        assertThat(resolved.filter()).isEqualTo(new Filter.CompositionFilter(OR, List.of(
-                Filter.type("OrderPlaced"), Filter.type("PaymentReserved"))));
+        assertThatThrownBy(() -> resolveOrderEventTypeFilter(throwingFor(OrderEvent.class, failure)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
     }
 
     @Test
     void the_type_filter_of_a_concrete_event_type_is_a_single_type_condition() {
-        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(true), OrderPlaced.class);
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(), OrderPlaced.class);
 
         assertThat(resolved.filter()).isEqualTo(Filter.type("OrderPlaced"));
     }
 
     @Test
-    void the_type_filter_propagates_an_exception_the_converter_throws_for_a_concrete_type() {
+    void the_type_filter_propagates_an_exception_the_converter_throws_for_a_concrete_type_unchanged() {
         IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
-        CloudEventConverter<OrderEvent> converter = new SimpleNameConverter(false) {
-            @Override
-            public String getCloudEventType(Class<? extends OrderEvent> type) {
-                if (type == PaymentReserved.class) {
-                    throw failure;
-                }
-                return super.getCloudEventType(type);
-            }
-        };
 
-        assertThatThrownBy(() -> resolveOrderEventTypeFilter(converter)).isSameAs(failure);
+        assertThatThrownBy(() -> resolveOrderEventTypeFilter(throwingFor(PaymentReserved.class, failure))).isSameAs(failure);
+    }
+
+    @Test
+    void the_type_filter_propagates_an_error_the_converter_throws_for_a_sealed_event_type_unchanged() {
+        AssertionError failure = new AssertionError("fatal");
+
+        assertThatThrownBy(() -> resolveOrderEventTypeFilter(throwingFor(OrderEvent.class, failure))).isSameAs(failure);
     }
 
     @Test
@@ -672,26 +674,52 @@ class SubscriptionAnnotationsTest {
         List<Class<OrderEvent>> resolved = SubscriptionAnnotations.resolveDomainEventTypes("order-subscription",
                 new Handlers(), handler("onOrderEvent"), OrderEvent.class, new Class<?>[0], "@DcbSubscription");
 
-        assertThat(SubscriptionAnnotations.cloudEventTypesOf(resolved, new SimpleNameConverter(false)))
+        assertThat(SubscriptionAnnotations.cloudEventTypesOf(resolved, new SimpleNameConverter()))
                 .containsExactly("OrderEvent", "OrderPlaced", "PaymentReserved");
     }
 
     @Test
-    void cloudEventTypesOf_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
+    void cloudEventTypesOf_fails_naming_the_sealed_type_when_the_converter_throws_for_it() {
         List<Class<OrderEvent>> resolved = SubscriptionAnnotations.resolveDomainEventTypes("order-subscription",
                 new Handlers(), handler("onOrderEvent"), OrderEvent.class, new Class<?>[0], "@DcbSubscription");
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        assertThat(SubscriptionAnnotations.cloudEventTypesOf(resolved, new SimpleNameConverter(true)))
-                .containsExactly("OrderPlaced", "PaymentReserved");
+        assertThatThrownBy(() -> SubscriptionAnnotations.cloudEventTypesOf(resolved, throwingFor(OrderEvent.class, failure)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
     }
 
-    /** Maps a type to its simple name, and throws for a sealed interface when {@code throwsForSealedInterface}, the way a mapper keyed on concrete types does. */
-    private static class SimpleNameConverter implements CloudEventConverter<OrderEvent> {
-        private final boolean throwsForSealedInterface;
+    @Test
+    void cloudEventTypesOf_propagates_an_exception_the_converter_throws_for_a_concrete_type_unchanged() {
+        List<Class<OrderEvent>> resolved = SubscriptionAnnotations.resolveDomainEventTypes("order-subscription",
+                new Handlers(), handler("onOrderEvent"), OrderEvent.class, new Class<?>[0], "@DcbSubscription");
+        IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
 
-        SimpleNameConverter(boolean throwsForSealedInterface) {
-            this.throwsForSealedInterface = throwsForSealedInterface;
-        }
+        assertThatThrownBy(() -> SubscriptionAnnotations.cloudEventTypesOf(resolved, throwingFor(PaymentReserved.class, failure)))
+                .isSameAs(failure);
+    }
+
+    /** Maps every type like {@link SimpleNameConverter} except {@code failingType}, which it throws {@code failure} for. */
+    private static CloudEventConverter<OrderEvent> throwingFor(Class<?> failingType, Throwable failure) {
+        return new SimpleNameConverter() {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> type) {
+                if (type == failingType) {
+                    throw SubscriptionAnnotationsTest.<RuntimeException>sneakyThrow(failure);
+                }
+                return super.getCloudEventType(type);
+            }
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
+    }
+
+    /** Maps a type to its simple name. */
+    private static class SimpleNameConverter implements CloudEventConverter<OrderEvent> {
 
         @Override
         public CloudEvent toCloudEvent(OrderEvent domainEvent) {
@@ -705,9 +733,6 @@ class SubscriptionAnnotationsTest {
 
         @Override
         public String getCloudEventType(Class<? extends OrderEvent> type) {
-            if (throwsForSealedInterface && type.isInterface()) {
-                throw new IllegalStateException("No event has " + type.getName() + " as its class");
-            }
             return type.getSimpleName();
         }
     }

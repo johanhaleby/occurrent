@@ -157,15 +157,17 @@ class SagaFilterOverrideTest {
     }
 
     @Test
-    void a_flow_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_still_builds() {
-        Saga<OrderEvent, FlowState<OrderEvent>, OrderCommand> saga = FlowSaga.<OrderEvent, OrderCommand>builder()
+    void a_flow_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_is_refused_for_the_sealed_type() {
+        FlowSaga.Builder<OrderEvent, OrderCommand> builder = FlowSaga.<OrderEvent, OrderCommand>builder()
                 .correlate(OrderPlaced.class, OrderPlaced::orderId)
                 .correlate(PaymentReserved.class, PaymentReserved::orderId)
                 .startsOn(OrderPlaced.class)
-                .step("wait", step -> step.on(OrderEvent.class, Continuation.end()))
-                .build();
+                .step("wait", step -> step.on(OrderEvent.class, Continuation.end()));
 
-        assertThat(saga.eventTypes()).contains(OrderEvent.class);
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .hasMessageContaining("no correlation");
     }
 
     @Test

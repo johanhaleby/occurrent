@@ -72,23 +72,29 @@ class SubscriptionFiltersTest {
     }
 
     @Test
-    fun `a declared sealed type the converter throws for asks for every concrete type it permits only`() {
-        val filter = filterFromEventTypes(concreteTypesOnlyConverter<OrderEvent>(), arrayOf(OrderEvent::class))
+    fun `a declared sealed type the converter throws for fails naming the sealed type`() {
+        val failure = IllegalStateException("no type for OrderEvent")
 
-        assertThat(filter).isEqualTo(
-            Filter.type(Condition.or(listOf(Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"))))
-        )
+        assertThatThrownBy { filterFromEventTypes(throwingFor(OrderEvent::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(OrderEvent::class.java.name)
+            .cause.isSameAs(failure)
     }
 
     @Test
-    fun `an exception the converter throws for a concrete type propagates`() {
+    fun `an exception the converter throws for a concrete type propagates unchanged`() {
         val failure = IllegalStateException("no type for PaymentReserved")
-        val converter = object : CloudEventConverter<OrderEvent> by converter<OrderEvent>() {
-            override fun getCloudEventType(type: Class<out OrderEvent>): String =
-                if (type == PaymentReserved::class.java) throw failure else type.simpleName
-        }
 
-        assertThatThrownBy { filterFromEventTypes(converter, arrayOf(OrderEvent::class)) }.isSameAs(failure)
+        assertThatThrownBy { filterFromEventTypes(throwingFor(PaymentReserved::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isSameAs(failure)
+    }
+
+    @Test
+    fun `an error the converter throws for a declared sealed type propagates unchanged`() {
+        val failure = AssertionError("fatal")
+
+        assertThatThrownBy { filterFromEventTypes(throwingFor(OrderEvent::class.java, failure), arrayOf(OrderEvent::class)) }
+            .isSameAs(failure)
     }
 
     @Test
@@ -98,13 +104,12 @@ class SubscriptionFiltersTest {
             .hasMessageContaining(ReopenedEvent::class.java.name)
     }
 
-    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
-    private fun <E : Any> concreteTypesOnlyConverter(): CloudEventConverter<E> = object : CloudEventConverter<E> by converter<E>() {
-        override fun getCloudEventType(type: Class<out E>): String {
-            check(!type.isInterface && !java.lang.reflect.Modifier.isAbstract(type.modifiers)) { "No event has ${type.name} as its class" }
-            return type.simpleName
+    /** Maps every type to its simple name except [failing], which it throws [failure] for. */
+    private fun throwingFor(failing: Class<*>, failure: Throwable): CloudEventConverter<OrderEvent> =
+        object : CloudEventConverter<OrderEvent> by converter<OrderEvent>() {
+            override fun getCloudEventType(type: Class<out OrderEvent>): String =
+                if (type == failing) throw failure else type.simpleName
         }
-    }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */
     private fun <E : Any> converter(): CloudEventConverter<E> = object : CloudEventConverter<E> {

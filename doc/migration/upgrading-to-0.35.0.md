@@ -98,8 +98,6 @@ other sections compile fine and behave differently, so read them first.
   `MongoTemplate` fails at construction.
 - [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed).
   Only the canonical constructors remain.
-- [A derived event type filter leaves out a sealed root the converter can't map](#a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cant-map).
-  A converter that maps only the concrete types of a sealed root no longer fails a derived filter. Compiles unchanged.
 
 ### DCB
 
@@ -247,8 +245,6 @@ other sections compile fine and behave differently, so read them first.
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
   handler of a synchronous subscription that fails now makes `execute` throw, where a retry could run the command again.
-- [A derived event type filter leaves out a sealed root the converter can't map](#a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cant-map).
-  A converter that maps only the concrete types of a sealed root no longer fails a derived filter. Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -5405,19 +5401,3 @@ still stripped as before.
 Remove the whitespace from the type you pass in, or from the converter or type mapper that returns it. Events already
 stored with a padded or blank type were never read by a criterion that names a type, and still aren't. A criterion with
 tags only reads them as before.
-
-## A derived event type filter leaves out a sealed root the converter can't map
-
-When you declare a sealed interface or a sealed abstract class as an event type, a derived filter names the CloudEvent
-type of each concrete type it permits and of the declared type itself. In 0.34.0 a converter that maps only concrete
-events threw for the declared type, and deriving the filter failed. The filter now leaves the declared type out when
-`getCloudEventType` throws a `RuntimeException` for it, and names it as before when the converter returns a type.
-
-This applies to the filters of sagas, `@Subscription`, `@DcbSubscription`, `@Projection` and `@Snapshot`, the
-subscription, query and projection DSLs, `ExecuteFilter.type(..)`, `includeTypes(..)` and `excludeTypes(..)`, and
-`DcbCriteriaBuilder.type(..)` and `types(..)`.
-
-A Kotlin `subscribe<E>()` declared with the root and no subscription id still asks the converter for the root's type,
-since that type is its default id. Pass a subscription id there.
-
-See [ADR 190](../architecture/decisions/0190-a-derived-event-type-filter-leaves-out-a-sealed-root-the-converter-cannot-map.md).

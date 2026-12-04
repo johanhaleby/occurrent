@@ -143,12 +143,12 @@ class SnapshotFilterExpansionTest {
     }
 
     @Test
-    void a_snapshot_registered_on_a_sealed_event_type_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
-        runnerWith(new ConcreteTypesOnlyConverter()).run(context -> {
-            assertThat(context).hasNotFailed();
-            assertThat(subscribedFilter(context.getBean(Subscriptions.class), "sealed-snapshot"))
-                    .isEqualTo(AgnosticSubscriptionFilter.filter(Filter.type(Condition.or(List.of(
-                            Condition.eq("Placed"), Condition.eq("Paid"))))));
+    void a_snapshot_registered_on_a_sealed_event_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
+        runnerWith(new ThrowingForInterfacesConverter()).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure())
+                    .hasStackTraceContaining("getCloudEventType threw for " + PlacedOrPaid.class.getName())
+                    .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + PlacedOrPaid.class.getName());
         });
     }
 
@@ -218,12 +218,12 @@ class SnapshotFilterExpansionTest {
         }
     }
 
-    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
-    static class ConcreteTypesOnlyConverter extends SimpleNameConverter {
+    /** Throws for an interface, the way a mapper keyed on concrete types does for a sealed supertype. */
+    static class ThrowingForInterfacesConverter extends SimpleNameConverter {
         @Override
         public String getCloudEventType(Class<? extends PlacedOrPaid> type) {
             if (type.isInterface()) {
-                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+                throw new IllegalStateException("No CloudEvent type for " + type.getName());
             }
             return super.getCloudEventType(type);
         }

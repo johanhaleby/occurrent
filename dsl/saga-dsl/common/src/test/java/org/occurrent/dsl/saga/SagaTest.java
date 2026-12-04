@@ -954,19 +954,18 @@ class SagaTest {
         }
 
         @Test
-        void a_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_still_builds() {
-            Saga<OrderEvent, OrderState, OrderCommand> saga = Saga.<OrderEvent, OrderState, OrderCommand>builder(null)
+        void a_builder_with_correlators_only_on_the_concrete_types_of_a_declared_sealed_type_is_refused_for_the_sealed_type() {
+            Saga.Builder<OrderEvent, OrderState, OrderCommand> builder = Saga.<OrderEvent, OrderState, OrderCommand>builder(null)
                     .correlate(OrderPlaced.class, OrderPlaced::orderId)
                     .correlate(PaymentReserved.class, PaymentReserved::orderId)
                     .correlate(PaymentFailed.class, PaymentFailed::orderId)
                     .startsOn(OrderPlaced.class)
-                    .evolve(OrderEvent.class, (state, e) -> state)
-                    .build();
+                    .evolve(OrderEvent.class, (state, e) -> state);
 
-            assertAll(
-                    () -> assertThat(saga.eventTypes()).contains(OrderEvent.class),
-                    () -> assertThat(saga.sagaId(new PaymentFailed("order-1"))).isEqualTo("order-1")
-            );
+            assertThatThrownBy(builder::build)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(OrderEvent.class.getName())
+                    .hasMessageContaining("no correlation");
         }
 
         @Test

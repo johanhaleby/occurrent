@@ -108,14 +108,14 @@ class SagaFiltersTest {
     }
 
     @Test
-    void leaves_out_a_declared_sealed_event_type_the_converter_throws_for_without_failing() {
+    void fails_naming_a_declared_sealed_event_type_the_converter_throws_for() {
         Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        Filter filter = SagaFilters.filterFor(new ConcreteTypesOnlyConverter(null), saga);
-
-        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
-                Condition.eq(typeOf(OrderPlaced.class)),
-                Condition.eq(typeOf(PaymentReserved.class))))));
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(OrderEvent.class, failure), saga))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
     }
 
     @Test
@@ -123,7 +123,16 @@ class SagaFiltersTest {
         Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
         IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
 
-        assertThatThrownBy(() -> SagaFilters.filterFor(new ConcreteTypesOnlyConverter(failure), saga))
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(PaymentReserved.class, failure), saga))
+                .isSameAs(failure);
+    }
+
+    @Test
+    void propagates_an_error_the_converter_throws_for_a_declared_sealed_event_type() {
+        Saga<OrderEvent, String, OrderCommand> saga = sealedRootSaga();
+        AssertionError failure = new AssertionError("fatal");
+
+        assertThatThrownBy(() -> SagaFilters.filterFor(new ThrowingForConverter(OrderEvent.class, failure), saga))
                 .isSameAs(failure);
     }
 
@@ -266,20 +275,24 @@ class SagaFiltersTest {
         };
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
+    }
+
     private static String typeOf(Class<? extends OrderEvent> type) {
         return type.getSimpleName();
     }
 
-    /**
-     * Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed
-     * interface. A non-null {@code failureForPaymentReserved} is thrown for {@link PaymentReserved} instead of mapping it.
-     */
-    private static final class ConcreteTypesOnlyConverter implements CloudEventConverter<OrderEvent> {
+    /** Maps every type to its simple name except {@code failingType}, which it throws {@code failure} for. */
+    private static final class ThrowingForConverter implements CloudEventConverter<OrderEvent> {
 
-        private final @Nullable RuntimeException failureForPaymentReserved;
+        private final Class<?> failingType;
+        private final Throwable failure;
 
-        ConcreteTypesOnlyConverter(@Nullable RuntimeException failureForPaymentReserved) {
-            this.failureForPaymentReserved = failureForPaymentReserved;
+        ThrowingForConverter(Class<?> failingType, Throwable failure) {
+            this.failingType = failingType;
+            this.failure = failure;
         }
 
         @Override
@@ -294,11 +307,8 @@ class SagaFiltersTest {
 
         @Override
         public String getCloudEventType(Class<? extends OrderEvent> type) {
-            if (type.isInterface()) {
-                throw new IllegalStateException("No event has " + type.getName() + " as its class");
-            }
-            if (failureForPaymentReserved != null && type == PaymentReserved.class) {
-                throw failureForPaymentReserved;
+            if (type == failingType) {
+                throw SagaFiltersTest.<RuntimeException>sneakyThrow(failure);
             }
             return type.getSimpleName();
         }

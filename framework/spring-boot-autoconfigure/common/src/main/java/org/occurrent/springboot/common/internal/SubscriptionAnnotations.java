@@ -179,8 +179,8 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The CloudEvent types of what {@link #resolveDomainEventTypes} returned. A sealed interface or abstract class is
-     * left out when {@code cloudEventConverter} throws for it.
+     * The CloudEvent types of what {@link #resolveDomainEventTypes} returned, through
+     * {@link EventTypeExpansion#cloudEventTypesOf}.
      */
     @SuppressWarnings("unchecked")
     public static <E> List<String> cloudEventTypesOf(List<Class<E>> domainEventTypes, CloudEventConverter<E> cloudEventConverter) {
@@ -529,14 +529,16 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The types a subscription's filter names, the concrete types each declared type covers and each declared sealed
-     * interface or abstract class.
+     * The types a subscription's filter names, the declared types plus the concrete types each covers. The declared type
+     * stays in, so an event stored under its own CloudEvent type still matches, which is the case for a
+     * {@code CloudEventTypeMapper} that maps a hierarchy onto the type string of the type it was declared with. An extra
+     * type in the filter can only widen what matches.
      */
     @SuppressWarnings("unchecked")
     private static <E> @NonNull List<Class<E>> typesToSubscribeOn(String subscriptionId, List<Class<E>> declaredTypes) {
         Set<Class<? extends E>> declared = new LinkedHashSet<>(declaredTypes);
-        return (List<Class<E>>) (List<?>) List.copyOf(EventTypeExpansion.withSealedRoots(declared,
-                EventTypeExpansion.expand(declared, type -> cannotSubscribeOn(subscriptionId, type))));
+        return (List<Class<E>>) (List<?>) List.copyOf(
+                EventTypeExpansion.expand(declared, type -> cannotSubscribeOn(subscriptionId, type)));
     }
 
     private static IllegalArgumentException cannotSubscribeOn(String subscriptionId, Class<?> eventType) {

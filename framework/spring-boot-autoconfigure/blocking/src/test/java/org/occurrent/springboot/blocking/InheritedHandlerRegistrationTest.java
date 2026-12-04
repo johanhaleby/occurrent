@@ -387,7 +387,7 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_keeps_subscribing_to_the_concrete_types_the_erased_bound_permits() {
+    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_keeps_subscribing_to_the_erased_bound_and_its_permitted_subtypes() {
         runner.withBean(RawBoundedSubscription.class, RawBoundedSubscription::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean("subscriptions"), "subscribe", "bounded-subscription"))
@@ -396,29 +396,31 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_builds_its_criteria_from_the_concrete_types_the_bound_permits() {
+    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_builds_its_criteria_from_the_bound() {
         assertSubscribesTo(RawBoundedDcb.class, "dcbSubscriptions", "subscribeWithMetadata", "bounded-dcb", DcbCriteria.types("OrderEvent", "Placed", "Paid"));
     }
 
     @Test
-    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
+    void a_raw_subclass_of_a_generic_handler_bounded_by_a_sealed_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
         runner.withAllowBeanDefinitionOverriding(true)
-                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ConcreteTypesOnlyCloudEventConverter::new)
+                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ThrowingForInterfacesCloudEventConverter::new)
                 .withBean(RawBoundedSubscription.class, RawBoundedSubscription::new).run(context -> {
-                    assertThat(context).hasNotFailed();
-                    assertThat(argumentOf(context.getBean("subscriptions"), "subscribe", "bounded-subscription"))
-                            .isEqualTo(AgnosticSubscriptionFilter.filter(new Filter.CompositionFilter(Filter.CompositionOperator.OR, List.of(Filter.type("Placed"), Filter.type("Paid")))));
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("getCloudEventType threw for " + OrderEvent.class.getName())
+                            .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + OrderEvent.class.getName());
                 });
     }
 
     @Test
-    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_leaves_the_sealed_type_out_of_its_criteria_when_the_converter_throws_for_it() {
+    void a_raw_dcb_subclass_of_a_generic_handler_bounded_by_a_sealed_type_fails_startup_naming_the_sealed_type_when_the_converter_throws_for_it() {
         runner.withAllowBeanDefinitionOverriding(true)
-                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ConcreteTypesOnlyCloudEventConverter::new)
+                .withBean("testEventCloudEventConverter", NoopCloudEventConverter.class, ThrowingForInterfacesCloudEventConverter::new)
                 .withBean(RawBoundedDcb.class).run(context -> {
-                    assertThat(context).hasNotFailed();
-                    assertThat(argumentOf(context.getBean("dcbSubscriptions"), "subscribeWithMetadata", "bounded-dcb"))
-                            .isEqualTo(DcbCriteria.types("Placed", "Paid"));
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasStackTraceContaining("getCloudEventType threw for " + OrderEvent.class.getName())
+                            .rootCause().isInstanceOf(IllegalStateException.class).hasMessage("No CloudEvent type for " + OrderEvent.class.getName());
                 });
     }
 
@@ -685,7 +687,7 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_that_binds_the_bound_keeps_subscribing_to_the_concrete_types_the_bound_permits() {
+    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_that_binds_the_bound_keeps_subscribing_to_the_bound_and_its_permitted_subtypes() {
         runner.withBean(PublicSubscriberBindingTheBound.class, PublicSubscriberBindingTheBound::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "bridged-generic-handler"))
@@ -694,7 +696,7 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_through_a_raw_supertype_keeps_subscribing_to_the_concrete_types_the_bound_permits() {
+    void a_generic_handler_inherited_from_a_package_private_class_by_a_public_subclass_through_a_raw_supertype_keeps_subscribing_to_the_bound_and_its_permitted_subtypes() {
         runner.withBean(PublicSubscriberThroughRawSupertype.class, PublicSubscriberThroughRawSupertype::new).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(argumentOf(context.getBean(Subscriptions.class), "subscribe", "bridged-generic-handler"))
@@ -2445,7 +2447,7 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_interface_handler_subscribes_to_the_concrete_types_the_bound_permits_for_a_jdk_proxy_that_implements_the_generic_interface_itself() {
+    void a_generic_interface_handler_subscribes_to_the_bound_for_a_jdk_proxy_that_implements_the_generic_interface_itself() {
         runner.withUserConfiguration(NoTargetClassBoundedProxyConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
 
@@ -2465,7 +2467,7 @@ class InheritedHandlerRegistrationTest {
     }
 
     @Test
-    void a_generic_interface_handler_subscribes_to_the_concrete_types_the_bound_permits_for_a_jdk_proxy_that_implements_a_sub_interface_binding_the_bound() {
+    void a_generic_interface_handler_subscribes_to_the_bound_for_a_jdk_proxy_that_implements_a_sub_interface_binding_the_bound() {
         runner.withUserConfiguration(NoTargetClassOrderEventProxyConfiguration.class).run(context -> {
             assertThat(context).hasNotFailed();
 
@@ -2656,12 +2658,12 @@ class InheritedHandlerRegistrationTest {
     record TestEvent() {
     }
 
-    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
-    static class ConcreteTypesOnlyCloudEventConverter extends NoopCloudEventConverter {
+    /** Throws for an interface, the way a mapper keyed on concrete types does for a sealed supertype. */
+    static class ThrowingForInterfacesCloudEventConverter extends NoopCloudEventConverter {
         @Override
         public String getCloudEventType(Class<? extends TestEvent> type) {
             if (type.isInterface()) {
-                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+                throw new IllegalStateException("No CloudEvent type for " + type.getName());
             }
             return super.getCloudEventType(type);
         }

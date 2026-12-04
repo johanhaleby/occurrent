@@ -108,30 +108,32 @@ class ProjectionFiltersTest {
     }
 
     @Test
-    void a_handler_on_a_sealed_supertype_the_converter_throws_for_asks_for_every_concrete_type_it_permits_only() {
+    void a_handler_on_a_sealed_supertype_the_converter_throws_for_fails_naming_the_supertype() {
         Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        Filter filter = ProjectionFilters.filterFor(new ConcreteTypesOnlyConverter(), projection);
-
-        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
-                Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved")))));
+        assertThatThrownBy(() -> ProjectionFilters.filterFor(throwingFor(OrderEvent.class, failure), projection))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
     }
 
     @Test
-    void an_exception_the_converter_throws_for_a_concrete_type_propagates() {
+    void an_exception_the_converter_throws_for_a_concrete_type_propagates_unchanged() {
         Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
         IllegalStateException failure = new IllegalStateException("no type for PaymentReserved");
-        CloudEventConverter<OrderEvent> converter = new PerTypeConverter<>() {
-            @Override
-            public String getCloudEventType(Class<? extends OrderEvent> type) {
-                if (type == PaymentReserved.class) {
-                    throw failure;
-                }
-                return super.getCloudEventType(type);
-            }
-        };
 
-        assertThatThrownBy(() -> ProjectionFilters.filterFor(converter, projection)).isSameAs(failure);
+        assertThatThrownBy(() -> ProjectionFilters.filterFor(throwingFor(PaymentReserved.class, failure), projection))
+                .isSameAs(failure);
+    }
+
+    @Test
+    void an_error_the_converter_throws_for_a_sealed_supertype_propagates_unchanged() {
+        Projection<Integer, OrderEvent, String> projection = sealedSupertypeProjection();
+        AssertionError failure = new AssertionError("fatal");
+
+        assertThatThrownBy(() -> ProjectionFilters.filterFor(throwingFor(OrderEvent.class, failure), projection))
+                .isSameAs(failure);
     }
 
     @Test
@@ -154,16 +156,22 @@ class ProjectionFiltersTest {
                 .build();
     }
 
-    /** Maps only the classes an event can have, the way a mapper keyed on concrete types does, so it throws for a sealed interface. */
-    private static final class ConcreteTypesOnlyConverter extends PerTypeConverter<OrderEvent> {
-
-        @Override
-        public String getCloudEventType(Class<? extends OrderEvent> type) {
-            if (type.isInterface()) {
-                throw new IllegalStateException("No event has " + type.getName() + " as its class");
+    /** Maps every type like {@link PerTypeConverter} except {@code failingType}, which it throws {@code failure} for. */
+    private static CloudEventConverter<OrderEvent> throwingFor(Class<?> failingType, Throwable failure) {
+        return new PerTypeConverter<>() {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> type) {
+                if (type == failingType) {
+                    throw ProjectionFiltersTest.<RuntimeException>sneakyThrow(failure);
+                }
+                return super.getCloudEventType(type);
             }
-            return super.getCloudEventType(type);
-        }
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
     }
 
     /** One CloudEvent type per concrete class, so a derived type filter can tell the types apart. */

@@ -402,9 +402,9 @@ public interface Saga<E, S extends @Nullable Object, C> {
             union.addAll(starts);
             // No filter is derived under a replacement, so the walk that refuses a type a derived filter would miss
             // has nothing to protect and only reports what it finds.
-            types = EventTypeExpansion.withSealedRoots(union, replacementFilter == null
+            types = replacementFilter == null
                     ? EventTypeExpansion.expand(union, Saga::cannotSubscribeOn)
-                    : EventTypeExpansion.expandWhatCanBeFound(union, Saga::cannotSubscribeOn));
+                    : EventTypeExpansion.expandWhatCanBeFound(union, Saga::cannotSubscribeOn);
         }
         return new Saga<>() {
             @Override
@@ -783,7 +783,7 @@ public interface Saga<E, S extends @Nullable Object, C> {
             EventReactor<S, E, C> onStartFn = this.onStart;
             Predicate<S> terminalFn = this.isTerminal;
             Set<Class<? extends E>> starts = Set.copyOf(startTypes);
-            Set<Class<? extends E>> types = EventTypeExpansion.withSealedRoots(declaredTypes, allTypes);
+            Set<Class<? extends E>> types = allTypes;
             Filter narrowing = this.narrowingFilter;
             Filter replacement = this.replacementFilter;
 

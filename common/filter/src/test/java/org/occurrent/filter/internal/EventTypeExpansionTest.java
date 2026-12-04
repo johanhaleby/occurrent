@@ -85,13 +85,13 @@ class EventTypeExpansionTest {
     sealed static class InstantiableBase permits SealedSubclass {
     }
 
+    static final class SealedSubclass extends InstantiableBase {
+    }
+
     sealed static abstract class AbstractSealedRoot permits AbstractSealedLeaf {
     }
 
     static final class AbstractSealedLeaf extends AbstractSealedRoot {
-    }
-
-    static final class SealedSubclass extends InstantiableBase {
     }
 
     sealed interface DiamondTop permits DiamondLeft, DiamondRight {
@@ -223,10 +223,10 @@ class EventTypeExpansionTest {
 
         Set<Class<?>> lenient = expandOneLeniently(declaredType);
 
+        assertThat(lenient).as("%s always names itself", shape).contains(declaredType);
         if (expected == Outcome.REFUSED) {
             // The second entry point exists for this. A caller with an explicit filter derives nothing, so there is
             // no filter for the rule to be true of, and it gets the partial answer rather than an exception.
-            assertThat(lenient).as("%s names itself when its hierarchy cannot be walked in full", shape).contains(declaredType);
             return;
         }
         assertThat(lenient).as("%s answers exactly what expand answers when expand accepts it", shape)
@@ -259,7 +259,8 @@ class EventTypeExpansionTest {
         Set<Class<? extends OrderEvent>> found = EventTypeExpansion.expandWhatCanBeFound(
                 new LinkedHashSet<>(List.of(PaymentEvent.class, OrderPlaced.class)), REFUSAL);
 
-        assertThat(found).containsExactly(PaymentReserved.class, PaymentFailed.class, OrderPlaced.class);
+        assertThat(found).startsWith(PaymentEvent.class);
+        assertThat(found).containsSequence(PaymentReserved.class, PaymentFailed.class, OrderPlaced.class);
         assertThatThrownBy(() -> found.add(OrderPlaced.class)).isInstanceOf(UnsupportedOperationException.class);
     }
 
@@ -277,7 +278,8 @@ class EventTypeExpansionTest {
     void a_sealed_interface_expands_into_the_concrete_types_it_permits() {
         Set<Class<? extends OrderEvent>> expanded = EventTypeExpansion.expand(Set.of(OrderEvent.class), REFUSAL);
 
-        assertThat(expanded).containsExactlyInAnyOrder(OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
+        assertThat(expanded).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class,
+                PaymentFailed.class);
     }
 
     @Test
@@ -288,45 +290,17 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void a_declared_sealed_interface_is_left_out_of_the_expansion() {
+    void the_declared_type_stays_in_the_expansion() {
         Set<Class<? extends OrderEvent>> expanded = EventTypeExpansion.expand(Set.of(OrderEvent.class), REFUSAL);
 
-        assertThat(expanded).doesNotContain(OrderEvent.class);
-    }
-
-    @Test
-    void a_declared_abstract_sealed_class_is_left_out_of_the_expansion() {
-        Set<Class<? extends AbstractSealedRoot>> expanded = EventTypeExpansion.expand(Set.of(AbstractSealedRoot.class), REFUSAL);
-
-        assertThat(expanded).containsExactly(AbstractSealedLeaf.class);
-    }
-
-    @Test
-    void a_declared_concrete_sealed_class_stays_in_the_expansion_ahead_of_its_subclasses() {
-        Set<Class<? extends InstantiableBase>> expanded = EventTypeExpansion.expand(Set.of(InstantiableBase.class), REFUSAL);
-
-        assertThat(expanded).containsExactly(InstantiableBase.class, SealedSubclass.class);
-    }
-
-    @Test
-    void a_declared_final_class_expands_to_itself() {
-        Set<Class<? extends SealedSubclass>> expanded = EventTypeExpansion.expand(Set.of(SealedSubclass.class), REFUSAL);
-
-        assertThat(expanded).containsExactly(SealedSubclass.class);
-    }
-
-    @Test
-    void a_declared_concrete_class_that_is_not_final_is_still_refused() {
-        assertThatThrownBy(() -> EventTypeExpansion.expand(Set.of(PlainOpenEvent.class), REFUSAL))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(PlainOpenEvent.class.getName());
+        assertThat(expanded).contains(OrderEvent.class);
     }
 
     @Test
     void a_nested_sealed_interface_expands_through_every_level() {
         Set<Class<? extends OrderEvent>> expanded = EventTypeExpansion.expand(Set.of(PaymentEvent.class), REFUSAL);
 
-        assertThat(expanded).containsExactlyInAnyOrder(PaymentReserved.class, PaymentFailed.class);
+        assertThat(expanded).containsExactlyInAnyOrder(PaymentEvent.class, PaymentReserved.class, PaymentFailed.class);
     }
 
     @Test
@@ -347,14 +321,15 @@ class EventTypeExpansionTest {
     void several_declared_types_expand_independently() {
         Set<Class<? extends OrderEvent>> expanded = EventTypeExpansion.expand(Set.of(OrderPlaced.class, PaymentEvent.class), REFUSAL);
 
-        assertThat(expanded).containsExactlyInAnyOrder(OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
+        assertThat(expanded).containsExactlyInAnyOrder(OrderPlaced.class, PaymentEvent.class, PaymentReserved.class,
+                PaymentFailed.class);
     }
 
     @Test
     void a_concrete_type_reachable_through_two_sealed_interfaces_is_collected_once() {
         Set<Class<? extends DiamondTop>> expanded = EventTypeExpansion.expand(Set.of(DiamondTop.class), REFUSAL);
 
-        assertThat(expanded).containsExactly(DiamondShared.class);
+        assertThat(expanded).containsExactlyInAnyOrder(DiamondTop.class, DiamondShared.class);
     }
 
     @Test
@@ -365,14 +340,14 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void iteration_order_follows_the_declared_types() {
+    void iteration_order_puts_each_declared_type_before_what_it_expanded_into() {
         Set<Class<? extends OrderEvent>> declared = new LinkedHashSet<>();
         declared.add(OrderPlaced.class);
         declared.add(PaymentEvent.class);
 
         Set<Class<? extends OrderEvent>> expanded = EventTypeExpansion.expand(declared, REFUSAL);
 
-        assertThat(expanded).containsExactly(OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
+        assertThat(expanded).containsExactly(OrderPlaced.class, PaymentEvent.class, PaymentReserved.class, PaymentFailed.class);
     }
 
     @Test
@@ -464,16 +439,6 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void an_incomplete_hierarchy_keeps_the_declared_type_on_the_lenient_path_and_a_complete_one_does_not() {
-        assertThat(expandOneLeniently(PartlyOpenEvent.class)).contains(PartlyOpenEvent.class, SealedLeaf.class);
-        assertThat(expandOneLeniently(OpenEvent.class)).contains(OpenEvent.class);
-        assertThat(expandOneLeniently(PlainOpenEvent.class)).contains(PlainOpenEvent.class);
-        assertThat(expandOneLeniently(OrderEvent.class))
-                .as("a hierarchy found in full is left to its concrete types")
-                .doesNotContain(OrderEvent.class);
-    }
-
-    @Test
     void a_final_class_extending_one_that_is_not_final_is_accepted_on_its_own() {
         assertThat(EventTypeExpansion.concreteTypesOf(SubclassOfPlainOpenEvent.class, REFUSAL))
                 .containsExactly(SubclassOfPlainOpenEvent.class);
@@ -505,7 +470,7 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void derive_filter_ors_the_conditions_for_a_sealed_type_that_expands_to_several_and_names_the_sealed_type_itself() {
+    void derive_filter_ors_the_conditions_for_a_sealed_type_that_expands_to_several() {
         Filter filter = EventTypeExpansion.deriveFilter(Set.of(OrderEvent.class), SIMPLE_NAME, REFUSAL);
 
         assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
@@ -513,33 +478,11 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void derive_filter_leaves_the_sealed_type_out_when_the_converter_throws_for_it() {
-        Filter filter = EventTypeExpansion.deriveFilter(Set.of(OrderEvent.class), convertingOnlyConcreteTypes(), REFUSAL);
-
-        assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
-                Condition.eq("OrderPlaced"), Condition.eq("PaymentReserved"), Condition.eq("PaymentFailed")))));
-    }
-
-    @Test
-    void derive_filter_names_a_sealed_concrete_class_alongside_the_types_it_expands_into_once() {
+    void derive_filter_names_the_declared_type_itself_alongside_the_types_it_expands_into() {
         Filter filter = EventTypeExpansion.deriveFilter(Set.of(InstantiableBase.class), SIMPLE_NAME, REFUSAL);
 
         assertThat(filter).isEqualTo(Filter.type(Condition.or(List.of(
                 Condition.eq("InstantiableBase"), Condition.eq("SealedSubclass")))));
-    }
-
-    @Test
-    void derive_filter_propagates_an_exception_thrown_for_a_concrete_class() {
-        IllegalStateException failure = new IllegalStateException("no type for PaymentFailed");
-        Function<Class<?>, String> failing = type -> {
-            if (type == PaymentFailed.class) {
-                throw failure;
-            }
-            return type.getSimpleName();
-        };
-
-        assertThatThrownBy(() -> EventTypeExpansion.deriveFilter(Set.of(OrderEvent.class), failing, REFUSAL))
-                .isSameAs(failure);
     }
 
     @Test
@@ -627,7 +570,7 @@ class EventTypeExpansionTest {
         Set<Class<?>> expanded = EventTypeExpansion.expand(Set.of(JavaPaymentEvent.class), REFUSAL);
 
         assertThat(expanded).containsExactlyInAnyOrder(
-                JavaPaymentEvent.RESERVED.getClass(), JavaPaymentEvent.SETTLED.getClass());
+                JavaPaymentEvent.class, JavaPaymentEvent.RESERVED.getClass(), JavaPaymentEvent.SETTLED.getClass());
     }
 
     @Test
@@ -667,18 +610,29 @@ class EventTypeExpansionTest {
         boolean initializedByTheWalk = Initialized.bodied;
 
         assertThat(initializedByTheWalk).isFalse();
-        assertThat(expanded).containsExactly(SealedEnumWithStaticInitializer.FIRST.getClass());
+        assertThat(expanded).containsExactlyInAnyOrder(
+                SealedEnumWithStaticInitializer.class, SealedEnumWithStaticInitializer.FIRST.getClass());
     }
 
-    // A converter that maps only the classes an event can have, which is how a CloudEventTypeMapper keyed on the
-    // concrete types behaves when it is asked about a sealed interface or abstract class.
-    private static Function<Class<?>, String> convertingOnlyConcreteTypes() {
+    private static Function<Class<?>, String> throwingFor(Class<?> failing, Throwable failure) {
         return type -> {
-            if (type.isInterface() || java.lang.reflect.Modifier.isAbstract(type.getModifiers())) {
-                throw new IllegalStateException("no cloud event type for " + type.getSimpleName());
+            if (type == failing) {
+                sneakyThrow(failure);
             }
             return type.getSimpleName();
         };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
+    }
+
+    @Test
+    void a_declared_abstract_sealed_class_expands_into_itself_and_its_subclass() {
+        Set<Class<? extends AbstractSealedRoot>> expanded = EventTypeExpansion.expand(Set.of(AbstractSealedRoot.class), REFUSAL);
+
+        assertThat(expanded).containsExactly(AbstractSealedRoot.class, AbstractSealedLeaf.class);
     }
 
     @Test
@@ -696,20 +650,6 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void cloud_event_types_leave_out_the_sealed_root_without_failing_when_the_converter_throws_for_it() {
-        List<String> types = EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), convertingOnlyConcreteTypes(), REFUSAL);
-
-        assertThat(types).containsExactlyInAnyOrder("OrderPlaced", "PaymentReserved", "PaymentFailed");
-    }
-
-    @Test
-    void cloud_event_types_leave_out_a_sealed_abstract_class_the_converter_throws_for() {
-        List<String> types = EventTypeExpansion.cloudEventTypes(Set.of(AbstractSealedRoot.class), convertingOnlyConcreteTypes(), REFUSAL);
-
-        assertThat(types).containsExactly("AbstractSealedLeaf");
-    }
-
-    @Test
     void cloud_event_types_never_name_an_intermediate_sealed_interface_that_is_not_declared() {
         List<String> types = EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), Class::getSimpleName, REFUSAL);
 
@@ -717,48 +657,42 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void cloud_event_types_of_a_sealed_concrete_class_name_it_once() {
-        List<String> types = EventTypeExpansion.cloudEventTypes(Set.of(InstantiableBase.class), Class::getSimpleName, REFUSAL);
+    void cloud_event_types_fail_naming_a_declared_sealed_interface_the_converter_throws_for() {
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        assertThat(types).containsExactlyInAnyOrder("InstantiableBase", "SealedSubclass");
+        assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), throwingFor(OrderEvent.class, failure), REFUSAL))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .hasMessageContaining("getCloudEventType")
+                .cause().isSameAs(failure);
     }
 
     @Test
-    void cloud_event_types_propagate_an_error_thrown_for_the_sealed_root() {
-        Function<Class<?>, String> failing = type -> {
-            if (type == OrderEvent.class) {
-                throw new AssertionError("fatal");
-            }
-            return type.getSimpleName();
-        };
-
-        assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), failing, REFUSAL))
-                .isInstanceOf(AssertionError.class)
-                .hasMessage("fatal");
-    }
-
-    @Test
-    void cloud_event_types_propagate_an_exception_thrown_for_a_concrete_class() {
-        IllegalStateException failure = new IllegalStateException("no type for PaymentFailed");
-        Function<Class<?>, String> failing = type -> {
-            if (type == PaymentFailed.class) {
-                throw failure;
-            }
-            return type.getSimpleName();
-        };
-
-        assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), failing, REFUSAL))
-                .isSameAs(failure);
-    }
-
-    @Test
-    void cloud_event_types_rethrow_the_converters_exception_when_the_only_declared_type_is_a_root_it_throws_for() {
-        IllegalStateException failure = new IllegalStateException("no type for AbstractSealedLeaf or AbstractSealedRoot");
+    void cloud_event_types_fail_naming_a_declared_sealed_abstract_class_the_converter_throws_for_on_every_type() {
+        IllegalStateException failure = new IllegalStateException("no type for anything");
         Function<Class<?>, String> failing = type -> {
             throw failure;
         };
 
         assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(AbstractSealedRoot.class), failing, REFUSAL))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(AbstractSealedRoot.class.getName())
+                .cause().isSameAs(failure);
+    }
+
+    @Test
+    void cloud_event_types_propagate_an_exception_thrown_for_a_concrete_class_unchanged() {
+        IllegalStateException failure = new IllegalStateException("no type for PaymentFailed");
+
+        assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), throwingFor(PaymentFailed.class, failure), REFUSAL))
+                .isSameAs(failure);
+    }
+
+    @Test
+    void cloud_event_types_propagate_an_error_thrown_for_a_sealed_root_unchanged() {
+        AssertionError failure = new AssertionError("fatal");
+
+        assertThatThrownBy(() -> EventTypeExpansion.cloudEventTypes(Set.of(OrderEvent.class), throwingFor(OrderEvent.class, failure), REFUSAL))
                 .isSameAs(failure);
     }
 
@@ -770,52 +704,27 @@ class EventTypeExpansionTest {
     }
 
     @Test
-    void with_sealed_roots_adds_a_declared_sealed_interface_ahead_of_the_expansion() {
-        Set<Class<?>> declared = Set.of(OrderEvent.class);
-        Set<Class<?>> withRoots = EventTypeExpansion.withSealedRoots(declared, EventTypeExpansion.expand(declared, REFUSAL));
+    void derive_filter_fails_naming_a_declared_sealed_interface_the_converter_throws_for() {
+        IllegalStateException failure = new IllegalStateException("no type for OrderEvent");
 
-        assertThat(withRoots).containsExactlyInAnyOrder(OrderEvent.class, OrderPlaced.class, PaymentReserved.class, PaymentFailed.class);
-        assertThat(withRoots.iterator().next()).isEqualTo(OrderEvent.class);
+        assertThatThrownBy(() -> EventTypeExpansion.deriveFilter(Set.of(OrderEvent.class), throwingFor(OrderEvent.class, failure), REFUSAL))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(OrderEvent.class.getName())
+                .cause().isSameAs(failure);
     }
 
     @Test
-    void with_sealed_roots_adds_a_declared_sealed_abstract_class() {
-        Set<Class<?>> declared = Set.of(AbstractSealedRoot.class);
-        Set<Class<?>> withRoots = EventTypeExpansion.withSealedRoots(declared, EventTypeExpansion.expand(declared, REFUSAL));
+    void derive_filter_propagates_an_exception_thrown_for_a_concrete_class_unchanged() {
+        IllegalStateException failure = new IllegalStateException("no type for PaymentFailed");
 
-        assertThat(withRoots).containsExactlyInAnyOrder(AbstractSealedRoot.class, AbstractSealedLeaf.class);
+        assertThatThrownBy(() -> EventTypeExpansion.deriveFilter(Set.of(OrderEvent.class), throwingFor(PaymentFailed.class, failure), REFUSAL))
+                .isSameAs(failure);
     }
 
     @Test
-    void with_sealed_roots_does_not_add_a_sealed_concrete_class_since_the_expansion_already_holds_it() {
-        Set<Class<?>> declared = Set.of(InstantiableBase.class);
-        Set<Class<?>> expanded = EventTypeExpansion.expand(declared, REFUSAL);
-
-        assertThat(EventTypeExpansion.withSealedRoots(declared, expanded)).isEqualTo(expanded);
-    }
-
-    @Test
-    void with_sealed_roots_does_not_add_a_type_that_is_not_sealed() {
-        Set<Class<?>> declared = Set.of(ConcreteOpenEvent.class);
-        Set<Class<?>> expanded = EventTypeExpansion.expand(declared, REFUSAL);
-
-        assertThat(EventTypeExpansion.withSealedRoots(declared, expanded)).containsExactly(ConcreteOpenEvent.class);
-    }
-
-    @Test
-    void with_sealed_roots_does_not_add_an_intermediate_sealed_interface_that_was_not_declared() {
-        Set<Class<?>> declared = Set.of(OrderEvent.class);
-
-        assertThat(EventTypeExpansion.withSealedRoots(declared, EventTypeExpansion.expand(declared, REFUSAL)))
-                .doesNotContain(PaymentEvent.class);
-    }
-
-    @Test
-    void cloud_event_types_of_skips_a_sealed_root_the_converter_throws_for_and_keeps_the_rest_in_order() {
-        List<String> types = EventTypeExpansion.cloudEventTypesOf(
-                List.of(OrderEvent.class, OrderPlaced.class, PaymentReserved.class), convertingOnlyConcreteTypes());
-
-        assertThat(types).containsExactly("OrderPlaced", "PaymentReserved");
+    void cloud_event_types_of_a_collection_maps_each_type_in_order() {
+        assertThat(EventTypeExpansion.cloudEventTypesOf(List.of(OrderPlaced.class, PaymentReserved.class), Class::getSimpleName))
+                .containsExactly("OrderPlaced", "PaymentReserved");
     }
 
     @Test
