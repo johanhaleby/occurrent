@@ -4511,7 +4511,10 @@ the subscriber's action that is under way.
   hands the action no further event. After a stop it hands it none until `start(true)` or `resumeSubscription(id)`
   runs the replay again. On a `StreamCatchupSubscriptionModel`, `relaunchParkedReplays()` runs it too, but only once
   the model runs again, so call `start(false)` before it after a `stop()`, and `resumeReplay()` before it after a
-  `stopReplay()`. Called while the model is still stopped, it parks every replay again.
+  `stopReplay()`. Called while the model is still stopped, it parks every replay again. Make both calls from outside
+  the action. Called from inside it, `start(false)` and `resumeReplay()` take effect only once the action has
+  returned, while `relaunchParkedReplays()` runs straight away, finds the model still stopped and parks the replays
+  again.
 * `stop()` and `stopReplay()` also wait for a replay that had already begun to hand its subscription over to the live
   delegate's `subscribe(..)`, so the live delegate has the subscription by the time they return, and after a `stop()`
   it reads as paused. That wait gives up after 10 seconds and throws `IllegalStateException`, with the model stopped
