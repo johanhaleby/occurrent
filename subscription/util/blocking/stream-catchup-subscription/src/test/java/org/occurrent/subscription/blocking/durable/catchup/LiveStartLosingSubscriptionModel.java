@@ -525,14 +525,16 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 if (opening.get(subscriptionId) == open) {
                     if (losesTheNextOpen.compareAndSet(true, false)) {
                         writesInTheGap = true;
-                        lost.add(at);
                     } else if (losesEveryOpen) {
                         lost.add(at);
                     }
                 }
             }
             if (writesInTheGap) {
+                // Lost only once the gap is written, so an open or a resume probe at this checkpoint meanwhile finds it
+                // still there, and a gap write that throws loses nothing
                 writtenInTheGap.run();
+                lost.add(at);
             }
             if (lost.contains(at)) {
                 lostLiveStarts.add(at);

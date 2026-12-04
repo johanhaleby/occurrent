@@ -365,6 +365,76 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     /**
+     * An open loses its live start only once the gap is written, so a probe made while the gap is being written finds the
+     * checkpoint it was given still resumable, and once the open ended it no longer is.
+     */
+    @Test
+    @Timeout(60)
+    void the_checkpoint_an_open_loses_its_live_start_at_can_still_be_resumed_from_while_the_gap_is_written() {
+        // Given a model of its own that opens on the calling thread and loses the next open it makes, whose gap write asks whether the checkpoint can be resumed from
+        String losingId = "losing-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicReference<@Nullable LiveStartLosingSubscriptionModel> probed = new AtomicReference<>();
+        AtomicReference<@Nullable Boolean> resumableWhileTheGapIsWritten = new AtomicReference<>();
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> resumableWhileTheGapIsWritten.set(probed.get().canResumeFrom(HELD_AT)));
+        probed.set(model);
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is opened at that checkpoint, so its first open loses the live start and ends before the subscribe returns
+            model.subscribe(losingId, null, StartAt.checkpoint(HELD_AT), action());
+
+            // Then the checkpoint could be resumed from while the gap was written, and can't be once the open ended
+            assertThat(resumableWhileTheGapIsWritten.get()).as("whether the checkpoint could be resumed from while the gap was written").isTrue();
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint can be resumed from once the open ended").isFalse();
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open").containsExactly(HELD_AT);
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(1);
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A gap write that throws loses nothing, so the checkpoint the open was given stays resumable and no listener is asked
+     * about a loss.
+     */
+    @Test
+    @Timeout(60)
+    void a_gap_write_that_throws_leaves_the_checkpoint_the_open_was_given_resumable() {
+        // Given a model of its own that opens on the calling thread and loses the next open it makes, whose gap write throws
+        String losingId = "losing-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        RuntimeException gapWriteFailed = new RuntimeException("gap write failed");
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+            throw gapWriteFailed;
+        });
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is opened at that checkpoint
+            Throwable subscribeThrew = catchThrowable(() -> model.subscribe(losingId, null, StartAt.checkpoint(HELD_AT), action()));
+
+            // Then the throw of the gap write reached the subscribe, and the checkpoint is still resumable with nothing lost
+            assertThat(subscribeThrew).as("what the subscribe whose gap write threw threw").isSameAs(gapWriteFailed);
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint the open was given can be resumed from").isTrue();
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open whose gap write threw").isEmpty();
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(0);
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
      * A subscribe for a subscription whose resumed open is still in flight is refused before it replaces that open. The
      * resume keeps its open, so it goes live, its handle reads as started and what was written meanwhile is delivered once.
      */
