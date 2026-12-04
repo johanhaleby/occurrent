@@ -55,8 +55,9 @@ the topology creates the queue and its bindings before the source is built. `Kaf
 
 **The wait sits in front of `BlockingHandover`.** `CatchupThenPushSubscriptionModel` waits on the replay's own thread,
 before `handover.catchUp(..)`, so the store head the replay records is read after the bind. `CatchupProjectionFeed`
-waits in `catchUp()` on the calling thread, before `handover.catchUp(..)`. Nothing inside `BlockingHandover` changes,
-so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is over.
+waits in `catchUp()` on the calling thread, before `handover.catchUp(..)`. `BlockingHandover` gains only
+`leaveLiveUntilNextCatchUp()`, which the next section uses, so the handover rules of ADRs 131, 177 and 187 apply
+unchanged once the wait is over.
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
@@ -92,11 +93,23 @@ once the marked one has ended, so the two never call the handler at the same tim
 has already decided to leave too, which would otherwise leave under `start(false)` with nothing to launch it again. A
 replay the stop reached after its last check goes live, and its marker check can skip the write, so going live proves
 nothing. It ends as a stopped replay does, with its launcher kept, and the new replay skips the history only when
-the marker that one began writing before the stop reached it stands. Applying an event twice is acceptable here and
-skipping one is not. The new replay takes no lock under the model's monitor, and reads the marker on the id's own lock
-on its own thread, so a marker write held up by a slow store holds up no lifecycle call. A `cancelSubscription(id)`
-waits for that write and deletes the marker on the same lock, and takes the monitor only once it has. The
-handler check had the same gap before this decision, and the mark closes it too. The feed needs no mark, since
+that one finished writing its marker before the stop reached it. The replay asks again once its write is done, and a
+write the stop reached first doesn't count, whatever the store holds. Until the new replay has read the history, its
+live events are buffered, or refused to a broker, rather than handed to the handler. `resumeSubscription(id)` and
+`start(true)` take the handover out of live with `leaveLiveUntilNextCatchUp()` before they unpause the registration,
+and a replay does the same before each `catchUp(..)`, so the handler gets an id's events in store order. Applying an
+event twice is acceptable here and skipping one is not. The handler check had the same gap before this decision, and
+the mark closes it too.
+
+**Each id has a lock of its own, taken before the model's monitor and never after it.** The first call that touches
+an id creates it, `cancelSubscription(id)` included, so a cancel and a first `subscribe` of the same id always meet on
+it. The replay reads the marker, writes it and asks again after the write on that lock, on its own thread.
+`cancelSubscription(id)` deletes the marker on it and takes the monitor only once it has, for the removal. So a slow
+store holds up a cancel of the same id and that id's replay, and no lifecycle call of another id. Nothing else takes
+the lock. The model calls no listener and no handler while it holds the monitor or a lock of an id, so a
+`CatchupListener` that calls back into the model waits for nothing the model holds. `catchupStarted` is called on the
+replay's own thread before anything it delivers, once the call for the replay that took the id before it has been
+made, and only while the replay still holds the id. The feed needs no mark, since
 `stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a stop ended is never
 recorded live. The annotation registrar records one that returns as live only when the feed answers
 `isReadyForLiveDelivery()`, and as `NotStarted` otherwise, which is what a stopped subscription model reports. It asks
