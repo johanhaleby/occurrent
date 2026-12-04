@@ -5381,8 +5381,7 @@ stream application service.
 
 A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
 id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
-finds the position it stored under the old id. To keep it, pass the old id, for example
-`subscribe<OrderPlaced>("OrderPlaced") { e -> ... }`.
+finds the position it stored under the old id.
 
 A converter that writes a blank type, or one with whitespace around it, already agrees with its getter, and the append still
 throws. Make `toCloudEvent` and `getCloudEventType` return a type that isn't blank and has no whitespace around it.
