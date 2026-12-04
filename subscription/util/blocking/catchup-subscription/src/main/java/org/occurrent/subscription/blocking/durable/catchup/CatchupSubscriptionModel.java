@@ -695,6 +695,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             return null;
         }
         long shutdownsBegunBefore = anyCatchupModel().shutdownsBegun(this);
+        AbstractCatchupSubscriptionModel.ShutdownSnapshot since = new AbstractCatchupSubscriptionModel.ShutdownSnapshot(this, shutdownsBegunBefore);
         boolean started = false;
         boolean startsFirst = false;
         while (true) {
@@ -747,7 +748,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     if (parks.test(parkedIn)) {
                         return null;
                     }
-                    Subscription relaunched = parkedIn.relaunchParkedReplay(subscriptionId, owed);
+                    Subscription relaunched = parkedIn.relaunchParkedReplay(subscriptionId, owed, since);
                     if (relaunched != null) {
                         return relaunched;
                     }
@@ -758,7 +759,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 try (AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
                     presentCatchupModels().forEach(model -> model.pauseRequestedDuringCatchup.remove(subscriptionId));
                     for (AbstractCatchupSubscriptionModel model : presentCatchupModels().toList()) {
-                        Subscription replaying = model.replayToResume(subscriptionId, whatChanged, read, parks.test(model), owed);
+                        Subscription replaying = model.replayToResume(subscriptionId, whatChanged, read, parks.test(model), owed, since);
                         if (replaying != null) {
                             return replaying;
                         }
@@ -776,6 +777,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     return null;
                 }
                 Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);
+                // And once the delegate has resumed it, since a shutdown() can shut the delegate down meanwhile
+                if (anyCatchupModel().shutDownSince(since)) {
+                    return null;
+                }
                 presentCatchupModels().forEach(AbstractCatchupSubscriptionModel::liveDelegateResumed);
                 return resumed;
             }
