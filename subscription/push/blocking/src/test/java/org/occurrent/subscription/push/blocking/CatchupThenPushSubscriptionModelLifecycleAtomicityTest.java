@@ -18,6 +18,7 @@ package org.occurrent.subscription.push.blocking;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.Awaitility;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.StartAt;
@@ -456,8 +458,8 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
      * write decides.
      * <p>
      * This model feeds one subscription (ADR 90), so the call that has to get through is another call about the
-     * same id rather than one about a different id. {@code cancelSubscription} and {@code subscribe} still wait,
-     * deliberately, since those are the two that move the id out from under the write.
+     * same id rather than one about a different id. Only {@code cancelSubscription} of that id still waits for the
+     * write, since it moves the id out from under it, and it waits without the monitor.
      */
     @Test
     void a_marker_write_does_not_hold_up_a_lifecycle_call_that_does_not_move_the_id() throws Exception {
@@ -568,6 +570,176 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
                 .as("a stop means nothing was marked, whether it arrives during the history or in the gap after "
                         + "the last event of it")
                 .isFalse();
+    }
+
+    @Test
+    void a_resume_after_a_stop_that_reached_a_marker_write_tells_the_listener_its_replay_read_the_history() throws Exception {
+        // Given
+        BlockingMarker marker = BlockingMarker.onSave("sub");
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
+        List<CatchupSignal> signals = new CopyOnWriteArrayList<>();
+        model.listenForCatchup("sub", new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                signals.add(new CatchupSignal("started", episode));
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                signals.add(new CatchupSignal("historyRead", episode));
+            }
+        });
+        Thread resumer;
+        try {
+            model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            });
+            assertThat(marker.entered.await(10, TimeUnit.SECONDS)).as("the replay is inside its marker write").isTrue();
+
+            // When
+            model.stop();
+            model.start(false);
+            resumer = Thread.ofVirtual().start(() -> model.resumeSubscription("sub"));
+            // The resume has launched its replay or is queued, before the write ends
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (resumer.isAlive() && !isQueued(resumer) && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+        } finally {
+            marker.release.countDown();
+        }
+
+        // Then
+        try {
+            assertThat(resumer.join(Duration.ofSeconds(10))).as("resumeSubscription returned").isTrue();
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
+                List<CatchupSignal> seen = List.copyOf(signals);
+                int lastStart = -1;
+                for (int i = 0; i < seen.size(); i++) {
+                    if (seen.get(i).kind().equals("started")) {
+                        lastStart = i;
+                    }
+                }
+                assertThat(lastStart).as("a catch-up started, in %s", seen).isNotNegative();
+                Object episode = seen.get(lastStart).episode();
+                assertThat(seen.subList(lastStart + 1, seen.size()))
+                        .as("signals after the last catchupStarted, in %s", seen)
+                        .contains(new CatchupSignal("historyRead", episode));
+            });
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(model.isReadyForLiveDelivery("sub")).as("ready for live delivery").isTrue());
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_resume_and_a_subscribe_of_another_id_return_while_a_marker_write_waits_for_the_checkpoint_store() throws Exception {
+        // Given
+        BlockingMarker marker = BlockingMarker.onSave("slow");
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
+        try {
+            model.subscribe("slow", null, StartAt.subscriptionModelDefault(), ce -> {
+            });
+            assertThat(marker.entered.await(10, TimeUnit.SECONDS)).as("the replay is inside its marker write").isTrue();
+            model.stop();
+            model.start(false);
+
+            // When
+            Thread resumer = Thread.ofVirtual().start(() -> model.resumeSubscription("slow"));
+            boolean resumed = resumer.join(Duration.ofSeconds(2));
+            Thread subscriber = Thread.ofVirtual().start(() -> model.subscribe("other", null, StartAt.subscriptionModelDefault(), ce -> {
+            }));
+            boolean subscribed = subscriber.join(Duration.ofSeconds(2));
+
+            // Then
+            assertThat(resumed).as("resumeSubscription(slow) returned while its marker write is blocked").isTrue();
+            assertThat(subscribed).as("subscribe(other) returned while the marker write of slow is blocked").isTrue();
+        } finally {
+            marker.release.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_subscribe_of_another_id_returns_while_a_cancel_waits_for_the_checkpoint_store() throws Exception {
+        // Given
+        BlockingMarker marker = BlockingMarker.onDelete("slow");
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(cloudEvent("1"))), feed, marker);
+        try {
+            assertThat(model.subscribe("slow", null, StartAt.subscriptionModelDefault(), ce -> {
+            }).waitUntilStarted(Duration.ofSeconds(10))).as("slow caught up").isTrue();
+            Thread canceller;
+            try {
+                canceller = Thread.ofVirtual().start(() -> model.cancelSubscription("slow"));
+                assertThat(marker.entered.await(10, TimeUnit.SECONDS)).as("the cancel is inside the marker delete").isTrue();
+
+                // When
+                Thread subscriber = Thread.ofVirtual().start(() -> model.subscribe("other", null, StartAt.subscriptionModelDefault(), ce -> {
+                }));
+                boolean subscribed = subscriber.join(Duration.ofSeconds(2));
+
+                // Then
+                assertThat(subscribed).as("subscribe(other) returned while the cancel of slow waits for the store").isTrue();
+                assertThat(canceller.isAlive()).as("the cancel of slow still waits for the store").isTrue();
+            } finally {
+                marker.release.countDown();
+            }
+            assertThat(canceller.join(Duration.ofSeconds(10))).as("the cancel of slow returned once the store answered").isTrue();
+            assertThat(model.isRunning("slow")).as("slow running after its cancel").isFalse();
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    private record CatchupSignal(String kind, Object episode) {
+    }
+
+    // Holds the first marker save or delete of one id until the test releases it
+    private static final class BlockingMarker extends InMemoryCheckpointStorage {
+        private final String blockedId;
+        private final boolean blocksSave;
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private BlockingMarker(String blockedId, boolean blocksSave) {
+            this.blockedId = blockedId;
+            this.blocksSave = blocksSave;
+        }
+
+        static BlockingMarker onSave(String subscriptionId) {
+            return new BlockingMarker(subscriptionId, true);
+        }
+
+        static BlockingMarker onDelete(String subscriptionId) {
+            return new BlockingMarker(subscriptionId, false);
+        }
+
+        @Override
+        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            if (blocksSave && subscriptionId.equals(blockedId)) {
+                block();
+            }
+            return super.save(subscriptionId, checkpoint, condition);
+        }
+
+        @Override
+        public void delete(String subscriptionId) {
+            if (!blocksSave && subscriptionId.equals(blockedId)) {
+                block();
+            }
+            super.delete(subscriptionId);
+        }
+
+        private void block() {
+            entered.countDown();
+            awaitLatch(release, Duration.ofSeconds(30));
+        }
     }
 
     private static PositionOrderedReader reader(Supplier<Stream<CloudEvent>> history) {

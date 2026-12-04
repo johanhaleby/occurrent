@@ -265,9 +265,14 @@ class SagaAnnotationRegistrar {
         // mid-replay decides against state that is only half folded up, which is the one thing a saga catching up
         // before it goes live is meant to avoid. Asked through the capability rather than a concrete class, so an
         // event-store catch-up model behind a durable wrapper is held to it too, not only the push one.
-        return ReplayAwareSubscriptions.findIn(subscribable)
+        BooleanSupplier running = ReplayAwareSubscriptions.findIn(subscribable)
                 .<BooleanSupplier>map(replayAware -> () -> lifeCycle.isRunning(subscriptionId) && !replayAware.isCatchingUp(subscriptionId))
                 .orElse(() -> lifeCycle.isRunning(subscriptionId));
+        // A push catch-up that failed is neither catching up nor stopped, since its registration stays to refuse every
+        // live event, so a due timer would decide against a history the saga never applied. Its handover answers
+        // whether the catch-up went live and has never failed.
+        CatchupThenPushSubscriptionModel catchUp = BackgroundStartup.catchupThenPushIn(subscribable);
+        return catchUp == null ? running : () -> running.getAsBoolean() && catchUp.isReadyForLiveDelivery(subscriptionId);
     }
 
     /**
