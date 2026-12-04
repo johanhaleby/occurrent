@@ -551,6 +551,21 @@ class SubscriptionAnnotationsTest {
     }
 
     @Test
+    void refuses_to_bind_an_event_that_is_not_an_instance_of_the_event_parameters_type_and_names_both_classes() {
+        assertThatThrownBy(() -> SubscriptionAnnotations.bindArguments(HANDLER_OF_ORDER_PLACED, new PaymentReserved("o-1"), METADATA, METADATA))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(OrderPlaced.class.getName())
+                .hasMessageContaining(PaymentReserved.class.getName());
+    }
+
+    @Test
+    void binds_a_null_event_as_null_so_the_handler_gets_it() {
+        Object[] arguments = SubscriptionAnnotations.bindArguments(HANDLER_OF_ORDER_PLACED, null, METADATA, METADATA);
+
+        assertThat(arguments).containsExactly((Object) null);
+    }
+
+    @Test
     void rejects_a_stream_id_that_is_not_a_string() {
         assertThatThrownBy(() -> analyzeStream("streamIdWrongType"))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -781,6 +796,16 @@ class SubscriptionAnnotationsTest {
         assertSoftly(softly -> {
             softly.assertThat(skip.test(new NotAnOrderEvent("x"))).as("[a class outside the hierarchy]").isFalse();
             softly.assertThat(skip.test(new PaymentReserved("o-1"))).as("[a sibling with a cloudevent type of its own]").isFalse();
+        });
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_class_outside_the_sealed_hierarchy_that_the_converter_gave_a_subscribed_cloudevent_type() {
+        Predicate<Object> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy());
+
+        assertSoftly(softly -> {
+            softly.assertThat(skip.test(new NotAnOrderEvent("x"))).as("[a class outside the hierarchy]").isFalse();
+            softly.assertThat(skip.test(new PaymentReserved("o-1"))).as("[a sibling in the hierarchy]").isTrue();
         });
     }
 

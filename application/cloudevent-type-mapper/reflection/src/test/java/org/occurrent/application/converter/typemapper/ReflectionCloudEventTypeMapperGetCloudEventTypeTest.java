@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
@@ -41,7 +42,9 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
     private static final Class<?> ONLY_IN_OTHER_PACKAGE = org.occurrent.application.converter.typemapper.simplemapping.other.OnlyInOtherPackage.class;
     private static final Class<?> NESTED = org.occurrent.application.converter.typemapper.simplemapping.mapped.Outer.Inner.class;
     private static final Class<?> OTHER_INTERFACE = org.occurrent.application.converter.typemapper.simplemapping.other.OtherRoot.class;
-    private static final Class<?> OTHER_ABSTRACT_CLASS = org.occurrent.application.converter.typemapper.simplemapping.other.OtherAbstractRoot.class;
+    private static final Class<?> SEALED_ROOT = org.occurrent.application.converter.typemapper.simplemapping.mapped.SealedRoot.class;
+    private static final Class<?> SEALED_LEAF = org.occurrent.application.converter.typemapper.simplemapping.mapped.SealedLeaf.class;
+    private static final Class<?> OTHER_ABSTRACT_CLASS =org.occurrent.application.converter.typemapper.simplemapping.other.OtherAbstractRoot.class;
 
     private static ReflectionCloudEventTypeMapper<Object> simpleMapperOfTheMappedPackage() {
         return ReflectionCloudEventTypeMapper.fromClassName(ClassName.simple(MAPPED));
@@ -135,6 +138,28 @@ class ReflectionCloudEventTypeMapperGetCloudEventTypeTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("cannot give " + MAPPED.getName() + " the CloudEvent type \"MappedEvent\"")
                     .hasMessageContaining("maps back to " + SAME_NAMED_IN_OTHER_PACKAGE.getName())
+                    .hasMessageContaining("ReflectionCloudEventTypeMapper.qualified()");
+        }
+
+        @Test
+        void returns_the_simple_name_when_the_function_returns_a_sealed_root_of_the_class_for_its_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> SEALED_ROOT);
+
+            AtomicReference<String> cloudEventType = new AtomicReference<>();
+            Throwable refusal = catchThrowable(() -> cloudEventType.set(mapper.getCloudEventType(SEALED_LEAF)));
+
+            assertThat(refusal).as("[the round-trip check's refusal]").isNull();
+            assertThat(cloudEventType).hasValue("SealedLeaf");
+        }
+
+        @Test
+        void refuses_a_class_when_the_function_returns_an_unrelated_interface_for_its_simple_name() {
+            ReflectionCloudEventTypeMapper<Object> mapper = ReflectionCloudEventTypeMapper.simple(name -> OTHER_INTERFACE);
+
+            assertThatThrownBy(() -> mapper.getCloudEventType(MAPPED))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot give " + MAPPED.getName() + " the CloudEvent type \"MappedEvent\"")
+                    .hasMessageContaining("maps back to " + OTHER_INTERFACE.getName())
                     .hasMessageContaining("ReflectionCloudEventTypeMapper.qualified()");
         }
 

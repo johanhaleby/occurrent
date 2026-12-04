@@ -40,6 +40,7 @@ import org.springframework.context.ApplicationContext;
 import reactor.core.publisher.Mono;
 import tools.jackson.databind.ObjectMapper;
 
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -58,10 +59,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Only a sibling that the type mapper gave the handler's CloudEvent type is skipped. A null the converter decoded and an
- * event of a class outside the subscription go to the handler and fail the delivery, so a durable subscription does not
- * move past an event the handler never handled. Reactive counterpart of the blocking test of the same name, which wires
- * the registrar container-free and drives the consumer it hands to the subscription, for a {@code @Subscription} and a
+ * Only a sibling in the sealed hierarchy of the handler's type that the type mapper gave the handler's CloudEvent type
+ * is skipped. A null the converter decoded goes to the handler, and an event of any other class the handler does not
+ * take fails the delivery without the handler being called, so a durable subscription does not move past an event the
+ * handler never handled. It is the reactive counterpart of the blocking test of the same name, which wires the
+ * registrar container-free and drives the consumer it hands to the subscription, for a {@code @Subscription} and a
  * {@code @DcbSubscription} handler.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -112,6 +114,36 @@ class EventOutsideTheHandlersTypeHandlerTest {
 
     @ParameterizedTest(name = "{0}")
     @EnumSource(Path.class)
+    void an_unrelated_class_with_the_handlers_simple_name_that_the_mapper_gave_the_subscribed_type_is_not_skipped_and_fails_the_delivery(Path path) throws Exception {
+        Wiring wiring = wire(path);
+        assertThat(wiring.converter.getCloudEventType(OtherHolder.X.class))
+                .as("[the CloudEvent type of the unrelated class with the handler's simple name]")
+                .isEqualTo(wiring.converter.getCloudEventType(X.class));
+
+        Throwable failure = wiring.deliver(new OtherHolder.X("unrelated"));
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(failure.getCause()).as("[message of the cause]").hasMessageContaining(OtherHolder.X.class.getName()).hasMessageContaining(X.class.getName());
+        assertThat(wiring.handler.received()).as("[events the handler received]").isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(Path.class)
+    void an_inherited_generic_handler_is_not_called_with_another_subtype_of_its_bound_and_the_delivery_fails(Path path) throws Exception {
+        Wiring wiring = wireGeneric(path);
+        assertThat(wiring.converter.getCloudEventType(Z.class))
+                .as("[the CloudEvent type of the other subtype]")
+                .isNotEqualTo(wiring.converter.getCloudEventType(X.class));
+
+        Throwable failure = wiring.deliver(new Z("other subtype"));
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(failure.getCause()).as("[message of the cause]").hasMessageContaining(Z.class.getName()).hasMessageContaining(X.class.getName());
+        assertThat(wiring.handler.received()).as("[events the handler received]").isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(Path.class)
     void a_sibling_the_mapper_gave_the_subscribed_type_is_skipped_without_failing_the_delivery(Path path) throws Exception {
         Wiring wiring = wire(path);
 
@@ -127,8 +159,21 @@ class EventOutsideTheHandlersTypeHandlerTest {
                 .build();
     }
 
-    @SuppressWarnings("unchecked")
     private static Wiring wire(Path path) throws Exception {
+        Handler handler = path == Path.DCB ? new DcbHandler() : new SubscriptionHandler();
+        return wire(path, handler, handler.getClass().getDeclaredMethod("on", X.class));
+    }
+
+    // The handler method is declared on a generic base whose type variable the bean's class binds to X, so it erases to Root.
+    private static Wiring wireGeneric(Path path) throws Exception {
+        if (path == Path.DCB) {
+            return wire(path, new GenericDcbHandler(), GenericDcbBase.class.getDeclaredMethod("on", Root.class));
+        }
+        return wire(path, new GenericSubscriptionHandler(), GenericSubscriptionBase.class.getDeclaredMethod("on", Root.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Wiring wire(Path path, Handler handler, Method handlerMethod) throws Exception {
         CloudEventConverter<Object> converter = converter();
         ApplicationContext context = mock(ApplicationContext.class);
         Subscriptions<Object> subscriptions = mock(Subscriptions.class);
@@ -141,9 +186,8 @@ class EventOutsideTheHandlersTypeHandlerTest {
         when(startPositionSupport.generateDcbStartAt(any(), any(), anyLong(), any())).thenReturn(DcbStartAt.subscriptionModelDefault());
         when(startPositionSupport.withResumePoint(any(), any(DcbStartAt.class))).thenReturn(DcbStartAt.subscriptionModelDefault());
         SubscriptionAnnotationRegistrar registrar = new SubscriptionAnnotationRegistrar(context, startPositionSupport);
-        Handler handler = path == Path.DCB ? new DcbHandler() : new SubscriptionHandler();
 
-        registrar.registerSubscriptions(handler, List.of(new HandlerMethod(handler.getClass().getDeclaredMethod("on", X.class), handler.getClass())), () -> handler, false,
+        registrar.registerSubscriptions(handler, List.of(new HandlerMethod(handlerMethod, handler.getClass())), () -> handler, false,
                 release -> (registration, startIsFixed, attempt) -> attempt.run(),
                 ConcurrentHashMap.<HandlerMethod>newKeySet()::add, ConcurrentHashMap.<String>newKeySet()::add, ignored -> {
                 }, ignored -> {
@@ -177,13 +221,22 @@ class EventOutsideTheHandlersTypeHandlerTest {
         void deliver(Object event);
     }
 
-    sealed interface Root permits X, Y {
+    sealed interface Root permits X, Y, Z {
     }
 
     record X(String id) implements Root {
     }
 
     record Y(String id) implements Root {
+    }
+
+    record Z(String id) implements Root {
+    }
+
+    // Not a Root, but it has the simple name of the handler's type.
+    static class OtherHolder {
+        record X(String id) {
+        }
     }
 
     record Unrelated(String id) {
@@ -226,14 +279,52 @@ class EventOutsideTheHandlersTypeHandlerTest {
         }
     }
 
-    // X and Y share one CloudEvent type, the unrelated class has another, and one class has none.
+    abstract static class GenericSubscriptionBase<E extends Root> implements Handler {
+        private final List<Object> received = new ArrayList<>();
+
+        @Subscription(id = "subscription-handler")
+        void on(E event) {
+            received.add(event);
+        }
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
+    static class GenericSubscriptionHandler extends GenericSubscriptionBase<X> {
+    }
+
+    abstract static class GenericDcbBase<E extends Root> implements Handler {
+        private final List<Object> received = new ArrayList<>();
+
+        @DcbSubscription(id = "dcb-handler")
+        void on(E event) {
+            received.add(event);
+        }
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
+    static class GenericDcbHandler extends GenericDcbBase<X> {
+    }
+
+    // X, Y and the class with X's simple name outside Root share one CloudEvent type, Z and the unrelated class have one of
+    // their own, and one class has none.
     static class TypeMapper implements CloudEventTypeMapper<Object> {
         @Override
         public String getCloudEventType(Class<?> type) {
             if (type == WithoutCloudEventType.class) {
                 throw new IllegalStateException("No CloudEvent type for " + type.getName());
             }
-            return type == Unrelated.class ? "Unrelated" : Root.class.getSimpleName();
+            if (type == Unrelated.class || type == Z.class) {
+                return type.getSimpleName();
+            }
+            return Root.class.getSimpleName();
         }
 
         @Override

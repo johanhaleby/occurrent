@@ -28,15 +28,18 @@ import java.util.function.Function;
  * as cloud event type.
  * <p>
  * A simple mapper gives a concrete event class its simple name only when {@link #getDomainEventType} maps that name
- * back to the same class. For any other concrete class {@link #getCloudEventType} throws an
- * {@link IllegalArgumentException}, because an event written under that name would be read back as another class, or
- * as none. That covers a class in another package than the one the mapper maps back to, a nested, local or anonymous
- * class, a class in the unnamed package, the same class loaded by another class loader, and a class the
- * {@code simple(Function)} function does not return for its simple name. {@link #getCloudEventType} makes the check on
- * every call. The function must keep returning the same class for a type name for as long as events written under that
- * name are stored, because a read asks it again for every event, and an answer that changes makes those events decode
- * as the other class or fail. When the lookup itself fails, that failure is the cause. An interface or an abstract class gets its simple name without the check, since no event is written
- * under its type. Use {@link #qualified()} when the event classes are not all top-level classes in one package.
+ * back to the class itself or to a supertype of it. A {@code simple(Function)} function may return a sealed root for
+ * every name of its hierarchy, for instance when the converter reads the concrete class from the payload. For any other
+ * concrete class {@link #getCloudEventType} throws an {@link IllegalArgumentException}, because an event written under
+ * that name would be read back as an unrelated class, or as none. Unless its name maps back to a supertype of it, that
+ * covers a class in another package than the one the mapper maps back to, a nested, local or anonymous class, a class
+ * in the unnamed package, the same class loaded by another class loader, and a class whose simple name the
+ * {@code simple(Function)} function maps to neither that class nor a supertype of it. {@link #getCloudEventType} makes
+ * the check on every call. The function must keep returning the same class for a type name for as long as events
+ * written under that name are stored, because a read asks it again for every event, and an answer that changes makes
+ * those events decode as the other class or fail. When the lookup itself fails, that failure is the cause. An
+ * interface or an abstract class gets its simple name without the check, since no event is written under its type.
+ * Use {@link #qualified()} when the event classes are not all top-level classes in one package.
  *
  * @param <T> The base-type of your domain events
  */
@@ -52,7 +55,7 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
      * {@inheritDoc}
      *
      * @throws IllegalArgumentException when this is a simple mapper and {@code type} is a concrete class whose simple
-     *                                  name does not map back to {@code type}
+     *                                  name maps back to neither {@code type} nor a supertype of it
      */
     @Override
     public String getCloudEventType(Class<? extends T> type) {
@@ -91,7 +94,8 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
         } catch (RuntimeException | LinkageError e) {
             throw cannotMapBack(type, cloudEventType, null, e);
         }
-        if (mapsBackTo != type) {
+        // A supertype is the class a polymorphic decoder reads into, and it can only decode a class of that hierarchy
+        if (mapsBackTo == null || !mapsBackTo.isAssignableFrom(type)) {
             throw cannotMapBack(type, cloudEventType, mapsBackTo, null);
         }
         return cloudEventType;
@@ -108,7 +112,7 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
         return new IllegalArgumentException(("ReflectionCloudEventTypeMapper cannot give %s the CloudEvent type \"%s\", because \"%s\" %s. "
                 + "A simple mapper maps a simple name back to a top-level class in one package. "
                 + "Use ReflectionCloudEventTypeMapper.qualified(), keep every event class as a top-level class in that one package, "
-                + "or with simple(Function) return %s for \"%s\".")
+                + "or with simple(Function) return %s or a supertype of it for \"%s\".")
                 .formatted(type.getName(), cloudEventType, cloudEventType, readBack, type.getName(), cloudEventType), cause);
     }
 
@@ -116,8 +120,9 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
      * Create an instance of {@link ReflectionCloudEventTypeMapper} that uses the simple name of a class as cloud event type.
      * <p>
      * When getting the domain event type from the cloud event, the {@link ReflectionCloudEventTypeMapper} will prepend the {@code packageName} from the supplied {@code domainEventType}.
-     * So every event class must be a top-level class in that package. {@link #getCloudEventType} throws an
-     * {@link IllegalArgumentException} for a concrete class that is not, as the class documentation describes.
+     * So every event class must be a top-level class in that package, or a subclass of the class of the same simple name
+     * there. {@link #getCloudEventType} throws an {@link IllegalArgumentException} for a concrete class that is neither,
+     * as the class documentation describes.
      *
      * @return An instance of {@link ReflectionCloudEventTypeMapper} that uses the simple name of a class as cloud event type
      */
@@ -130,8 +135,9 @@ public class ReflectionCloudEventTypeMapper<T> implements CloudEventTypeMapper<T
      * <p>
      * When getting the domain event type from the cloud event, the {@link ReflectionCloudEventTypeMapper} calls
      * {@code packageNameFromCloudEventType} with the simple name. {@link #getCloudEventType} throws an
-     * {@link IllegalArgumentException} for a concrete class the function does not return for its simple name, which
-     * includes a function that returns {@code null} or throws, as the class documentation describes.
+     * {@link IllegalArgumentException} for a concrete class whose simple name the function maps to neither that class
+     * nor a supertype of it, which includes a function that returns {@code null} or throws, as the class documentation
+     * describes.
      * <p>
      * The function must keep returning the same class for a type name for as long as events written under that name
      * are stored. The mapper keeps no record of the types it wrote and a read asks the function again for every event,

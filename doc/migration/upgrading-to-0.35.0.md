@@ -5405,13 +5405,14 @@ Pass each type and excluded type exactly as the events are stored under it. A cr
 
 A simple `ReflectionCloudEventTypeMapper`, from `simple(Class)`, `simple(Function)` or
 `fromClassName(ClassName.simple(..))`, writes an event under the simple name of its class and reads it back by looking
-that name up. When the lookup doesn't return the same class, `getCloudEventType` throws an `IllegalArgumentException`
-that names the class, the type and the class the type maps back to. 0.34.0 returned the simple name, so the event was
-written and then read back as another class, or couldn't be read.
+that name up. When the lookup returns neither the same class nor a supertype of it, `getCloudEventType` throws an
+`IllegalArgumentException` that names the class, the type and the class the type maps back to. 0.34.0 returned the
+simple name, so the event was written and then read back as another class, or couldn't be read.
 
 ### Who is affected
 
-An application whose simple mapper is given a concrete event class that is one of these:
+An application whose simple mapper is given a concrete event class that is one of these, and whose simple name doesn't
+map back to a supertype of it:
 
 - a class in another package than the one the mapper looks the name up in
 - a nested, local or anonymous class, such as a record declared inside a sealed interface
@@ -5420,8 +5421,9 @@ An application whose simple mapper is given a concrete event class that is one o
 - a class the `simple(Function)` function doesn't return for its simple name, including a function that returns `null`
   or throws for it
 
-An interface or an abstract class, such as a sealed root a filter is derived from, still gets its simple name.
-`qualified()` is unchanged.
+An interface or an abstract class, such as a sealed root a filter is derived from, still gets its simple name. So does
+a class whose `simple(Function)` function returns a supertype for its name, such as a sealed root that the converter
+reads into the concrete class the payload names. `qualified()` is unchanged.
 
 ### What changes
 

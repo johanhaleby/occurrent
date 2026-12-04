@@ -203,19 +203,21 @@ public final class SubscriptionAnnotations {
 
     /**
      * Returns the test a registrar runs on each event before it calls the handler, true for an event to skip. An event
-     * is skipped only when it is not an instance of the type the handler's event parameter declares and its class has
-     * a CloudEvent type that {@code subscribedCloudEventTypes} contains. That is a sibling of the handler's type that
-     * a {@code CloudEventTypeMapper} gave the same CloudEvent type, as it does when it maps a whole sealed hierarchy
-     * onto one type. A {@code null} and an event of any other class are not skipped. The handler is called, and when it
-     * can't take the event the call fails, so a durable subscription does not move past an event the handler never
-     * handled.
+     * is skipped only when it is not an instance of the type the handler's event parameter has, its class is a subtype
+     * of a sealed supertype of that type, and its class has a CloudEvent type that {@code subscribedCloudEventTypes}
+     * contains. That is a sibling of the handler's type that a {@code CloudEventTypeMapper} gave the same CloudEvent
+     * type, as it does when it maps a whole sealed hierarchy onto one type. A {@code null} and an event of any other
+     * class are not skipped, including a class outside the hierarchy that the mapper gave a subscribed type, such as a
+     * class with the same simple name in another package. {@link #bindArguments} then fails the call for any such class,
+     * so a durable subscription does not move past an event the handler never handled.
      */
     @SuppressWarnings("unchecked")
     public static <E> Predicate<Object> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
         Class<?> parameterType = eventTypeOf(parameters);
+        List<Class<?>> sealedSupertypes = sealedSupertypesOf(parameterType);
         Set<String> subscribed = Set.copyOf(subscribedCloudEventTypes);
         return event -> {
-            if (event == null || parameterType.isInstance(event)) {
+            if (event == null || parameterType.isInstance(event) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
                 return false;
             }
             try {
@@ -226,24 +228,57 @@ public final class SubscriptionAnnotations {
         };
     }
 
+    private static List<Class<?>> sealedSupertypesOf(Class<?> type) {
+        Set<Class<?>> supertypes = new LinkedHashSet<>();
+        Deque<Class<?>> toVisit = new ArrayDeque<>();
+        toVisit.add(type);
+        while (!toVisit.isEmpty()) {
+            Class<?> visiting = toVisit.poll();
+            Class<?> superclass = visiting.getSuperclass();
+            if (superclass != null && supertypes.add(superclass)) {
+                toVisit.add(superclass);
+            }
+            for (Class<?> implemented : visiting.getInterfaces()) {
+                if (supertypes.add(implemented)) {
+                    toVisit.add(implemented);
+                }
+            }
+        }
+        return supertypes.stream().filter(Class::isSealed).toList();
+    }
+
     /**
      * Build the argument array for a subscription handler, one slot per {@link HandlerParameter} in declaration order.
      * An event slot gets {@code event}, a metadata slot gets {@code metadataArgument} (an {@link EventMetadata} on the
      * stream path, an {@link EventMetadata} or {@link DcbEventMetadata} on the DCB path), and a stream-id/version slot
      * gets the value read from {@code eventMetadata}. A {@code long} stream-version slot binds the boxed {@code Long}
      * through reflective unboxing.
+     *
+     * @throws IllegalArgumentException when {@code event} is not null and not an instance of the event slot's type. That
+     *                                  type is the one {@link #resolveTypeFilter} resolved, so for {@code on(E event)}
+     *                                  on {@code Base<E>} it is the type the bean's class gives {@code E}, which a
+     *                                  reflective call doesn't check, since the method takes the bound of {@code E}
      */
-    public static Object[] bindArguments(List<HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
+    public static Object[] bindArguments(List<HandlerParameter> parameters, @Nullable Object event, Object metadataArgument, EventMetadata eventMetadata) {
         Object[] arguments = new Object[parameters.size()];
         for (int i = 0; i < parameters.size(); i++) {
-            arguments[i] = switch (parameters.get(i).kind()) {
-                case EVENT -> event;
+            HandlerParameter parameter = parameters.get(i);
+            arguments[i] = switch (parameter.kind()) {
+                case EVENT -> requireInstanceOf(parameter.type(), event);
                 case METADATA -> metadataArgument;
                 case STREAM_ID -> eventMetadata.getStreamId();
                 case STREAM_VERSION -> eventMetadata.getStreamVersion();
             };
         }
         return arguments;
+    }
+
+    private static @Nullable Object requireInstanceOf(Class<?> eventType, @Nullable Object event) {
+        if (event != null && !eventType.isInstance(event)) {
+            throw new IllegalArgumentException("The handler takes a %s, and an event of %s is not one, so the handler is not called."
+                    .formatted(eventType.getName(), event.getClass().getName()));
+        }
+        return event;
     }
 
     /**

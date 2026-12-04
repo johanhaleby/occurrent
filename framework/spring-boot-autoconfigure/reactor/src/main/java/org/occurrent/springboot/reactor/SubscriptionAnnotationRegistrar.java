@@ -516,20 +516,20 @@ class SubscriptionAnnotationRegistrar {
     // non-Mono return, for example a void method, is treated as an already-completed action).
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
-    // A sibling that the type mapper gave the handler's CloudEvent type is skipped with an empty Mono. Any other event
-    // goes to the handler, so a null or a class outside the subscription fails the call instead of being acknowledged.
+    // A sibling in the sealed hierarchy of the handler's type that the type mapper gave a subscribed CloudEvent type is
+    // skipped with an empty Mono. Any other event of a class the handler doesn't take fails the call without calling the
+    // handler, and a null goes to the handler, so neither is acknowledged unless the handler completes. Arguments are
+    // bound inside the try so such a failure is wrapped like the argument mismatch of a reflective call.
     private static Mono<Void> invokeMono(HandlerInvocation invocation, Predicate<Object> skipsSibling, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
         if (skipsSibling.test(event)) {
             return Mono.empty();
         }
         Object target = invocation.target();
-        return invokeMono(invocation.methodFor(target), target, SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, eventMetadata));
-    }
-
-    private static Mono<Void> invokeMono(Method method, Object bean, Object[] arguments) {
+        Method method = invocation.methodFor(target);
         try {
+            Object[] arguments = SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, eventMetadata);
             method.setAccessible(true);
-            Object result = method.invoke(bean, arguments);
+            Object result = method.invoke(target, arguments);
             if (result instanceof Mono<?> mono) {
                 return mono.then();
             }
