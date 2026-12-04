@@ -141,7 +141,7 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
                 .collect(toUnmodifiableSet());
     }
 
-    // A stored type is matched exactly, so a criterion with a stripped copy of a padded type would never read it. WrittenEventTypes in application-service-common applies the same test to the types a converter writes
+    // A stored type is matched exactly, so a criterion with a stripped copy of a padded type would never read it.
     private static void refuseBlankOrPadded(Set<String> values, String name) {
         for (String value : values) {
             if (value.isBlank()) {
@@ -149,8 +149,7 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
             }
             if (!value.equals(value.strip())) {
                 throw new IllegalArgumentException(("%s cannot contain a CloudEvent type with whitespace around it, got \"%s\". "
-                        + "A criterion matches an event's type exactly, so remove the whitespace here, or from the converter or type mapper "
-                        + "that returned the type.").formatted(name, value));
+                        + "A criterion matches an event's type exactly, so remove the whitespace here.").formatted(name, value));
             }
         }
     }
