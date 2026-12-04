@@ -509,7 +509,7 @@ class SubscriptionAnnotationRegistrar {
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
     // An event that is not an instance of the handler's event parameter is skipped with an empty Mono, since the
-    // CloudEvent type filter can let one through when two classes map to the same type.
+    // CloudEvent type filter lets a sibling through when the type mapper maps a whole hierarchy onto one type.
     private static Mono<Void> invokeMono(HandlerInvocation invocation, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
         if (!SubscriptionAnnotations.handles(parameters, event)) {
             return Mono.empty();

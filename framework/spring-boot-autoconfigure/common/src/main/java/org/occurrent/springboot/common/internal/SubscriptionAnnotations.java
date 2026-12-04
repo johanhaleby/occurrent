@@ -203,9 +203,10 @@ public final class SubscriptionAnnotations {
 
     /**
      * Whether the handler can take {@code event}, meaning the event is an instance of the type its event parameter
-     * declares. The CloudEvent type filter alone does not settle it, because a type mapper can give two unrelated classes
-     * the same CloudEvent type, as the simple-name mapper does for same-named classes in different packages. A handler
-     * is only invoked with an event this accepts, and an event it refuses is skipped.
+     * declares. The CloudEvent type filter alone does not settle it, because a {@code CloudEventTypeMapper} may map a
+     * whole sealed hierarchy onto one CloudEvent type. A handler for one subtype then gets its siblings too, each read
+     * back as its own class. A handler is invoked only with an event this accepts, and an event it refuses is skipped,
+     * so the subscription moves on to the next event instead of failing on a sibling the handler never takes.
      */
     public static boolean handles(List<HandlerParameter> parameters, Object event) {
         return eventTypeOf(parameters).isInstance(event);

@@ -431,8 +431,9 @@ class SubscriptionAnnotationRegistrar {
 
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
-    // An event that is not an instance of the handler's event parameter is skipped, since the CloudEvent type filter can
-    // let one through when two classes map to the same type. Returning normally acknowledges it like a handled event.
+    // An event that is not an instance of the handler's event parameter is skipped, since the CloudEvent type filter lets
+    // a sibling through when the type mapper maps a whole hierarchy onto one type. Returning normally acknowledges it
+    // like a handled event.
     private static void invoke(HandlerInvocation invocation, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
         if (!SubscriptionAnnotations.handles(parameters, event)) {
             return;

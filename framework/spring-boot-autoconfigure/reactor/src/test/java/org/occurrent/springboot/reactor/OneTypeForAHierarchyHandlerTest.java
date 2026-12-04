@@ -16,7 +16,6 @@
 
 package org.occurrent.springboot.reactor;
 
-import io.cloudevents.CloudEvent;
 import kotlin.jvm.functions.Function2;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -24,15 +23,18 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.annotation.Subscription;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.jackson3.JacksonCloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.subscription.reactor.Subscriptions;
 import org.occurrent.springboot.common.internal.HandlerMethod;
-import org.occurrent.springboot.reactor.samename.first.SameNamedEvent;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.StartAt;
 import org.springframework.context.ApplicationContext;
 import reactor.core.publisher.Mono;
+import tools.jackson.databind.ObjectMapper;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -46,20 +48,21 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Reactive counterpart of the blocking {@code SameNamedEventTypeHandlerTest}. Two classes in different packages share a
- * simple name, so the simple-name type mapper gives them one CloudEvent type and the type filter lets an unrelated
- * event through to a handler.
+ * Reactive counterpart of the blocking {@code OneTypeForAHierarchyHandlerTest}. A type mapper may map a whole sealed
+ * hierarchy onto one CloudEvent type, so the type filter of a handler for one subtype lets its siblings through.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
-class SameNamedEventTypeHandlerTest {
+class OneTypeForAHierarchyHandlerTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void a_handler_skips_an_event_of_a_same_named_class_in_another_package_and_the_subscription_moves_on_to_the_next_matching_event() throws Exception {
-        SimpleNameCloudEventConverter converter = new SimpleNameCloudEventConverter();
-        assertThat(converter.getCloudEventType(org.occurrent.springboot.reactor.samename.second.SameNamedEvent.class))
-                .as("[the CloudEvent type of the unrelated class]")
-                .isEqualTo(converter.getCloudEventType(SameNamedEvent.class));
+    void a_handler_for_one_subtype_skips_a_sibling_the_mapper_gives_the_same_type_and_the_subscription_moves_on_to_the_next_matching_event() throws Exception {
+        CloudEventConverter<Object> converter = new JacksonCloudEventConverter.Builder<Object>(new ObjectMapper(), URI.create("urn:occurrent:test"))
+                .typeMapper(new OneTypeForTheHierarchyMapper())
+                .build();
+        assertThat(converter.getCloudEventType(Y.class))
+                .as("[the CloudEvent type of the sibling]")
+                .isEqualTo(converter.getCloudEventType(X.class));
         ApplicationContext context = mock(ApplicationContext.class);
         Subscriptions<Object> subscriptions = mock(Subscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(converter);
@@ -67,27 +70,27 @@ class SameNamedEventTypeHandlerTest {
         StartPositionSupport startPositionSupport = mock(StartPositionSupport.class);
         when(startPositionSupport.generateAgnosticStartAt(any(), any(), anyLong(), any())).thenReturn(StartAt.subscriptionModelDefault());
         SubscriptionAnnotationRegistrar registrar = new SubscriptionAnnotationRegistrar(context, startPositionSupport);
-        SameNamedEventHandler bean = new SameNamedEventHandler();
+        HandlerOfX bean = new HandlerOfX();
 
-        registrar.registerSubscriptions(bean, List.of(new HandlerMethod(SameNamedEventHandler.class.getDeclaredMethod("on", SameNamedEvent.class), SameNamedEventHandler.class)), () -> bean, false,
+        registrar.registerSubscriptions(bean, List.of(new HandlerMethod(HandlerOfX.class.getDeclaredMethod("on", X.class), HandlerOfX.class)), () -> bean, false,
                 release -> (registration, startIsFixed, attempt) -> attempt.run(),
                 ConcurrentHashMap.<HandlerMethod>newKeySet()::add, ConcurrentHashMap.<String>newKeySet()::add, ignored -> {
                 }, ignored -> {
                 });
 
         ArgumentCaptor<Function2<EventMetadata, Object, Mono<Void>>> consumer = ArgumentCaptor.forClass(Function2.class);
-        verify(subscriptions).subscribe(eq("same-named-event-handler"), any(AgnosticSubscriptionFilter.class), any(), consumer.capture());
+        verify(subscriptions).subscribe(eq("handler-of-x"), any(AgnosticSubscriptionFilter.class), any(), consumer.capture());
 
-        org.occurrent.springboot.reactor.samename.second.SameNamedEvent unrelated = new org.occurrent.springboot.reactor.samename.second.SameNamedEvent("unrelated");
-        SameNamedEvent matching = new SameNamedEvent("matching");
+        Y sibling = new Y("sibling");
+        X matching = new X("matching");
         // A durable subscription does not reach the next event while the handler keeps failing the one before it.
-        Throwable failureOnTheUnrelatedEvent = deliver(consumer.getValue(), unrelated);
-        if (failureOnTheUnrelatedEvent == null) {
+        Throwable failureOnTheSibling = deliver(consumer.getValue(), sibling);
+        if (failureOnTheSibling == null) {
             deliver(consumer.getValue(), matching);
         }
 
         assertThat(bean.received).as("[events the handler received]").containsExactly(matching);
-        assertThat(failureOnTheUnrelatedEvent).as("[failure of the unrelated event reaching the subscription]").isNull();
+        assertThat(failureOnTheSibling).as("[failure of the sibling reaching the subscription]").isNull();
     }
 
     private static Throwable deliver(Function2<EventMetadata, Object, Mono<Void>> consumer, Object event) {
@@ -99,29 +102,33 @@ class SameNamedEventTypeHandlerTest {
         }
     }
 
-    static class SameNamedEventHandler {
-        final List<SameNamedEvent> received = new ArrayList<>();
+    sealed interface Root permits X, Y {
+    }
 
-        @Subscription(id = "same-named-event-handler")
-        void on(SameNamedEvent event) {
+    record X(String id) implements Root {
+    }
+
+    record Y(String id) implements Root {
+    }
+
+    static class HandlerOfX {
+        final List<X> received = new ArrayList<>();
+
+        @Subscription(id = "handler-of-x")
+        void on(X event) {
             received.add(event);
         }
     }
 
-    static class SimpleNameCloudEventConverter implements CloudEventConverter<Object> {
+    static class OneTypeForTheHierarchyMapper implements CloudEventTypeMapper<Object> {
         @Override
-        public CloudEvent toCloudEvent(Object domainEvent) {
-            return null;
+        public String getCloudEventType(Class<?> type) {
+            return Root.class.getSimpleName();
         }
 
         @Override
-        public Object toDomainEvent(CloudEvent cloudEvent) {
-            return null;
-        }
-
-        @Override
-        public String getCloudEventType(Class<? extends Object> type) {
-            return type.getSimpleName();
+        public <E> Class<E> getDomainEventType(String cloudEventType) {
+            throw new UnsupportedOperationException("Not needed to register a handler");
         }
     }
 }

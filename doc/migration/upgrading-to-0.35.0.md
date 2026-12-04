@@ -356,6 +356,12 @@ other sections compile fine and behave differently, so read them first.
   `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
   default, where 0.34.0 failed on the first one. Compiles unchanged.
 
+### CloudEvent type mapping
+
+- [A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back](#a-simple-reflectioncloudeventtypemapper-refuses-a-class-it-cant-map-back).
+  An annotated subscription for such a class fails at startup, and an application service throws when it converts an
+  event of that class. Compiles unchanged.
+
 ### The rewrite recipe
 
 Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and then move the dependency to 0.35.0.
@@ -5394,3 +5400,59 @@ and `getCloudEventType` return a type that isn't blank.
 them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.
 
 Pass each type and excluded type exactly as the events are stored under it. A criterion that relied on the stripping, such as `DcbCriteria.type("TicketSold ")` for events stored as `TicketSold`, now reads none of them, so remove its whitespace before or with the upgrade, and old and new nodes then read the same events.
+
+## A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back
+
+A simple `ReflectionCloudEventTypeMapper`, from `simple(Class)`, `simple(Function)` or
+`fromClassName(ClassName.simple(..))`, writes an event under the simple name of its class and reads it back by looking
+that name up. When the lookup doesn't return the same class, `getCloudEventType` throws an `IllegalArgumentException`
+that names the class, the type and the class the type maps back to. 0.34.0 returned the simple name, so the event was
+written and then read back as another class, or couldn't be read.
+
+### Who is affected
+
+An application whose simple mapper is given a concrete event class that is one of these:
+
+- a class in another package than the one the mapper looks the name up in
+- a nested, local or anonymous class, such as a record declared inside a sealed interface
+- a class in the unnamed package
+- the same class loaded by another class loader than the mapper's
+- a class the `simple(Function)` function doesn't return for its simple name, including a function that returns `null`
+  or throws for it
+
+An interface or an abstract class, such as a sealed root a filter is derived from, still gets its simple name.
+`qualified()` is unchanged.
+
+### What changes
+
+An annotated subscription (`@Subscription`, `@SynchronousSubscription` or `@DcbSubscription`) whose event type is or
+covers such a class fails at startup with the mapper's message. An application service throws it when it converts an
+event of that class. Any other call that asks for the CloudEvent type of the class, such as deriving a filter from it,
+throws it too.
+
+### What to do
+
+When the event classes have unique simple names, give the mapper a `simple(Function)` that returns the right class for
+each name. The types stay the same, so the events already stored read back as before. For records declared inside a
+sealed interface `OrderEvent`:
+
+```java
+ReflectionCloudEventTypeMapper<OrderEvent> typeMapper = ReflectionCloudEventTypeMapper.simple(name -> switch (name) {
+    case "OrderPlaced" -> OrderEvent.OrderPlaced.class;
+    case "OrderShipped" -> OrderEvent.OrderShipped.class;
+    default -> throw new IllegalArgumentException("Unknown event type " + name);
+});
+```
+
+Moving each event class to a top-level class in the package the mapper looks names up in keeps the types the same too.
+
+Switching to `qualified()` writes new events under the fully qualified class name, and `qualified()` can't read the
+events already stored under a simple name. It fits an application with no stored events, or one that rewrites the
+types of its stored events. Changing the type also changes the default id of a Kotlin `subscribe<E>()`, so a durable
+subscription no longer finds the position it stored under the old id.
+
+Two classes with the same simple name in different packages had their events stored under the same type, and 0.34.0
+read every one of them as the class that type maps back to. Rename one of the classes so its new
+events get a type of their own. The events already stored under the shared type can't be told apart by their type.
+
+There is no OpenRewrite recipe, since the fix depends on where your event classes live and what is already stored.
