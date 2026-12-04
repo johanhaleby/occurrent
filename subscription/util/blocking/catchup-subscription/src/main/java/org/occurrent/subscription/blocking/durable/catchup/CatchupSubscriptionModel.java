@@ -673,7 +673,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 started = true;
             }
             String whatChanged = started ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : AbstractCatchupSubscriptionModel.NOTHING_CHANGED;
-            try (AbstractCatchupSubscriptionModel.Claim ignored = anyCatchupModel().claim(subscriptionId, whatChanged)) {
+            boolean startedSoFar = started;
+            try (AbstractCatchupSubscriptionModel.Claim ignored = anyCatchupModel().claim(subscriptionId, whatChanged,
+                    () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
                     return null;
@@ -746,6 +748,17 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
         return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped) && isPaused(subscriptionId)
                 || presentCatchupModels().anyMatch(model -> model.stopped && model.runsAReplayOfItsOwn(subscriptionId)));
+    }
+
+    // Run once a resume that hasn't started the children gives up waiting for the claim. Starts them when
+    // startsTheChildren says the resume starts them, so a stopped model is started by the time the resume throws, as
+    // resumeSubscription(id) says, unless a shutdown() has begun since the resume began
+    private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
+        if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || !startsTheChildren(subscriptionId, mayStart, false)) {
+            return false;
+        }
+        start(false);
+        return true;
     }
 
     /**

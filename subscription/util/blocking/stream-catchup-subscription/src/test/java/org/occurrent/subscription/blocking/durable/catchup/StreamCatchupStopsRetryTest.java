@@ -36,7 +36,6 @@ import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
-import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
@@ -51,10 +50,12 @@ import org.slf4j.LoggerFactory;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -482,12 +483,13 @@ class StreamCatchupStopsRetryTest {
     @Test
     void a_failure_of_canResumeFrom_for_a_replay_that_was_not_wanted_before_the_call_is_not_an_ordinary_failure_once_a_start_cleared_the_stop_during_it_and_the_replay_runs_again_to_go_live() throws Exception {
         Site site = Site.CAN_RESUME_FROM_AT_THE_START_OF_A_POSITION_REPLAY;
-        // Given a subscribe whose replay registers after a stop copied the replays in flight, so the stop does not park it,
-        // and a wrapped model whose first canResumeFrom reads stillWanted, waits, and then throws
+        // Given a replay that the stop lists, held before its first canResumeFrom until the stop has marked the model
+        // stopped and waits for the claim of the subscription, and a wrapped model whose first canResumeFrom reads
+        // stillWanted, waits, and then throws
         CompletableFuture<Boolean> answeredByStillWanted = new CompletableFuture<>();
         CompletableFuture<Void> mayThrow = new CompletableFuture<>();
         AtomicBoolean firstCall = new AtomicBoolean(true);
-        StartAt startAt = createModelsFor(site, false);
+        StartAt checkpoint = createModelsFor(site, false);
         live.doesNotRetry();
         live.failsOnceAfterReadingStillWanted(stillWanted -> {
             if (Thread.currentThread().isVirtual() && firstCall.getAndSet(false)) {
@@ -495,29 +497,37 @@ class StreamCatchupStopsRetryTest {
                 mayThrow.join();
             }
         });
-        CompletableFuture<Void> inTheListener = new CompletableFuture<>();
-        CompletableFuture<Void> mayRegister = new CompletableFuture<>();
-        AtomicBoolean firstStart = new AtomicBoolean(true);
-        catchup.listenForCatchup(ID, new CatchupListener() {
-            @Override
-            public void catchupStarted(Object episode) {
-                if (firstStart.getAndSet(false)) {
-                    inTheListener.complete(null);
-                    mayRegister.join();
-                }
+        // The replay asks the StartAt for the live delegate's start before its first canResumeFrom, on its own thread
+        CompletableFuture<Void> inTheReplay = new CompletableFuture<>();
+        CompletableFuture<Void> mayGoOn = new CompletableFuture<>();
+        AtomicBoolean firstAskOfTheReplay = new AtomicBoolean(true);
+        StartAt startAt = StartAt.dynamic(() -> {
+            if (Thread.currentThread().isVirtual() && firstAskOfTheReplay.getAndSet(false)) {
+                inTheReplay.complete(null);
+                mayGoOn.join();
             }
-
-            @Override
-            public void historyRead(Object episode) {
-            }
+            return checkpoint;
         });
-        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> catchup.subscribe(ID, startAt, toDomainEvents(received)));
-        assertThat(inTheListener).as("the subscribe found the model running and is about to register its replay").succeedsWithin(WAIT);
-        catchup.stop();
-        assertThat(catchup.stopped).as("the model is stopped").isTrue();
-        mayRegister.complete(null);
-        Subscription subscription = subscribing.get(WAIT.toSeconds(), TimeUnit.SECONDS);
-        assertThat(answeredByStillWanted).as("what stillWanted answered in the first canResumeFrom of the replay").succeedsWithin(WAIT).isEqualTo(false);
+        Subscription subscription = catchup.subscribe(ID, startAt, toDomainEvents(received));
+        assertThat(inTheReplay).as("the replay registered and runs on its own thread").succeedsWithin(WAIT);
+        CompletableFuture<Void> stopping;
+        try (AbstractCatchupSubscriptionModel.Claim ignored = catchup.claim(ID)) {
+            CompletableFuture<Thread> stoppingThread = new CompletableFuture<>();
+            stopping = CompletableFuture.runAsync(() -> {
+                stoppingThread.complete(Thread.currentThread());
+                catchup.stop();
+            });
+            await().atMost(WAIT).untilAsserted(() -> assertThat(waitsForTheClaimOfAReplayItListed(stoppingThread.getNow(null))).as("whether the stop listed the replay and waits for its claim to park it").isTrue());
+            assertThat(catchup.stopped).as("the model is stopped").isTrue();
+            mayGoOn.complete(null);
+            assertThat(answeredByStillWanted).as("what stillWanted answered in the first canResumeFrom of the replay").succeedsWithin(WAIT).isEqualTo(false);
+            // And the stop gives up on the claim, so the replay keeps running, owing the park the stop could not take
+            assertThat(stopping).as("the stop that waited for the claim longer than a call waits").failsWithin(WAIT.multipliedBy(2))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingCause()
+                    .isInstanceOf(IllegalStateException.class)
+                    .withMessageContaining(AbstractCatchupSubscriptionModel.STOPPED_ALL_THE_SAME);
+        }
 
         // When a start clears the stop before canResumeFrom throws
         catchup.start(true);
@@ -529,7 +539,9 @@ class StreamCatchupStopsRetryTest {
         assertThatCode(() -> started.set(subscription.waitUntilStarted(WAIT))).as("waiting until the subscription started").doesNotThrowAnyException();
         assertThat(started).as("the subscription started").isTrue();
         assertThatTheSubscriptionGoesLive();
-        assertThat(errorsLogged()).as("errors logged").isEmpty();
+        assertThat(errorsLogged()).as("errors logged other than the stop's, which gave up waiting for the claim")
+                .filteredOn(event -> !event.getFormattedMessage().contains(AbstractCatchupSubscriptionModel.STOPPED_ALL_THE_SAME))
+                .isEmpty();
     }
 
     @Test
@@ -711,6 +723,16 @@ class StreamCatchupStopsRetryTest {
                 .map(ILoggingEvent::getLevel)
                 .findFirst()
                 .orElse(null);
+    }
+
+    // Polls the claim with a timed try, so the thread is seen between polls as timed waiting. The stop claims there only
+    // the subscriptions of the replays it listed, to park them
+    private static boolean waitsForTheClaimOfAReplayItListed(@Nullable Thread stoppingThread) {
+        if (stoppingThread == null || (stoppingThread.getState() != Thread.State.TIMED_WAITING && stoppingThread.getState() != Thread.State.WAITING)) {
+            return false;
+        }
+        List<String> methods = Arrays.stream(stoppingThread.getStackTrace()).map(StackTraceElement::getMethodName).toList();
+        return methods.contains("claim") && methods.contains("parkTheCurrentAttempts");
     }
 
     private List<ILoggingEvent> errorsLogged() {

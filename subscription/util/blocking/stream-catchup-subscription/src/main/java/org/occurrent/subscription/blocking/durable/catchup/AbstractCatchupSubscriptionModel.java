@@ -1871,7 +1871,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 start(false);
                 started = true;
             }
-            try (Claim ignored = claim(subscriptionId, started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED)) {
+            String whatChanged = started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED;
+            boolean startedSoFar = started;
+            try (Claim ignored = claim(subscriptionId, whatChanged,
+                    () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
                 if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
@@ -1910,7 +1913,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         return relaunched;
                     }
                 }
-                String whatChanged = started ? STARTED_BUT_NOT_RESUMED : NOTHING_CHANGED;
                 Subscription replaying = replayToResume(subscriptionId, whatChanged, read, parks, owed);
                 if (replaying != null) {
                     return replaying;
@@ -1934,6 +1936,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // stop missed or gave up on still runs, since that replay parks once it finds the model stopped
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
         return mayStart && !started && stopped && (isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+    }
+
+    // Run once a resume that hasn't started this model gives up waiting for the claim. Starts a model startsTheModel
+    // says the resume starts, so a stopped model is started by the time the resume throws, as resumeSubscription(id)
+    // says, unless a shutdown() has begun since the resume began
+    private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
+        if (shutDownSince(this, shutdownsBegunBefore) || !startsTheModel(subscriptionId, mayStart, false)) {
+            return false;
+        }
+        start(false);
+        return true;
     }
 
     // Whether this model, rather than another child of the same dispatcher, runs a replay for the subscription. A
@@ -3972,8 +3985,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Read under the lifecycle lock, so the stop count and stopped belong to the same stop or start. A start can clear
-    // stopped before the call ends without counting a stop, so a replay that registered after a stop parked the others
-    // is only known to be unwanted from what stillWanted answered before the call.
+    // stopped before the call ends without counting a stop, so a replay that a stop marked stopped and then gave up
+    // parking is only known to be unwanted from what stillWanted answered before the call.
     private BeforeTheCall beforeTheCall(CatchupAttempt attempt) {
         synchronized (lifecycleLock) {
             return new BeforeTheCall(stops, stillWanted(attempt));
@@ -4388,15 +4401,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@code start(true)}, which has started this model.
      */
     Claim claim(String subscriptionId, String whatChanged) {
-        return claim(subscriptionId, whatChanged, true);
+        return claim(subscriptionId, whatChanged, () -> whatChanged, true);
+    }
+
+    /**
+     * Claims {@code subscriptionId} as {@link #claim(String, String)} does, for a resume that starts a stopped model
+     * once its wait for the claim gives up. {@code whatChangedOnGivingUp} runs then, with the claim not held, and says
+     * what the resume changed by the time it throws.
+     */
+    Claim claim(String subscriptionId, String whatChanged, Supplier<String> whatChangedOnGivingUp) {
+        return claim(subscriptionId, whatChanged, whatChangedOnGivingUp, true);
     }
 
     // For a cancel, which wins over a subscribe whose function is asked, and for that subscribe itself
     Claim claimWithoutWaitingForAsks(String subscriptionId) {
-        return claim(subscriptionId, NOTHING_CHANGED, false);
+        return claim(subscriptionId, NOTHING_CHANGED, () -> NOTHING_CHANGED, false);
     }
 
-    private Claim claim(String subscriptionId, String whatChanged, boolean afterAsks) {
+    private Claim claim(String subscriptionId, String whatChanged, Supplier<String> whatChangedOnGivingUp, boolean afterAsks) {
         HandedPerIdCall handed = handedPerIdCallOnTheCallingThread();
         if (handed != null && handed.subscriptionId.equals(subscriptionId) && handed.withdrawn()) {
             throw withdrawnCall(subscriptionId, whatChanged);
@@ -4413,9 +4435,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
             } else if (!whileWaitingForOneSubscription(() -> (!afterAsks || asksOnOtherThreadsReturnWithin(subscriptionId, LIFECYCLE_WAIT))
                                                               && tryLockWithin(claim, LIFECYCLE_WAIT.minusNanos(System.nanoTime() - waitingSince)))) {
-                log.error("A call for subscription {} waited {} ms for another call for it to return, and gives up. {}", subscriptionId, LIFECYCLE_WAIT.toMillis(), whatChanged);
+                String changed = whatChangedOnGivingUp.get();
+                log.error("A call for subscription {} waited {} ms for another call for it to return, and gives up. {}", subscriptionId, LIFECYCLE_WAIT.toMillis(), changed);
                 throw new IllegalStateException("Cannot change subscription " + subscriptionId + ", because another call for it didn't return within " + LIFECYCLE_WAIT.toMillis()
-                        + " ms. " + whatChanged);
+                        + " ms. " + changed);
             }
         } catch (RuntimeException | Error e) {
             releaseClaimLock(subscriptionId);
