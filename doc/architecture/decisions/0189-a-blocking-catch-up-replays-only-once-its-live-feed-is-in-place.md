@@ -81,10 +81,20 @@ of its own catch-ups once, and waits only for those. A catch-up the application 
 application's to stop with `stopCatchUp()`. The wait asks once more after the fence opens, so a stop made just before
 `liveFeedReady()` still ends it without a replay.
 
+**A stop that reaches a waiting catch-up ends it, whatever comes before the catch-up notices.** The wait asks every
+50 ms, so a `stop()` and a `start(false)` can both come between two asks. A stopped flag alone can't see that, since
+the start clears it. `CatchupThenPushSubscriptionModel.stop()` marks every replay in flight, and a marked replay stops
+at its next check, in the wait, before an event, before it goes live or before it writes its marker, with no handler
+call. Only `resumeSubscription(id)` takes the mark back, and under `start(true)` the replay that stops launches a new
+one, which waits again. The handler check had the same gap before this decision, and the mark closes it too. The feed
+needs no mark, since `stopCatchUp()` moves a count the catch-up compared against from its start. A catch-up that a
+stop ended is never recorded live. The annotation registrar records one that returns as live only when the feed
+answers `isReadyForLiveDelivery()`, and as `NotStarted` otherwise, which is what a stopped subscription model reports.
+
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
-interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
-when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. On
+interrupted. The annotation registrar retries a `BACKGROUND` catch-up only when it throws on an interrupted thread, so
+a return would leave a catch-up that never replayed with no retry. On
 `CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
 retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
 
