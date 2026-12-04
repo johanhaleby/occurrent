@@ -5391,3 +5391,5 @@ and `getCloudEventType` return a type that isn't blank.
 
 `DcbCriterion` now matches a type and an excluded type exactly as written, where 0.34.0 stripped the whitespace around
 them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.
+
+Pass each type and excluded type exactly as the events are stored under it. A criterion that relied on the stripping, such as `DcbCriteria.type("TicketSold ")` for events stored as `TicketSold`, now reads none of them, so remove its whitespace before or with the upgrade, and old and new nodes then read the same events.
