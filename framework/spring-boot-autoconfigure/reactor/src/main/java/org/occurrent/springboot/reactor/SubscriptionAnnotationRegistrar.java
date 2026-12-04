@@ -387,7 +387,7 @@ class SubscriptionAnnotationRegistrar {
         StartAt startAt = startPositionSupport.withResumePoint(id, annotatedStart);
 
         Function2<EventMetadata, E, Mono<Void>> consumer = (metadata, event) ->
-                invokeMono(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+                invokeMono(invocation, parameters, event, metadata, metadata);
 
         boolean shouldWaitUntilStarted = mayBlockForReplay && subscriptionsStartOnTheirOwn(applicationContext) && shouldWaitUntilStarted(subscription.startAt() == StartPosition.BEGINNING_OF_TIME && streamHistoryReplaySupported, subscription.startupMode());
         StreamSubscriptions<E> streamSubscriptions = applicationContext.getBean(StreamSubscriptions.class);
@@ -410,7 +410,7 @@ class SubscriptionAnnotationRegistrar {
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Mono<Void>> consumer = (metadata, event) ->
-                invokeMono(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+                invokeMono(invocation, parameters, event, metadata, metadata);
 
         long startAtGlobalPosition = annotation.startAtGlobalPosition();
         if (startAtGlobalPosition >= 0 && annotation.startAt() != org.occurrent.annotation.StartPosition.DEFAULT) {
@@ -444,7 +444,7 @@ class SubscriptionAnnotationRegistrar {
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Mono<Void>> consumer = (metadata, event) ->
-                invokeMono(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+                invokeMono(invocation, parameters, event, metadata, metadata);
 
         Subscriptions<E> synchronousSubscriptions = applicationContext.getBean(OccurrentReactorBeanNames.SYNCHRONOUS_SUBSCRIPTION_DSL_BEAN_NAME, Subscriptions.class);
         return new Subscribe(() -> {
@@ -482,7 +482,7 @@ class SubscriptionAnnotationRegistrar {
         BiFunction<DcbEventMetadata, E, Mono<Void>> consumer = (dcbMetadata, event) -> {
             boolean hasDcbEventMetadataParam = parameters.stream().anyMatch(p -> p.type() == DcbEventMetadata.class);
             Object metadataArgument = hasDcbEventMetadataParam ? dcbMetadata : dcbMetadata.eventMetadata();
-            return invokeMono(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, dcbMetadata.eventMetadata()));
+            return invokeMono(invocation, parameters, event, metadataArgument, dcbMetadata.eventMetadata());
         };
 
         long startAtDcbPosition = annotation.startAtDcbPosition();
@@ -508,9 +508,14 @@ class SubscriptionAnnotationRegistrar {
     // non-Mono return, for example a void method, is treated as an already-completed action).
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
-    private static Mono<Void> invokeMono(HandlerInvocation invocation, Object[] arguments) {
+    // An event that is not an instance of the handler's event parameter is skipped with an empty Mono, since the
+    // CloudEvent type filter can let one through when two classes map to the same type.
+    private static Mono<Void> invokeMono(HandlerInvocation invocation, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
+        if (!SubscriptionAnnotations.handles(parameters, event)) {
+            return Mono.empty();
+        }
         Object target = invocation.target();
-        return invokeMono(invocation.methodFor(target), target, arguments);
+        return invokeMono(invocation.methodFor(target), target, SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, eventMetadata));
     }
 
     private static Mono<Void> invokeMono(Method method, Object bean, Object[] arguments) {

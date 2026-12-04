@@ -202,6 +202,16 @@ public final class SubscriptionAnnotations {
     }
 
     /**
+     * Whether the handler can take {@code event}, meaning the event is an instance of the type its event parameter
+     * declares. The CloudEvent type filter alone does not settle it, because a type mapper can give two unrelated classes
+     * the same CloudEvent type, as the simple-name mapper does for same-named classes in different packages. A handler
+     * is only invoked with an event this accepts, and an event it refuses is skipped.
+     */
+    public static boolean handles(List<HandlerParameter> parameters, Object event) {
+        return eventTypeOf(parameters).isInstance(event);
+    }
+
+    /**
      * Build the argument array for a subscription handler, one slot per {@link HandlerParameter} in declaration order.
      * An event slot gets {@code event}, a metadata slot gets {@code metadataArgument} (an {@link EventMetadata} on the
      * stream path, an {@link EventMetadata} or {@link DcbEventMetadata} on the DCB path), and a stream-id/version slot
