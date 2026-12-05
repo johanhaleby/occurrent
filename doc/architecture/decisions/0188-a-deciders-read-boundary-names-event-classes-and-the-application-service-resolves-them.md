@@ -115,7 +115,7 @@ Whether those strings are the ones the service writes is a separate promise. A `
 the two-argument constructor has a getter that is `Class.getSimpleName()` whatever its conversion writes, and the
 three-argument constructor is where its user gives the getter. Both DCB services compare the type the converter writes
 for each event they append with `getCloudEventType` for the event's class, and refuse the append, writing nothing, when
-they differ (#1625). A result with surrounding whitespace is refused, which the consequences below spell out.
+they differ (#1625).
 
 That check is narrower than a guarantee that a read is complete. It looks only at the events a command appends. A
 command that appends nothing is never checked, and a converter that disagrees for some classes passes every command
@@ -123,7 +123,14 @@ that appends the others. A class selector reads only the events stored under the
 class now. It misses an event stored under another string, whether written before a rename or a mapper change, by an
 older converter or by another writer, and its append condition misses a concurrent write under that string. The escape
 is a raw `DcbCriteria` that names those strings, composed with the class selector through `DecisionBoundary.anyOf(...)`
-and `DecisionBoundary.of(DcbCriteria)`. The same limit held in 0.34.0, where a hand-written `DcbCriteria.type(...)`
+and `DecisionBoundary.of(DcbCriteria)`. The escape reads the old events only while the converter can still decode
+them, because both DCB services decode the matched history before the decider runs. A rename keeps a decoder for the
+old string for as long as history under it is read. With `GenericCloudEventConverter` that is the
+`convertToDomainEvent` function, which can map the old string to the new class. With
+`ReflectionCloudEventTypeMapper.simple(Function)` it is the function from the stored string to the class. A
+`ReflectionCloudEventTypeMapper.qualified()` has no such mapping and loads the class the stored string names with
+`Class.forName`, so the old class has to stay on the classpath. If the converter can't decode the old string, every
+command whose boundary reads that history fails before its decider runs. The same limit held in 0.34.0, where a hand-written `DcbCriteria.type(...)`
 string, and the Kotlin DCB DSL's class resolution through `getCloudEventType`, miss an event stored under another string
 in the same way. A per-class set of stored type strings, read by every filter built from a class, would close renames.
 This ADR doesn't decide it.
