@@ -5428,9 +5428,10 @@ a class whose `simple(Function)` function returns a superclass or interface of i
 name, such as a sealed interface that the converter reads into the concrete class the payload names. A concrete base
 class reads back as the subtype only with a polymorphic decoder, such as Jackson with `@JsonTypeInfo`, and a plain
 decoder reads it as the base, and a handler for the subtype then fails the delivery of that event rather than
-skipping it. A handler for the subtype also fails on the concrete base's own stored events when the base and the
-subtype share a CloudEvent type, as it did in 0.34.0, since nothing tells them from a subtype event a plain decoder
-read as the base. Make the base abstract or a sealed interface, or give it a CloudEvent type of its own.
+skipping it. A handler for the subtype fails on any event that decodes as its concrete parent, as in 0.34.0, and giving
+a concrete class and its subclass one CloudEvent type causes it. In a new mapping, give each concrete class a
+CloudEvent type of its own, or make the shared root abstract or a sealed interface, before any of its events are
+stored. Events already stored under a shared type keep failing a handler for the subclass.
 `qualified()` is unchanged.
 
 ### What changes

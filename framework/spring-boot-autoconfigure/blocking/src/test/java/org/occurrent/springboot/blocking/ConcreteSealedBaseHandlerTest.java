@@ -69,7 +69,7 @@ class ConcreteSealedBaseHandlerTest {
         Throwable failure = wiring.deliver(new Base("base"));
 
         assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
-        assertThat(failure.getCause()).as("[message of the cause]").hasMessageContaining(Base.class.getName()).hasMessageContaining(Sub.class.getName()).hasMessageContaining("shares its CloudEvent type with it").hasMessageContaining("abstract or a sealed interface");
+        assertThat(failure.getCause()).as("[message of the cause]").hasMessageContaining(Base.class.getName()).hasMessageContaining(Sub.class.getName()).hasMessageContaining("a supertype of").hasMessageContaining("is also mapped to").hasMessageContaining("the converter decoded the event as").hasMessageNotContaining("shares its CloudEvent type").hasMessageNotContaining("abstract or a sealed interface");
         assertThat(handler.received).as("[events the handler received]").isEmpty();
     }
 
