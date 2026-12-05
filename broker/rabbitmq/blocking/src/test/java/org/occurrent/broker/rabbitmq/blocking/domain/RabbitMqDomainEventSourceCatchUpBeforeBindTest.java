@@ -89,7 +89,7 @@ class RabbitMqDomainEventSourceCatchUpBeforeBindTest extends RabbitMqTestSupport
     }
 
     private static boolean isWaitingForTheLiveFeed(Thread thread) {
-        return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitOpen"));
+        return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitPass"));
     }
 
     private record TestOrderPlaced(String orderId) {

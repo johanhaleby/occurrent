@@ -66,29 +66,29 @@ class KafkaCloudEventSourceCatchUpFailureParkTest extends KafkaTestSupport {
         createNamedTopic(parkingTopic, 1);
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The catch-up runs before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
-        // The replay fold throws for the one historical event, which BlockingHandover.catchUp(..) records as a
-        // permanent catch-up failure (catchUpFailure), then rethrows.
-        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            throw new RuntimeException("simulated catch-up fold failure for " + ce.getId());
-        });
-
-        assertThatThrownBy(() -> subscription.waitUntilStarted(Duration.ofSeconds(5)))
-                .as("the catch-up replay must have failed and propagated the failure")
-                .hasMessageContaining("simulated catch-up fold failure");
-        assertThat(model.isReadyForLiveDelivery("proj")).as("a failed catch-up is never ready for live delivery").isFalse();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. Nothing is published until the catch-up has failed.
         try (KafkaCloudEventSource source = KafkaCloudEventSource.builder(consumerConfig(groupId), liveFeed)
                 .bindings(Set.of(KafkaDestination.of(topic)))
                 .pollTimeout(POLL_TIMEOUT)
                 .onDeliveryFailure(DeliveryFailurePolicy.PARK)
                 .parkingDestination(KafkaDestination.of(parkingTopic))
                 .build()) {
+            // The replay fold throws for the one historical event, which BlockingHandover.catchUp(..) records as a
+            // permanent catch-up failure (catchUpFailure), then rethrows.
+            Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                throw new RuntimeException("simulated catch-up fold failure for " + ce.getId());
+            });
+
+            assertThatThrownBy(() -> subscription.waitUntilStarted(Duration.ofSeconds(5)))
+                    .as("the catch-up replay must have failed and propagated the failure")
+                    .hasMessageContaining("simulated catch-up fold failure");
+            assertThat(model.isReadyForLiveDelivery("proj")).as("a failed catch-up is never ready for live delivery").isFalse();
+
             publishCloudEvent(topic, "stream-1", orderPlaced("id-1"));
             publishCloudEvent(topic, "stream-1", orderPlaced("id-2"));
 

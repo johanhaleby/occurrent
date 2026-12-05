@@ -99,7 +99,7 @@ class CatchupProjectionFeedRefusedCatchUpTest {
                 catchUpFailure.set(t);
             }
         });
-        await("the catch-up to wait for liveFeedReady() or end").atMost(10, SECONDS).until(() -> !catchUp.isAlive() || isIn(catchUp, "awaitOpen"));
+        await("the catch-up to wait for liveFeedReady() or end").atMost(10, SECONDS).until(() -> !catchUp.isAlive() || isIn(catchUp, "awaitPass"));
         assertThat(catchUp.isAlive()).as("catchUp() still waiting for liveFeedReady(), it ended instead and threw " + catchUpFailure.get()).isTrue();
         assertThat(folded).as("events folded while the catch-up waits").isEmpty();
         feed.liveFeedReady();

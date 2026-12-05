@@ -174,8 +174,6 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
     void a_message_that_arrives_during_a_catch_up_replay_is_never_acknowledged_and_is_delivered_once_live_with_no_readiness_source_configured() throws Exception {
         String queue = declareAndBindQueue(OrderPlaced.class.getName());
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -183,19 +181,21 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            folded.add(ce.getId());
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).as("the replay reached its one historical event").isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                folded.add(ce.getId());
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).as("the replay reached its one historical event").isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
 
             // Long enough for many refuse-and-redeliver round trips against DEFERRED, so this is a genuine
@@ -209,6 +209,8 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
             releaseReplay.countDown();
 
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).contains("id-1"));
+        } finally {
+            releaseReplay.countDown();
         }
         assertAcknowledged(queue);
     }
@@ -228,28 +230,28 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
         adminChannel.queueBind(parkingQueue, parkingExchange, "#");
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .onDeliveryFailure(DeliveryFailurePolicy.PARK)
                 .parkingDestination(RabbitMqDestination.of(parkingExchange, "parked"))
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
 
             Thread.sleep(500);
@@ -286,26 +288,26 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
             }
         };
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(), deferredCounter);
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
 
             int pollIntervalsToObserve = 10;
@@ -340,27 +342,27 @@ class RabbitMqCloudEventSourceReadinessTest extends RabbitMqTestSupport {
         String queue = declareAndBindQueue(OrderPlaced.class.getName());
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(), (cloudEvent, outcome) -> {
         });
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .build();
         try {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
             // Long enough that the source has fetched the message and is holding it unacked (DEFERRED, the replay
             // still parked) by the time close() runs on top of it.

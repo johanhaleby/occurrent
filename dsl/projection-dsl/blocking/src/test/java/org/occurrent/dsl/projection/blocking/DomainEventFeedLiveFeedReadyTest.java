@@ -49,6 +49,7 @@ import java.util.stream.Stream;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -127,6 +128,26 @@ class DomainEventFeedLiveFeedReadyTest {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.hasReturned()).as("catchUp(id) returned once the live feed was ready").isTrue());
         assertThat(catchUp.failure()).as("what catchUp(id) threw").isNull();
         assertThat(repo.get(PROJECTION_ID)).as("events the projection received").isEqualTo(1);
+    }
+
+    @Test
+    void two_live_feed_ready_calls_after_a_stop_ended_the_wait_both_return_since_no_catch_up_read_the_store() {
+        // Given
+        store.write("stream", converter.toCloudEvents(List.of(new Counted("E"))));
+        feed.register(PROJECTION_ID, projection(), ViewStateRepository.create(repo::get, repo::put));
+        Caller catchUp = callOnAnotherThread(feed::catchUpAll);
+        awaitWaitingForTheLiveFeed(catchUp);
+        feed.stopCatchUp();
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.hasReturned()).as("catchUpAll() returned after the stop").isTrue());
+
+        // When
+        Throwable first = catchThrowable(feed::liveFeedReady);
+        Throwable second = catchThrowable(feed::liveFeedReady);
+
+        // Then
+        assertThat(first).as("first liveFeedReady() after the stopped wait").isNull();
+        assertThat(second).as("second liveFeedReady() after the stopped wait").isNull();
+        assertNothingReplayedFor(HOLDS_FOR);
     }
 
     @Test
@@ -296,7 +317,7 @@ class DomainEventFeedLiveFeedReadyTest {
     // The stack, because a stop asked for before the call has begun to wait is not one that call can see
     private static void awaitWaitingForTheLiveFeed(Caller caller) {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(Arrays.stream(caller.thread().getStackTrace()).map(StackTraceElement::getMethodName))
-                .as("methods the catch-up thread is in").contains("awaitOpen"));
+                .as("methods the catch-up thread is in").contains("awaitPass"));
     }
 
     private Caller callOnAnotherThread(Runnable call) {
