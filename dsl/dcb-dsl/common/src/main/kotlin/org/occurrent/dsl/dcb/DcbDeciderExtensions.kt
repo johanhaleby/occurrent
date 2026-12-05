@@ -38,12 +38,10 @@ fun <C : Any, S, E : Any> dcbDecider(decider: Decider<C, S, E>, criteria: (C) ->
 /**
  * Creates a [DcbDecider] whose [boundary] returns a [DecisionBoundary] for a command, such as
  * `decisionBoundary<DomainEvent> { events<StudentEnrolled, StudentDropped> { taggedWith(course) } }`. The application
- * service that runs it turns the event classes into CloudEvent types with its own converter.
+ * service that runs it turns the event classes into CloudEvent types with its own converter. It has its own name
+ * because a call with positional lambdas can't choose between [dcbDecider] and this by the type a lambda returns.
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
-@JvmName("dcbDeciderWithBoundary")
-fun <C : Any, S, E : Any> dcbDecider(decider: Decider<C, S, E>, boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
+fun <C : Any, S, E : Any> dcbDeciderWithBoundary(decider: Decider<C, S, E>, boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     DcbDecider.fromBoundary(decider, { c -> boundary(c) }, TagGenerator { e -> tags(e) })
 
 /**
@@ -65,17 +63,14 @@ fun <C : Any, S, E : Any> dcbDecider(
  * Builds a [DcbDecider] directly from decision parts plus its [boundary] and [tags], without naming an intermediate
  * [Decider]. The boundary is built the way [DcbDecider.fromBoundary] builds it.
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
-@JvmName("dcbDeciderWithBoundary")
-fun <C : Any, S, E : Any> dcbDecider(
+fun <C : Any, S, E : Any> dcbDeciderWithBoundary(
     initialState: S,
     decide: (C, S) -> List<E>,
     evolve: (S, E) -> S,
     boundary: (C) -> DecisionBoundary<out E>,
     tags: (E) -> Set<Tag>,
     isTerminal: (S) -> Boolean = { false },
-): DcbDecider<C, S, E> = dcbDecider(decider(initialState, decide, evolve, isTerminal), boundary, tags)
+): DcbDecider<C, S, E> = dcbDeciderWithBoundary(decider(initialState, decide, evolve, isTerminal), boundary, tags)
 
 /**
  * Wraps this [Decider] with the DCB [criteria] (the read boundary for a command) and [tags] (the tags for events it
@@ -90,11 +85,8 @@ fun <C : Any, S, E : Any> Decider<C, S, E>.toDcb(criteria: (C) -> DcbCriteria, t
  * Wraps this [Decider] with its [boundary] (the read boundary for a command) and [tags] (the tags for events it emits),
  * producing a [DcbDecider] that the application service resolves with its own converter.
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
-@JvmName("toDcbWithBoundary")
-fun <C : Any, S, E : Any> Decider<C, S, E>.toDcb(boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
-    dcbDecider(this, boundary, tags)
+fun <C : Any, S, E : Any> Decider<C, S, E>.toDcbWithBoundary(boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
+    dcbDeciderWithBoundary(this, boundary, tags)
 
 /**
  * Combine two feature DcbDeciders into one whose state is the [Pair] of their states, mirroring the [Decider] two-ary

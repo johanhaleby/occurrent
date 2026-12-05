@@ -58,6 +58,9 @@ other sections compile fine and behave differently, so read them first.
 - [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed).
   **Breaks the build** if you call the 13- or 11-argument `SagaEnvelope` constructor, or the 5-argument `SagaFailure`
   one.
+- [DcbDecider holds a DecisionBoundary](#dcbdecider-holds-a-decisionboundary). **Breaks the build** if you call
+  `new DcbDecider<>(decider, criteria, tags)`, or use the second binding of a record pattern over `DcbDecider` as a
+  `DcbCriteria`. `UpgradeToOccurrent_0_35` rewrites the constructor.
 
 ### Sagas
 
@@ -101,6 +104,9 @@ other sections compile fine and behave differently, so read them first.
 
 ### DCB
 
+- [DcbDecider holds a DecisionBoundary](#dcbdecider-holds-a-decisionboundary). `criteria()` and `criteriaFor(..)` are
+  deprecated and throw for a boundary of event classes. A class that wraps a `DcbApplicationService` has to forward
+  `getCloudEventType(Class)`. Rewriting a boundary changes its snapshot key.
 - [DCB reads can resume from marker versions](#dcb-reads-can-resume-from-marker-versions). **Breaks the build** if you
   use a record pattern over `DcbAppendResult`, `DcbEventStream` or `DcbReadOptions`, or call `new DcbEventStream(events, head)`.
 - [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
@@ -400,6 +406,8 @@ Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and the
 `MoveAttemptNotMade_0_35` and `MoveSpringBootCommonTypesToInternal_0_35` look for each type at its old name, and once
 the dependency is 0.35.0 no type has that name, so they change nothing.
 
+- `org.occurrent.MigrateDcbDeciderConstructor_0_35` changes `new DcbDecider<>(decider, criteria, tags)` to
+  `DcbDecider.from(decider, criteria, tags)`. See [DcbDecider holds a DecisionBoundary](#dcbdecider-holds-a-decisionboundary).
 - `org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35` adds the new bindings to a record pattern over
   `DcbAppendResult`, `DcbEventStream`, `DcbReadOptions` or `Snapshot`. See
   [DCB reads can resume from marker versions](#dcb-reads-can-resume-from-marker-versions) and
@@ -5866,3 +5874,71 @@ started or the node took its lease, so in 0.34.0 the application could start wit
 
 Run the DCB subscription on a subscription model without a `CatchupThenPushSubscriptionModel` in it. The code compiles
 unchanged, and there is no OpenRewrite recipe, since the fix is in which subscription model you configure.
+
+## DcbDecider holds a DecisionBoundary
+
+A `DcbDecider` used to hold a `Function<C, DcbCriteria>`, and a `DcbCriteria` names CloudEvent type strings, so a decider
+had to write `DcbCriteria.type(ClinicianRegistered.class.getSimpleName())` and hope the converter used the simple name.
+Its second component is now `boundary`, a `Function<C, DecisionBoundary<E>>`. A `DecisionBoundary` can name event
+classes, and the application service turns them into the type strings its own `CloudEventConverter` returns from
+`getCloudEventType`, so the boundary follows the converter.
+
+```java
+DcbDecider.fromBoundary(decider,
+        command -> DecisionBoundary.<DomainEvent>events(ClinicianRegistered.class).taggedWith(clinician(command)),
+        tags);
+```
+
+### Who is affected
+
+You are affected if you call `new DcbDecider<>(decider, criteria, tags)`, match `DcbDecider(var decider, var criteria, var
+tags)` in a record pattern, call `criteria()`, `criteriaFor(command)` or `criteriaFor(commands)`, or wrap a
+`DcbApplicationService` in a class of your own and want a decider whose boundary names event classes to run through it.
+
+A decider built with `DcbDecider.from(..)`, `DcbDecider.create(..)`, the Kotlin `dcbDecider(.., criteria, ..)` or
+`toDcb(criteria, ..)` reads, appends and keys its snapshots with the same `DcbCriteria` as in 0.34.0, and needs
+nothing from you. That includes a decider in a library compiled against 0.34.0. The old and the new canonical
+constructor have the same JVM signature, so the library still links, and the code that runs a decider turns a
+`DcbCriteria` the function returns into a boundary.
+
+### What changes
+
+- **The constructor.** `new DcbDecider<>(decider, criteria, tags)` no longer compiles, because `criteria` is a
+  `Function<C, DcbCriteria>` and the constructor wants a `Function<C, DecisionBoundary<E>>`. Call
+  `DcbDecider.from(decider, criteria, tags)`, which takes the same arguments.
+- **A record pattern.** `DcbDecider(var decider, var criteria, var tags)` still compiles, but the second binding is now a
+  `Function<C, DecisionBoundary<E>>`, so code that applies it and uses the result as a `DcbCriteria` stops compiling.
+  Resolve the boundary with `decider.criteriaFor(command, typeGetter)`, where `typeGetter` is
+  `applicationService::getCloudEventType`, or keep the boundary and read it with `boundary().apply(command)`. The
+  recipe can't rewrite what your code does with the binding, so this stays by hand.
+- **`criteria()`, `criteriaFor(command)` and `criteriaFor(commands)` are deprecated.** They keep their signatures. For
+  a decider built from a `DcbCriteria` they return what they returned in 0.34.0. For a boundary that names event classes
+  they throw `IllegalStateException`, since only an application service has the converter that turns a class into a type.
+  Use `criteriaFor(command, typeGetter)` and `criteriaFor(commands, typeGetter)`.
+- **A class that wraps a `DcbApplicationService`.** `DcbApplicationService` has a new default method,
+  `getCloudEventType(Class)`, which `GenericDcbApplicationService` answers with its converter. A decorator that
+  doesn't forward it makes a boundary of event classes fail with `UnsupportedOperationException`, also when the service
+  it wraps has a converter. A boundary built from a `DcbCriteria` never calls it, so every decider that worked before
+  works behind such a decorator. Forward the method to the wrapped service.
+- **A Kotlin call with positional lambdas.** `dcbDecider(.., criteria, ..)` and `toDcb(criteria, ..)` accept two
+  positional lambdas as in 0.34.0, for example `dcbDecider(decider, { c -> DcbCriteria.tags(tag(c)) }, { e -> setOf(tag(e)) })`.
+  The forms that take a `DecisionBoundary` are named `dcbDeciderWithBoundary(..)` and `toDcbWithBoundary(..)`. When
+  they were overloads of the same names, Kotlin reported "Overload resolution ambiguity" for a call with positional
+  lambdas, since it can't pick one from the type a lambda returns, and that would have broken calls that compile
+  against 0.34.0.
+- **Rewriting a boundary changes its snapshot key.** `DcbSnapshotKeys.canonicalKey` follows the structure of the
+  `DcbCriteria`, and a boundary of event classes resolves to a different one than tags alone did. The first command after
+  the deploy reads the whole boundary and saves a snapshot under the new key. The conflict check also narrows to the
+  named event types. Nothing stored changes format, and code on 0.34.0 and on 0.35.0 can run side by side. During
+  the deploy, each node reads what its own boundary names.
+
+### What to do
+
+Replace `new DcbDecider<>(decider, criteria, tags)` with `DcbDecider.from(decider, criteria, tags)`, or run the
+recipe. Fix a record pattern by hand if it uses the second binding as a `DcbCriteria`. Switch calls to
+`criteria()` and `criteriaFor(command)` to `criteriaFor(command, typeGetter)` when you move a decider to event classes,
+and forward `getCloudEventType(Class)` in each class of yours that wraps a `DcbApplicationService`.
+
+`UpgradeToOccurrent_0_35` includes `org.occurrent.MigrateDcbDeciderConstructor_0_35`, which rewrites the constructor in
+Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code. See
+[ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).

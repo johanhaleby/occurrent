@@ -8,11 +8,10 @@ Accepted. Amends [ADR 66](0066-kotlin-first-dcb-criteria-construction.md), becau
 a boundary no longer refuses `tagsAnyOf`. #1224 and #1273, for 0.35.0.
 
 #1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`, and #1615 builds
-`DecisionBoundary`. The rest of this record is decided for #1273 and not built yet. The layer after #1615 builds
-`DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary` and the OpenRewrite recipe, and
-the consequences below that name them apply from that layer on. That layer also amends
-[ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary and adds a
-pointer to this record to ADR 52's Status.
+`DecisionBoundary`. #1636 builds `DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary`
+and the OpenRewrite recipe for the blocking stack, and the consequences below that name them apply from there. It also
+amends [ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary, and ADR 52's
+Status points here. The reactor `DcbApplicationService` and its executors follow in a later pull request.
 
 ## Context
 
@@ -111,10 +110,16 @@ either. The caller names the base type, `DecisionBoundary.<DomainEvent>events(..
 `DecisionBoundary.<DomainEvent>taggedWith(..)`, and the javadoc of the three factories shows it. Kotlin callers of the
 factories write `DecisionBoundary.taggedWith<DomainEvent>(..)`, and `decisionBoundary<DomainEvent> { }` needs neither.
 Making the selector's narrowing methods generic would remove the need only with an unchecked cast, which also lets a
-`CourseDefined` selector be typed as a selector of `String`. The layer that changes
-`DcbDecider` can take a `Function<C, DecisionBoundary<? extends E>>`, and that layer decides whether it does. With it,
-a lambda whose chain starts from classes compiles without the type named. It doesn't fix a chain that starts from tags,
-which still needs it. The decision below is `DecisionBoundary<E>`.
+`CourseDefined` selector be typed as a selector of `String`.
+
+`DcbDecider` takes the wildcard in its factories and not in its component. `fromBoundary` and `createWithBoundary` take
+a `Function<C, ? extends DecisionBoundary<? extends E>>`, so a lambda that returns a boundary of a subtype of `E`, such as
+the `EventSelector<CourseDefined>` that `events(CourseDefined.class)` infers, is accepted without naming `E`. That
+doesn't fix a chain that starts from tags, which still needs the type named. The component stays
+`Function<C, DecisionBoundary<E>>`. A wildcard component would make `boundary()` return `DecisionBoundary<? extends E>`,
+and `adapt`, `compose` and the executors would have to capture it to combine or resolve two of them. The factory makes
+the one unchecked widening from `? extends E` to `E`. It is safe because `toCriteria` takes a
+`CloudEventTypeGetter<? super E>`, and a getter that accepts every `E` accepts the subtype the boundary names.
 
 **The application service resolves the boundary with the `CloudEventConverter` it writes events with.**
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws
@@ -156,8 +161,18 @@ against 0.34.0, which call `criteria()`, get the deprecated function rather than
 type. The canonical constructor and record patterns change, and an OpenRewrite recipe rewrites
 `new DcbDecider<>(...)` to `DcbDecider.from(...)` for callers that rebuild. The old and the new canonical constructor
 erase to the same JVM descriptor, so a library compiled against 0.34.0 still links and passes a function that returns
-`DcbCriteria`. The path that runs a decider lifts a `DcbCriteria` it gets back from the boundary function with
-`DecisionBoundary.of`, so that library keeps working without a rebuild.
+`DcbCriteria`. The constructor wraps every boundary function in a `BoundaryFunction`, which lifts a `DcbCriteria` the
+function returns with `DecisionBoundary.of`, so that library keeps working without a rebuild. A `BoundaryFunction` made
+by `from` also keeps the `DcbCriteria` function it was given, so `criteria()` returns that function itself and a
+decider that keeps its criteria behaves as in 0.34.0.
+
+The Kotlin forms that take a `DecisionBoundary` can't share the names `dcbDecider` and `toDcb` with the forms that take
+a `DcbCriteria`. Two overloads with the same JVM signature need a `@JvmName`, and that part compiled, but a call with two
+positional lambdas, `dcbDecider(decider, { c -> .. }, { e -> .. })`, failed with "Overload resolution
+ambiguity". The same call compiles against 0.34.0, so the overload would have broken source that this release doesn't
+otherwise break. The
+boundary forms are named `dcbDeciderWithBoundary` and `toDcbWithBoundary`, which are also the JVM names they had.
+The criteria forms keep their names, signatures and positional calls.
 
 Three alternatives were rejected.
 

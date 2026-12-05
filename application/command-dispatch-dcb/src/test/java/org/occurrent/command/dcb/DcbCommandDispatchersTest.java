@@ -119,7 +119,7 @@ class DcbCommandDispatchersTest {
             return DcbCommandDispatchers.decider(deciderApplicationService, dcbDecider);
         }
 
-        /** Same decider as above, but its boundary names the event class instead of carrying a criteria. */
+        /** Same decider as above, but its boundary names the event class instead of holding a criteria. */
         private CommandDispatcher<OrderCommand> classBasedDispatcher() {
             Decider<OrderCommand, Boolean, OrderEvent> shipOnce = Decider.create(
                     Boolean.FALSE,

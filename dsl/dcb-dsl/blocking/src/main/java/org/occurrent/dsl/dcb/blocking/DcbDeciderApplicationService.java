@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * the Kotlin {@code execute(command, dcbDecider)} extension in {@code DcbApplicationServiceDeciderExtensions.kt}.
  * Construct it once around an existing DCB application service and call {@link #execute} with a command and a decider.
  * <p>
- * The {@code DcbDecider} carries all three pieces DCB execution needs: the decision function, the
+ * The {@code DcbDecider} holds all three pieces DCB execution needs: the decision function, the
  * {@link org.occurrent.dsl.dcb.DecisionBoundary} read boundary derived from the command, and the
  * {@link org.occurrent.application.service.dcb.TagGenerator} for the events it writes. This facade resolves the boundary
  * to a {@link DcbCriteria} with {@link DcbApplicationService#getCloudEventType(Class)} of the wrapped application

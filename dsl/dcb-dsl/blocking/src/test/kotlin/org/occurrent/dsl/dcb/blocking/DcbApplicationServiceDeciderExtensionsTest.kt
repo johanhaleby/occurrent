@@ -36,8 +36,10 @@ import org.occurrent.domain.NameWasChanged
 import org.occurrent.dsl.dcb.DcbDecider
 import org.occurrent.dsl.dcb.DecisionBoundary
 import org.occurrent.dsl.dcb.dcbDecider
+import org.occurrent.dsl.dcb.dcbDeciderWithBoundary
 import org.occurrent.dsl.dcb.decisionBoundary
 import org.occurrent.dsl.dcb.toDcb
+import org.occurrent.dsl.dcb.toDcbWithBoundary
 import org.occurrent.dsl.decider.Decider
 import org.occurrent.dsl.decider.decider
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents
@@ -235,7 +237,7 @@ class DcbApplicationServiceDeciderExtensionsTest {
     @Test
     fun dcbDecider_with_a_boundary_reads_the_events_of_the_named_classes_through_executeAndReturnDecision() {
         append(NameDefined("event-0", time, "name", "Jane Doe"))
-        val dcbDecider = dcbDecider(nameDecider(), boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
 
         val decision = applicationService.executeAndReturnDecision(ChangeName("John Doe"), dcbDecider)
 
@@ -248,7 +250,7 @@ class DcbApplicationServiceDeciderExtensionsTest {
 
     @Test
     fun dcbDecider_from_an_initial_state_with_a_boundary_runs_through_execute_and_executeAndReturnState() {
-        val dcbDecider = dcbDecider(
+        val dcbDecider = dcbDeciderWithBoundary(
             initialState = "",
             decide = { command: NameCommand, state: String ->
                 when (command) {
@@ -276,7 +278,7 @@ class DcbApplicationServiceDeciderExtensionsTest {
     @Test
     fun toDcb_with_a_boundary_runs_through_executeAndReturnEvents() {
         append(NameDefined("event-0", time, "name", "Jane Doe"))
-        val dcbDecider = nameDecider().toDcb(boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+        val dcbDecider = nameDecider().toDcbWithBoundary(boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
 
         val events = applicationService.executeAndReturnEvents(ChangeName("John Doe"), dcbDecider)
 
@@ -292,7 +294,7 @@ class DcbApplicationServiceDeciderExtensionsTest {
             decide = { command, _ -> listOf(NameDefined("event-1", time, "name", command.name)) },
             evolve = { _, event -> event.name() }
         )
-        val narrowDcbDecider = narrowDecider.toDcb(
+        val narrowDcbDecider = narrowDecider.toDcbWithBoundary(
             boundary = { decisionBoundary<NameDefined> { events<NameDefined> { taggedWith(Tag.of("name", "name")) } } },
             tags = { event -> setOf(tagFor(event)) }
         )
@@ -314,11 +316,11 @@ class DcbApplicationServiceDeciderExtensionsTest {
     }
 
     @Test
-    fun a_positional_lambda_returning_a_boundary_picks_the_boundary_overload() {
+    fun a_positional_lambda_returning_a_boundary_is_passed_to_dcbDeciderWithBoundary() {
         val boundary = DecisionBoundary.events<DomainEvent>(NameDefined::class.java)
         val noTags: (DomainEvent) -> Set<Tag> = { emptySet() }
 
-        val dcbDecider = dcbDecider(nameDecider(), { _: NameCommand -> boundary }, noTags)
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), { _: NameCommand -> boundary }, noTags)
 
         assertThat(dcbDecider.boundary().apply(DefineName("Jane Doe"))).isSameAs(boundary)
     }

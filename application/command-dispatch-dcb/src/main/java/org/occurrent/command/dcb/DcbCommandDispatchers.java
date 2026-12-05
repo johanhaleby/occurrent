@@ -31,7 +31,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Ready-made {@link CommandDispatcher}s, the DCB twin of {@code org.occurrent.command.CommandDispatchers}. A {@link DcbDecider}
- * already carries its own {@code DecisionBoundary} read boundary and {@code TagGenerator}, so unlike the stream-based
+ * already has its own {@code DecisionBoundary} read boundary and {@code TagGenerator}, so unlike the stream-based
  * {@code CommandDispatchers.decider(...)} there is no separate stream id resolver to supply.
  */
 public final class DcbCommandDispatchers {
