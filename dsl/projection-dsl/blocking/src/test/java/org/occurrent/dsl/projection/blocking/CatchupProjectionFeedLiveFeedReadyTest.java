@@ -32,7 +32,9 @@ import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.slf4j.LoggerFactory;
 
 import java.net.URI;
@@ -42,6 +44,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -169,6 +172,75 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         } finally {
             feedLog.detachAppender(appender);
             appender.stop();
+        }
+    }
+
+    // The second call counts the stops after the stop and then queues for the waiting replay's turn. It is not part of
+    // that replay, so it must not keep the replay waiting once it has returned.
+    @Test
+    void a_stop_ends_the_wait_for_the_live_feed_when_a_catch_up_asked_for_after_the_stop_was_interrupted_while_queued_behind_it() throws InterruptedException {
+        // Given
+        store.write("s", converter.toCloudEvents(List.of(new Counted("1"))));
+        List<String> folded = new CopyOnWriteArrayList<>();
+        MaterializedView<Counted> view = event -> folded.add(event.eventId());
+        CheckpointStorage marker = new InMemoryCheckpointStorage();
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
+        Called waiting = callOnAnotherThread("waiting-catch-up", feed::catchUp);
+        awaitIn(waiting, "awaitOpen");
+
+        try {
+            // When
+            feed.stopCatchUp();
+            Called queued = callOnAnotherThread("queued-catch-up", feed::catchUp);
+            // Queued for the turn, or waiting at the fence for its own replay once the stopped one gave the turn up
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(Arrays.stream(queued.thread().getStackTrace()).map(StackTraceElement::getMethodName))
+                    .as("methods the queued-catch-up thread is in").containsAnyOf("awaitLiveDeliveriesUnderLock", "awaitOpen"));
+            queued.thread().interrupt();
+            queued.thread().join(Duration.ofSeconds(10));
+            waiting.thread().join(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(waiting.thread().isAlive()).as("catchUp() still waiting for the live feed after the stop").isFalse();
+            assertThat(waiting.failure()).as("what the stopped catchUp() threw").isNull();
+            assertThat(folded).as("events folded by the stopped catch-up").isEmpty();
+            assertThat(marker.exists(FEED_ID)).as("marker written by the stopped catch-up").isFalse();
+        } finally {
+            feed.stopCatchUp();
+        }
+    }
+
+    // A return would read as a catch-up that ran, so a caller that records a returned catch-up as live never retries it
+    @Test
+    void a_catch_up_interrupted_while_it_waits_for_a_catch_up_already_running_throws_and_leaves_the_thread_interrupted() throws InterruptedException {
+        // Given
+        MaterializedView<Counted> ignoringView = event -> {
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, ignoringView, Filter.all(), store, converter, Counted::eventId, null);
+        Called running = callOnAnotherThread("running-catch-up", feed::catchUp);
+        awaitIn(running, "awaitOpen");
+        AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
+        Called queued = callOnAnotherThread("queued-catch-up", () -> {
+            try {
+                feed.catchUp();
+            } catch (IllegalStateException e) {
+                interruptedWhenThrown.set(Thread.currentThread().isInterrupted());
+                throw e;
+            }
+        });
+        awaitIn(queued, "awaitLiveDeliveriesUnderLock");
+
+        try {
+            // When
+            queued.thread().interrupt();
+            queued.thread().join(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(queued.thread().isAlive()).as("catchUp() still waiting for the running catch-up after the interrupt").isFalse();
+            assertThat(queued.failure()).as("what the interrupted catchUp() threw").isInstanceOf(IllegalStateException.class);
+            assertThat(interruptedWhenThrown).as("thread interrupted when catchUp() threw").isTrue();
+            assertThat(running.thread().isAlive()).as("running catch-up still waiting for the live feed").isTrue();
+        } finally {
+            feed.stopCatchUp();
         }
     }
 

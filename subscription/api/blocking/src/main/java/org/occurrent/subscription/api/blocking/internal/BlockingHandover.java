@@ -888,6 +888,21 @@ public final class BlockingHandover<T, K> {
         return caughtUp;
     }
 
+    /**
+     * Whether the replay holding the replay turn would go on replaying, which is when the {@link Source} of a call it
+     * stands for answers {@link Source#keepReplaying()} with {@code true}. Asked from that replay's
+     * {@link Source#replay()} before it reads, so its wait counts only the calls merged into this replay and not a
+     * call waiting for a later turn. {@code false} when no replay holds the turn.
+     */
+    public boolean runningReplayKeepsReplaying() {
+        Source<T> running;
+        synchronized (lock) {
+            // An ended replay's source stays in the field
+            running = replayTurnHeld ? source : null;
+        }
+        return running != null && running.keepReplaying();
+    }
+
     // The asked request is the one this call runs, when this handover's own code asked for it.
     private boolean catchUpNow(Source<T> source, @Nullable AskedCatchUp<T> asked) {
         synchronized (lock) {
