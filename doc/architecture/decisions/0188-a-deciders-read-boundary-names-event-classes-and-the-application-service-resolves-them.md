@@ -206,10 +206,12 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 - Once `DcbApplicationService` has `getCloudEventType`, a hand-written decorator around it has to forward that method
   for a class-based boundary. One that doesn't makes such a boundary fail with `UnsupportedOperationException`.
   Boundaries built from `DcbCriteria` never call it.
-- When an application changes a type string while it moves to a class-based boundary, every command handler has to read
-  and conflict-check both strings before any node writes the new one, and on a rollback too. A node that reads only the
-  old string misses events written under the new one, so its append can succeed on a stale decision. The migration guide
-  gives the order.
+- Every command handler whose event store may hold events under a type string decodes, reads and conflict-checks that
+  string for as long as the store may hold such events. A rollout or a rollback changes which string is written, never
+  which strings are read. When an application changes a type string while it moves to a class-based boundary, every
+  handler reads both strings before any node writes the new one. After one event under the new string has committed,
+  the earliest safe rollback target is the version that reads both, since an older handler filters that event out and
+  can append from an incomplete state. A one-step cutover follows the same rule. The migration guide gives the order.
 - Until the reactor pull request is merged, a boundary that names event classes runs on the blocking services only. The
   reactor executors still resolve the boundary without a converter and throw `IllegalStateException` for it, so a
   decider that a reactor service runs keeps the criteria forms.

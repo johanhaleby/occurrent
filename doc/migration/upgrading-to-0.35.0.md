@@ -5946,11 +5946,21 @@ constructor have the same JVM signature, so the library still links, and the cod
   This reads the old events only while your converter can still decode the old string, otherwise every command that
   reads them fails before the decider runs.
 
-  Roll it out in two steps. First deploy a version in which every command handler decodes, reads and conflict-checks both
-  type strings, and only then let any node write the new one. A node on 0.34.0 that reads only the old string misses an
-  event an upgraded node wrote under the new string, so its append can succeed on a stale decision. The same order holds
-  on a rollback, so no node goes back to a version that reads only the old string while the new one is still being
-  written. If you can't do that, stop the old command handlers and cut over in one step.
+  The rule is that every command handler whose event store may hold events under a type string decodes, reads and
+  conflict-checks that string for as long as the store may hold such events. A rollout or a rollback changes which
+  string is written, never which strings are read. A handler that reads only one of two strings in use misses the events
+  under the other, so its append can succeed on a stale decision, for example a second registration for an entity that
+  is already registered under the new string.
+
+  - **Roll it out in two steps.** First deploy a version in which every command handler decodes, reads and
+    conflict-checks both strings and still writes the old one. Only then let any node write the new one.
+  - **Roll back no further than that version.** After one event under the new string has committed, a version that
+    reads only the old string filters that event out before it decodes it, and builds its append condition from the
+    same criteria. The earliest safe rollback target is the version that reads both strings. A rollback may go back to
+    writing the old string, but every handler keeps reading both.
+  - **A one-step cutover follows the same rule.** Stop every command handler that reads only the old string, and start
+    handlers that read both. You can't roll back to a handler that reads only the old string after that, for as long
+    as the store holds events under the new one.
 
   Check the string before you switch to classes. A class selector uses what the converter's `getCloudEventType` returns
   for the class, and the two-argument `GenericCloudEventConverter` returns the simple class name whatever string its
