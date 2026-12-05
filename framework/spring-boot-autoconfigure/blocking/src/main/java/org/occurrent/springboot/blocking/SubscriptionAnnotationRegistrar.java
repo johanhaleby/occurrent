@@ -19,8 +19,10 @@ package org.occurrent.springboot.blocking;
 
 import kotlin.Unit;
 import kotlin.jvm.functions.Function2;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.annotation.*;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.dcb.DcbEventMetadata;
 import org.occurrent.dsl.dcb.blocking.DcbSubscriptions;
@@ -49,6 +51,7 @@ import java.util.Set;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -309,12 +312,14 @@ class SubscriptionAnnotationRegistrar {
     private <E> Runnable resolveSubscribeAnnotation(Object bean, Method method, Supplier<Object> handlerTarget, boolean mayBlockForReplay, StreamSubscriptionDefinition subscription) {
         String id = subscription.id();
         HandlerInvocation invocation = resolveHandlerInvocation(bean, handlerTarget, method);
-        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, subscription.eventTypes(), subscription.annotationName(), applicationContext.getBean(CloudEventConverter.class));
+        CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
+        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, subscription.eventTypes(), subscription.annotationName(), cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter, this.<E>cloudEventTypeMapper());
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
-            invoke(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+            invoke(invocation, skipsSibling, parameters, event, metadata, metadata);
             return Unit.INSTANCE;
         };
 
@@ -334,12 +339,14 @@ class SubscriptionAnnotationRegistrar {
     private <E> Runnable resolveAgnosticSubscribeAnnotation(Object bean, Method method, Supplier<Object> handlerTarget, boolean mayBlockForReplay, Subscription annotation) {
         String id = annotation.id();
         HandlerInvocation invocation = resolveHandlerInvocation(bean, handlerTarget, method);
-        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@Subscription", applicationContext.getBean(CloudEventConverter.class));
+        CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
+        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@Subscription", cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter, this.<E>cloudEventTypeMapper());
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
-            invoke(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+            invoke(invocation, skipsSibling, parameters, event, metadata, metadata);
             return Unit.INSTANCE;
         };
 
@@ -361,12 +368,14 @@ class SubscriptionAnnotationRegistrar {
     private <E> Runnable resolveSynchronousSubscribeAnnotation(Object bean, Method method, Supplier<Object> handlerTarget, SynchronousSubscription annotation) {
         String id = annotation.id();
         HandlerInvocation invocation = resolveHandlerInvocation(bean, handlerTarget, method);
-        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@SynchronousSubscription", applicationContext.getBean(CloudEventConverter.class));
+        CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
+        SubscriptionAnnotations.ResolvedTypeFilter resolved = SubscriptionAnnotations.<E>resolveTypeFilter(id, bean, method, annotation.eventTypes(), "@SynchronousSubscription", cloudEventConverter);
         List<SubscriptionAnnotations.HandlerParameter> parameters = resolved.parameters();
+        BiPredicate<Object, EventMetadata> skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, resolved.cloudEventTypes(), cloudEventConverter, this.<E>cloudEventTypeMapper());
         Filter filter = resolved.filter();
 
         Function2<EventMetadata, E, Unit> consumer = (metadata, event) -> {
-            invoke(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadata, metadata));
+            invoke(invocation, skipsSibling, parameters, event, metadata, metadata);
             return Unit.INSTANCE;
         };
 
@@ -385,6 +394,7 @@ class SubscriptionAnnotationRegistrar {
         HandlerInvocation invocation = resolveHandlerInvocation(bean, handlerTarget, method);
         final DcbCriteria criteria;
         final List<SubscriptionAnnotations.HandlerParameter> parameters;
+        final BiPredicate<Object, EventMetadata> skipsSibling;
         if (method.getParameterCount() >= 1) {
             CloudEventConverter<E> cloudEventConverter = applicationContext.getBean(CloudEventConverter.class);
             parameters = HandlerScan.analyzeParameters(method, HandlerScan.implementationClassOf(bean), SubscriptionAnnotations::isDcbMetadataParameter, false);
@@ -400,6 +410,7 @@ class SubscriptionAnnotationRegistrar {
                 }
             }
             criteria = SubscriptionAnnotations.buildDcbCriteria(cloudEventTypes, tags);
+            skipsSibling = SubscriptionAnnotations.siblingSkip(parameters, cloudEventTypes, cloudEventConverter, this.<E>cloudEventTypeMapper());
         } else {
             throw new IllegalArgumentException("A @DcbSubscription method must declare an event parameter, but %s#%s has none.".formatted(bean.getClass().getName(), method.getName()));
         }
@@ -407,7 +418,7 @@ class SubscriptionAnnotationRegistrar {
         BiConsumer<DcbEventMetadata, E> consumer = (dcbMetadata, event) -> {
             boolean hasDcbEventMetadataParam = parameters.stream().anyMatch(p -> p.type() == DcbEventMetadata.class);
             Object metadataArgument = hasDcbEventMetadataParam ? dcbMetadata : dcbMetadata.eventMetadata();
-            invoke(invocation, SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, dcbMetadata.eventMetadata()));
+            invoke(invocation, skipsSibling, parameters, event, metadataArgument, dcbMetadata.eventMetadata());
         };
 
         long startAtDcbPosition = annotation.startAtDcbPosition();
@@ -429,17 +440,32 @@ class SubscriptionAnnotationRegistrar {
         });
     }
 
-    // Resolves the object first, then the method against that object, so the two always agree even when a late
-    // handler's target changes class once its bean is published.
-    private static void invoke(HandlerInvocation invocation, Object[] arguments) {
-        Object target = invocation.target();
-        invoke(invocation.methodFor(target), target, arguments);
+    // getIfUnique rather than getBean, since the CloudEventTypeMapper bean is optional and the starter's converter
+    // falls back to ReflectionCloudEventTypeMapper.qualified() without one. With no unique bean no sibling is skipped.
+    @SuppressWarnings("unchecked")
+    private <E> @Nullable CloudEventTypeMapper<E> cloudEventTypeMapper() {
+        return applicationContext.getBeanProvider(CloudEventTypeMapper.class).getIfUnique();
     }
 
-    private static void invoke(Method method, Object bean, Object[] arguments) {
+    // Resolves the object first, then the method against that object, so the two always agree even when a late
+    // handler's target changes class once its bean is published.
+    // A record, enum or final sibling in the sealed hierarchy of the handler's type is skipped only when the
+    // CloudEventTypeMapper bean reads the CloudEvent type it was delivered under back as a sealed supertype of its
+    // class, and its class maps to exactly that subscribed type. Returning normally acknowledges it like a handled
+    // event. Any other event of a class the handler doesn't take fails the call without calling the handler, a sealed
+    // or non-sealed sibling included, and a null goes to the handler, so neither is acknowledged unless the handler
+    // returns normally. Arguments are bound inside the try so such a failure is wrapped like the argument mismatch of
+    // a reflective call.
+    private static void invoke(HandlerInvocation invocation, BiPredicate<Object, EventMetadata> skipsSibling, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
+        if (skipsSibling.test(event, eventMetadata)) {
+            return;
+        }
+        Object target = invocation.target();
+        Method method = invocation.methodFor(target);
         try {
+            Object[] arguments = SubscriptionAnnotations.bindArguments(parameters, event, metadataArgument, eventMetadata);
             method.setAccessible(true);
-            method.invoke(bean, arguments);
+            method.invoke(target, arguments);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

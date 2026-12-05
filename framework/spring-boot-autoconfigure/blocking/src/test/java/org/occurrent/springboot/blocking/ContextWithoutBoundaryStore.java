@@ -47,6 +47,7 @@ final class ContextWithoutBoundaryStore {
         when(beanFactory.resolveNamedBean(any(Class.class))).thenThrow(new NoSuchBeanDefinitionException("event store"));
         when(applicationContext.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
         when(applicationContext.getBeanProvider(CompetingConsumerStrategy.class)).thenReturn(mock(ObjectProvider.class));
+        TypeMapperBean.on(applicationContext, null);
         return applicationContext;
     }
 

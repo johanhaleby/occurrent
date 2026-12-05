@@ -24,8 +24,10 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.StubMethod;
 import org.aopalliance.intercept.MethodInterceptor;
 import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.internal.SubscriptionAnnotations.ResolvedTypeFilter;
 import org.occurrent.annotation.Projection;
@@ -74,10 +76,12 @@ import java.lang.annotation.Target;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
@@ -550,6 +554,41 @@ class SubscriptionAnnotationsTest {
     }
 
     @Test
+    void refuses_to_bind_an_event_that_is_not_an_instance_of_the_event_parameters_type_and_names_both_classes() {
+        assertThatThrownBy(() -> SubscriptionAnnotations.bindArguments(HANDLER_OF_ORDER_PLACED, new PaymentReserved("o-1"), METADATA, METADATA))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(OrderPlaced.class.getName())
+                .hasMessageContaining(PaymentReserved.class.getName());
+    }
+
+    @Test
+    void binds_a_boxed_integer_to_an_int_event_parameter() {
+        List<HandlerParameter> parameters = List.of(new HandlerParameter(int.class, HandlerParameterKind.EVENT));
+
+        Throwable failure = catchThrowable(() -> SubscriptionAnnotations.bindArguments(parameters, Integer.valueOf(7), METADATA, METADATA));
+
+        assertThat(failure).as("[failure binding a boxed Integer]").isNull();
+        assertThat(SubscriptionAnnotations.bindArguments(parameters, Integer.valueOf(7), METADATA, METADATA)).containsExactly(7);
+    }
+
+    @Test
+    void refuses_to_bind_a_string_to_an_int_event_parameter_and_names_both_classes() {
+        List<HandlerParameter> parameters = List.of(new HandlerParameter(int.class, HandlerParameterKind.EVENT));
+
+        assertThatThrownBy(() -> SubscriptionAnnotations.bindArguments(parameters, "seven", METADATA, METADATA))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("int")
+                .hasMessageContaining(String.class.getName());
+    }
+
+    @Test
+    void binds_a_null_event_as_null_so_the_handler_gets_it() {
+        Object[] arguments = SubscriptionAnnotations.bindArguments(HANDLER_OF_ORDER_PLACED, null, METADATA, METADATA);
+
+        assertThat(arguments).containsExactly((Object) null);
+    }
+
+    @Test
     void rejects_a_stream_id_that_is_not_a_string() {
         assertThatThrownBy(() -> analyzeStream("streamIdWrongType"))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -735,6 +774,202 @@ class SubscriptionAnnotationsTest {
         public String getCloudEventType(Class<? extends OrderEvent> type) {
             return type.getSimpleName();
         }
+    }
+
+    record NotAnOrderEvent(String id) {
+    }
+
+    private static final List<HandlerParameter> HANDLER_OF_ORDER_PLACED = List.of(new HandlerParameter(OrderPlaced.class, HandlerParameterKind.EVENT));
+
+    /** Gives every order event one CloudEvent type, as a mapper does that maps a whole hierarchy onto one type. */
+    private static CloudEventConverter<OrderEvent> oneTypeForTheHierarchy() {
+        return new SimpleNameConverter() {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> type) {
+                return OrderEvent.class.getSimpleName();
+            }
+        };
+    }
+
+    /** The metadata of an event delivered under {@code cloudEventType}. */
+    private static EventMetadata deliveredAs(String cloudEventType) {
+        return EventMetadata.from(CloudEventBuilder.v1().withId("e-1").withSource(URI.create("urn:test")).withType(cloudEventType).build());
+    }
+
+    @Test
+    void siblingSkip_skips_a_sibling_the_converter_gave_a_subscribed_cloudevent_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).isTrue();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_an_instance_of_the_handlers_event_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(new OrderPlaced("o-1"), deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_null_so_the_handler_gets_it_and_fails_instead_of_the_subscription_acknowledging_it() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(null, deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_an_event_whose_class_has_a_cloudevent_type_the_subscription_does_not_name() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderPlaced"), new SimpleNameConverter(), readingBackAs(OrderEvent.class));
+
+        assertSoftly(softly -> {
+            softly.assertThat(skip.test(new NotAnOrderEvent("x"), deliveredAs("OrderPlaced"))).as("[a class outside the hierarchy]").isFalse();
+            softly.assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderPlaced"))).as("[a sibling with a cloudevent type of its own]").isFalse();
+        });
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_class_outside_the_sealed_hierarchy_that_the_converter_gave_a_subscribed_cloudevent_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+
+        assertSoftly(softly -> {
+            softly.assertThat(skip.test(new NotAnOrderEvent("x"), deliveredAs("OrderEvent"))).as("[a class outside the hierarchy]").isFalse();
+            softly.assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).as("[a sibling in the hierarchy]").isTrue();
+        });
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_an_event_whose_class_the_converter_has_no_cloudevent_type_for() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderPlaced", "PaymentReserved"),
+                throwingFor(PaymentReserved.class, new IllegalStateException("no type for PaymentReserved")), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("PaymentReserved"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_skips_a_sibling_whose_cloudevent_type_is_named_in_an_explicit_list_of_event_types() {
+        ResolvedTypeFilter resolved = resolveOrderEventTypeFilter(new SimpleNameConverter(), OrderPlaced.class, PaymentReserved.class);
+
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, resolved.cloudEventTypes(), new SimpleNameConverter(), readingBackAs(OrderEvent.class));
+
+        assertThat(resolved.cloudEventTypes()).containsExactly("OrderPlaced", "PaymentReserved");
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("PaymentReserved"))).isTrue();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_whose_cloudevent_type_differs_from_the_one_it_was_delivered_under_even_when_both_are_subscribed() {
+        // A decoder that read an OrderPlaced-typed event into a PaymentReserved disagrees with the mapper, so the event
+        // is not the sibling the subscription meant to leave to another handler
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderPlaced", "PaymentReserved"), new SimpleNameConverter(), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderPlaced"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_when_the_metadata_has_no_cloudevent_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), EventMetadata.empty())).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_delivered_under_a_cloudevent_type_the_subscription_does_not_name() {
+        BiPredicate<Object, EventMetadata> skipsTheHierarchysType = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(OrderEvent.class));
+        BiPredicate<Object, EventMetadata> skipsTheHandlersType = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderPlaced"), new SimpleNameConverter(), readingBackAs(OrderEvent.class));
+
+        assertSoftly(softly -> {
+            softly.assertThat(skipsTheHierarchysType.test(new PaymentReserved("o-1"), deliveredAs("SomethingElse"))).as("[delivered under a type neither named nor mapped]").isFalse();
+            softly.assertThat(skipsTheHandlersType.test(new PaymentReserved("o-1"), deliveredAs("PaymentReserved"))).as("[delivered under the type the mapper gives it, which is not named]").isFalse();
+        });
+    }
+
+    /** A mapper that reads every CloudEvent type back as {@code type}. */
+    @SuppressWarnings("unchecked")
+    private static <T> CloudEventTypeMapper<T> readingBackAs(Class<?> type) {
+        return new CloudEventTypeMapper<>() {
+            @Override
+            public String getCloudEventType(Class<? extends T> eventType) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public <E extends T> Class<E> getDomainEventType(String cloudEventType) {
+                return (Class<E>) type;
+            }
+        };
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_when_there_is_no_type_mapper() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), null);
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_when_the_type_mapper_reads_the_type_back_as_the_siblings_own_class() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(PaymentReserved.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_when_the_type_mapper_reads_the_type_back_as_a_type_that_is_not_sealed() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), readingBackAs(Object.class));
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_a_sibling_when_the_type_mapper_throws_for_the_delivered_type() {
+        CloudEventTypeMapper<OrderEvent> throwing = new CloudEventTypeMapper<>() {
+            @Override
+            public String getCloudEventType(Class<? extends OrderEvent> eventType) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public <E extends OrderEvent> Class<E> getDomainEventType(String cloudEventType) {
+                throw new IllegalStateException("no class for " + cloudEventType);
+            }
+        };
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_ORDER_PLACED, List.of("OrderEvent"), oneTypeForTheHierarchy(), throwing);
+
+        assertThat(skip.test(new PaymentReserved("o-1"), deliveredAs("OrderEvent"))).isFalse();
+    }
+
+    static sealed class ConcreteBase permits ConcreteSub {
+    }
+
+    static final class ConcreteSub extends ConcreteBase {
+    }
+
+    private static final List<HandlerParameter> HANDLER_OF_CONCRETE_SUB = List.of(new HandlerParameter(ConcreteSub.class, HandlerParameterKind.EVENT));
+
+    /** Gives the concrete base and its subtype one CloudEvent type, as a mapper does that maps a whole hierarchy onto one type. */
+    private static CloudEventConverter<ConcreteBase> oneTypeForTheConcreteHierarchy() {
+        return new CloudEventConverter<>() {
+            @Override
+            public CloudEvent toCloudEvent(ConcreteBase domainEvent) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public ConcreteBase toDomainEvent(CloudEvent cloudEvent) {
+                throw new UnsupportedOperationException("not needed for these tests");
+            }
+
+            @Override
+            public String getCloudEventType(Class<? extends ConcreteBase> type) {
+                return ConcreteBase.class.getSimpleName();
+            }
+        };
+    }
+
+    @Test
+    void siblingSkip_does_not_skip_an_instance_of_a_concrete_sealed_base_of_the_handlers_event_type_that_the_converter_gave_the_subscribed_cloudevent_type() {
+        BiPredicate<Object, EventMetadata> skip = SubscriptionAnnotations.siblingSkip(HANDLER_OF_CONCRETE_SUB, List.of("ConcreteBase"), oneTypeForTheConcreteHierarchy(), readingBackAs(ConcreteBase.class));
+
+        assertThat(skip.test(new ConcreteBase(), deliveredAs("ConcreteBase"))).isFalse();
     }
 
     @Test
