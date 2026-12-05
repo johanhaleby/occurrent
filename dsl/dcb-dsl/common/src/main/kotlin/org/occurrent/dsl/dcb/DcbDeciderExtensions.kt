@@ -23,15 +23,12 @@ import org.occurrent.dsl.decider.Decider
 import org.occurrent.dsl.decider.decider
 import org.occurrent.eventstore.api.dcb.DcbCriteria
 import org.occurrent.eventstore.api.dcb.Tag
-import kotlin.experimental.ExperimentalTypeInference
 import org.occurrent.dsl.decider.compose as decidersCompose
 
 /**
  * A utility function for creating a [DcbDecider] a bit more nicely in Kotlin. The boundary is built the way
  * [DcbDecider.from] builds it.
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
 fun <C : Any, S, E : Any> dcbDecider(decider: Decider<C, S, E>, criteria: (C) -> DcbCriteria, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     DcbDecider.from(decider, { c -> criteria(c) }, TagGenerator { e -> tags(e) })
 
@@ -54,8 +51,6 @@ fun <C : Any, S, E : Any> dcbDeciderWithBoundary(decider: Decider<C, S, E>, boun
  * Builds a [DcbDecider] directly from decision parts plus its DCB [criteria] and [tags], without naming an
  * intermediate [Decider].
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
 fun <C : Any, S, E : Any> dcbDecider(
     initialState: S,
     decide: (C, S) -> List<E>,
@@ -87,8 +82,6 @@ fun <C : Any, S, E : Any> dcbDeciderWithBoundary(
  * Wraps this [Decider] with the DCB [criteria] (the read boundary for a command) and [tags] (the tags for events it
  * emits) it needs to run against a DCB event store, producing a [DcbDecider].
  */
-@OptIn(ExperimentalTypeInference::class)
-@OverloadResolutionByLambdaReturnType
 fun <C : Any, S, E : Any> Decider<C, S, E>.toDcb(criteria: (C) -> DcbCriteria, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     dcbDecider(this, criteria, tags)
 
