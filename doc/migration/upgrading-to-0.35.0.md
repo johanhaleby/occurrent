@@ -5431,7 +5431,7 @@ decoder reads it as the base, and a handler for the subtype then fails the deliv
 skipping it. A handler for the subtype fails on any event that decodes as its concrete parent, as in 0.34.0, and giving
 a concrete class and its subclass one CloudEvent type causes it. In a new mapping, give each concrete class a
 CloudEvent type of its own, or make the shared root abstract or a sealed interface, before any of its events are
-stored. Events already stored under a shared type keep failing a handler for the subclass.
+stored. Changing the CloudEvent type of a class whose events are already stored makes a type filter derived from that class match only the new type, so a subscription no longer receives the events stored under the old type.
 `qualified()` is unchanged.
 
 ### What changes
