@@ -453,7 +453,7 @@ public final class CatchupProjectionFeed<E> {
         // one, so only a failure recorded during the wait ends it, such as one of a catchUp() on another thread whose
         // marker lookup throws
         boolean refusedWhenAsked = handover.refusesPermanently();
-        boolean caughtUp = handover.catchUp(new BlockingHandover.Source<>() {
+        BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
             // Set once the view has been told the replay started, which happens only after the wait in replay()
             private boolean viewToldReplayStarted;
 
@@ -516,10 +516,10 @@ public final class CatchupProjectionFeed<E> {
                 }
             }
         });
-        // The handover returns false with the interrupt kept when its wait for another catch-up, a drain or a live
-        // delivery to end was interrupted. Thrown for the same reason as in awaitLiveFeedReady. A call with a stop made
-        // since it asked returns as a stop does, interrupted or not.
-        if (!caughtUp && stops.get() == stopsWhenAsked && Thread.currentThread().isInterrupted()) {
+        // Decided from the outcome rather than the thread's flag, since a view fold the handover ran after the wait can
+        // clear the flag or set it. Thrown for the same reason as in awaitLiveFeedReady. A call with a stop made since
+        // it asked returns as a stop does, interrupted or not.
+        if (outcome == BlockingHandover.CatchUpOutcome.INTERRUPTED && stops.get() == stopsWhenAsked) {
             throw new IllegalStateException("The catch-up of projection feed " + id + " was interrupted before it "
                     + "went live. Call catchUp() again to catch up.");
         }

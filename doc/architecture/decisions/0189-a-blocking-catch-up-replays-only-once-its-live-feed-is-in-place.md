@@ -101,8 +101,10 @@ application's to stop with `stopCatchUp()`. The wait asks once more after the fe
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
 interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
 when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. A
-`catchUp()` interrupted while it waits for a catch-up already running throws the same way, unless a `stopCatchUp()`
-came after it. On
+`catchUp()` interrupted while it waits for a catch-up already running throws an `IllegalStateException` too and leaves
+the thread interrupted, unless a `stopCatchUp()` came after it. The feed reads the interrupt from what the handover's
+`catchUpReportingOutcome` returns rather than from the thread's flag, since a fold the handover runs after the wait can
+clear the flag. On
 `CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
 retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
 
