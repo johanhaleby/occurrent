@@ -139,7 +139,8 @@ That check is narrower than a guarantee that a read is complete. It looks only a
 command that appends nothing is never checked, and a converter that disagrees for some classes passes every command
 that appends the others. A class selector reads only the events stored under the string the getter returns for that
 class now. It misses an event stored under another string, whether written before a rename or a mapper change, by an
-older converter or by another writer, and its append condition misses a concurrent write under that string. The escape
+older converter or by another writer, and its append condition misses a concurrent write under that string. Upgrading writes the same strings as before, and
+changing the string an event is written under is a separate change with its own rollout, which this ADR doesn't cover. The escape
 is a raw `DcbCriteria` that names those strings, composed with the class selector through `DecisionBoundary.anyOf(...)`
 and `DecisionBoundary.of(DcbCriteria)`. The escape reads the old events only while the converter can still decode
 them, because both DCB services decode the matched history before the decider runs. A rename keeps a decoder for the

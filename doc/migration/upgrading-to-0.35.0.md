@@ -5933,13 +5933,16 @@ constructor have the same JVM signature, so the library still links, and the cod
   a node on 0.34.0 and a node on 0.35.0 can read different events until every node runs 0.35.0.
 - **A class selector reads the type string `getCloudEventType` returns.** Before you move a decider from `DcbCriteria`
   to class selectors, check that this string equals the type string stored for every event the decider reads. Where
-  they differ, for example for events stored under an older name, keep that string in a `DcbCriteria` alternative:
+  they differ, for example for events already stored under an older name, keep that string in a `DcbCriteria` alternative:
 
   ```java
   DecisionBoundary.anyOf(
           DecisionBoundary.<DomainEvent>events(ClinicianRegistered.class).taggedWith(clinician(command)),
           DecisionBoundary.of(DcbCriteria.type("ClinicianAdded").tags(clinician(command))));
   ```
+
+  Upgrading to 0.35.0 writes events under the same type strings as before. Changing the string an event is written
+  under is a separate change with its own rollout, which this guide doesn't cover.
 
   A class selector that doesn't match the stored string drops those events from the state, and a concurrent write under
   that string passes the append condition. The converter has to decode the older string too. When the string
