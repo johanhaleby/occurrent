@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -241,6 +242,76 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             assertThat(running.thread().isAlive()).as("running catch-up still waiting for the live feed").isTrue();
         } finally {
             feed.stopCatchUp();
+        }
+    }
+
+    // The fold of "2" runs on the interrupted thread while the handover delivers what buffered during the wait, and
+    // clears the flag there. A feed that read the flag after that would return as a catch-up that ran.
+    @Test
+    void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_and_leaves_the_thread_interrupted_when_the_fold_of_a_buffered_event_clears_the_interrupt() throws InterruptedException {
+        // Given
+        store.write("s", converter.toCloudEvents(List.of(new Counted("history"))));
+        List<String> folded = new CopyOnWriteArrayList<>();
+        CountDownLatch firstFoldStarted = new CountDownLatch(1);
+        CountDownLatch firstFoldMayEnd = new CountDownLatch(1);
+        AtomicReference<Thread> bufferedEventFoldedOn = new AtomicReference<>();
+        AtomicBoolean bufferedEventFoldFoundInterrupt = new AtomicBoolean();
+        MaterializedView<Counted> view = event -> {
+            folded.add(event.eventId());
+            if (event.eventId().equals("1")) {
+                firstFoldStarted.countDown();
+                awaitLatch(firstFoldMayEnd);
+            } else if (event.eventId().equals("2")) {
+                bufferedEventFoldedOn.set(Thread.currentThread());
+                bufferedEventFoldFoundInterrupt.set(Thread.interrupted());
+            }
+        };
+        CheckpointStorage marker = new InMemoryCheckpointStorage();
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
+        feed.liveFeedReady();
+        feed.goLive();
+        callOnAnotherThread("live-delivery", () -> feed.acceptAndWait(new Counted("1")));
+        assertThat(awaitLatch(firstFoldStarted)).as("first live event reached its fold").isTrue();
+        AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
+        Called catchUp = callOnAnotherThread("interrupted-catch-up", () -> {
+            try {
+                feed.catchUp();
+            } catch (IllegalStateException e) {
+                interruptedWhenThrown.set(Thread.currentThread().isInterrupted());
+                throw e;
+            }
+        });
+
+        try {
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+
+            // When
+            catchUp.thread().interrupt();
+            // Released after the interrupt, so the catch-up is interrupted while the first fold is still in flight
+            firstFoldMayEnd.countDown();
+            catchUp.thread().join(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting for the live delivery after the interrupt").isFalse();
+            assertThat(catchUp.failure()).as("what the interrupted catchUp() threw").isInstanceOf(IllegalStateException.class);
+            assertThat(bufferedEventFoldedOn.get()).as("thread the buffered event was folded on").isSameAs(catchUp.thread());
+            assertThat(bufferedEventFoldFoundInterrupt).as("interrupt found by the fold of the buffered event").isTrue();
+            assertThat(interruptedWhenThrown).as("thread interrupted when catchUp() threw").isTrue();
+            assertThat(folded).as("events folded").doesNotContain("history");
+            assertThat(marker.exists(FEED_ID)).as("marker written by the interrupted catch-up").isFalse();
+        } finally {
+            firstFoldMayEnd.countDown();
+        }
+    }
+
+    private static boolean awaitLatch(CountDownLatch latch) {
+        try {
+            return latch.await(10, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
