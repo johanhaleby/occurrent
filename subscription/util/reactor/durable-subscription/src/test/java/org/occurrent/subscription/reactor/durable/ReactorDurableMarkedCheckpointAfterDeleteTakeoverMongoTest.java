@@ -64,11 +64,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
@@ -76,10 +76,14 @@ import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
  * A subscribe that takes over the delete a cancel of the same id started writes its positions on the condition
  * {@code notOlderThan(v + 2)}, where {@code v} is the version the delete read. The MongoDB checkpoint storage refuses
  * such a save while another node's start position has moved the stored position earlier, and
- * {@code ReactorMongoSubscriptionModel} runs the action again for as long as the save is refused. The model saves the
- * position again with no condition when the refusal is for that mark, which removes the mark and keeps the stored
- * version, so the delete is still fenced off. A refusal for a newer stored version is not for the mark, and is left
- * alone.
+ * {@code ReactorMongoSubscriptionModel} runs the action again for as long as the save is refused. When the refusal is
+ * for that mark, the model stores nothing and goes on delivering, so the earlier position stays stored and nothing
+ * another writer stored after the refusal is replaced. A refusal for a newer stored version is not for the mark, and
+ * is left alone.
+ * <p>
+ * When the other node moves the stored position earlier while the cancel's delete is under way, the write back and the
+ * start position of the subscribe are refused by the mark. The model then stores the version of its position writes
+ * with the earlier position, so the delete, which is conditional on {@code v}, can't remove it.
  */
 @Testcontainers
 @Timeout(120)
@@ -134,37 +138,80 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
     }
 
     @Test
-    void a_save_refused_for_a_start_position_that_moved_the_stored_position_earlier_after_a_delete_takeover_is_saved_without_a_condition_and_still_fenced_off_from_the_delete() {
+    void a_save_refused_for_a_start_position_that_moved_the_stored_position_earlier_after_a_delete_takeover_stores_nothing_and_delivery_goes_on() {
         // Given
         long v = subscribedAgainWhileTheDeleteIsHeld();
         List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), recording(delivered)).waitUntilStarted().block(TIMEOUT);
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the write version once the subscribe that took the delete over has written its start").isEqualTo(v + 2));
-        BsonTimestamp earlier = new BsonTimestamp(1, 1);
+        Checkpoint earlier = new MongoOperationTimeCheckpoint(new BsonTimestamp(1, 1));
+        Checkpoint governing = storage.resolveFirstCheckpointRace(SUBSCRIPTION_ID, earlier).block(TIMEOUT);
+        assertThat(governing).as("the checkpoint that governs after another node's start at an operation time earlier than the first position").isEqualTo(earlier);
 
         // When
-        Checkpoint governing = storage.resolveFirstCheckpointRace(SUBSCRIPTION_ID, new MongoOperationTimeCheckpoint(earlier)).block(TIMEOUT);
-        Document marked = storedDocument();
-        assertThat(governing).as("the checkpoint that governs after another node's start at an operation time earlier than the first position").isEqualTo(new MongoOperationTimeCheckpoint(earlier));
-        assertThat(marked.getBoolean("positionMovedEarlier")).as("the mark in %s", marked).isTrue();
-        assertThat(((Number) marked.get("version")).longValue()).as("the version stored with the mark in %s", marked).isEqualTo(v + 2);
-        CloudEvent next = event("next");
-        eventStore.write("stream-next", Flux.just(next)).block(TIMEOUT);
+        eventStore.write("stream-next", Flux.just(event("next"))).block(TIMEOUT);
+        eventStore.write("stream-after", Flux.just(event("after"))).block(TIMEOUT);
 
         // Then
-        await().atMost(TIMEOUT).until(() -> delivered.stream().anyMatch(event -> event.getId().equals("next")));
-        Checkpoint nextCheckpoint = checkpointOf(delivered, "next");
-        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(storedCheckpoint()).as("the checkpoint stored after the event, with the mark refusing its save, delivered %s", ids(delivered)).isEqualTo(nextCheckpoint.asString()));
-        await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(ids(delivered).stream().filter("next"::equals).count()).as("how many times the event was delivered, %s", ids(delivered)).isEqualTo(1));
+        await().atMost(TIMEOUT).until(() -> delivered.stream().anyMatch(event -> event.getId().equals("after")));
+        assertThat(ids(delivered)).as("the events delivered, each once, by the time the one after the refused save is delivered").containsExactly("next", "after");
         Document stored = storedDocument();
-        assertThat(stored.containsKey("positionMovedEarlier")).as("the mark in %s once the save landed", stored).isFalse();
-        assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the version stored, which the save without a condition keeps").isEqualTo(v + 2);
-        assertThatThrownBy(() -> storage.delete(SUBSCRIPTION_ID, CheckpointWriteCondition.notOlderThan(v)).block(TIMEOUT))
-                .as("the delete the cancel tried, after the save")
-                .isInstanceOf(CheckpointWriteConditionNotFulfilledException.class);
-        assertThatThrownBy(() -> storage.save(SUBSCRIPTION_ID, new StringBasedCheckpoint("write-back"), CheckpointWriteCondition.notOlderThan(v + 1)).block(TIMEOUT))
-                .as("the write back the takeover stopped, after the save")
-                .isInstanceOf(CheckpointWriteConditionNotFulfilledException.class);
+        assertThat(storage.read(SUBSCRIPTION_ID).block(TIMEOUT)).as("the checkpoint stored in %s", stored).isEqualTo(earlier);
+        assertThat(stored.get("positionMovedEarlier")).as("the mark in %s", stored).isEqualTo(true);
+        assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the version stored in %s", stored).isEqualTo(v + 2);
+    }
+
+    @Test
+    void a_checkpoint_another_writer_stored_at_a_higher_version_after_a_save_was_refused_for_a_start_position_that_moved_the_stored_position_earlier_is_not_replaced() {
+        // Given
+        long v = subscribedAgainWhileTheDeleteIsHeld();
+        List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), recording(delivered)).waitUntilStarted().block(TIMEOUT);
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the write version once the subscribe that took the delete over has written its start").isEqualTo(v + 2));
+        Checkpoint earlier = new MongoOperationTimeCheckpoint(new BsonTimestamp(1, 1));
+        assertThat(storage.resolveFirstCheckpointRace(SUBSCRIPTION_ID, earlier).block(TIMEOUT)).as("the checkpoint that governs after another node's start at an operation time earlier than the first position").isEqualTo(earlier);
+        Checkpoint another = new StringBasedCheckpoint("another-node");
+        holdingDeleteStorage.writeAfterTheNextRefusedSave(Mono.defer(() -> storage.save(SUBSCRIPTION_ID, another, CheckpointWriteCondition.notOlderThan(v + 3))));
+
+        // When
+        eventStore.write("stream-next", Flux.just(event("next"))).block(TIMEOUT);
+        eventStore.write("stream-after", Flux.just(event("after"))).block(TIMEOUT);
+
+        // Then
+        assertThat(holdingDeleteStorage.conditionalSaveAfterTheRefusalAsked()).as("a conditional save asked of storage after the refused one, delivered %s", ids(delivered)).isTrue();
+        assertThat(storedCheckpoint()).as("the checkpoint stored, which the other writer stored after the refusal").isEqualTo(another.asString());
+        assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the version stored").isEqualTo(v + 3);
+    }
+
+    @Test
+    void a_start_position_another_node_moved_earlier_while_a_cancels_delete_was_under_way_stays_stored_after_a_subscribe_took_the_delete_over_and_the_subscription_starts_from_it() {
+        // Given
+        RecordingSubscriptionModel wrapped = new RecordingSubscriptionModel("global-checkpoint");
+        model.shutdown();
+        model = new ReactorDurableSubscriptionModel(wrapped, holdingDeleteStorage);
+        Checkpoint stored = new MongoOperationTimeCheckpoint(new BsonTimestamp(900, 0));
+        storage.save(SUBSCRIPTION_ID, stored, CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        holdingDeleteStorage.holdTheNextDelete();
+        model.cancelSubscription(SUBSCRIPTION_ID);
+        assertThat(holdingDeleteStorage.deleteHeld()).as("the delete of the cancelled subscription held after it read the stored version").isTrue();
+        long v = holdingDeleteStorage.versionTheDeleteRead();
+        assertThat(storage.read(SUBSCRIPTION_ID).block(TIMEOUT)).as("the checkpoint the delete read").isEqualTo(stored);
+        Checkpoint earlier = new MongoOperationTimeCheckpoint(new BsonTimestamp(100, 0));
+        assertThat(storage.resolveFirstCheckpointRace(SUBSCRIPTION_ID, earlier).block(TIMEOUT)).as("the checkpoint that governs after another node's start at an earlier operation time").isEqualTo(earlier);
+        assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the version stored with the earlier position").isEqualTo(v);
+
+        // When
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        holdingDeleteStorage.release();
+
+        // Then
+        assertThat(holdingDeleteStorage.deleteEnded()).as("the delete of the cancelled subscription ended once released").isTrue();
+        assertThat(storage.read(SUBSCRIPTION_ID).block(TIMEOUT)).as("the checkpoint stored once the delete ended").isEqualTo(earlier);
+        assertThat(storage.writeVersion(SUBSCRIPTION_ID).block(TIMEOUT)).as("the version stored once the delete ended").isGreaterThan(v);
+        assertThat(wrapped.startedAt).as("the start positions the wrapped model was asked for").hasSize(2);
+        assertThat(wrapped.startedAt.getLast()).as("the start position of the subscribe that took the delete over")
+                .isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class, startAt -> assertThat(startAt.checkpoint).isEqualTo(earlier));
     }
 
     @Test
@@ -237,14 +284,19 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("test-event-" + id).withTime(OffsetDateTime.now()).build();
     }
 
-    // The real storage, except that the next conditional delete is held after it has been asked, which is once the model
-    // has read the version in its condition and before the delete reaches the store
+    // The real storage, except that the next conditional delete is held once the model has read the version in its
+    // condition. A write handed to it runs after the next refused save, before the model sees the refusal, as another
+    // writer's would
     private static final class HoldingDeleteStorage implements CheckpointStorage {
         private final CheckpointStorage storage;
         private final CountDownLatch deleteEntered = new CountDownLatch(1);
+        private final CountDownLatch deleteEnded = new CountDownLatch(1);
         private final AtomicLong versionTheDeleteRead = new AtomicLong(-1);
         private volatile Sinks.@Nullable Empty<Void> gate;
         private final Sinks.Empty<Void> released = Sinks.empty();
+        private final AtomicReference<@Nullable Mono<?>> writtenAfterTheNextRefusedSave = new AtomicReference<>();
+        private volatile boolean refusedSaveFollowedByAWrite;
+        private final CountDownLatch conditionalSaveAfterTheRefusal = new CountDownLatch(1);
 
         private HoldingDeleteStorage(CheckpointStorage storage) {
             this.storage = storage;
@@ -255,12 +307,11 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
         }
 
         private boolean deleteHeld() {
-            try {
-                return deleteEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(e);
-            }
+            return awaited(deleteEntered);
+        }
+
+        private boolean deleteEnded() {
+            return awaited(deleteEnded);
         }
 
         private long versionTheDeleteRead() {
@@ -269,6 +320,25 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
 
         private void release() {
             released.tryEmitEmpty();
+        }
+
+        private void writeAfterTheNextRefusedSave(Mono<?> write) {
+            writtenAfterTheNextRefusedSave.set(write);
+        }
+
+        // A conditional save after the refused one, which the model makes only once it has dealt with the refusal, since
+        // the saves of a subscription run one after another
+        private boolean conditionalSaveAfterTheRefusalAsked() {
+            return awaited(conditionalSaveAfterTheRefusal);
+        }
+
+        private static boolean awaited(CountDownLatch latch) {
+            try {
+                return latch.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
 
         @Override
@@ -280,7 +350,7 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
             gate = null;
             versionTheDeleteRead.set(notOlderThan.writeVersion());
             deleteEntered.countDown();
-            return held.asMono().then(Mono.defer(() -> storage.delete(subscriptionId, condition)));
+            return held.asMono().then(Mono.defer(() -> storage.delete(subscriptionId, condition))).doFinally(__ -> deleteEnded.countDown());
         }
 
         @Override
@@ -290,7 +360,22 @@ class ReactorDurableMarkedCheckpointAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-            return storage.save(subscriptionId, checkpoint, condition);
+            return Mono.defer(() -> {
+                        if (refusedSaveFollowedByAWrite && condition instanceof CheckpointWriteCondition.NotOlderThan) {
+                            conditionalSaveAfterTheRefusal.countDown();
+                        }
+                        return storage.save(subscriptionId, checkpoint, condition);
+                    })
+                    .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, refusal -> {
+                        @Nullable Mono<?> write = writtenAfterTheNextRefusedSave.getAndSet(null);
+                        return write == null ? Mono.error(refusal)
+                                : write.then(Mono.fromRunnable(() -> refusedSaveFollowedByAWrite = true)).then(Mono.error(refusal));
+                    });
+        }
+
+        @Override
+        public Mono<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
+            return storage.storeWriteVersion(subscriptionId, writeVersion);
         }
 
         @Override

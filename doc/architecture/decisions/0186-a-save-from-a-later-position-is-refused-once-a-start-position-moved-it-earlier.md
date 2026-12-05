@@ -47,7 +47,9 @@ P_H either.
 6. A resume at a position, in `DurableSubscriptionModel` and in the stream catch-up model, and the position a
    `DurableSubscriptionModel` stores after a lost history, are refused the same way. They store this node's version
    with the stored checkpoint first through `storeWriteVersion` and write once more, since nothing else would remove
-   the field.
+   the field. When the wrapped model's resume then throws, `DurableSubscriptionModel` puts back the checkpoint
+   `storeWriteVersion` answered, which is P_B, and not the checkpoint it read before the write, which a node that
+   stored P_B after that read would lose.
 7. A MongoDB checkpoint storage stores a `lineageOrigin` field with a checkpoint, the operation time of the first
    position its delivery started from. A write over nothing stored sets it to the operation time it writes, and
    stores none when the checkpoint it writes isn't an operation time. The exception is a `ReactorCheckpointStorage`
@@ -70,8 +72,12 @@ P_H either.
     version, since the wrapped model refuses it as a duplicate, and the version would remove the field while the running
     subscription saves from a later position.
 10. When the field refuses the `notOlderThan` save that `ReactorDurableSubscriptionModel` makes after a subscribe took
-    over the checkpoint delete of a cancel of the same id, the model logs a warning and saves the checkpoint once more
-    with `any()`. A refusal with a newer stored version is handled as before.
+    over the checkpoint delete of a cancel of the same id, the model logs a warning, stores nothing and goes on
+    delivering. When the field refuses the takeover's write of the checkpoint the delete read, or of the position the
+    subscription starts from, the model stores the version of that write with the stored checkpoint through the new
+    reactor `CheckpointStorage.storeWriteVersion`, which `ReactorCheckpointStorage` implements as the blocking MongoDB
+    storages do, and the subscription starts from the checkpoint it answers. A refusal with a newer stored version is
+    handled as before.
 
 A version bump, a compare-and-set of the stored position, and never moving a position stored with a version earlier were
 considered and rejected.
@@ -86,10 +92,13 @@ log, until something pauses and resumes it.
 A save with `any()`, which a `DurableSubscriptionModel` without a version source writes, isn't refused and removes the
 field. Such a node has no fence against an older lease either. The reactor `ReactorDurableSubscriptionModel` saves an
 event's checkpoint with `any()`, except after a subscribe took over the checkpoint delete of a cancel of the same id.
-That save is `notOlderThan` the version the takeover writes, and without item 10 `ReactorMongoSubscriptionModel` would
-retry its delivery, and run the handler for the same event again, for as long as the field stays stored. The save with
-`any()` keeps the stored version, so the delete and the write back of the takeover are still refused. On the reactor
-stack B starts from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and
+That save is `notOlderThan` the version the takeover writes, and if the refusal failed the delivery,
+`ReactorMongoSubscriptionModel` would retry it, and run the handler for the same event again, for as long as the field
+stays stored. A save once more with `any()` would store a position after P_B and replace a checkpoint another writer
+stored at a higher version in between, so item 10 stores nothing, and P_B stays stored with the field until B's
+next save. The cancel's delete is conditional on the version it read, which is below the takeover's. When B stores
+P_B over the checkpoint the delete read, P_B keeps that version, and the field refuses the takeover's write back and
+its write of the start position, so without the version item 10 stores, the delete would still remove P_B. On the reactor stack B starts from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and
 P_H. When B stops
 before it has delivered them all and a save of H's is the last one stored, B's next start resumes after P_H, and no
 node delivers the events between P_B and P_H that B hadn't reached. On the reactor stack 0.34.0 skips those events the

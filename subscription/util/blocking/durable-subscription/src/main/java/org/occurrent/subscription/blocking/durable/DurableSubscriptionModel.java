@@ -644,18 +644,23 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     // with the stored checkpoint first, which takes the refusal away and still refuses a newer version, and the write is
     // made once more. The subscription delivers from the position written, not from the one this node delivered from
     // before. After a lost history the stored position is earlier than the one whose history was lost, so no run can
-    // replay from it, and a resume there would restart from the present again and skip what this run delivers until then
-    private void saveRepositioning(String subscriptionId, Checkpoint position, CheckpointWriteCondition writeCondition) {
+    // replay from it, and a resume there would restart from the present again and skip what this run delivers until then.
+    // Answers the earlier position the write replaced then, which storeWriteVersion read in the same atomic write that
+    // stored the version, and empty when the first write went through
+    private Optional<Checkpoint> saveRepositioning(String subscriptionId, Checkpoint position, CheckpointWriteCondition writeCondition) {
         try {
             storage.save(subscriptionId, position, writeCondition);
+            return Optional.empty();
         } catch (CheckpointWriteConditionNotFulfilledException e) {
             if (!(writeCondition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan) || !storedPositionMovedEarlier(e, writeCondition)) {
                 throw e;
             }
-            if (storage.storeWriteVersion(subscriptionId, notOlderThan.writeVersion()).isEmpty()) {
+            Optional<Checkpoint> replaced = storage.storeWriteVersion(subscriptionId, notOlderThan.writeVersion());
+            if (replaced.isEmpty()) {
                 throw e;
             }
             storage.save(subscriptionId, position, writeCondition);
+            return replaced;
         }
     }
 
@@ -1870,6 +1875,10 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             // Stored before the resume, since an event delivered after the resume writes a newer checkpoint that this
             // write would otherwise overwrite
             Checkpoint previous = storage.read(subscriptionId);
+            // What a put-back after a failed resume stores. The earlier position the write replaced instead, when
+            // another node's start position moved the stored position earlier after the read, so the put-back
+            // doesn't store the later one read here over it
+            AtomicReference<@Nullable Checkpoint> replaced = new AtomicReference<>(previous);
             CheckpointWriteCondition writeCondition = writeConditionFor(subscriptionId);
             // A handler the pause stopped waiting for can still return and save the checkpoint of its event over the
             // position stored here, so that save is refused from this write on. It waits for the saveLocks held over
@@ -1879,13 +1888,13 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             // that took it before the move is refused, and one that took it after reads what the write left
             try {
                 underLocks(saveLocksOf(writing), () -> {
-                    // Noted before the write, since a put-back after a failed resume stores the checkpoint read here
+                    // Noted before the write, since a put-back after a failed resume stores the checkpoint it replaced
                     // with this version, and a later plain resume mustn't take that for another holder's
                     if (writeCondition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan) {
                         writing.forEach(registration -> registration.mayStoreThisNodesWriteVersion(notOlderThan.writeVersion()));
                     }
                     try {
-                        saveRepositioning(subscriptionId, position, writeCondition);
+                        saveRepositioning(subscriptionId, position, writeCondition).ifPresent(replaced::set);
                     } catch (Throwable failure) {
                         writing.forEach(CheckpointRegistration::repositioning);
                         writing.forEach(registration -> registration.repositionMayBeStored(position, previous));
@@ -1894,7 +1903,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                         wroteTo(subscriptionId);
                     }
                     writing.forEach(CheckpointRegistration::repositioning);
-                    writing.forEach(registration -> registration.repositionStored(position, previous));
+                    writing.forEach(registration -> registration.repositionStored(position, replaced.get()));
                 });
             } finally {
                 // Outside the saveLocks, since deliveryLock is taken before saveLock
@@ -1906,7 +1915,8 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 // Throwable, since a wrapped model written in Kotlin can throw a checked exception. With nothing to put
                 // back the new position stays, since a delete could remove a checkpoint written after the resume
                 // started, and a restart with nothing stored subscribes at the wrapped model's default
-                if (previous == null) {
+                @Nullable Checkpoint toPutBack = replaced.get();
+                if (toPutBack == null) {
                     throw e;
                 }
                 // Under the deliveryLocks too, so no delivery ends between learning what is stored and deciding from it
@@ -1914,10 +1924,10 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 List<ReentrantLock> locks = new ArrayList<>(deliveryLocksOf(writing));
                 locks.addAll(saveLocksOf(writing));
                 underLocks(locks, () -> {
-                    boolean putBackStored = putBack(subscriptionId, previous, writeCondition, e);
+                    boolean putBackStored = putBack(subscriptionId, toPutBack, writeCondition, e);
                     writing.forEach(CheckpointRegistration::puttingBack);
                     if (putBackStored) {
-                        writing.forEach(registration -> registration.stored(previous));
+                        writing.forEach(registration -> registration.stored(toPutBack));
                     } else {
                         // Unknown also when the put-back was refused, since its condition is the one the position was
                         // just written with, so another lease holder has written since
