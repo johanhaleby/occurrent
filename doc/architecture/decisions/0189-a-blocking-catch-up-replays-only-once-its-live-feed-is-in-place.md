@@ -74,9 +74,12 @@ cancel ended doesn't launch the replay a later `subscribePaused(id, ..)` holds b
 stopped wait that gave up its id before any start, the subscription is in the state a stopped replay puts it in, with
 its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits again. A cancel removes
 the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only a `stopCatchUp()` made
-after the count of every `catchUp()` so far ends the wait, so a later `catchUp()` on the same feed still replays. The
-handover runs the catch-ups the view asked for from its folds as one replay, through the replay of the one that
-reached it last, and that one can have counted before a stop that another one in the same replay came after. The
+after the count of every `catchUp()` in the waiting replay ends the wait. The handover runs the catch-ups the view
+asked for from its folds as one replay, through the replay of the one that reached it last, and that one can have
+counted before a stop that another one in the same replay came after, so the wait asks the handover whether any
+catch-up in the replay came after the last stop. A `catchUp()` on another thread waits for the replay before it to
+end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
+own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
 `@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
 it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
@@ -97,7 +100,9 @@ application's to stop with `stopCatchUp()`. The wait asks once more after the fe
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
 interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
-when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. On
+when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. A
+`catchUp()` interrupted while it waits for a catch-up already running throws the same way, unless a `stopCatchUp()`
+came after it. On
 `CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
 retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
 
