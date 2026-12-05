@@ -32,21 +32,46 @@ import java.util.List;
  * {@code Function<C, DecisionBoundary<E>>} now, so a criteria function stops compiling in the constructor, and
  * {@code from} takes the same three arguments and keeps the {@code DcbCriteria} it returns as it is. Explicit type
  * arguments move to the call, {@code DcbDecider.<C, S, E>from(...)}. A record pattern on {@code DcbDecider} is left
- * alone, since what its second binding is used for is a judgement about the code that follows it. Java only, a Kotlin
- * caller needs the manual steps in doc/migration/upgrading-to-0.35.0.md.
+ * alone, since what its second binding is used for is a judgement about the code that follows it. A constructor call
+ * whose second argument returns a {@code DecisionBoundary} is 0.35.0 code already and is left alone too. Java only, a
+ * Kotlin caller needs the manual steps in doc/migration/upgrading-to-0.35.0.md.
  */
 public class MigrateDcbDeciderConstructor extends Recipe {
 
     private static final String DCB_DECIDER = "org.occurrent.dsl.dcb.DcbDecider";
+    private static final String DECISION_BOUNDARY = "org.occurrent.dsl.dcb.DecisionBoundary";
 
     // JavaTemplate parses the template with its own parser, which doesn't see the classpath of the source being
-    // migrated, so DcbDecider.from is taught to it here. Only from has to bind
+    // migrated, so DcbDecider.from is taught to it here. The parameters have the real signature's types, because on
+    // JDK 25 a from whose S and E appear in no parameter leaves the rewritten call without a type
     private static final String DCB_DECIDER_STUB = """
             package org.occurrent.dsl.dcb;
-            public record DcbDecider<C, S, E>(Object decider, java.util.function.Function<C, ?> boundary, Object tags) {
-                public static <C, S, E> DcbDecider<C, S, E> from(Object decider, java.util.function.Function<C, ?> criteria, Object tags) {
+
+            import org.occurrent.application.service.dcb.TagGenerator;
+            import org.occurrent.dsl.decider.Decider;
+            import org.occurrent.eventstore.api.dcb.DcbCriteria;
+
+            import java.util.function.Function;
+
+            public record DcbDecider<C, S, E>(Decider<C, S, E> decider, Function<C, ?> boundary, TagGenerator<E> tags) {
+                public static <C, S, E> DcbDecider<C, S, E> from(Decider<C, S, E> decider, Function<C, DcbCriteria> criteria, TagGenerator<E> tags) {
                     return null;
                 }
+            }
+            """;
+    private static final String DECIDER_STUB = """
+            package org.occurrent.dsl.decider;
+            public interface Decider<C, S, E> {
+            }
+            """;
+    private static final String TAG_GENERATOR_STUB = """
+            package org.occurrent.application.service.dcb;
+            public interface TagGenerator<E> {
+            }
+            """;
+    private static final String DCB_CRITERIA_STUB = """
+            package org.occurrent.eventstore.api.dcb;
+            public interface DcbCriteria {
             }
             """;
 
@@ -61,7 +86,8 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                "`DcbCriteria` function passed to the canonical constructor stops compiling. This rewrites " +
                "`new DcbDecider<>(decider, criteria, tags)` into `DcbDecider.from(decider, criteria, tags)`, which takes the same " +
                "arguments and reads, appends and keys snapshots with the same `DcbCriteria`. Explicit type arguments move to the " +
-               "call. A record pattern on `DcbDecider` is left alone. See doc/migration/upgrading-to-0.35.0.md. Java only, a " +
+               "call. A record pattern on `DcbDecider` is left alone, and so is a constructor call whose second argument returns a " +
+               "`DecisionBoundary`, which is 0.35.0 code already. See doc/migration/upgrading-to-0.35.0.md. Java only, a " +
                "Kotlin caller needs the manual steps instead.";
     }
 
@@ -82,17 +108,17 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                     type = parameterized.getClazz().getType();
                     typeArguments = parameterized.getPadding().getTypeParameters();
                 }
-                if (!TypeUtils.isOfClassType(type, DCB_DECIDER)) {
+                List<Expression> args = n.getArguments();
+                if (!TypeUtils.isOfClassType(type, DCB_DECIDER) || returnsDecisionBoundary(args.get(1))) {
                     return n;
                 }
 
-                List<Expression> args = n.getArguments();
                 // A qualified constructor call stays qualified, since the file may import no DcbDecider or another one
                 J rawClazz = clazz instanceof J.ParameterizedType parameterized ? parameterized.getClazz() : clazz;
                 String receiver = rawClazz instanceof J.FieldAccess ? DCB_DECIDER : "DcbDecider";
                 J.MethodInvocation from = JavaTemplate.builder(receiver + ".from(#{any()}, #{any()}, #{any()})")
                         .imports(DCB_DECIDER)
-                        .javaParser(JavaParser.fromJavaVersion().dependsOn(DCB_DECIDER_STUB))
+                        .javaParser(JavaParser.fromJavaVersion().dependsOn(DCB_DECIDER_STUB, DECIDER_STUB, TAG_GENERATOR_STUB, DCB_CRITERIA_STUB))
                         .build()
                         .apply(new Cursor(getCursor().getParentOrThrow(), n), n.getCoordinates().replace(),
                                 args.get(0).withPrefix(Space.EMPTY), args.get(1), args.get(2));
@@ -101,6 +127,13 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                     from = from.getPadding().withTypeParameters(typeArguments);
                 }
                 return from.withPrefix(n.getPrefix());
+            }
+
+            // A function returning a DecisionBoundary is 0.35.0 code already, and from doesn't accept one
+            private boolean returnsDecisionBoundary(Expression boundary) {
+                return boundary.getType() instanceof JavaType.Parameterized function
+                       && function.getTypeParameters().size() == 2
+                       && TypeUtils.isAssignableTo(DECISION_BOUNDARY, function.getTypeParameters().get(1));
             }
 
             // rewrite-kotlin represents a Kotlin call with the same J nodes the Java LST uses, and K.CompilationUnit
