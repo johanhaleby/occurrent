@@ -31,7 +31,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
-import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
@@ -50,8 +49,6 @@ import java.util.UUID;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * {@code resolveFirstCheckpointRace} against a real replica set on the reactor stack. The comparison itself is the
@@ -143,71 +140,6 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
     }
 
     @Test
-    void a_resume_token_save_from_a_later_position_is_refused_once_a_start_position_moved_the_stored_position_earlier() {
-        storage.save(subscriptionId, operationTimeCheckpoint(900), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        assertThatThrownBy(() -> storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT))
-                .isInstanceOfSatisfying(CheckpointWriteConditionNotFulfilledException.class,
-                        refusal -> assertThat(refusal.storedVersion).as("stored version of the refusal").hasValue(3L));
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).as("stored checkpoint").isEqualTo(operationTimeCheckpoint(100).asString());
-        assertThat(storage.writeVersion(subscriptionId).block(TIMEOUT)).as("stored version").isEqualTo(3L);
-    }
-
-    @Test
-    void an_operation_time_save_from_a_later_position_is_refused_once_a_start_position_moved_the_stored_position_earlier() {
-        storage.save(subscriptionId, operationTimeCheckpoint(900), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        assertThatThrownBy(() -> storage.save(subscriptionId, operationTimeCheckpoint(950), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT))
-                .isInstanceOf(CheckpointWriteConditionNotFulfilledException.class);
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).as("stored checkpoint").isEqualTo(operationTimeCheckpoint(100).asString());
-    }
-
-    @Test
-    void a_generic_checkpoint_save_is_not_refused_once_a_start_position_moved_the_stored_position_earlier() {
-        storage.save(subscriptionId, operationTimeCheckpoint(900), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        storage.save(subscriptionId, new StringBasedCheckpoint("generic"), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).isEqualTo("generic");
-    }
-
-    @Test
-    void a_write_that_goes_through_takes_the_refusal_away() {
-        storage.save(subscriptionId, operationTimeCheckpoint(900), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        storage.save(subscriptionId, operationTimeCheckpoint(100), CheckpointWriteCondition.any()).block(TIMEOUT);
-        Throwable thrown = catchThrowable(() -> storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT));
-
-        assertThat(thrown).as("thrown by a save from the later position once a write went through").isNull();
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).as("stored checkpoint").isEqualTo(resumeTokenCheckpoint().asString());
-    }
-
-    @Test
-    void a_resolution_that_does_not_move_the_stored_position_earlier_leaves_a_save_from_a_later_position_allowed() {
-        storage.save(subscriptionId, operationTimeCheckpoint(100), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(900)).block(TIMEOUT);
-
-        storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).isEqualTo(resumeTokenCheckpoint().asString());
-    }
-
-    @Test
-    void a_resolution_that_writes_into_an_empty_subscription_leaves_a_save_from_a_later_position_allowed() {
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(3)).block(TIMEOUT);
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).isEqualTo(resumeTokenCheckpoint().asString());
-    }
-
-    @Test
     void a_write_of_an_operation_time_over_nothing_stored_sets_the_lineage_origin_to_it() {
         storage.save(subscriptionId, operationTimeCheckpoint(300)).block(TIMEOUT);
 
@@ -231,7 +163,7 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
     }
 
     @Test
-    void a_stored_resume_token_whose_lineage_began_later_than_the_candidate_is_replaced_by_it_and_marked() {
+    void a_stored_resume_token_whose_lineage_began_later_than_the_candidate_is_replaced_by_it_without_a_mark() {
         storage.save(subscriptionId, operationTimeCheckpoint(900)).block(TIMEOUT);
         storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
         Checkpoint candidate = operationTimeCheckpoint(100);
@@ -243,19 +175,7 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
                 .as("the earlier position governs, so the events between it and the token's line of delivery are not skipped")
                 .isEqualTo(candidate.asString());
         assertThat(storedDocument().get(MongoCommons.LINEAGE_ORIGIN)).isEqualTo(new BsonTimestamp(100, 0));
-        assertThat(storedDocument().get(MongoCommons.POSITION_MOVED_EARLIER)).isEqualTo(true);
-    }
-
-    @Test
-    void a_save_of_a_resume_token_is_refused_after_a_resolution_replaced_a_stored_resume_token() {
-        storage.save(subscriptionId, operationTimeCheckpoint(900)).block(TIMEOUT);
-        storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
-        storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
-
-        assertThatThrownBy(() -> storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(1)).block(TIMEOUT))
-                .isInstanceOf(CheckpointWriteConditionNotFulfilledException.class);
-
-        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).isEqualTo(operationTimeCheckpoint(100).asString());
+        assertThat(storedDocument()).doesNotContainKey(MongoCommons.POSITION_MOVED_EARLIER);
     }
 
     @Test

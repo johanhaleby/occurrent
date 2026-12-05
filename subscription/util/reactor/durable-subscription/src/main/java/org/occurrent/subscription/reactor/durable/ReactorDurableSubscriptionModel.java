@@ -1677,10 +1677,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             return Mono.empty();
                         }
                         Checkpoint checkpoint = getCheckpointOrThrowIAE(cloudEvent);
-                        return writePosition(subscriptionId, writer, checkpoint, () -> savePosition(subscriptionId, writer, checkpoint, () -> {
-                            stored.set(true);
-                            quietSaves.wrote();
-                        }), Mono.empty()).then();
+                        return writePosition(subscriptionId, writer, checkpoint, () -> savePosition(subscriptionId, writer, checkpoint)
+                                .doOnSuccess(__ -> {
+                                    stored.set(true);
+                                    quietSaves.wrote();
+                                }), Mono.empty()).then();
                     }));
             // Counted as ended once, before a completion, an error or a cancel goes on to the wrapped model, which can
             // start the next delivery from it. Under the monitor of quietSaves, so whichever comes second waits until
@@ -1726,39 +1727,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // comes after events its action skipped, see settledThen
         Mono<Boolean> goesOn = quietSaves.settled == null ? Mono.just(true) : quietSaves.settled.map(Optional::isEmpty).onErrorReturn(false);
         return goesOn.flatMap(go -> !go || !quietSaves.allowed() ? Mono.<Void>empty()
-                : writePosition(subscriptionId, writer, quietPosition, () -> savePosition(subscriptionId, writer, quietPosition, quietSaves::wrote), Mono.empty()).then());
+                : writePosition(subscriptionId, writer, quietPosition, () -> savePosition(subscriptionId, writer, quietPosition).doOnSuccess(__ -> quietSaves.wrote()), Mono.empty()).then());
     }
 
     // On the condition that the takeover of a delete of the id set for the generation, see takeOverPositionDelete, and
-    // as with no delete running otherwise. whenStored runs once the checkpoint is stored. A refusal for a start position
-    // that moved the stored position earlier stores nothing and completes, since ReactorMongoSubscriptionModel would
-    // otherwise run the action again for as long as the mark stays stored
-    private Mono<Checkpoint> savePosition(String subscriptionId, PositionWriter writer, Checkpoint checkpoint, Runnable whenStored) {
+    // as with no delete running otherwise
+    private Mono<Checkpoint> savePosition(String subscriptionId, PositionWriter writer, Checkpoint checkpoint) {
         @Nullable CheckpointWriteCondition condition = writer.takeOver.writeCondition;
-        if (condition == null) {
-            return storage.save(subscriptionId, checkpoint).doOnSuccess(__ -> whenStored.run());
-        }
-        return storage.save(subscriptionId, checkpoint, condition)
-                .doOnSuccess(__ -> whenStored.run())
-                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, refusal -> storedPositionMovedEarlier(refusal, condition)
-                        ? keepTheEarlierStartPosition(subscriptionId, checkpoint, refusal)
-                        : Mono.error(refusal));
-    }
-
-    // The MongoDB storages refuse a notOlderThan(v) save with a stored version that isn't newer than v only when a
-    // start position moved the stored position earlier. Same test as DurableSubscriptionModel
-    private static boolean storedPositionMovedEarlier(CheckpointWriteConditionNotFulfilledException refusal, CheckpointWriteCondition condition) {
-        return condition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan
-               && (refusal.storedVersion.isEmpty() || refusal.storedVersion.getAsLong() <= notOlderThan.writeVersion());
-    }
-
-    // Stores nothing, so the earlier position and its mark stay stored with the version that refused the save, and a
-    // start from the stored checkpoint delivers the events after it again rather than skipping any
-    private Mono<Checkpoint> keepTheEarlierStartPosition(String subscriptionId, Checkpoint checkpoint, CheckpointWriteConditionNotFulfilledException refusal) {
-        log.warn("The checkpoint save of subscription {} at {} was refused, since a start position moved its stored position earlier. " +
-                 "The earlier position stays stored, and this subscription goes on delivering without storing its checkpoint " +
-                 "until the mark is gone.", subscriptionId, checkpoint.asString(), refusal);
-        return Mono.empty();
+        return condition == null ? storage.save(subscriptionId, checkpoint) : storage.save(subscriptionId, checkpoint, condition);
     }
 
     // The reactor counterpart of the blocking DurableSubscriptionModel#generateStartAtPositionFrom, for the
@@ -2664,8 +2640,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     // Writes the start position read after a takeover that wrote a checkpoint back at once, at the version of the
     // position writes, so neither the try of the delete nor the write back removes or replaces it. A refusal means a
-    // checkpoint at a higher version is stored, and the subscription starts from that one, or a start position that
-    // moved the stored position earlier, and the subscription stores its version with that one and starts from it.
+    // checkpoint at a higher version is stored, and the subscription starts from that one.
     private Mono<Checkpoint> holdStartPosition(String subscriptionId, Checkpoint read, TakeOver readAfter, PositionWriter writer) {
         CheckpointWriteCondition condition = requireNonNull(readAfter.writeCondition, "writeCondition");
         return writePosition(subscriptionId, writer, read, () -> storage.save(subscriptionId, read, condition), Mono.just(read))
@@ -2677,18 +2652,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                                                                            "what storage holds, so the subscription is refused. Answer with " +
                                                                            "the checkpoint that was written, which is what " +
                                                                            "CheckpointStorage.save(..) returns it for.")))
-                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, refused -> (storedPositionMovedEarlier(refused, condition)
-                        ? holdTheEarlierStartPosition(subscriptionId, writer, read, (CheckpointWriteCondition.NotOlderThan) condition)
-                        : readStoredPosition(subscriptionId)).switchIfEmpty(Mono.error(refused)));
-    }
-
-    // Stores the version of the position writes with the earlier position in the same atomic write that answers it,
-    // so the delete, whose condition is below that version, can't remove it, and the subscription starts from it. A
-    // refusal of that write means a checkpoint at a higher version is stored, and the subscription starts from it
-    private Mono<Checkpoint> holdTheEarlierStartPosition(String subscriptionId, PositionWriter writer, Checkpoint read, CheckpointWriteCondition.NotOlderThan condition) {
-        return writePosition(subscriptionId, writer, read, () -> storage.storeWriteVersion(subscriptionId, condition.writeVersion()), Mono.empty(), false)
-                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, __ -> Mono.empty())
-                .switchIfEmpty(readStoredPosition(subscriptionId));
+                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class,
+                        refused -> readStoredPosition(subscriptionId).switchIfEmpty(Mono.error(refused)));
     }
 
     // The read above found nothing, so this is the first position recorded for this subscription id, and the write
@@ -3821,10 +3786,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // Cached, so it writes once whoever waits for it. A refusal means a newer checkpoint is stored already, written at
-    // a higher version or after the try ended, which the try does not delete, or a start position that moved the
-    // stored position earlier. The version is then stored with that earlier position in one atomic write that doesn't
-    // change the position, so the try, whose condition is below that version, can't delete it either, and the
-    // checkpoint read is not written over it. Any other failure is logged at WARN and
+    // a higher version or after the try ended, which the try does not delete. Any other failure is logged at WARN and
     // the write is tried again after a delay that about doubles, as a failed try of the delete is, so it never fails
     // what waits for it. A subscription of the id that waits for it starts once it has succeeded, see
     // takeOverPositionDelete. It ends without writing once every call that took triedBy over has given it back, which a
@@ -3833,11 +3795,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     private Mono<Void> writeBack(String subscriptionId, Checkpoint stored, CheckpointWriteCondition condition, PositionDelete triedBy) {
         return Mono.defer(() -> storage.save(subscriptionId, stored, condition))
                 .then()
-                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, refusal -> storedPositionMovedEarlier(refusal, condition)
-                        ? storage.storeWriteVersion(subscriptionId, ((CheckpointWriteCondition.NotOlderThan) condition).writeVersion())
-                        .then()
-                        .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, __ -> Mono.empty())
-                        : Mono.empty())
+                .onErrorResume(CheckpointWriteConditionNotFulfilledException.class, __ -> Mono.empty())
                 .retryWhen(Retry.from(retries -> retries.concatMap(retry -> {
                     // Read here, since Reactor reuses the signal once this returns
                     Throwable failure = retry.failure();

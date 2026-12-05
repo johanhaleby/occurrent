@@ -245,10 +245,6 @@ public interface CheckpointStorage {
      * replaces it. It signals empty for any other stored resume token or generic checkpoint, including one stored
      * without that operation time, as an older Occurrent version stores every checkpoint. ADR 186 says when 0.35.0
      * stores one without it. See ADR 130 and ADR 186.
-     * <p>
-     * When {@code candidate} replaces a stored checkpoint, {@code ReactorCheckpointStorage} also stores a mark with
-     * it, and refuses a {@code notOlderThan} save of a resume token or an operation time while the mark is stored, as
-     * the blocking MongoDB storages do. A write that replaces the stored checkpoint removes the mark.
      *
      * @param subscriptionId The id of the subscription whose first position is being contested
      * @param candidate      The position competing to be the subscription's first, whether a losing
@@ -257,35 +253,6 @@ public interface CheckpointStorage {
      * when this storage cannot compare the two
      */
     default Mono<Checkpoint> resolveFirstCheckpointRace(String subscriptionId, Checkpoint candidate) {
-        return Mono.empty();
-    }
-
-    /**
-     * Stores {@code writeVersion} with the checkpoint stored for {@code subscriptionId}, whatever checkpoint that is,
-     * and answers that checkpoint. The checkpoint itself is left as it is, in the same atomic write. When nothing is
-     * stored, nothing is written and the Mono is empty, so a checkpoint that a cancel deleted isn't stored again.
-     * {@code ReactorCheckpointStorage} also removes the mark {@link #resolveFirstCheckpointRace(String, Checkpoint)}
-     * stores when it moves a position earlier, so a {@code notOlderThan(writeVersion)} save is allowed again.
-     * <p>
-     * {@code ReactorDurableSubscriptionModel} calls this when the mark refuses the write that a subscribe makes after
-     * it took over the checkpoint delete of a cancel of the same id. The version it stores is above the one the delete
-     * is conditional on, so the delete can't remove the earlier position, and the subscription starts from the
-     * checkpoint this answers.
-     * <p>
-     * The write is allowed when {@link CheckpointWriteCondition#notOlderThan(long) notOlderThan(writeVersion)} would
-     * allow it. When the storage holds a newer version, nothing is written and the Mono signals
-     * {@link CheckpointWriteConditionNotFulfilledException}.
-     * <p>
-     * The default signals an empty Mono and writes nothing. {@code ReactorCheckpointStorage} overrides this method.
-     *
-     * @param subscriptionId The id of the subscription whose stored checkpoint gets the version
-     * @param writeVersion   The version to store with the checkpoint stored
-     * @return A Mono with the checkpoint stored for {@code subscriptionId}, now stored with {@code writeVersion}, or an
-     * empty Mono when nothing is stored or this storage doesn't store a version this way, and then nothing is written.
-     * It signals {@link CheckpointWriteConditionNotFulfilledException} if the storage holds a version newer than
-     * {@code writeVersion}, and {@link IllegalArgumentException} if {@code writeVersion} is negative
-     */
-    default Mono<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
         return Mono.empty();
     }
 }

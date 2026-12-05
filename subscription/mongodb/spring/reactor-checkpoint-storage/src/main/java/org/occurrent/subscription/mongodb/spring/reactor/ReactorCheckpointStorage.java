@@ -173,7 +173,7 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
         return mongo.getCollection(checkpointCollection)
                 .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
                         Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition, lineageOrigin)),
+                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition, lineageOrigin, false)),
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
     }
 
@@ -215,10 +215,6 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
      * without it. It signals empty for any other stored checkpoint, for one an older Occurrent version stored, and for a
      * {@code candidate} that is not a
      * {@link MongoOperationTimeCheckpoint} to begin with. See ADR 130 and ADR 186.
-     * <p>
-     * When {@code candidate} replaces a stored checkpoint, a mark is stored with it, and a
-     * {@code notOlderThan} save of a resume token or an operation time is refused until a write replaces the stored
-     * checkpoint, or the three-argument {@code resolveFirstCheckpointRace} keeps it.
      */
     @Override
     public Mono<Checkpoint> resolveFirstCheckpointRace(String subscriptionId, Checkpoint candidate) {
@@ -242,28 +238,8 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
         return mongo.getCollection(checkpointCollection)
                 .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
                         Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildFirstCheckpointRaceResolution(candidateDocument)),
+                        singletonList(MongoCommons.buildFirstCheckpointRaceResolution(candidateDocument, false)),
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
-    }
-
-    /**
-     * One {@code findOneAndUpdate} without upsert, see {@link MongoCommons#buildWriteVersionStamp(long)}, so the version
-     * is stored with the checkpoint, and the mark removed, in the same atomic write that answers the checkpoint.
-     */
-    @Override
-    public Mono<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
-        requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        if (writeVersion < 0) {
-            return Mono.error(new IllegalArgumentException("writeVersion cannot be negative, was " + writeVersion));
-        }
-        return mongo.getCollection(checkpointCollection)
-                .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
-                        Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildWriteVersionStamp(writeVersion)),
-                        new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(false))))
-                .retryWhen(retry)
-                // Interpreted outside retryWhen, so a refusal is signalled once and never retried
-                .flatMap(afterDocument -> Mono.justOrEmpty(MongoCommons.interpretWriteVersionStamp(subscriptionId, afterDocument, writeVersion)));
     }
 
     private static Retry defaultRetry() {

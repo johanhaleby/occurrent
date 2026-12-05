@@ -27,8 +27,8 @@ import java.util.StringJoiner;
  * A {@code CheckpointStorage} refused a checkpoint write because its {@link CheckpointWriteCondition} was not met.
  * <p>
  * Most often this means the node that attempted the write is not the one the stored version belongs to, because its
- * lease moved to another node while it was still delivering. With the MongoDB checkpoint storages it can also mean
- * that another node's start position moved the stored position earlier, see
+ * lease moved to another node while it was still delivering. With the native and Spring blocking MongoDB checkpoint
+ * storages it can also mean that another node's start position moved the stored position earlier, see
  * {@link CheckpointWriteCondition#notOlderThan(long)}, and the stored version is then not newer than the version of the
  * write. Either way it is the state of another machine rather than a
  * mistake in the calling code, so unlike {@code WriteConditionNotFulfilledException} on the event store side,

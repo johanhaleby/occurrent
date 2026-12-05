@@ -717,9 +717,8 @@ There is no OpenRewrite recipe for this.
 
 An application whose blocking `DurableSubscriptionModel` has a `CheckpointWriteVersionSource` and stores its
 checkpoints in `NativeMongoCheckpointStorage` or `SpringMongoCheckpointStorage`, with the same subscription started on
-more than one node, as under `CompetingConsumerSubscriptionModel`. Compiles unchanged. `ReactorCheckpointStorage`
-refuses the same saves. `ReactorDurableSubscriptionModel` makes one only after a cancel of the id whose checkpoint
-delete a subscribe of the same id took over, and then stores nothing, as below.
+more than one node, as under `CompetingConsumerSubscriptionModel`. Compiles unchanged. The reactor stack refuses no
+such save, as in 0.34.0.
 
 ### What changes
 
@@ -727,7 +726,7 @@ Node H stores its first position and its version, and delivers from that positio
 subscription at the present, at an earlier position, B's position is stored and keeps H's version. In 0.34.0 the next
 save of H stored a later position over B's, and no node delivered the events between the two.
 
-From 0.35.0 the MongoDB checkpoint storages refuse that save. A `notOlderThan` write of a resume token or an operation
+From 0.35.0 the native and Spring MongoDB checkpoint storages refuse that save. A `notOlderThan` write of a resume token or an operation
 time throws `CheckpointWriteConditionNotFulfilledException`, with a stored version that isn't newer than the version
 of the write, until a write replaces the stored checkpoint. Storing a version with the stored checkpoint, as a plain
 `resumeSubscription(id)` does, ends the refusal too.
@@ -743,18 +742,10 @@ model stores after a lost change stream history, store this node's version with 
 refuses them this way, and write once more. When the wrapped model's resume then throws, the durable model puts back
 the checkpoint it stored the version with, B's position, and not the one it read before B's position was stored.
 
-`ReactorDurableSubscriptionModel` saves its checkpoints with `CheckpointWriteCondition.any()`, which isn't refused and
-removes the mark, so on the reactor stack H's next save stores its later position over B's, as in 0.34.0. B starts
-from its earlier position and delivers the events between the two, but when B stops before it has delivered them all
-and a save of H's is the last one stored, the events B hadn't delivered are skipped.
-[#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks that. The model saves with `notOlderThan` only
-after a cancel whose checkpoint delete a subscribe of the same id on that node took over. When the storage refuses
-that save this way, the model logs a warning, stores nothing and goes on delivering, so B's position stays stored.
-When the storage refuses the takeover's write of the checkpoint the delete read, or of the position the subscription
-starts from, this way, the model stores its version with B's position through the new reactor
-`CheckpointStorage.storeWriteVersion(subscriptionId, writeVersion)`, so the delete can't remove it, and the
-subscription starts from it. `ReactorCheckpointStorage` implements it. A reactor `CheckpointStorage` of your own
-compiles unchanged, and its default answers empty and writes nothing.
+`ReactorCheckpointStorage` refuses no such save, so on the reactor stack H's next save stores its later position over
+B's, as in 0.34.0. B starts from its earlier position and delivers the events between the
+two, but when B stops before it has delivered them all and a save of H's is the last one stored, the events B hadn't
+delivered are skipped. [#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks that.
 
 ### What to do
 
@@ -790,8 +781,9 @@ time, and every other write keeps the stored one.
 Node H stores its first position and then the resume token of an event it delivered. Node B read an earlier position
 before that and stores it only now. In 0.34.0 the two-argument `resolveFirstCheckpointRace` answered empty for H's
 resume token, B kept it, and no node delivered the events between B's position and H's. From 0.35.0 the call writes
-B's position over the resume token when its `lineageOrigin` is later than B's position, stores the
-`positionMovedEarlier` mark with it, and answers B's position. That mark refuses H's next `notOlderThan` save, as
+B's position over the resume token when its `lineageOrigin` is later than B's position, and answers B's position. The
+native and Spring storages also store the `positionMovedEarlier` mark with it, which refuses H's next `notOlderThan`
+save, as
 [a save from a later position is refused once a start position moved it earlier](#a-save-from-a-later-position-is-refused-once-a-start-position-moved-it-earlier)
 describes. B starts there. The
 three-argument `resolveFirstCheckpointRace` compares the same way.

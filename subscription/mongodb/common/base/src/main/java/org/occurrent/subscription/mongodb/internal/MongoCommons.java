@@ -90,7 +90,8 @@ public class MongoCommons {
      * over a stored checkpoint, and that {@link #buildConditionalCheckpointWrite(Document, CheckpointWriteCondition)}
      * refuses a {@link CheckpointWriteCondition#notOlderThan(long)} write of a change stream position for while it is
      * stored. A node holding the version stored with the later checkpoint may already have delivered from it, and its
-     * next save would skip the events between the two positions. Any write that replaces the document drops it.
+     * next save would skip the events between the two positions. Any write that replaces the document drops it. The
+     * native and Spring blocking storages store it, and {@code ReactorCheckpointStorage} neither stores nor checks it.
      */
     public static final String POSITION_MOVED_EARLIER = "positionMovedEarlier";
     /**
@@ -315,24 +316,28 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition) {
-        return buildConditionalCheckpointWrite(newCheckpointDocument, condition, null);
+        return buildConditionalCheckpointWrite(newCheckpointDocument, condition, null, true);
     }
 
     /**
      * As {@link #buildConditionalCheckpointWrite(Document, CheckpointWriteCondition)}, except that a write over nothing
      * stored takes {@code lineageOriginOverNothingStored} as its {@link #LINEAGE_ORIGIN} when it isn't {@code null}.
-     * A write over a stored checkpoint keeps the stored origin either way.
+     * A write over a stored checkpoint keeps the stored origin either way. When {@code keepsPositionMovedEarlierMark} is
+     * {@code false}, a stored {@link #POSITION_MOVED_EARLIER} refuses no write. {@code ReactorCheckpointStorage} passes
+     * {@code false}.
      *
      * @param newCheckpointDocument          The document {@link #generateCheckpointDocument(String, Checkpoint)} built for the checkpoint being written
      * @param condition                      The condition the write is subject to
      * @param lineageOriginOverNothingStored The origin read with that checkpoint, or {@code null} to take it from the operation time written
+     * @param keepsPositionMovedEarlierMark  Whether a stored {@link #POSITION_MOVED_EARLIER} refuses a {@code notOlderThan} write of a change stream position
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
-    public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition, @Nullable BsonTimestamp lineageOriginOverNothingStored) {
+    public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition, @Nullable BsonTimestamp lineageOriginOverNothingStored,
+                                                           boolean keepsPositionMovedEarlierMark) {
         WriteDecision decision = switch (condition) {
             // Always allowed, the stored version (if any) carries forward untouched.
             case CheckpointWriteCondition.Any any -> new WriteDecision(Boolean.TRUE, versionCarriedForwardExpr());
-            case CheckpointWriteCondition.NotOlderThan notOlderThan -> new WriteDecision(isChangeStreamPosition(newCheckpointDocument)
+            case CheckpointWriteCondition.NotOlderThan notOlderThan -> new WriteDecision(keepsPositionMovedEarlierMark && isChangeStreamPosition(newCheckpointDocument)
                     ? new Document("$and", asList(notOlderThanIsAllowedExpr(notOlderThan.writeVersion()), fieldIsMissingExpr(POSITION_MOVED_EARLIER)))
                     : notOlderThanIsAllowedExpr(notOlderThan.writeVersion()), notOlderThan.writeVersion());
             case CheckpointWriteCondition.IfAbsent ifAbsent -> new WriteDecision(ifAbsentIsAllowedExpr(), versionCarriedForwardExpr());
@@ -443,18 +448,34 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildFirstCheckpointRaceResolution(Document candidateDocument) {
+        return buildFirstCheckpointRaceResolution(candidateDocument, true);
+    }
+
+    /**
+     * As {@link #buildFirstCheckpointRaceResolution(Document)}, except that a write over a stored checkpoint stores
+     * {@link #POSITION_MOVED_EARLIER} only when {@code keepsPositionMovedEarlierMark} is {@code true}.
+     * {@code ReactorCheckpointStorage} passes {@code false}.
+     *
+     * @param candidateDocument             The document {@link #generateCheckpointDocument(String, Checkpoint)} built for
+     *                                      the candidate position, which must contain {@link #OPERATION_TIME}
+     * @param keepsPositionMovedEarlierMark Whether a write over a stored checkpoint stores {@link #POSITION_MOVED_EARLIER}
+     * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
+     */
+    public static Document buildFirstCheckpointRaceResolution(Document candidateDocument, boolean keepsPositionMovedEarlierMark) {
         Object candidateOperationTime = candidateDocument.get(OPERATION_TIME);
         Document allow = new Document("$or", asList(
                 ifAbsentIsAllowedExpr(),
                 storedLineageIsLaterThanExpr(candidateOperationTime)));
 
-        // A write over nothing stored marks nothing. A write over a stored checkpoint marks it, whatever kind of
-        // checkpoint it is, since the node that stored it may deliver from it
+        // A write over nothing stored marks nothing. A write over a stored checkpoint marks it when the storage keeps the
+        // mark, whatever kind of checkpoint it is, since the node that stored it may deliver from it
         Document newDocumentWithVersion = new Document("$mergeObjects", asList(
                 new Document("$literal", candidateDocument),
                 new Document(WRITE_VERSION, versionCarriedForwardExpr()),
                 new Document(LINEAGE_ORIGIN, candidateOperationTime),
-                new Document(POSITION_MOVED_EARLIER, new Document("$cond", asList(ifAbsentIsAllowedExpr(), "$$REMOVE", true)))));
+                new Document(POSITION_MOVED_EARLIER, keepsPositionMovedEarlierMark
+                        ? new Document("$cond", asList(ifAbsentIsAllowedExpr(), "$$REMOVE", true))
+                        : "$$REMOVE")));
 
         Document cond = new Document("$cond", new Document(Map.of(
                 "if", allow,

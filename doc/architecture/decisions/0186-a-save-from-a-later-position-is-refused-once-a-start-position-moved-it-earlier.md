@@ -27,10 +27,12 @@ P_H either.
 
 ## Decision
 
-1. When the two-argument `resolveFirstCheckpointRace` of a MongoDB checkpoint storage writes over a stored checkpoint,
-   it stores a `positionMovedEarlier` field with the checkpoint. The native, Spring and reactor storages share this
-   through `MongoCommons`. The Redis and in-memory storages keep the default resolve, which writes nothing.
-2. A `notOlderThan` write of a resume token or an operation time is refused while that field is stored. The refusal is
+1. When the two-argument `resolveFirstCheckpointRace` of the native or Spring MongoDB checkpoint storage writes over a
+   stored checkpoint, it stores a `positionMovedEarlier` field with the checkpoint. The two share this through
+   `MongoCommons`. `ReactorCheckpointStorage` stores no such field, see Consequences. The Redis and in-memory storages
+   keep the default resolve, which writes nothing.
+2. A `notOlderThan` write of a resume token or an operation time to the native or Spring MongoDB checkpoint storage is
+   refused while that field is stored. The refusal is
    the released `CheckpointWriteConditionNotFulfilledException`, with a stored version that isn't newer than the
    version of the write. A write of a catch-up or generic checkpoint is not refused, since it doesn't go on from a
    change stream position.
@@ -60,7 +62,8 @@ P_H either.
    sets it to that operation time. Every other write keeps the stored one. A checkpoint an Occurrent version before 0.35.0 stored has none.
 8. Both `resolveFirstCheckpointRace` methods of the MongoDB storages count a stored resume token or generic checkpoint
    whose `lineageOrigin` is later than the candidate's operation time as a later first position, and write the
-   candidate over it. The two-argument one stores `positionMovedEarlier` with it, as for a later operation time. A
+   candidate over it. The two-argument one of the native and Spring storages stores `positionMovedEarlier` with it, as
+   for a later operation time. A
    stored checkpoint without `lineageOrigin` is compared as in 0.34.0.
 9. A subscribe of the blocking `DurableSubscriptionModel` at `StartAt.checkpoint(..)` of the stored checkpoint stores
     this node's version with it through `resolveFirstCheckpointRaceWithoutCreatingACheckpoint`, with that checkpoint
@@ -71,13 +74,6 @@ P_H either.
     checkpoint past the events between the two. A subscribe of an id the model already runs or holds paused stores no
     version, since the wrapped model refuses it as a duplicate, and the version would remove the field while the running
     subscription saves from a later position.
-10. When the field refuses the `notOlderThan` save that `ReactorDurableSubscriptionModel` makes after a subscribe took
-    over the checkpoint delete of a cancel of the same id, the model logs a warning, stores nothing and goes on
-    delivering. When the field refuses the takeover's write of the checkpoint the delete read, or of the position the
-    subscription starts from, the model stores the version of that write with the stored checkpoint through the new
-    reactor `CheckpointStorage.storeWriteVersion`, which `ReactorCheckpointStorage` implements as the blocking MongoDB
-    storages do, and the subscription starts from the checkpoint it answers. A refusal with a newer stored version is
-    handled as before.
 
 A version bump, a compare-and-set of the stored position, and never moving a position stored with a version earlier were
 considered and rejected.
@@ -90,19 +86,13 @@ A subscription without `CompetingConsumerSubscriptionModel` stops delivering at 
 log, until something pauses and resumes it.
 
 A save with `any()`, which a `DurableSubscriptionModel` without a version source writes, isn't refused and removes the
-field. Such a node has no fence against an older lease either. The reactor `ReactorDurableSubscriptionModel` saves an
-event's checkpoint with `any()`, except after a subscribe took over the checkpoint delete of a cancel of the same id.
-That save is `notOlderThan` the version the takeover writes, and if the refusal failed the delivery,
-`ReactorMongoSubscriptionModel` would retry it, and run the handler for the same event again, for as long as the field
-stays stored. A save once more with `any()` would store a position after P_B and replace a checkpoint another writer
-stored at a higher version in between, so item 10 stores nothing, and P_B stays stored with the field until B's
-next save. The cancel's delete is conditional on the version it read, which is below the takeover's. When B stores
-P_B over the checkpoint the delete read, P_B keeps that version, and the field refuses the takeover's write back and
-its write of the start position, so without the version item 10 stores, the delete would still remove P_B. On the reactor stack B starts from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and
-P_H. When B stops
+field. Such a node has no fence against an older lease either.
+
+The reactor stack refuses no save from a later position, as in 0.34.0. `ReactorCheckpointStorage` stores no
+`positionMovedEarlier` field, so H's saves on the reactor stack still store a position after P_H over P_B. B starts
+from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and P_H. When B stops
 before it has delivered them all and a save of H's is the last one stored, B's next start resumes after P_H, and no
-node delivers the events between P_B and P_H that B hadn't reached. On the reactor stack 0.34.0 skips those events the
-same way, and
+node delivers the events between P_B and P_H that B hadn't reached.
 [#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks it, with a replay from P_B as the blocking stack
 runs one.
 
@@ -149,7 +139,8 @@ save of a new checkpoint, a change to the `CheckpointStorage` save contract that
 A checkpoint storage that can't compare positions, such as `SpringRedisCheckpointStorage`, would keep the stored
 checkpoint.
 
-The `notOlderThan` contract of the MongoDB storages, released in 0.33.0, refuses a write it allowed before. The
+The `notOlderThan` contract of the native and Spring MongoDB storages, released in 0.33.0, refuses a write it allowed
+before. The
 two-argument `resolveFirstCheckpointRace`, released in 0.34.0, now writes over a stored resume token or generic
 checkpoint whose `lineageOrigin` is later than the candidate, where it used to answer empty. No API changes for either,
 so the changelog lists both as changes of behaviour shipped in 0.34.0, with a section in the upgrade guide.
