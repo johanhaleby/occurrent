@@ -107,17 +107,26 @@ over `CourseEvent` and one over `StudentEvent` combine into a `DecisionBoundary<
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws
 `UnsupportedOperationException` naming the fix, and `GenericDcbApplicationService` answers it with its converter.
 Every path that runs a decider holds a `DcbApplicationService`, so one method reaches all of them. The boundary names
-the type strings that converter's `getCloudEventType` returns. They are the strings the service writes only when that
-getter returns the type the converter's conversion writes. A `GenericCloudEventConverter` built with the two-argument
-constructor doesn't promise that, since its getter is the simple class name whatever its conversion writes, and the
-three-argument constructor is where its user gives the getter. They are exactly the strings the converter returns
-at resolution. The service checks that the getter and the conversion agree when it appends. Both DCB services
-compare the type the converter writes for each event with `getCloudEventType` for the event's class, and refuse the
-append, writing nothing, when they differ (#1625). A converter whose getter disagrees with its conversion therefore
-fails on its first DCB append instead of under-scoping a read or an append condition. A result with surrounding
-whitespace is refused, which the consequences below spell out. A `CloudEventTypeMapper` is optional for a
-`GenericCloudEventConverter`, so binding to the mapper would leave its users
-without class-based boundaries.
+the type strings that converter's `getCloudEventType` returns for each class at resolution. A `CloudEventTypeMapper` is
+optional for a `GenericCloudEventConverter`, so binding to the mapper would leave its users without class-based
+boundaries.
+
+Whether those strings are the ones the service writes is a separate promise. A `GenericCloudEventConverter` built with
+the two-argument constructor has a getter that is `Class.getSimpleName()` whatever its conversion writes, and the
+three-argument constructor is where its user gives the getter. Both DCB services compare the type the converter writes
+for each event they append with `getCloudEventType` for the event's class, and refuse the append, writing nothing, when
+they differ (#1625). A result with surrounding whitespace is refused, which the consequences below spell out.
+
+That check is narrower than a guarantee that a read is complete. It looks only at the events a command appends. A
+command that appends nothing is never checked, and a converter that disagrees for some classes passes every command
+that appends the others. A class selector reads only the events stored under the string the getter returns for that
+class now. It misses an event stored under another string, whether written before a rename or a mapper change, by an
+older converter or by another writer, and its append condition misses a concurrent write under that string. The escape
+is a raw `DcbCriteria` that names those strings, composed with the class selector through `DecisionBoundary.anyOf(...)`
+and `DecisionBoundary.of(DcbCriteria)`. The same limit held in 0.34.0, where a hand-written `DcbCriteria.type(...)`
+string, and the Kotlin DCB DSL's class resolution through `getCloudEventType`, miss an event stored under another string
+in the same way. A per-class set of stored type strings, read by every filter built from a class, would close renames.
+This ADR doesn't decide it.
 
 **`DcbDecider` holds a `Function<C, DecisionBoundary<E>>`, named `boundary`.** `from`, `create`, Kotlin's
 `dcbDecider(criteria = ...)` and `toDcb` keep their signatures and lift a `DcbCriteria` with `DecisionBoundary.of`.
