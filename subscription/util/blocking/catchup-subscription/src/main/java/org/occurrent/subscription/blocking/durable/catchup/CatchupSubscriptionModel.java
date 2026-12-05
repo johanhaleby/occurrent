@@ -395,6 +395,25 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         anyCatchupModel().runBetweenTheHandedCallsAndTheLock(hook);
     }
 
+    // Package-private for the test that stands where AbstractCatchupSubscriptionModel.runBetweenStoppedAndTheList
+    // describes, on every child. Not public, and not part of its contract
+    void runBetweenStoppedAndTheList(Runnable hook) {
+        presentCatchupModels().forEach(model -> model.runBetweenStoppedAndTheList(hook));
+    }
+
+    // Package-private for the test that stands where AbstractCatchupSubscriptionModel.runBetweenTheRemoveAndThePark
+    // describes, on every child. Not public, and not part of its contract
+    void runBetweenTheRemoveAndThePark(Runnable hook) {
+        presentCatchupModels().forEach(model -> model.runBetweenTheRemoveAndThePark(hook));
+    }
+
+    // Package-private for the test that stands where
+    // AbstractCatchupSubscriptionModel.runBetweenTheHandoverLockAndTheHandover describes, on every child. Not public,
+    // and not part of its contract
+    void runBetweenTheHandoverLockAndTheHandover(Runnable hook) {
+        presentCatchupModels().forEach(model -> model.runBetweenTheHandoverLockAndTheHandover(hook));
+    }
+
     // beginStart() rather than a child's own start(), for the same reason stop() uses stopReplay(). The parked replays
     // run again only once the live delegate is started, so each hands over to a delegate that runs, and only when
     // resuming automatically, as the delegate itself resumes only then. When the delegate's start throws, each child

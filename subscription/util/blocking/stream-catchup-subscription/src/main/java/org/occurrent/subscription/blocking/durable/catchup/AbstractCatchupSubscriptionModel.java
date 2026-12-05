@@ -159,6 +159,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Moves on with every stop() and stopReplay(), but not when a failed start stops the model again, so a resume that
     // read outside the lock can tell whether one was asked while it read, see resumeReadingFirst
     private long stopsAsked = 0;
+    // Moves on each time a stop has listed currentAttempt to park the replays in it, along with relaunchesBegun as it
+    // read then, so a replay that left currentAttempt before that list finds the stop when it parks
+    private long attemptListings = 0;
+    private long relaunchesBegunAtTheLastListing = 0;
     // Moves on with every resume of the live delegate that returned, so a start whose live delegate failed can tell
     // whether one came after it
     private long liveDelegateResumes = 0;
@@ -250,6 +254,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Runs on the calling thread of a start, stop or resume that found no handed call pending, before it waits for the
     // model lock on that thread. Exists for the same reason
     private volatile Runnable betweenTheHandedCallsAndTheLock = () -> {
+    };
+    // Runs on the replay thread once hold has taken its attempt out of currentAttempt, before it puts the replay in
+    // parkedReplays, with the handover lock held. Exists for the same reason
+    private volatile Runnable betweenTheRemoveAndThePark = () -> {
+    };
+    // Runs on the thread of a stop once it has set stopped, before it lists currentAttempt to park the replays in it.
+    // Exists for the same reason
+    private volatile Runnable betweenStoppedAndTheList = () -> {
+    };
+    // Runs on the replay thread in handOverUnderLock once the subscription is in handoversUnderWay, before the handover
+    // asks whether to park. Exists for the same reason
+    private volatile Runnable betweenTheHandoverLockAndTheHandover = () -> {
     };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
@@ -2870,6 +2886,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 handoversUnderWay.add(subscriptionId);
             }
             try {
+                betweenTheHandoverLockAndTheHandover.run();
                 return handover.get();
             } catch (Throwable failure) {
                 // Throwable, since a live model written in Kotlin can throw a checked exception
@@ -3987,20 +4004,37 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * A start can allow replays to run again between the stop this parks for and the park itself, and start(true) then
      * runs what was parked before this replay was. So this asks whether the model is stopped once more after parking,
-     * and runs the replay again when it is not, without resuming a pause asked for while it ran. Anything else that
-     * allows replays in that window runs it again too, start(false) included, apart from a replay a stop gave up on
-     * before it parked it. That one stays parked until a start(true) or a resume of its subscription, as it would had
-     * the stop parked it.
+     * and runs the replay again when it is not, without resuming a pause asked for while it ran. A replay a stop set out
+     * to park stays parked instead until a start(true) or a resume of its subscription, as it would had the stop parked
+     * it. That holds also when the stop gave up on it, and when the stop's list of the replays to park missed it because
+     * the replay had already left {@link #currentAttempt}. Anything else that allows replays in between, start(false)
+     * included, runs again only a replay that registered after the stop's list.
      */
     private void parkIfStillCurrent(String subscriptionId, CatchupAttempt attempt) {
+        AbstractCatchupSubscriptionModel owner = attempt.owner;
+        // Read before hold takes the attempt out of currentAttempt, so a stop whose list misses it counts after this
+        long listingsBefore = owner.attemptListings();
         if (hold(subscriptionId, attempt)) {
-            AbstractCatchupSubscriptionModel owner = attempt.owner;
             // Read after the put, so a start that allows replays from here on finds this replay parked. A start(true)
             // moves relaunchesBegun before it lists the parked replays, and a resume of the subscription clears the
             // owed park under this lock, so neither leaves this replay parked
-            if (!owner.stopped && !owner.shuttingDown && !attempt.owesAPark()) {
+            if (!owner.stopped && !owner.shuttingDown && !attempt.owesAPark() && !owner.listedWithNoRelaunchSince(listingsBefore)) {
                 owner.relaunchParkedReplay(subscriptionId, false, null);
             }
+        }
+    }
+
+    private long attemptListings() {
+        synchronized (lifecycleLock) {
+            return attemptListings;
+        }
+    }
+
+    // Whether a stop has listed currentAttempt since listingsBefore and no relaunchParkedReplays() has begun since the
+    // last such list. A replay that left currentAttempt before that list then owes the park as one the stop listed does
+    private boolean listedWithNoRelaunchSince(long listingsBefore) {
+        synchronized (lifecycleLock) {
+            return attemptListings != listingsBefore && relaunchesBegun == relaunchesBegunAtTheLastListing;
         }
     }
 
@@ -4014,6 +4048,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (!currentAttempt.remove(subscriptionId, attempt)) {
             return false;
         }
+        betweenTheRemoveAndThePark.run();
         runningCatchupSubscriptions.remove(subscriptionId);
         if (attempt.replay.cancelled) {
             // registerOrPark no longer finds the attempt the cancel ended, whose action or thread can still run
@@ -4039,6 +4074,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Package-private for the same reason as runBetweenHandoverLockAndAction
     void runBetweenTheHandedCallsAndTheLock(Runnable hook) {
         this.betweenTheHandedCallsAndTheLock = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenTheRemoveAndThePark(Runnable hook) {
+        this.betweenTheRemoveAndThePark = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenStoppedAndTheList(Runnable hook) {
+        this.betweenStoppedAndTheList = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenTheHandoverLockAndTheHandover(Runnable hook) {
+        this.betweenTheHandoverLockAndTheHandover = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     boolean hasParkedReplay(String subscriptionId) {
@@ -5574,6 +5624,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             stops++;
             stopsAsked++;
         }
+        betweenStoppedAndTheList.run();
         parkReplaysInFlight(admitted);
     }
 
@@ -5591,7 +5642,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private void parkTheCurrentAttempts(List<ActionInFlight> admitted, Set<String> waitedForAbove) {
-        runEach(List.copyOf(currentAttempt.entrySet()), entry -> {
+        List<Map.Entry<String, CatchupAttempt>> listed = List.copyOf(currentAttempt.entrySet());
+        synchronized (lifecycleLock) {
+            attemptListings++;
+            relaunchesBegunAtTheLastListing = relaunchesBegun;
+        }
+        runEach(listed, entry -> {
             CatchupAttempt attempt = entry.getValue();
             if (attempt.owner == this) {
                 waitedForAbove.add(entry.getKey());
@@ -5624,8 +5680,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Allows the next replay on this model to run, without touching the shared live delegate. Does not run a replay
-     * {@link #stopReplay()} parked, which {@link #relaunchParkedReplays()} does, apart from one whose replay thread is
-     * still parking it.
+     * {@link #stopReplay()} parked or set out to park, which {@link #relaunchParkedReplays()} does. It does run one that
+     * registered after the {@link #stopReplay()} listed the replays to park, and whose replay thread is still parking it.
      * <p>
      * It runs alone and waits with no deadline, as {@link #stopReplay()} does, and like it takes effect once the action
      * has returned when called from inside the action of a live call or a replay of this model.
