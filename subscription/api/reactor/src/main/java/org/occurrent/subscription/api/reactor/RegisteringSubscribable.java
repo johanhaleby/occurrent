@@ -126,7 +126,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          *         at all), so {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} can tell it apart from a
          *         handler that errored after genuinely being invoked. {@link Refusal} names the one other case it
          *         reports. Any other error is taken to mean the opposite: dispatch was attempted and the handler
-         *         behind it failed.
+         *         behind it failed. A {@link Mono} that completes empty is treated as an action failure.
          */
         Mono<Boolean> route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 
@@ -632,7 +632,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      *                        (if any) has run, whether that action completed, declined, or errored. The paragraphs
      *                        above name the three failures it is not told about at all, two from the matcher and
      *                        one from the action. An action whose {@link Mono} completes empty, which its contract
-     *                        rules out, is not reported at all. What it throws is suppressed onto the failure this method is
+     *                        rules out, fails like any other action error, so it is reported
+     *                        {@link RoutingOutcome#DELIVERED} and the {@link IllegalStateException} propagates. What it throws is suppressed onto the failure this method is
      *                        already propagating, a matcher that threw, an action that errored or a refusal, and
      *                        propagates on its own when there is no such failure. When it throws the very instance
      *                        that failure is, nothing is attached, since a throwable cannot suppress itself.
@@ -703,7 +704,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                     // Scoped to the action call alone, before the observer notification is attached, so a
                     // matchObserver failure on the success path below can never re-enter this same handler and be
                     // misclassified as an action failure.
-                    return Mono.defer(() -> registration.action().route(cloudEvent, bufferIfNotLive))
+                    return Mono.defer(() -> routeAction(registration, cloudEvent, bufferIfNotLive))
                             .onErrorResume(error -> {
                                 // An action that ended in an Error delivered nothing, so matchObserver is told
                                 // nothing rather than DELIVERED, and the Error propagates on its own. The blocking
@@ -765,6 +766,14 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
         });
     }
 
+    // The one place an action is called. An action that completes empty reported nothing, so it fails like any other
+    // action error, and no caller can see a completion it did not earn.
+    private static Mono<Boolean> routeAction(Registration registration, CloudEvent cloudEvent, boolean bufferIfNotLive) {
+        return registration.action().route(cloudEvent, bufferIfNotLive)
+                .switchIfEmpty(Mono.error(() -> new IllegalStateException("The action of subscription \"" + registration.id()
+                        + "\" completed without reporting whether event " + cloudEvent.getId() + " landed.")));
+    }
+
     /**
      * Route a single event to every registered handler whose filter matches, in registration order and sequentially.
      * A handler error propagates through the returned {@link Mono}.
@@ -785,7 +794,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                     // RoutingAction.Refusal. That wrapper only ever matters to routeReportingMatch(..), which can act
                     // on it before propagating the same unwrapped cause, and a caller here gets that cause directly
                     // since this path has no observer to tell first.
-                    .concatMap(registration -> registration.action().route(cloudEvent, true)
+                    .concatMap(registration -> routeAction(registration, cloudEvent, true)
                             .onErrorMap(RoutingAction.Refusal.class, RoutingAction.Refusal::unwrap))
                     .then();
         });
@@ -826,7 +835,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                             // matcher. A model given no reader at all refuses a payload filter earlier, at subscribe
                             // time.
                             .concatMap(registration -> Mono.defer(() -> registration.matcher().test(cloudEvent)
-                                            ? registration.action().route(cloudEvent, true)
+                                            ? routeAction(registration, cloudEvent, true)
                                             : Mono.<Boolean>empty())
                                     .onErrorResume(error -> {
                                         // An Error is not a recoverable situation, so it keeps going. A checked

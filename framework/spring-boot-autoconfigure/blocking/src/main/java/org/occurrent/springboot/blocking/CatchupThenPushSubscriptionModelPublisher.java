@@ -56,7 +56,8 @@ final class CatchupThenPushSubscriptionModelPublisher {
      *                       against it is fed. See {@link CatchupThenPushWrapperRegistry}.
      * @throws IllegalStateException    if a bean with that name already exists
      * @throws IllegalArgumentException if another {@code @Projection} or {@code @Saga} is already registered on
-     *                                  {@code liveFeed} in {@code applicationContext}
+     *                                  {@code liveFeed}, in {@code applicationContext} or in another context that
+     *                                  shares it through a parent
      */
     static void publish(ApplicationContext applicationContext, String annotationName, String id, PushSubscriptionModel liveFeed, CatchupThenPushSubscriptionModel model, Logger log) {
         String beanName = beanName(id);

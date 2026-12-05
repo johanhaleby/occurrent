@@ -250,6 +250,9 @@ other sections compile fine and behave differently, so read them first.
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
   handler of a synchronous subscription that fails now makes `execute` throw, where a retry could run the command again.
+- [A blocking `PushObserver` is told `DELIVERED` when a handler throws a checked exception](#a-blocking-pushobserver-is-told-delivered-when-a-handler-throws-a-checked-exception).
+  A `PushObserver` that 0.34.0 told nothing for a handler's undeclared checked exception is told `DELIVERED`.
+  Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -331,6 +334,9 @@ other sections compile fine and behave differently, so read them first.
 - [The MongoDB starter adds two health contributors for competing consumers](#the-mongodb-starter-adds-two-health-contributors-for-competing-consumers).
   With Spring Boot Actuator, `/actuator/health` is down when a competing consumer subscription was given up or keeps
   failing, or when the lease refresh keeps failing. Compiles unchanged.
+- [A second push registration on a feed a parent context holds fails at startup](#a-second-push-registration-on-a-feed-a-parent-context-holds-fails-at-startup).
+  A child context that registers a second `@Projection` or `@Saga` on a `PushSubscriptionModel` bean of its parent
+  fails its refresh, where 0.34.0 refused it only within one context. Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, on a `ManualStartSubscriptionModel` or a
   `CompetingConsumerSubscriptionModel` around a `CatchupThenPushSubscriptionModel` throws
@@ -5418,6 +5424,47 @@ and `getCloudEventType` return a type that isn't blank.
 them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.
 
 Pass each type and excluded type exactly as the events are stored under it. A criterion that relied on the stripping, such as `DcbCriteria.type("TicketSold ")` for events stored as `TicketSold`, now reads none of them, so remove its whitespace before or with the upgrade, and old and new nodes then read the same events.
+
+## A second push registration on a feed a parent context holds fails at startup
+
+A `PushSubscriptionModel` delivers to one subscription only. In 0.34.0 the Spring Boot starter refused a second
+`@Projection` or `@Saga` with `source = PUSH` on one feed when the context refreshed, but only when both registrations
+were made in the same application context. In a context hierarchy, two child contexts could each register one on a
+feed bean that their shared parent holds, and so could the parent and a child, and every refresh succeeded. Starting
+both then failed on the second subscribe. Under `occurrent.subscription.mode=manual`, starting only one of them could
+leave a Kafka or RabbitMQ source asking the catch-up in the other context whether it was ready. That catch-up never
+ran, so the source stayed paused and nothing reported it.
+
+### Who is affected
+
+An application that builds a context hierarchy, declares a `PushSubscriptionModel` bean in a parent context, and
+registers more than one `@Projection` or `@Saga` with `source = PUSH` on it across the parent and its children. An
+application with one context is not affected.
+
+### What changes
+
+The starter records each registration in the context whose bean factory holds the feed bean. The context that
+registers a second `@Projection` or `@Saga` on that feed fails its refresh with an `IllegalArgumentException` that names
+both registrations and the context the first was registered in. The context that registered first keeps running. A
+child context gives its registrations back when it's closed, or when its own refresh fails, so its own earlier
+registrations don't make a refresh after a restart fail.
+
+### What to do
+
+Give each registration a feed of its own, for example a `PushSubscriptionModel` bean in each child context, or
+register only one `@Projection` or `@Saga` on the feed the parent holds.
+
+## A blocking `PushObserver` is told `DELIVERED` when a handler throws a checked exception
+
+A handler written in Kotlin can throw a checked exception it doesn't declare, and so can Java code that rethrows one
+without declaring it. In 0.34.0 a blocking `PushSubscriptionModel` caught only a `RuntimeException` or an
+`AssertionError` from the handler before it told its `PushObserver` the outcome, so for a checked exception the
+observer was told nothing. It's now told `DELIVERED`, as it is for a `RuntimeException`, and as the reactor stack
+already did. The exception still reaches the caller of `accept(..)` or `acceptOrDefer(..)` unchanged. A checked
+exception from the filter still reaches the caller with the observer told nothing.
+
+There is no code to change. A `PushObserver` that counts outcomes counts such an event as `DELIVERED`, where 0.34.0
+left it out.
 
 ## A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back
 

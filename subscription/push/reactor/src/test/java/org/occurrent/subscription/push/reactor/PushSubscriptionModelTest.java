@@ -868,14 +868,25 @@ class PushSubscriptionModelTest {
         assertThat(outcomes).containsExactly(DELIVERED);
     }
 
-    // A routing action that completes empty reports no outcome, and no outcome proves nothing was applied
+    // A routing action that completes empty never says whether the event landed, so the push errors instead of assuming it did
     @Test
     void accept_or_defer_errors_when_the_routing_action_reports_no_outcome() {
         PushSubscriptionModel model = new PushSubscriptionModel();
         model.subscribeCatchupThenPush("sub", null, StartAt.subscriptionModelDefault(), (cloudEvent, bufferIfNotLive) -> Mono.empty());
 
         StepVerifier.create(model.acceptOrDefer(cloudEvent("1", "NameDefined")))
-                .expectErrorSatisfies(error -> assertThat(error).isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("No routing outcome"))
+                .expectErrorSatisfies(error -> assertThat(error).isExactlyInstanceOf(IllegalStateException.class).hasMessage("The action of subscription \"sub\" completed without reporting whether event 1 landed."))
+                .verify(Duration.ofSeconds(5));
+    }
+
+    // Same reasoning without an observer: an action that never says whether the event landed must fail the push, not complete it, or the source would acknowledge an event nobody confirmed
+    @Test
+    void accept_errors_when_the_routing_action_reports_no_outcome_and_no_observer_is_configured() {
+        PushSubscriptionModel model = new PushSubscriptionModel();
+        model.subscribeCatchupThenPush("sub", null, StartAt.subscriptionModelDefault(), (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        StepVerifier.create(model.accept(cloudEvent("1", "NameDefined")))
+                .expectErrorSatisfies(error -> assertThat(error).isExactlyInstanceOf(IllegalStateException.class).hasMessage("The action of subscription \"sub\" completed without reporting whether event 1 landed."))
                 .verify(Duration.ofSeconds(5));
     }
 

@@ -122,8 +122,9 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          *         propagates instead).
          * @throws Refusal when the action refused the event, before any dispatch or after its handler threw, which
          *                 {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} never reports as
-         *                 {@link RoutingOutcome#DELIVERED}. Any other unchecked exception this method throws is taken
-         *                 to mean that dispatch was attempted and the handler behind it failed.
+         *                 {@link RoutingOutcome#DELIVERED}. Any other exception this method throws, a checked one it
+         *                 does not declare included, is taken to mean that dispatch was attempted and the handler
+         *                 behind it failed.
          */
         boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 
@@ -584,19 +585,19 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link RoutingOutcome#FILTERED}, since a filter that failed to answer did not decline the event, and that
      * throwing matcher's exception still propagates to the caller once {@code matchObserver} has been told. A
      * matcher that fails any other way, an undeclared checked exception or an {@link Error} other than an
-     * {@link AssertionError}, propagates without {@code matchObserver} being told at all, exactly as an action
-     * failing those two ways does. What {@code matchObserver} itself then throws while being told,
+     * {@link AssertionError}, propagates without {@code matchObserver} being told at all. What {@code matchObserver}
+     * itself then throws while being told,
      * a checked exception included, is suppressed onto the matcher's original exception rather than replacing it,
      * except when it throws that same instance, which attaches nothing. A badly behaved {@code matchObserver} can
      * therefore never change which exception, or whose, a caller sees for a matcher that threw.
      * <p>
-     * A matched registration's {@link RoutingAction} throwing a {@link RuntimeException} other than a
-     * {@link RoutingAction.Refusal}, or an {@link AssertionError}, is still reported
-     * {@link RoutingOutcome#DELIVERED}, since the action was genuinely
+     * A matched registration's {@link RoutingAction} throwing an exception other than a
+     * {@link RoutingAction.Refusal}, an undeclared checked one included, or an {@link AssertionError}, is still
+     * reported {@link RoutingOutcome#DELIVERED}, since the action was genuinely
      * invoked, which is what {@link RoutingOutcome#DELIVERED} has always meant regardless of what the action does
      * with the event afterward, and that exception then still propagates to the caller once {@code matchObserver}
-     * has been told. An action that fails any other way, an undeclared checked exception or an {@link Error} other
-     * than an {@link AssertionError}, propagates without {@code matchObserver} being told at all. An action that
+     * has been told. An action that throws an {@link Error} other than an {@link AssertionError} propagates without
+     * {@code matchObserver} being told at all. An action that
      * declines the event deliberately, by
      * returning {@code false} rather than throwing, is a different thing entirely and is what decides
      * {@link RoutingOutcome#DEFERRED} instead.
@@ -617,8 +618,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      *                        unchanged, and this method itself has no opinion on what it means.
      * @param matchObserver   Told this event's {@link RoutingOutcome} at most once, after its registration's
      *                        action (if any) has run, whether that action returned or threw. The paragraphs above
-     *                        name the four failures it is not told about at all, two from the matcher and the same
-     *                        two from the action. What it throws is suppressed onto the exception this method
+     *                        name the three failures it is not told about at all, two from the matcher and one
+     *                        from the action. What it throws is suppressed onto the exception this method
      *                        is already propagating, a matcher that threw, an action that threw or a refusal, and
      *                        propagates on its own when there is no such exception. When it throws the very
      *                        instance that exception is, nothing is attached, since a throwable cannot suppress
@@ -706,11 +707,12 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                         }
                     }
                     throw cause;
-                } catch (RuntimeException | AssertionError e) {
+                } catch (Exception | AssertionError e) {
                     // The action was invoked, which is what DELIVERED has always meant; whether the eventual fold
                     // succeeds or throws is a separate signal (RoutingOutcome's own javadoc says so). AssertionError
                     // is caught here for the same reason the matcher-throw branch above catches it: a matched
-                    // handler is observed regardless of how it fails.
+                    // handler is observed regardless of how it fails. Exception rather than RuntimeException, since a
+                    // handler written in Kotlin can throw a checked exception it does not declare, rethrown unchanged.
                     try {
                         matchObserver.accept(cloudEvent, RoutingOutcome.DELIVERED);
                     } catch (Throwable observerFailure) {

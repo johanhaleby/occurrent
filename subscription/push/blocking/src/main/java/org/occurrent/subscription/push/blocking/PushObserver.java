@@ -28,14 +28,15 @@ import org.occurrent.subscription.RoutingOutcome;
  * all of these by design, see ADR 104. A filter or an action that fails in a way this model does not catch skips
  * this call entirely, and the paragraph below names those failures.
  * <p>
- * The filter and the action are each run inside a catch of {@link RuntimeException} and {@link AssertionError}, so
- * an undeclared checked exception or an {@link Error} other than an {@link AssertionError} from either one
- * propagates with the observer never told. Every other event reaches this call once, whether or not a handler ends
+ * The filter is run inside a catch of {@link RuntimeException} and {@link AssertionError}, so an undeclared checked
+ * exception or an {@link Error} other than an {@link AssertionError} from it propagates with the observer never told.
+ * The action is run inside a catch of {@link Exception} and {@link AssertionError}, so only an {@link Error} other than
+ * an {@link AssertionError} from it does. Every other event reaches this call once, whether or not a handler ends
  * up running. {@code outcome} is {@link RoutingOutcome#DELIVERED}
  * only when the model is running, a currently registered, unpaused subscription's filter accepted the event, and
  * the registration's action ran and neither refused the event before attempting it nor declined it by returning
- * {@code false}, independent of whether that action then succeeds or throws a {@link RuntimeException} or an
- * {@link AssertionError}. An action that declined the event that way reports {@link RoutingOutcome#DEFERRED}
+ * {@code false}, independent of whether that action then succeeds or throws an exception, an undeclared checked one
+ * included, or an {@link AssertionError}. An action that declined the event that way reports {@link RoutingOutcome#DEFERRED}
  * instead, which the paragraph on {@code acceptOrDefer(...)} below describes. Behind a
  * {@link CatchupThenPushSubscriptionModel} whose catch-up has failed for good, the outcome for a handler that throws
  * a {@link RuntimeException} is {@link RoutingOutcome#REFUSED} instead, or {@link RoutingOutcome#NOT_DELIVERABLE}

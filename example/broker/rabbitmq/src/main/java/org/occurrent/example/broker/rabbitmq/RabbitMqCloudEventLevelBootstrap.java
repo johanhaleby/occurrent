@@ -219,7 +219,7 @@ public final class RabbitMqCloudEventLevelBootstrap implements AutoCloseable {
         try {
             closeable.close();
         } catch (Exception closeFailure) {
-            original.addSuppressed(closeFailure);
+            suppressUnlessSame(original, closeFailure);
         }
     }
 
@@ -230,7 +230,7 @@ public final class RabbitMqCloudEventLevelBootstrap implements AutoCloseable {
         try {
             subscription.shutdown();
         } catch (RuntimeException closeFailure) {
-            original.addSuppressed(closeFailure);
+            suppressUnlessSame(original, closeFailure);
         }
     }
 
@@ -322,15 +322,23 @@ public final class RabbitMqCloudEventLevelBootstrap implements AutoCloseable {
     // Wraps a checked close() failure as unchecked if it is not already, folds a second-or-later failure into the
     // first as a suppressed exception instead of discarding it, and returns whichever exception the caller should
     // eventually throw.
-    private static RuntimeException collectFailure(@Nullable RuntimeException first, Exception e) {
+    static RuntimeException collectFailure(@Nullable RuntimeException first, Exception e) {
         RuntimeException wrapped = e instanceof RuntimeException re
                 ? re
                 : new RuntimeException("Failed to close " + RabbitMqCloudEventLevelBootstrap.class.getSimpleName(), e);
         if (first == null) {
             return wrapped;
         }
-        first.addSuppressed(wrapped);
+        suppressUnlessSame(first, wrapped);
         return first;
+    }
+
+    // A close that rethrows the failure already in hand, or two closes throwing one shared instance, would otherwise
+    // make addSuppressed throw IllegalArgumentException in place of that failure
+    private static void suppressUnlessSame(Throwable failure, Throwable laterFailure) {
+        if (laterFailure != failure) {
+            failure.addSuppressed(laterFailure);
+        }
     }
 
     public static void main(String[] args) throws Exception {
