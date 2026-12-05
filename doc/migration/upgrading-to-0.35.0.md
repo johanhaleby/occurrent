@@ -5945,6 +5945,26 @@ constructor have the same JVM signature, so the library still links, and the cod
 
   This reads the old events only while your converter can still decode the old string, otherwise every command that
   reads them fails before the decider runs.
+
+  Roll it out in two steps. First deploy a version in which every command handler decodes, reads and conflict-checks both
+  type strings, and only then let any node write the new one. A node on 0.34.0 that reads only the old string misses an
+  event an upgraded node wrote under the new string, so its append can succeed on a stale decision. The same order holds
+  on a rollback, so no node goes back to a version that reads only the old string while the new one is still being
+  written. If you can't do that, stop the old command handlers and cut over in one step.
+
+  Check the string before you switch to classes. A class selector uses what the converter's `getCloudEventType` returns
+  for the class, and the two-argument `GenericCloudEventConverter` returns the simple class name whatever string its
+  write function emits. `GenericDcbApplicationService` refuses an append when the two differ, as described in
+  [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused),
+  but a `DcbApplicationService` of your own may not, and the store filters by type before anything is converted. So make
+  sure `getCloudEventType` returns the string your converter writes for every class the boundary selects, by passing the
+  lookup to the three-argument constructor:
+
+  ```java
+  new GenericCloudEventConverter<DomainEvent>(toDomainEvent, toCloudEvent, type -> type.getName());
+  ```
+
+  Keep the `DcbCriteria` forms until that holds.
 - **Reactor services.** A boundary of event classes runs on the blocking application services only. The reactor
   `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
   converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.

@@ -95,6 +95,11 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
      * <p>
      * A boundary that names event classes runs on the blocking application services only. A reactor service throws
      * {@link IllegalStateException} for it, so a decider that a reactor service runs keeps {@link #from}.
+     * <p>
+     * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
+     * boundary names, because the store filters by type before it converts. The two-argument
+     * {@code GenericCloudEventConverter} returns the simple class name, so a converter that writes another type string
+     * needs the three-argument constructor.
      */
     public static <C, S extends @Nullable Object, E> DcbDecider<C, S, E> fromBoundary(Decider<C, S, E> decider, Function<C, ? extends @Nullable DecisionBoundary<? extends E>> boundary, TagGenerator<E> tags) {
         Objects.requireNonNull(boundary, "boundary cannot be null");
@@ -131,6 +136,11 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
      * <p>
      * A boundary that names event classes runs on the blocking application services only. A reactor service throws
      * {@link IllegalStateException} for it, so a decider that a reactor service runs keeps {@link #create}.
+     * <p>
+     * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
+     * boundary names, because the store filters by type before it converts. The two-argument
+     * {@code GenericCloudEventConverter} returns the simple class name, so a converter that writes another type string
+     * needs the three-argument constructor.
      */
     public static <C, S extends @Nullable Object, E> DcbDecider<C, S, E> createWithBoundary(
             S initialState, BiFunction<C, S, List<E>> decide, BiFunction<S, E, S> evolve,
@@ -142,6 +152,11 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
      * Like {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator)} but also supplies an
      * {@code isTerminal} predicate for the built decider. A boundary that names event classes runs on the blocking
      * application services only, see {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator)}.
+     * <p>
+     * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
+     * boundary names, because the store filters by type before it converts. The two-argument
+     * {@code GenericCloudEventConverter} returns the simple class name, so a converter that writes another type string
+     * needs the three-argument constructor.
      */
     public static <C, S extends @Nullable Object, E> DcbDecider<C, S, E> createWithBoundary(
             S initialState, BiFunction<C, S, List<E>> decide, BiFunction<S, E, S> evolve,

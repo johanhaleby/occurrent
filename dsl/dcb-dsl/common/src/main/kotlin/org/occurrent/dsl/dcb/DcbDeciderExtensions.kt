@@ -42,6 +42,10 @@ fun <C : Any, S, E : Any> dcbDecider(decider: Decider<C, S, E>, criteria: (C) ->
  * because a call with positional lambdas can't choose between [dcbDecider] and this by the type a lambda returns.
  * A boundary that names event classes runs on the blocking application services only. A reactor service throws
  * [IllegalStateException] for it, so a decider that a reactor service runs keeps [dcbDecider].
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
  */
 fun <C : Any, S, E : Any> dcbDeciderWithBoundary(decider: Decider<C, S, E>, boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     DcbDecider.fromBoundary(decider, { c -> boundary(c) }, TagGenerator { e -> tags(e) })
@@ -65,6 +69,10 @@ fun <C : Any, S, E : Any> dcbDecider(
  * Builds a [DcbDecider] directly from decision parts plus its [boundary] and [tags], without naming an intermediate
  * [Decider]. The boundary is built the way [DcbDecider.fromBoundary] builds it, and a boundary that names event classes
  * runs on the blocking application services only.
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
  */
 fun <C : Any, S, E : Any> dcbDeciderWithBoundary(
     initialState: S,
@@ -88,6 +96,10 @@ fun <C : Any, S, E : Any> Decider<C, S, E>.toDcb(criteria: (C) -> DcbCriteria, t
  * Wraps this [Decider] with its [boundary] (the read boundary for a command) and [tags] (the tags for events it emits),
  * producing a [DcbDecider] that the application service resolves with its own converter. A boundary that names event
  * classes runs on the blocking application services only, see [dcbDeciderWithBoundary].
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
  */
 fun <C : Any, S, E : Any> Decider<C, S, E>.toDcbWithBoundary(boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     dcbDeciderWithBoundary(this, boundary, tags)

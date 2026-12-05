@@ -21,6 +21,7 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.*;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.generic.GenericCloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService;
@@ -312,6 +313,31 @@ class DcbDeciderApplicationServiceTest {
             assertAll(
                     () -> assertThat(newEvents).isEmpty(),
                     () -> assertThat(eventStore.all()).extracting(CloudEvent::getType).containsExactly(LEGACY_NAME_DEFINED_TYPE)
+            );
+        }
+
+        @Test
+        void reads_an_event_it_wrote_under_a_custom_type_when_the_converter_supplies_the_type_lookup() {
+            // Given a converter that writes NameDefined under a custom type and supplies the same type as its lookup
+            // The custom type is not the class name nor the simple name
+            String customType = "NameDefinedV2";
+            var customTypeConverter = new GenericCloudEventConverter<DomainEvent>(
+                    cloudEvent -> cloudEventConverter.toDomainEvent(customType.equals(cloudEvent.getType())
+                            ? CloudEventBuilder.v1(cloudEvent).withType(NameDefined.class.getName()).build() : cloudEvent),
+                    event -> event instanceof NameDefined
+                            ? CloudEventBuilder.v1(cloudEventConverter.toCloudEvent(event)).withType(customType).build() : cloudEventConverter.toCloudEvent(event),
+                    type -> NameDefined.class.equals(type) ? customType : type.getName());
+            var customTypeService = new DcbDeciderApplicationService<>(
+                    new GenericDcbApplicationService<>(eventStore, customTypeConverter, (DomainEvent event) -> Set.of(tagFor(event)), GenericDcbApplicationService.defaultRetryStrategy()));
+            customTypeService.execute(new DefineName("Jane Doe"), classBasedNameDcbDecider());
+
+            // When
+            List<DomainEvent> newEvents = customTypeService.executeAndReturnEvents(new DefineName("Jane Doe"), classBasedNameDcbDecider());
+
+            // Then the decision saw the event it wrote, so nothing more was appended
+            assertAll(
+                    () -> assertThat(newEvents).isEmpty(),
+                    () -> assertThat(eventStore.all()).extracting(CloudEvent::getType).containsExactly(customType)
             );
         }
 
