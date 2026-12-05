@@ -423,8 +423,11 @@ public final class CatchupProjectionFeed<E> {
      * An interrupt keeps the thread that runs such a replay from waiting. When that thread is interrupted where the
      * replay would wait for another fold or replay, it gives up the calls made on it and logs a warning. When the
      * replay fails on an interrupted thread, as above, the thread puts back every call the replay stands for and logs a
-     * warning, and throws nothing for that failure. The calls it puts back, and the calls on other threads when it
-     * gives up, stay asked for. A later call takes them over when it is a {@code catchUp()}, {@link #goLive()}, or
+     * warning, and throws nothing for that failure. A {@code catchUp()} or {@link #goLive()} interrupted while it
+     * waits for an event this feed is still applying or for a catch-up already running runs none of these replays. It puts back the calls made
+     * on its thread and logs a warning. The calls it puts back, and the calls on other threads when it gives up, stay
+     * asked for. A later call takes them over when it is a {@code catchUp()} or {@link #goLive()} that no such interrupt
+     * ends, or an
      * {@link #acceptAndWait(Object)} that folds its event live, made outside the view's code on any thread. Before that call
      * returns or throws, their replay has run, been refused, or been given up or put back again. An
      * {@link #acceptOrDefer(Object)} made outside the view's code starts a virtual thread for them instead, and returns
