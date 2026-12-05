@@ -19,7 +19,10 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.bson.BsonTimestamp;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -27,8 +30,11 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -66,6 +72,7 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
     private MongoClient mongoClient;
+    private ReactiveMongoOperations mongoOperations;
     private ReactorCheckpointStorage storage;
     private String subscriptionId;
 
@@ -73,7 +80,7 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
     void connect() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".reactorcheckpointrace");
         mongoClient = MongoClients.create(connectionString);
-        ReactiveMongoOperations mongoOperations = new ReactiveMongoTemplate(mongoClient, requireNonNull(connectionString.getDatabase()));
+        mongoOperations = new ReactiveMongoTemplate(mongoClient, requireNonNull(connectionString.getDatabase()));
         storage = new ReactorCheckpointStorage(mongoOperations, CHECKPOINT_COLLECTION);
         subscriptionId = UUID.randomUUID().toString();
     }
@@ -130,6 +137,91 @@ class ReactorCheckpointStorageFirstCheckpointRaceTest {
 
         assertThat(resolution).isNull();
         assertThat(storage.read(subscriptionId).blockOptional(TIMEOUT)).isEmpty();
+    }
+
+    @Test
+    void a_write_of_an_operation_time_over_nothing_stored_sets_the_lineage_origin_to_it() {
+        storage.save(subscriptionId, operationTimeCheckpoint(300)).block(TIMEOUT);
+
+        assertThat(storedDocument().get(MongoCommons.LINEAGE_ORIGIN)).isEqualTo(new BsonTimestamp(300, 0));
+    }
+
+    @Test
+    void a_write_of_a_resume_token_over_nothing_stored_sets_no_lineage_origin() {
+        storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
+
+        assertThat(storedDocument()).doesNotContainKey(MongoCommons.LINEAGE_ORIGIN);
+    }
+
+    @Test
+    void a_not_older_than_write_of_a_resume_token_over_an_operation_time_keeps_the_lineage_origin() {
+        storage.save(subscriptionId, operationTimeCheckpoint(300), CheckpointWriteCondition.notOlderThan(1)).block(TIMEOUT);
+
+        storage.save(subscriptionId, resumeTokenCheckpoint(), CheckpointWriteCondition.notOlderThan(2)).block(TIMEOUT);
+
+        assertThat(storedDocument().get(MongoCommons.LINEAGE_ORIGIN)).isEqualTo(new BsonTimestamp(300, 0));
+    }
+
+    @Test
+    void a_stored_resume_token_whose_lineage_began_later_than_the_candidate_is_replaced_by_it_without_a_mark() {
+        storage.save(subscriptionId, operationTimeCheckpoint(900)).block(TIMEOUT);
+        storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
+        Checkpoint candidate = operationTimeCheckpoint(100);
+
+        Checkpoint resolution = storage.resolveFirstCheckpointRace(subscriptionId, candidate).block(TIMEOUT);
+
+        assertThat(resolution.asString()).isEqualTo(candidate.asString());
+        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString())
+                .as("the earlier position governs, so the events between it and the token's line of delivery are not skipped")
+                .isEqualTo(candidate.asString());
+        assertThat(storedDocument().get(MongoCommons.LINEAGE_ORIGIN)).isEqualTo(new BsonTimestamp(100, 0));
+        assertThat(storedDocument()).doesNotContainKey(MongoCommons.POSITION_MOVED_EARLIER);
+    }
+
+    @Test
+    void a_stored_resume_token_whose_lineage_began_earlier_than_the_candidate_is_kept_and_signals_empty() {
+        storage.save(subscriptionId, operationTimeCheckpoint(100)).block(TIMEOUT);
+        storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
+        Document before = storedDocument();
+
+        Checkpoint resolution = storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(900)).blockOptional(TIMEOUT).orElse(null);
+
+        assertThat(resolution).isNull();
+        assertThat(storedDocument()).as("stored document").isEqualTo(before);
+    }
+
+    @Test
+    void a_stored_resume_token_whose_lineage_began_at_the_candidate_is_kept_and_signals_empty() {
+        storage.save(subscriptionId, operationTimeCheckpoint(500)).block(TIMEOUT);
+        storage.save(subscriptionId, resumeTokenCheckpoint()).block(TIMEOUT);
+        Document before = storedDocument();
+
+        Checkpoint resolution = storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(500)).blockOptional(TIMEOUT).orElse(null);
+
+        assertThat(resolution).isNull();
+        assertThat(storedDocument()).as("stored document").isEqualTo(before);
+    }
+
+    @Test
+    void a_stored_resume_token_without_a_lineage_origin_as_a_version_before_0_35_stored_it_is_kept_and_signals_empty() {
+        MongoResumeTokenCheckpoint stored = resumeTokenCheckpoint();
+        mongoOperations.insert(MongoCommons.generateCheckpointDocument(subscriptionId, stored), CHECKPOINT_COLLECTION).block(TIMEOUT);
+        Document before = storedDocument();
+
+        Checkpoint resolution = storage.resolveFirstCheckpointRace(subscriptionId, operationTimeCheckpoint(100)).blockOptional(TIMEOUT).orElse(null);
+
+        assertThat(before).doesNotContainKey(MongoCommons.LINEAGE_ORIGIN);
+        assertThat(resolution).isNull();
+        assertThat(storedDocument()).as("stored document").isEqualTo(before);
+        assertThat(storage.read(subscriptionId).block(TIMEOUT).asString()).isEqualTo(stored.asString());
+    }
+
+    private Document storedDocument() {
+        return mongoOperations.findById(subscriptionId, Document.class, CHECKPOINT_COLLECTION).block(TIMEOUT);
+    }
+
+    private static MongoResumeTokenCheckpoint resumeTokenCheckpoint() {
+        return new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString("some-resume-token")));
     }
 
     private static Checkpoint operationTimeCheckpoint(int seconds) {

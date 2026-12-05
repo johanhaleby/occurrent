@@ -19,8 +19,10 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.ReturnDocument;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
@@ -32,6 +34,8 @@ import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.OptionalLong;
 
 import static java.util.Collections.singletonList;
@@ -45,10 +49,19 @@ import static org.springframework.data.mongodb.core.query.Query.query;
  */
 @NullMarked
 public class ReactorCheckpointStorage implements CheckpointStorage {
+    private static final int MAX_LINEAGES_READ = 1024;
 
     private final ReactiveMongoOperations mongo;
     private final String checkpointCollection;
     private final Retry retry;
+    // Per id, the checkpoint of the last read that found a lineage origin, and that origin. At most MAX_LINEAGES_READ
+    // ids, dropping first the one whose last save, or last read that found an origin, came longest ago
+    private final Map<String, ReadLineage> lineagesRead = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, ReadLineage> eldest) {
+            return size() > MAX_LINEAGES_READ;
+        }
+    };
 
     /**
      * Create a new instance of {@link ReactorCheckpointStorage}. Uses a default {@link Retry} with the same
@@ -81,7 +94,8 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
     @Override
     public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
         Document newCheckpointDocument = MongoCommons.generateCheckpointDocument(subscriptionId, checkpoint);
-        return persistConditionalCheckpointDocument(subscriptionId, newCheckpointDocument, condition)
+        @Nullable BsonTimestamp lineageOrigin = lineageOriginRead(subscriptionId, checkpoint);
+        return persistConditionalCheckpointDocument(subscriptionId, newCheckpointDocument, condition, lineageOrigin)
                 .retryWhen(retry)
                 // Interpreting the outcome happens outside retryWhen, so a refusal is signalled once and never
                 // retried, see ADR 116, "A refused write throws, and it must never be retried".
@@ -154,11 +168,12 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
      * equivalent that returns the document a write produced. See
      * {@link org.occurrent.subscription.mongodb.internal.MongoCommons#buildConditionalCheckpointWrite}.
      */
-    private Mono<Document> persistConditionalCheckpointDocument(String subscriptionId, Document newCheckpointDocument, CheckpointWriteCondition condition) {
+    private Mono<Document> persistConditionalCheckpointDocument(String subscriptionId, Document newCheckpointDocument, CheckpointWriteCondition condition,
+                                                                @Nullable BsonTimestamp lineageOrigin) {
         return mongo.getCollection(checkpointCollection)
                 .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
                         Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition)),
+                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition, lineageOrigin, false)),
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
     }
 
@@ -166,13 +181,40 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
     public Mono<Checkpoint> read(String subscriptionId) {
         return mongo.findOne(query(where(ID).is(subscriptionId)), Document.class, checkpointCollection)
                 .retryWhen(retry)
-                .map(MongoCommons::calculateCheckpointFromMongoStreamPositionDocument);
+                .map(document -> {
+                    Checkpoint checkpoint = MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(document);
+                    rememberLineageRead(subscriptionId, checkpoint, document);
+                    return checkpoint;
+                });
+    }
+
+    // Remembered so a write back of this checkpoint over nothing stored, as when a subscribe takes over the delete of
+    // a cancel, keeps its lineage origin. The origin was stored with this checkpoint, so it claims no undelivered event
+    private void rememberLineageRead(String subscriptionId, Checkpoint checkpoint, Document document) {
+        if (document.get(MongoCommons.LINEAGE_ORIGIN) instanceof BsonTimestamp lineageOrigin) {
+            synchronized (lineagesRead) {
+                lineagesRead.put(subscriptionId, new ReadLineage(checkpoint, lineageOrigin));
+            }
+        }
+    }
+
+    private @Nullable BsonTimestamp lineageOriginRead(String subscriptionId, Checkpoint checkpoint) {
+        synchronized (lineagesRead) {
+            ReadLineage read = lineagesRead.get(subscriptionId);
+            return read != null && read.checkpoint().equals(checkpoint) ? read.lineageOrigin() : null;
+        }
+    }
+
+    private record ReadLineage(Checkpoint checkpoint, BsonTimestamp lineageOrigin) {
     }
 
     /**
-     * Compares by {@link MongoOperationTimeCheckpoint#operationTime}, the one shape both a stored and an offered
-     * checkpoint carry when neither has ever been advanced by real delivery, and signals empty for any other stored
-     * shape or for a {@code candidate} that is not a {@link MongoOperationTimeCheckpoint} to begin with. See ADR 130.
+     * Compares by {@link MongoOperationTimeCheckpoint#operationTime}. A stored resume token or generic checkpoint is
+     * compared by the operation time of the first position it was delivered on from, when that is stored with it, so
+     * {@code candidate} replaces one whose first position is later. ADR 186 says when 0.35.0 stores a checkpoint
+     * without it. It signals empty for any other stored checkpoint, for one an older Occurrent version stored, and for a
+     * {@code candidate} that is not a
+     * {@link MongoOperationTimeCheckpoint} to begin with. See ADR 130 and ADR 186.
      */
     @Override
     public Mono<Checkpoint> resolveFirstCheckpointRace(String subscriptionId, Checkpoint candidate) {
@@ -196,7 +238,7 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
         return mongo.getCollection(checkpointCollection)
                 .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
                         Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildFirstCheckpointRaceResolution(candidateDocument)),
+                        singletonList(MongoCommons.buildFirstCheckpointRaceResolution(candidateDocument, false)),
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
     }
 
