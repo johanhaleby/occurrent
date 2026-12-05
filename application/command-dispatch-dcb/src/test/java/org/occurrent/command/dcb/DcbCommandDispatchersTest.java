@@ -24,6 +24,7 @@ import org.occurrent.application.service.blocking.dcb.DcbApplicationService;
 import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationService;
 import org.occurrent.command.CommandDispatcher;
 import org.occurrent.dsl.dcb.DcbDecider;
+import org.occurrent.dsl.dcb.DecisionBoundary;
 import org.occurrent.dsl.dcb.blocking.DcbDeciderApplicationService;
 import org.occurrent.dsl.decider.Decider;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
@@ -116,6 +117,50 @@ class DcbCommandDispatchersTest {
             DcbDecider<OrderCommand, Boolean, OrderEvent> dcbDecider =
                     DcbDecider.from(shipOnce, command -> orderQuery(command.orderId()), event -> Set.of(tagFor(event)));
             return DcbCommandDispatchers.decider(deciderApplicationService, dcbDecider);
+        }
+
+        /** Same decider as above, but its boundary names the event class instead of carrying a criteria. */
+        private CommandDispatcher<OrderCommand> classBasedDispatcher() {
+            Decider<OrderCommand, Boolean, OrderEvent> shipOnce = Decider.create(
+                    Boolean.FALSE,
+                    (OrderCommand command, Boolean alreadyShipped) -> {
+                        if (command instanceof ExplodeOrder) {
+                            throw new IllegalStateException("boom");
+                        }
+                        return alreadyShipped ? List.of() : List.of(new OrderShipped(command.orderId()));
+                    },
+                    (state, event) -> Boolean.TRUE
+            );
+            DcbDecider<OrderCommand, Boolean, OrderEvent> dcbDecider = DcbDecider.fromBoundary(
+                    shipOnce,
+                    (OrderCommand command) -> DecisionBoundary.<OrderEvent>events(OrderShipped.class).taggedWith(Tag.of("order", command.orderId())),
+                    event -> Set.of(tagFor(event)));
+            return DcbCommandDispatchers.decider(deciderApplicationService, dcbDecider);
+        }
+
+        @Test
+        void a_run_of_commands_whose_boundary_names_event_classes_becomes_a_single_atomic_append() {
+            // Given a run of two commands that resolve to the same criteria, whose second one the decider rejects
+            List<OrderCommand> commands = List.of(new ShipOrder("order-20"), new ExplodeOrder("order-20"));
+
+            // When
+            assertThatThrownBy(() -> classBasedDispatcher().dispatchAll(commands)).isInstanceOf(IllegalStateException.class).hasMessage("boom");
+
+            // Then nothing was appended, so the two were grouped by the criteria their boundaries resolve to
+            assertThat(readEvents("order-20")).isEmpty();
+        }
+
+        @Test
+        void commands_whose_boundaries_name_event_classes_but_resolve_to_different_criteria_are_not_grouped() {
+            // Given order-21, order-22, then order-21 again, where the last one is rejected
+            List<OrderCommand> commands = List.of(new ShipOrder("order-21"), new ShipOrder("order-22"), new ExplodeOrder("order-21"));
+
+            // When
+            assertThatThrownBy(() -> classBasedDispatcher().dispatchAll(commands)).isInstanceOf(IllegalStateException.class).hasMessage("boom");
+
+            // Then the first two were appended separately
+            assertThat(readEvents("order-21")).containsExactly(new OrderShipped("order-21"));
+            assertThat(readEvents("order-22")).containsExactly(new OrderShipped("order-22"));
         }
 
         @Test

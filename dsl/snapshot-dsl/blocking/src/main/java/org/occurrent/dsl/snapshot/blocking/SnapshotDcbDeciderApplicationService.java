@@ -18,6 +18,7 @@ package org.occurrent.dsl.snapshot.blocking;
 
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.application.converter.typemapper.CloudEventTypeGetter;
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService;
 import org.occurrent.application.service.blocking.dcb.DcbExecuteOptions;
 import org.occurrent.dsl.dcb.DcbDecider;
@@ -50,8 +51,9 @@ import java.util.function.Function;
  * its {@link SnapshotStore}, {@link SnapshotOptions}, and snapshot-key function.
  * <p>
  * Because DCB has no stream id, the snapshot is keyed by the decider's read boundary. By default the key is a canonical,
- * order-insensitive rendering of the {@link DcbCriteria} that {@link DcbDecider#criteriaFor(List)} resolves for the
- * commands ({@link DcbSnapshotKeys#canonicalKey(DcbCriteria)}), the spec's key function overrides it. The snapshot is
+ * order-insensitive rendering of the {@link DcbCriteria} that {@link DcbDecider#criteriaFor(List, CloudEventTypeGetter)}
+ * resolves for the commands with {@link DcbApplicationService#getCloudEventType(Class)} of the application service
+ * ({@link DcbSnapshotKeys#canonicalKey(DcbCriteria)}), the spec's key function overrides it. The snapshot is
  * saved at the marker versions the append reported ({@link DcbAppendResult#markerVersions()}), and the next execute
  * reads only the events appended after them. The resume read still captures the whole boundary's consistency token, so
  * the append condition is unaffected. It loads one snapshot per execute, and costs nothing when no snapshot is used.
@@ -159,7 +161,7 @@ public final class SnapshotDcbDeciderApplicationService<E> {
         SnapshotOptions<S, E> options = snapshotDcbDecider.options();
         Function<DcbCriteria, String> keyFunction = snapshotDcbDecider.keyFunction();
 
-        DcbCriteria criteria = dcbDecider.criteriaFor(commands);
+        DcbCriteria criteria = dcbDecider.criteriaFor(commands, applicationService::getCloudEventType);
         String key = Objects.requireNonNull(keyFunction.apply(criteria), "snapshot key cannot be null");
         Decider<C, S, E> decider = dcbDecider.decider();
 

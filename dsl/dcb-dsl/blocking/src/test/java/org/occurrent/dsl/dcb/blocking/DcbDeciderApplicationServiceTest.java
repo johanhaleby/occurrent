@@ -21,12 +21,15 @@ import org.junit.jupiter.api.*;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService;
+import org.occurrent.application.service.blocking.dcb.DcbExecuteOptions;
 import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationService;
 import org.occurrent.application.service.dcb.TagGenerator;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
 import org.occurrent.domain.NameWasChanged;
 import org.occurrent.dsl.dcb.DcbDecider;
+import org.occurrent.dsl.dcb.DecisionBoundary;
+import org.occurrent.dsl.dcb.EventSelector;
 import org.occurrent.dsl.decider.Decider;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
@@ -40,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -245,6 +249,155 @@ class DcbDeciderApplicationServiceTest {
                     ),
                     () -> assertThat(readNameEvents("name")).containsExactlyElementsOf(newEvents)
             );
+        }
+    }
+
+    @Nested
+    @DisplayName("a boundary that names event classes")
+    class ClassBasedBoundary {
+
+        @Test
+        void reads_the_events_of_the_named_classes_under_the_cloud_event_types_of_the_application_service() {
+            // Given
+            append(new NameDefined("event-0", time, "name", "Jane Doe"));
+
+            // When
+            Decider.Decision<String, DomainEvent> decision = deciderApplicationService.executeAndReturnDecision(new ChangeName("John Doe"), classBasedNameDcbDecider());
+
+            // Then
+            assertAll(
+                    () -> assertThat(decision.state()).isEqualTo("John Doe"),
+                    () -> assertThat(readNameEvents("name")).containsExactly(
+                            new NameDefined("event-0", time, "name", "Jane Doe"),
+                            new NameWasChanged("event-2", time, "name", "John Doe")
+                    )
+            );
+        }
+
+        @Test
+        void criteriaFor_resolves_the_boundary_with_the_converter_of_the_application_service() {
+            // When
+            DcbCriteria criteria = deciderApplicationService.criteriaFor(new ChangeName("John Doe"), classBasedNameDcbDecider());
+
+            // Then
+            assertThat(criteria).isEqualTo(classBasedNameBoundary().toCriteria(type -> cloudEventConverter.getCloudEventType(type)));
+        }
+
+        @Test
+        void criteriaFor_a_list_of_commands_resolves_the_boundary_with_the_converter_of_the_application_service() {
+            // When
+            DcbCriteria criteria = deciderApplicationService.criteriaFor(List.of(new DefineName("Jane Doe"), new ChangeName("John Doe")), classBasedNameDcbDecider());
+
+            // Then
+            assertThat(criteria).isEqualTo(classBasedNameBoundary().toCriteria(type -> cloudEventConverter.getCloudEventType(type)));
+        }
+
+        @Test
+        void criteriaFor_an_unrecognized_command_throws_IllegalArgumentException() {
+            // Given
+            var unrecognizingDecider = DcbDecider.fromBoundary(
+                    nameDecider(),
+                    (NameCommand command) -> command instanceof DefineName ? classBasedNameBoundary() : null,
+                    (TagGenerator<DomainEvent>) event -> Set.of(tagFor(event))
+            );
+
+            // When
+            var thrown = catchThrowable(() -> deciderApplicationService.criteriaFor(new ChangeName("John Doe"), unrecognizingDecider));
+
+            // Then
+            assertThat(thrown).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Nested
+    @DisplayName("an application service that wraps another one")
+    class WrappedApplicationService {
+
+        @Test
+        void throws_UnsupportedOperationException_naming_the_wrapper_when_it_does_not_forward_getCloudEventType_and_the_boundary_names_event_classes() {
+            // Given
+            var wrapper = new DelegatingApplicationService(applicationService);
+
+            // When
+            var thrown = catchThrowable(() -> new DcbDeciderApplicationService<>(wrapper).execute(new DefineName("Jane Doe"), classBasedNameDcbDecider()));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrown).isInstanceOf(UnsupportedOperationException.class),
+                    () -> assertThat(thrown).hasMessageContaining(DelegatingApplicationService.class.getName()),
+                    () -> assertThat(thrown).hasMessageContaining("forward getCloudEventType(Class)"),
+                    () -> assertThat(eventStore.all()).isEmpty()
+            );
+        }
+
+        @Test
+        void executes_a_raw_boundary_without_forwarding_getCloudEventType() {
+            // Given
+            var wrapper = new DelegatingApplicationService(applicationService);
+
+            // When
+            Optional<DcbAppendResult> result = new DcbDeciderApplicationService<>(wrapper).execute(new DefineName("Jane Doe"), nameDcbDecider());
+
+            // Then
+            assertAll(
+                    () -> assertThat(result).isPresent(),
+                    () -> assertThat(readNameEvents("name")).containsExactly(new NameDefined("event-1", time, "name", "Jane Doe"))
+            );
+        }
+
+        @Test
+        void executes_a_boundary_that_names_event_classes_when_it_forwards_getCloudEventType() {
+            // Given
+            var wrapper = new ForwardingApplicationService(applicationService);
+
+            // When
+            Optional<DcbAppendResult> result = new DcbDeciderApplicationService<>(wrapper).execute(new DefineName("Jane Doe"), classBasedNameDcbDecider());
+
+            // Then
+            assertAll(
+                    () -> assertThat(result).isPresent(),
+                    () -> assertThat(readNameEvents("name")).containsExactly(new NameDefined("event-1", time, "name", "Jane Doe"))
+            );
+        }
+    }
+
+    private static EventSelector<DomainEvent> classBasedNameBoundary() {
+        return DecisionBoundary.<DomainEvent>events(NameDefined.class, NameWasChanged.class).taggedWith(Tag.of("name", "name"));
+    }
+
+    private DcbDecider<NameCommand, String, DomainEvent> classBasedNameDcbDecider() {
+        return DcbDecider.fromBoundary(nameDecider(), (NameCommand command) -> classBasedNameBoundary(), (TagGenerator<DomainEvent>) event -> Set.of(tagFor(event)));
+    }
+
+    private static class DelegatingApplicationService implements DcbApplicationService<DomainEvent> {
+        private final DcbApplicationService<DomainEvent> delegate;
+
+        DelegatingApplicationService(DcbApplicationService<DomainEvent> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Optional<DcbAppendResult> execute(DcbCriteria criteria, DcbExecuteOptions<DomainEvent> options, Function<List<DomainEvent>, List<DomainEvent>> functionThatCallsDomainModel) {
+            return delegate.execute(criteria, options, functionThatCallsDomainModel);
+        }
+
+        @Override
+        public boolean isAppendConfirmed(DcbAppendResult appendResult) {
+            return delegate.isAppendConfirmed(appendResult);
+        }
+    }
+
+    private static final class ForwardingApplicationService extends DelegatingApplicationService {
+        private final DcbApplicationService<DomainEvent> forwardTo;
+
+        ForwardingApplicationService(DcbApplicationService<DomainEvent> delegate) {
+            super(delegate);
+            this.forwardTo = delegate;
+        }
+
+        @Override
+        public String getCloudEventType(Class<? extends DomainEvent> type) {
+            return forwardTo.getCloudEventType(type);
         }
     }
 

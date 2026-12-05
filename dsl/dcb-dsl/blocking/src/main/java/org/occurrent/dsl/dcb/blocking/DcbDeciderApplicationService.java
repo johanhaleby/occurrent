@@ -35,9 +35,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * the Kotlin {@code execute(command, dcbDecider)} extension in {@code DcbApplicationServiceDeciderExtensions.kt}.
  * Construct it once around an existing DCB application service and call {@link #execute} with a command and a decider.
  * <p>
- * The {@code DcbDecider} carries all three pieces DCB execution needs: the decision function, the {@link DcbCriteria}
- * read boundary derived from the command, and the {@link org.occurrent.application.service.dcb.TagGenerator} for the
- * events it writes. This facade resolves the boundary, routes the decider's tags through {@link DcbExecuteOptions}, and
+ * The {@code DcbDecider} carries all three pieces DCB execution needs: the decision function, the
+ * {@link org.occurrent.dsl.dcb.DecisionBoundary} read boundary derived from the command, and the
+ * {@link org.occurrent.application.service.dcb.TagGenerator} for the events it writes. This facade resolves the boundary
+ * to a {@link DcbCriteria} with {@link DcbApplicationService#getCloudEventType(Class)} of the wrapped application
+ * service, routes the decider's tags through {@link DcbExecuteOptions}, and
  * runs the decision, so a Java caller does not have to wire those by hand.
  * <p>
  * The decider's event type must be the same as the application service's event type {@code E}. A feature decider whose
@@ -68,7 +70,29 @@ public final class DcbDeciderApplicationService<E> {
      * {@link Optional#empty()} when the decider produced no new events.
      */
     public <C, S extends @Nullable Object> Optional<DcbAppendResult> execute(List<C> commands, DcbDecider<C, S, E> dcbDecider) {
-        return execute(dcbDecider.criteriaFor(commands), commands, dcbDecider);
+        return execute(criteriaFor(commands, dcbDecider), commands, dcbDecider);
+    }
+
+    /**
+     * Resolve the read boundary {@code dcbDecider} gives for {@code command} to a {@link DcbCriteria}, turning each
+     * event class it names into a CloudEvent type with {@link DcbApplicationService#getCloudEventType(Class)} of the
+     * wrapped application service. Throws {@link IllegalArgumentException} when the command is not recognized by the
+     * decider.
+     */
+    public <C> DcbCriteria criteriaFor(C command, DcbDecider<C, ?, E> dcbDecider) {
+        Objects.requireNonNull(dcbDecider, "dcbDecider cannot be null");
+        return dcbDecider.criteriaFor(command, applicationService::getCloudEventType);
+    }
+
+    /**
+     * Resolve the single read boundary {@code dcbDecider} gives for all of {@code commands}, the way
+     * {@link #criteriaFor(Object, DcbDecider)} resolves one. Throws {@link IllegalArgumentException} when
+     * {@code commands} is empty, when a command is not recognized by the decider, or when the commands resolve to
+     * different boundaries.
+     */
+    public <C> DcbCriteria criteriaFor(List<C> commands, DcbDecider<C, ?, E> dcbDecider) {
+        Objects.requireNonNull(dcbDecider, "dcbDecider cannot be null");
+        return dcbDecider.criteriaFor(commands, applicationService::getCloudEventType);
     }
 
     /**
@@ -76,9 +100,9 @@ public final class DcbDeciderApplicationService<E> {
      * the new events. For a caller that has already resolved the boundary and would otherwise make the decider derive
      * it a second time, such as a dispatcher that grouped a batch by boundary before executing each group.
      * <p>
-     * {@code criteria} is expected to be the boundary {@code dcbDecider} resolves for these commands. This is not
-     * enforced here, unlike {@link #execute(List, DcbDecider)}, which derives the boundary itself and rejects a batch
-     * whose commands disagree. Passing a boundary the commands do not resolve to reads the wrong events and appends
+     * {@code criteria} is expected to be the boundary {@link #criteriaFor(List, DcbDecider)} resolves for these
+     * commands. This is not enforced here, unlike {@link #execute(List, DcbDecider)}, which derives the boundary itself
+     * and rejects a batch whose commands disagree. Passing a boundary the commands do not resolve to reads the wrong events and appends
      * under the wrong condition, which can under-scope the DCB append condition without anything raising an error.
      * Prefer {@link #execute(List, DcbDecider)} unless the boundary came from {@code dcbDecider} for these same
      * commands.
@@ -103,7 +127,7 @@ public final class DcbDeciderApplicationService<E> {
      * Execute {@code commands} and return the folded state plus the new events decided by {@code dcbDecider}.
      */
     public <C, S extends @Nullable Object> Decider.Decision<S, E> executeAndReturnDecision(List<C> commands, DcbDecider<C, S, E> dcbDecider) {
-        DcbCriteria criteria = dcbDecider.criteriaFor(commands);
+        DcbCriteria criteria = criteriaFor(commands, dcbDecider);
         DcbExecuteOptions<E> options = DcbExecuteOptions.<E>options().tagGenerator(dcbDecider.tags());
         AtomicReference<Decider.Decision<S, E>> decision = new AtomicReference<>();
         applicationService.execute(criteria, options, events -> {

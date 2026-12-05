@@ -16,6 +16,7 @@
 
 package org.occurrent.dsl.dcb.blocking
 
+import org.occurrent.application.converter.typemapper.CloudEventTypeGetter
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService
 import org.occurrent.application.service.blocking.dcb.DcbExecuteOptions
 import org.occurrent.application.service.dcb.TagGenerator
@@ -40,9 +41,19 @@ import java.util.concurrent.atomic.AtomicReference
  * boundary-mismatch one, so the message points at the actual cause.
  */
 @PublishedApi
-// Bodies inlined by callers compiled against an earlier version call this, so its JVM signature must not change
+// Bodies inlined by callers compiled against an earlier version call this, so its JVM signature must not change.
+// It can't reach the application service, so a boundary that names event classes throws here
+@Suppress("DEPRECATION")
 internal fun <C : Any, E : Any> dcbCriteriaFor(commands: List<C>, dcbDecider: DcbDecider<C, *, E>): DcbCriteria =
     dcbDecider.criteriaFor(commands)
+
+/**
+ * Resolve the read boundary for [commands] from [dcbDecider] the way [dcbCriteriaFor] does, turning each event class the
+ * boundary names into a CloudEvent type with [DcbApplicationService.getCloudEventType] of this application service.
+ */
+@PublishedApi
+internal fun <C : Any, SubE : E, E : Any> DcbApplicationService<E>.decisionCriteriaFor(commands: List<C>, dcbDecider: DcbDecider<C, *, SubE>): DcbCriteria =
+    dcbDecider.criteriaFor(commands, CloudEventTypeGetter<SubE> { type -> getCloudEventType(type) })
 
 /**
  * Execute a decider command. The [dcbDecider] carries the DCB decision boundary and the tags for the events it emits.
@@ -67,7 +78,7 @@ inline fun <C : Any, S, reified SubE : E, E : Any> DcbApplicationService<E>.exec
     commands: List<C>,
     dcbDecider: DcbDecider<C, S, SubE>
 ): DcbAppendResult? {
-    val criteria = dcbCriteriaFor(commands, dcbDecider)
+    val criteria = decisionCriteriaFor(commands, dcbDecider)
     val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
     val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
     val options = DcbExecuteOptions.options<E>().tagGenerator(tags)
@@ -95,7 +106,7 @@ inline fun <C : Any, S, reified SubE : E, E : Any> DcbApplicationService<E>.exec
 ): Decider.Decision<S, E> {
     val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
     val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
-    return decideAndAppend(commands, DcbDecider.from(widened, dcbDecider.criteria(), tags), refuseNullState = false)
+    return decideAndAppend(commands, DcbDecider.fromBoundary(widened, dcbDecider.boundary(), tags), refuseNullState = false)
 }
 
 /**
@@ -106,7 +117,7 @@ inline fun <C : Any, S, reified SubE : E, E : Any> DcbApplicationService<E>.exec
 // Not inline, so the public inline functions keep only the widening that needs the reified event type, and a fix here
 // reaches callers without a recompile
 internal fun <C : Any, S, E : Any> DcbApplicationService<E>.decideAndAppend(commands: List<C>, dcbDecider: DcbDecider<C, S, E>, refuseNullState: Boolean): Decider.Decision<S, E> {
-    val criteria = dcbCriteriaFor(commands, dcbDecider)
+    val criteria = decisionCriteriaFor(commands, dcbDecider)
     val options = DcbExecuteOptions.options<E>().tagGenerator(dcbDecider.tags())
     val decision = AtomicReference<Decider.Decision<S, E>>()
     execute(criteria, options) { events: List<E> ->
@@ -139,7 +150,7 @@ inline fun <C : Any, S : Any, reified SubE : E, E : Any> DcbApplicationService<E
 inline fun <C : Any, S : Any, reified SubE : E, E : Any> DcbApplicationService<E>.executeAndReturnState(commands: List<C>, dcbDecider: DcbDecider<C, S, SubE>): S {
     val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
     val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
-    return decideAndAppend(commands, DcbDecider.from(widened, dcbDecider.criteria(), tags), refuseNullState = true).state
+    return decideAndAppend(commands, DcbDecider.fromBoundary(widened, dcbDecider.boundary(), tags), refuseNullState = true).state
 }
 
 /**

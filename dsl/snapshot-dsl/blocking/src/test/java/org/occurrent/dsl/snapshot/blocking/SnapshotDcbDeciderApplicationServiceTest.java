@@ -35,6 +35,8 @@ import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
 import org.occurrent.domain.NameWasChanged;
 import org.occurrent.dsl.dcb.DcbDecider;
+import org.occurrent.dsl.dcb.DecisionBoundary;
+import org.occurrent.dsl.dcb.EventSelector;
 import org.occurrent.dsl.decider.Decider;
 import org.occurrent.dsl.snapshot.DcbSnapshotKeys;
 import org.occurrent.dsl.snapshot.Snapshot;
@@ -179,6 +181,58 @@ class SnapshotDcbDeciderApplicationServiceTest {
         service.execute(new Define("A"), account);
 
         assertThat(store.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).hasValueSatisfying(s -> assertThat(s.state()).isEqualTo("A"));
+    }
+
+    @Test
+    void execute_with_a_boundary_that_names_event_classes_keys_the_snapshot_by_the_criteria_the_converter_resolves() {
+        EventSelector<DomainEvent> boundary = classBasedBoundary();
+        var classBased = DcbDecider.fromBoundary(countingDecider(evolveCount, time), (Cmd command) -> boundary, event -> Set.of(tag()));
+        seed();
+
+        service.execute(new Define("A"), SnapshotDcbDecider.from(classBased, store, SnapshotOptions.of(1, SnapshotPolicy.always())));
+
+        String expectedKey = DcbSnapshotKeys.canonicalKey(boundary.toCriteria(type -> converter.getCloudEventType(type)));
+        assertThat(store.findLatest(expectedKey)).hasValueSatisfying(snapshot -> assertThat(snapshot.state()).isEqualTo("A"));
+    }
+
+    @Test
+    void execute_with_a_boundary_that_names_event_classes_does_not_key_the_snapshot_by_the_raw_tags_criteria() {
+        seed();
+
+        service.execute(new Define("A"), SnapshotDcbDecider.from(
+                DcbDecider.fromBoundary(countingDecider(evolveCount, time), (Cmd command) -> classBasedBoundary(), event -> Set.of(tag())),
+                store, SnapshotOptions.of(1, SnapshotPolicy.always())));
+
+        assertThat(store.findLatest(key)).isEmpty();
+    }
+
+    @Test
+    void execute_with_a_raw_boundary_keys_the_snapshot_by_that_criteria_without_asking_the_application_service_for_a_type() {
+        seed();
+        var nonForwarding = new SnapshotDcbDeciderApplicationService<>(new FunctionRecordingService(applicationService));
+
+        nonForwarding.execute(new Define("A"), SnapshotDcbDecider.from(dcbDecider, store, SnapshotOptions.of(1, SnapshotPolicy.always())));
+
+        assertThat(store.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).hasValueSatisfying(snapshot -> assertThat(snapshot.state()).isEqualTo("A"));
+    }
+
+    @Test
+    void execute_with_a_boundary_that_names_event_classes_over_a_wrapper_that_does_not_forward_getCloudEventType_throws_UnsupportedOperationException_naming_the_wrapper() {
+        seed();
+        var nonForwarding = new SnapshotDcbDeciderApplicationService<>(new FunctionRecordingService(applicationService));
+        var classBased = DcbDecider.fromBoundary(countingDecider(evolveCount, time), (Cmd command) -> classBasedBoundary(), event -> Set.of(tag()));
+
+        Throwable thrown = catchThrowable(() -> nonForwarding.execute(new Define("A"), SnapshotDcbDecider.from(classBased, store, SnapshotOptions.of(1, SnapshotPolicy.always()))));
+
+        assertAll(
+                () -> assertThat(thrown).isInstanceOf(UnsupportedOperationException.class),
+                () -> assertThat(thrown).hasMessageContaining(FunctionRecordingService.class.getName()),
+                () -> assertThat(thrown).hasMessageContaining("forward getCloudEventType(Class)")
+        );
+    }
+
+    private EventSelector<DomainEvent> classBasedBoundary() {
+        return DecisionBoundary.<DomainEvent>events(NameDefined.class, NameWasChanged.class).taggedWith(tag());
     }
 
     @Test
