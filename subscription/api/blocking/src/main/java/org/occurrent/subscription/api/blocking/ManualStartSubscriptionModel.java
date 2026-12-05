@@ -87,8 +87,8 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     private final @Nullable CheckpointStorage checkpointStorage;
 
     private final ConcurrentMap<String, Registration> registrations = new ConcurrentHashMap<>();
-    // Registration order, so start(true) brings subscriptions up in the order they were declared rather than in
-    // whatever order the map happens to iterate.
+    // Registration order. start(true) resumes the deferred subscriptions in this order, after the wrapped model has
+    // resumed the ones it already holds paused, such as a subscription whose resume failed.
     private final List<String> registrationOrder = new CopyOnWriteArrayList<>();
 
     // NOT_STARTED and STOPPED both withhold a new registration, but only STOPPED is undone by resuming a
@@ -408,6 +408,8 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
+     * Starts the wrapped model and, when resumeSubscriptionsAutomatically is true, starts the withheld subscriptions in the order they were registered. A subscription whose resumeSubscription call failed is already held paused by the wrapped model, so it comes up first, before the withheld ones.
+     *
      * @see SubscriptionModelLifeCycle#start(boolean)
      */
     @Override
