@@ -21,6 +21,7 @@ import org.occurrent.filter.internal.EventTypeExpansion;
 
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 
@@ -41,9 +42,7 @@ final class DeclaredEventTypes {
      */
     static <E> List<String> cloudEventTypesOf(Set<Class<? extends E>> declaredTypes, CloudEventTypeGetter<? super E> typeGetter) {
         requireNonNull(typeGetter, "typeGetter cannot be null");
-        return EventTypeExpansion.<E>expand(declaredTypes, DeclaredEventTypes::cannotBuildCriterionOn).stream()
-                .map(type -> typeGetter.getCloudEventType(type))
-                .toList();
+        return EventTypeExpansion.cloudEventTypes(declaredTypes, cloudEventTypeOf(typeGetter), DeclaredEventTypes::cannotBuildCriterionOn);
     }
 
     /**
@@ -54,16 +53,22 @@ final class DeclaredEventTypes {
      */
     static <E> List<String> exactCloudEventTypesOf(Set<Class<? extends E>> declaredTypes, CloudEventTypeGetter<? super E> typeGetter) {
         requireNonNull(typeGetter, "typeGetter cannot be null");
-        return EventTypeExpansion.<E>expand(declaredTypes, DeclaredEventTypes::cannotBuildCriterionOn).stream()
-                .map(type -> {
-                    String cloudEventType = typeGetter.getCloudEventType(type);
-                    if (cloudEventType == null || cloudEventType.isBlank() || !cloudEventType.equals(cloudEventType.strip())) {
-                        throw new IllegalArgumentException("The type getter gave \"" + cloudEventType + "\" for " + type.getName() + ", which a DecisionBoundary refuses " +
-                                "because it is blank or has surrounding whitespace.");
-                    }
-                    return cloudEventType;
-                })
-                .toList();
+        List<Class<? extends E>> types = List.copyOf(EventTypeExpansion.<E>expand(declaredTypes, DeclaredEventTypes::cannotBuildCriterionOn));
+        List<String> cloudEventTypes = EventTypeExpansion.cloudEventTypesOf(types, cloudEventTypeOf(typeGetter));
+        for (int i = 0; i < types.size(); i++) {
+            String cloudEventType = cloudEventTypes.get(i);
+            if (cloudEventType == null || cloudEventType.isBlank() || !cloudEventType.equals(cloudEventType.strip())) {
+                throw new IllegalArgumentException("The type getter gave \"" + cloudEventType + "\" for " + types.get(i).getName() + ", which a DecisionBoundary refuses " +
+                        "because it is blank or has surrounding whitespace.");
+            }
+        }
+        return cloudEventTypes;
+    }
+
+    // Goes through EventTypeExpansion.cloudEventTypesOf, so a getter failure for an interface or abstract root names the root
+    @SuppressWarnings("unchecked")
+    private static <E> Function<Class<?>, String> cloudEventTypeOf(CloudEventTypeGetter<? super E> typeGetter) {
+        return type -> typeGetter.getCloudEventType((Class<? extends E>) type);
     }
 
     private static IllegalArgumentException cannotBuildCriterionOn(Class<?> eventType) {

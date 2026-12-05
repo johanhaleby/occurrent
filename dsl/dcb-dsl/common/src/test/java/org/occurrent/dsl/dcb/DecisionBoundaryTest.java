@@ -299,6 +299,22 @@ class DecisionBoundaryTest {
     }
 
     @Test
+    void a_sealed_root_a_type_getter_throws_for_is_refused_naming_the_root_with_the_getter_failure_as_cause() {
+        RuntimeException failure = new IllegalStateException("no type for ShopEvent");
+        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(ShopEvent.class);
+
+        assertThatThrownBy(() -> boundary.toCriteria(type -> {
+            if (type == ShopEvent.class) {
+                throw failure;
+            }
+            return type.getSimpleName();
+        }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(ShopEvent.class.getName())
+                .cause().isSameAs(failure);
+    }
+
+    @Test
     void a_type_string_without_surrounding_whitespace_still_resolves() {
         DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class);
 
