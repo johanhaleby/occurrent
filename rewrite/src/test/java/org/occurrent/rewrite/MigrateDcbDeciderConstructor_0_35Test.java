@@ -88,6 +88,30 @@ class MigrateDcbDeciderConstructor_0_35Test implements RewriteTest {
     }
 
     @Test
+    void leavesARawConstructorCallWhoseBoundaryIsAFunctionReturningADecisionBoundaryUntouched() {
+        rewriteRun(
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.application.service.dcb.TagGenerator;
+                        import org.occurrent.dsl.dcb.DcbDecider;
+                        import org.occurrent.dsl.dcb.DecisionBoundary;
+                        import org.occurrent.dsl.decider.Decider;
+
+                        import java.util.function.Function;
+
+                        class Deciders {
+                            DcbDecider build(Decider<String, Integer, Object> decider, Function<String, DecisionBoundary<Object>> boundary, TagGenerator<Object> tags) {
+                                return new DcbDecider(decider, boundary, tags);
+                            }
+                        }
+                        """
+                )
+        );
+    }
+
+    @Test
     void leavesAConstructorCallWhoseBoundaryIsANonGenericClassImplementingAFunctionReturningADecisionBoundaryUntouched() {
         rewriteRun(
                 java(

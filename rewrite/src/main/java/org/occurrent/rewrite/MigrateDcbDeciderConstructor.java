@@ -25,6 +25,7 @@ import org.openrewrite.java.JavaVisitor;
 import org.openrewrite.java.tree.*;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 /**
  * Rewrites a call to the canonical {@code DcbDecider} constructor, {@code new DcbDecider<>(decider, criteria, tags)},
@@ -134,12 +135,33 @@ public class MigrateDcbDeciderConstructor extends Recipe {
             // the raw class of the Function's return type is read, so this holds whether javac bound C and E or not
             private boolean resolvesToTheBoundaryConstructor(J.NewClass newClass) {
                 JavaType.Method constructor = newClass.getConstructorType();
-                return constructor != null
-                       && constructor.getParameterTypes().size() == 3
-                       && constructor.getParameterTypes().get(1) instanceof JavaType.Parameterized function
+                if (constructor == null || constructor.getParameterTypes().size() != 3) {
+                    return false;
+                }
+                return declaredSignatureOf(constructor).get(1) instanceof JavaType.Parameterized function
                        && TypeUtils.isOfClassType(function, FUNCTION)
                        && function.getTypeParameters().size() == 2
                        && TypeUtils.isAssignableTo(DECISION_BOUNDARY, function.getTypeParameters().get(1));
+            }
+
+            // A raw call resolves to the constructor with erased parameters, a bare Function in both 0.34.0 and
+            // 0.35.0, so this reads the parameters as the declaring type declares them
+            private List<JavaType> declaredSignatureOf(JavaType.Method constructor) {
+                List<JavaType> resolved = constructor.getParameterTypes();
+                return constructor.getDeclaringType().getMethods().stream()
+                        .filter(JavaType.Method::isConstructor)
+                        .map(JavaType.Method::getParameterTypes)
+                        .filter(declared -> declared.size() == resolved.size())
+                        .filter(declared -> IntStream.range(0, declared.size()).allMatch(i -> sameErasure(declared.get(i), resolved.get(i))))
+                        .findFirst()
+                        .orElse(resolved);
+            }
+
+            private boolean sameErasure(JavaType declared, JavaType resolved) {
+                JavaType.FullyQualified declaredClass = TypeUtils.asFullyQualified(declared);
+                JavaType.FullyQualified resolvedClass = TypeUtils.asFullyQualified(resolved);
+                return declaredClass != null && resolvedClass != null
+                       && declaredClass.getFullyQualifiedName().equals(resolvedClass.getFullyQualifiedName());
             }
 
             // rewrite-kotlin represents a Kotlin call with the same J nodes the Java LST uses, and K.CompilationUnit
