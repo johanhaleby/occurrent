@@ -105,7 +105,8 @@ other sections compile fine and behave differently, so read them first.
 ### DCB
 
 - [DcbDecider holds a DecisionBoundary](#dcbdecider-holds-a-decisionboundary). `criteria()` and `criteriaFor(..)` are
-  deprecated and throw for a boundary of event classes. A class that wraps a `DcbApplicationService` has to forward
+  deprecated. For a boundary of event classes, `criteriaFor(..)` throws, and so does the function `criteria()` returns
+  when you apply it. A class that wraps a `DcbApplicationService` has to forward
   `getCloudEventType(Class)`. Rewriting a boundary changes its snapshot key.
 - [DCB reads can resume from marker versions](#dcb-reads-can-resume-from-marker-versions). **Breaks the build** if you
   use a record pattern over `DcbAppendResult`, `DcbEventStream` or `DcbReadOptions`, or call `new DcbEventStream(events, head)`.
@@ -5913,7 +5914,8 @@ constructor have the same JVM signature, so the library still links, and the cod
   recipe can't rewrite what your code does with the binding, so this stays by hand.
 - **`criteria()`, `criteriaFor(command)` and `criteriaFor(commands)` are deprecated.** They keep their signatures. For
   a decider built from a `DcbCriteria` they return what they returned in 0.34.0. For a boundary that names event classes
-  they throw `IllegalStateException`, since only an application service has the converter that turns a class into a type.
+  `criteriaFor(..)` throws `IllegalStateException`, and so does the function `criteria()` returns when you apply it,
+  since only an application service has the converter that turns a class into a type.
   Use `criteriaFor(command, typeGetter)` and `criteriaFor(commands, typeGetter)`.
 - **A class that wraps a `DcbApplicationService`.** `DcbApplicationService` has a new default method,
   `getCloudEventType(Class)`, which `GenericDcbApplicationService` answers with its converter. A decorator that
@@ -5954,10 +5956,11 @@ constructor have the same JVM signature, so the library still links, and the cod
   `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
   converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
   Keep `DcbDecider.from(..)` and the other criteria forms for a decider that a reactor service runs.
-- **Kotlin modules compiled against 0.34.0.** The `execute` extensions are `inline`, so a module compiled against
-  0.34.0 keeps the old body, which resolves the boundary without the application service. It throws
-  `IllegalStateException` for a decider with event classes. Rebuild each Kotlin module that calls `execute` on a DCB
-  application service before you give it such a decider. A decider built from a `DcbCriteria` works without a rebuild.
+- **Kotlin modules compiled against 0.34.0.** The `execute` extensions and the `compose` functions for `DcbDecider`
+  are `inline`, so a module compiled against 0.34.0 keeps their old bodies, which resolve the boundary without the
+  application service. They throw `IllegalStateException` for a decider with event classes. Rebuild each Kotlin module
+  that calls `execute` on a DCB application service or `compose` on `DcbDecider`s before you give it such a decider. A
+  decider built from a `DcbCriteria` works without a rebuild.
 
 ### What to do
 
@@ -5967,5 +5970,6 @@ recipe. Fix a record pattern by hand if it uses the second binding as a `DcbCrit
 and forward `getCloudEventType(Class)` in each class of yours that wraps a `DcbApplicationService`.
 
 `UpgradeToOccurrent_0_35` includes `org.occurrent.MigrateDcbDeciderConstructor_0_35`, which rewrites the constructor in
-Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code. See
+Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code, or a
+constructor call whose second argument already returns a `DecisionBoundary`. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).
