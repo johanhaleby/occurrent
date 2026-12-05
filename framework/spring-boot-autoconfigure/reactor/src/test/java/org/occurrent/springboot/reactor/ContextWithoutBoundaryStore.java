@@ -46,6 +46,7 @@ final class ContextWithoutBoundaryStore {
         when(beanFactory.resolveNamedBean(any(Class.class))).thenThrow(new NoSuchBeanDefinitionException("event store"));
         when(applicationContext.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
         when(applicationContext.getBeanNamesForType(any(Class.class))).thenReturn(new String[0]);
+        TypeMapperBean.on(applicationContext, null);
         return applicationContext;
     }
 

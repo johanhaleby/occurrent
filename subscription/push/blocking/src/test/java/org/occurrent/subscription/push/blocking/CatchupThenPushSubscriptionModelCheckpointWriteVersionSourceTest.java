@@ -46,6 +46,7 @@ class CatchupThenPushSubscriptionModelCheckpointWriteVersionSourceTest {
     @Test
     void a_configured_source_stamps_the_marker_write_not_older_than_the_version_it_answers() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
@@ -60,6 +61,7 @@ class CatchupThenPushSubscriptionModelCheckpointWriteVersionSourceTest {
     @Test
     void a_source_answering_empty_leaves_the_marker_write_any_the_same_as_no_source() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
@@ -75,6 +77,7 @@ class CatchupThenPushSubscriptionModelCheckpointWriteVersionSourceTest {
     @Test
     void no_source_configured_leaves_the_marker_write_any_unchanged_from_before_adr_116() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();

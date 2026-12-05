@@ -56,7 +56,9 @@ import java.lang.annotation.*;
  * </p>
  * <p>
  * {@link #startupMode()} chooses how startup behaves: the default or background mode may replay history before going
- * live, while {@link StartupMode#WAIT_UNTIL_STARTED} blocks until the projection is fully started.
+ * live, while {@link StartupMode#WAIT_UNTIL_STARTED} blocks until the projection is fully started. A push projection
+ * in the blocking Spring Boot starter whose {@code liveFeedReady()} hasn't been called yet catches up in the background
+ * instead, as {@link StartupMode#WAIT_UNTIL_STARTED} describes.
  * </p>
  *
  * <h4>State Store</h4>
@@ -135,7 +137,8 @@ public @interface Projection {
      * one, so reading
      * {@link StartupMode#DEFAULT} as "background because it replays history" would move every push projection off the
      * startup path. {@code DEFAULT} therefore waits there, and only
-     * an explicit {@link StartupMode#BACKGROUND} does not.
+     * an explicit {@link StartupMode#BACKGROUND} does not, except for a feed whose {@code liveFeedReady()}
+     * hasn't been called yet, as {@link StartupMode#WAIT_UNTIL_STARTED} describes.
      */
     StartupMode startupMode() default StartupMode.DEFAULT;
 

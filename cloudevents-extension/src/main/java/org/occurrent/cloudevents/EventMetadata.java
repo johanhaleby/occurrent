@@ -33,10 +33,10 @@ import java.util.Optional;
  * {@link OccurrentCloudEventExtension}, whose keys it reads, rather than in any single DSL, since it is metadata about
  * a stored event and not specific to how the event is consumed.
  * <p>
- * It also holds the checkpoint of an event that has one ({@link CheckpointCarrier}), kept apart from the
- * extensions. {@link #get(String)}, {@link #getData()}, {@link #equals(Object)} and {@link #hashCode()} leave it out, so
- * the metadata of an event a replay delivered equals the metadata of the same event delivered live. Metadata built with
- * {@link #EventMetadata(Map)} has no checkpoint. A test that needs one builds it with
+ * It also holds the checkpoint of an event that has one ({@link CheckpointCarrier}) and the event's CloudEvent type,
+ * both kept apart from the extensions. {@link #get(String)}, {@link #getData()}, {@link #equals(Object)} and
+ * {@link #hashCode()} leave them out, so the metadata of an event a replay delivered equals the metadata of the same
+ * event delivered live. Metadata built with {@link #EventMetadata(Map)} has neither. A test that needs one builds it with
  * {@code EventMetadata.from(new CheckpointAwareCloudEvent(event, checkpoint))}.
  */
 @NullMarked
@@ -46,16 +46,18 @@ public final class EventMetadata {
 
     private final Map<String, @Nullable Object> data;
     private final @Nullable String checkpoint;
+    private final @Nullable String cloudEventType;
 
     public EventMetadata(Map<String, @Nullable Object> data) {
-        this(data, null);
+        this(data, null, null);
     }
 
-    private EventMetadata(Map<String, @Nullable Object> data, @Nullable String checkpoint) {
+    private EventMetadata(Map<String, @Nullable Object> data, @Nullable String checkpoint, @Nullable String cloudEventType) {
         Objects.requireNonNull(data, "data cannot be null");
         // A plain HashMap copy rather than Map.copyOf, since an extension value may legitimately be null.
         this.data = Collections.unmodifiableMap(new HashMap<>(data));
         this.checkpoint = checkpoint;
+        this.cloudEventType = cloudEventType;
     }
 
     /**
@@ -144,6 +146,15 @@ public final class EventMetadata {
         return Optional.ofNullable(checkpoint);
     }
 
+    /**
+     * The type of the CloudEvent this metadata was built from, which is the type the event was stored under. It is
+     * {@code null} when the metadata was not built from a CloudEvent, as with {@link #EventMetadata(Map)} and
+     * {@link #empty()}.
+     */
+    public @Nullable String getCloudEventType() {
+        return cloudEventType;
+    }
+
     @Override
     public boolean equals(@Nullable Object o) {
         return o instanceof EventMetadata that && data.equals(that.data);
@@ -171,7 +182,7 @@ public final class EventMetadata {
     /**
      * Build the metadata from a {@link CloudEvent}, capturing its extensions (stream id and version, the DCB position and
      * tags, and any others). Used by both the blocking and the reactive subscription DSLs so the two read the same thing.
-     * Reads the checkpoint too when the event is a {@link CheckpointCarrier}.
+     * Reads the checkpoint too when the event is a {@link CheckpointCarrier}, and the event's CloudEvent type.
      */
     public static EventMetadata from(CloudEvent cloudEvent) {
         Objects.requireNonNull(cloudEvent, "cloudEvent cannot be null");
@@ -182,6 +193,6 @@ public final class EventMetadata {
                 data.put(name, value);
             }
         }
-        return new EventMetadata(data, cloudEvent instanceof CheckpointCarrier carrier ? carrier.checkpoint() : null);
+        return new EventMetadata(data, cloudEvent instanceof CheckpointCarrier carrier ? carrier.checkpoint() : null, cloudEvent.getType());
     }
 }

@@ -266,7 +266,9 @@ class DomainEventFeedBackgroundCatchupFailureTest {
 
         @Bean
         DomainEventFeed<TestEvent> domainEventFeed(CloudEventConverter<TestEvent> converter, PositionOrderedReader reader) {
-            return new DomainEventFeed<>(reader, converter, TestEvent::id);
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

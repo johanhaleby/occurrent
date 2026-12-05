@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.annotation.*;
 import org.occurrent.annotation.StreamSubscription.StartPosition;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.dcb.DcbEventMetadata;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
@@ -40,6 +41,7 @@ import org.springframework.util.ClassUtils;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.*;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -134,10 +136,10 @@ public final class SubscriptionAnnotations {
     }
 
     /**
-     * The parameters of a subscription handler plus the {@link Filter} that selects the events it subscribes to,
-     * resolved together from the annotated method.
+     * The parameters of a subscription handler plus the {@link Filter} that selects the events it subscribes to and
+     * the CloudEvent types that filter names, resolved together from the annotated method.
      */
-    public record ResolvedTypeFilter(List<HandlerParameter> parameters, Filter filter) {
+    public record ResolvedTypeFilter(List<HandlerParameter> parameters, Filter filter, List<String> cloudEventTypes) {
     }
 
     /**
@@ -175,7 +177,7 @@ public final class SubscriptionAnnotations {
                     .toList();
             filter = new Filter.CompositionFilter(OR, typeFilters);
         }
-        return new ResolvedTypeFilter(parameters, filter);
+        return new ResolvedTypeFilter(parameters, filter, cloudEventTypes);
     }
 
     /**
@@ -202,23 +204,122 @@ public final class SubscriptionAnnotations {
     }
 
     /**
+     * Returns the test a registrar runs on each event and the metadata it was delivered with before it calls the
+     * handler, true for an event to skip. The skip needs a {@code cloudEventTypeMapper} that reads the
+     * {@link EventMetadata#getCloudEventType()} the event was delivered under back as a sealed supertype of the event's
+     * class, the way a mapper that gives a whole sealed hierarchy one CloudEvent type reads that type back as the sealed
+     * root. On top of that, an event is skipped only when its class is a record, an enum or a final class, it is not an
+     * instance of the type the handler's event parameter has, its class is not a supertype of that type, its class is a
+     * subtype of a sealed supertype of that type, and its class maps to exactly the delivered CloudEvent type, a type
+     * that {@code subscribedCloudEventTypes} contains. No subclass of a record, an enum or a final class can be an
+     * instance of the handler's type, so such an event isn't one stored as that type that a decoder read back as a
+     * supertype.
+     * <p>
+     * Nothing is skipped when {@code cloudEventTypeMapper} is {@code null}, as with a converter of your own and no
+     * {@code CloudEventTypeMapper} bean, or when the mapper reads the delivered type back as the event's own class, as
+     * a type that isn't a sealed supertype of it, or throws for it. A converter that decodes into the class the mapper
+     * reads back decodes every event stored under that type as that class, so such an event could be one stored as the
+     * handler's type.
+     * <p>
+     * The skip trusts the class the converter decoded. A decoder mistake the check can't see, such as a wrong Jackson
+     * subtype setting or subtype names changed between versions, isn't caught, and the event is skipped like a sibling.
+     * <p>
+     * A sibling of any other class isn't skipped, a sealed or {@code non-sealed} one included, even when no subclass of
+     * it can be an instance of the handler's type.
+     * <p>
+     * A {@code null} event, {@code null} metadata, metadata with no CloudEvent type, and an event of any other class
+     * are not skipped. That includes an instance of a supertype of the handler's type, since a decoder that reads no
+     * subtype returns one for an event stored as the handler's type. It also includes a class outside the hierarchy
+     * that the mapper gave a subscribed type, such as a class with the same simple name in another package, and a
+     * sibling that maps to another type than the one delivered, as when a decoder disagrees with the mapper. A
+     * handler for a subclass therefore fails on an event that decodes as its concrete parent, whether the mapper gave
+     * the parent the subscribed CloudEvent type or the converter decoded the event as the parent, since nothing here
+     * tells those apart. {@link #bindArguments} then fails the call for any such class, so a durable subscription does
+     * not move past an event the handler never handled.
+     */
+    @SuppressWarnings("unchecked")
+    public static <E> BiPredicate<Object, EventMetadata> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter, @Nullable CloudEventTypeMapper<E> cloudEventTypeMapper) {
+        if (cloudEventTypeMapper == null) {
+            return (event, eventMetadata) -> false;
+        }
+        Class<?> parameterType = eventTypeOf(parameters);
+        List<Class<?>> sealedSupertypes = sealedSupertypesOf(parameterType);
+        Set<String> subscribed = Set.copyOf(subscribedCloudEventTypes);
+        return (event, eventMetadata) -> {
+            String deliveredCloudEventType = eventMetadata == null ? null : eventMetadata.getCloudEventType();
+            if (event == null || deliveredCloudEventType == null || !subscribed.contains(deliveredCloudEventType)
+                    || !(Modifier.isFinal(event.getClass().getModifiers()) || event.getClass().isRecord() || event.getClass().isEnum())
+                    || parameterType.isInstance(event) || event.getClass().isAssignableFrom(parameterType) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
+                return false;
+            }
+            try {
+                Class<?> readBack = cloudEventTypeMapper.getDomainEventType(deliveredCloudEventType);
+                return readBack != null && readBack != event.getClass() && readBack.isSealed() && readBack.isInstance(event)
+                        && deliveredCloudEventType.equals(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
+            } catch (RuntimeException typeWithNoClassOrClassWithNoCloudEventType) {
+                return false;
+            }
+        };
+    }
+
+    private static List<Class<?>> sealedSupertypesOf(Class<?> type) {
+        Set<Class<?>> supertypes = new LinkedHashSet<>();
+        Deque<Class<?>> toVisit = new ArrayDeque<>();
+        toVisit.add(type);
+        while (!toVisit.isEmpty()) {
+            Class<?> visiting = toVisit.poll();
+            Class<?> superclass = visiting.getSuperclass();
+            if (superclass != null && supertypes.add(superclass)) {
+                toVisit.add(superclass);
+            }
+            for (Class<?> implemented : visiting.getInterfaces()) {
+                if (supertypes.add(implemented)) {
+                    toVisit.add(implemented);
+                }
+            }
+        }
+        return supertypes.stream().filter(Class::isSealed).toList();
+    }
+
+    /**
      * Build the argument array for a subscription handler, one slot per {@link HandlerParameter} in declaration order.
      * An event slot gets {@code event}, a metadata slot gets {@code metadataArgument} (an {@link EventMetadata} on the
      * stream path, an {@link EventMetadata} or {@link DcbEventMetadata} on the DCB path), and a stream-id/version slot
      * gets the value read from {@code eventMetadata}. A {@code long} stream-version slot binds the boxed {@code Long}
      * through reflective unboxing.
+     *
+     * @throws IllegalArgumentException when {@code event} is not null and not an instance of the event slot's type, or
+     *                                  of its wrapper class when that type is primitive. That type is the one
+     *                                  {@link #resolveTypeFilter} resolved, so for {@code on(E event)} on
+     *                                  {@code Base<E>} it is the type the bean's class gives {@code E}, which a
+     *                                  reflective call doesn't check, since the method takes the bound of {@code E}
      */
-    public static Object[] bindArguments(List<HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
+    public static Object[] bindArguments(List<HandlerParameter> parameters, @Nullable Object event, Object metadataArgument, EventMetadata eventMetadata) {
         Object[] arguments = new Object[parameters.size()];
         for (int i = 0; i < parameters.size(); i++) {
-            arguments[i] = switch (parameters.get(i).kind()) {
-                case EVENT -> event;
+            HandlerParameter parameter = parameters.get(i);
+            arguments[i] = switch (parameter.kind()) {
+                case EVENT -> requireInstanceOf(parameter.type(), event);
                 case METADATA -> metadataArgument;
                 case STREAM_ID -> eventMetadata.getStreamId();
                 case STREAM_VERSION -> eventMetadata.getStreamVersion();
             };
         }
         return arguments;
+    }
+
+    // A reflective call unboxes a wrapper into a primitive parameter, so an int parameter takes an Integer
+    private static @Nullable Object requireInstanceOf(Class<?> eventType, @Nullable Object event) {
+        if (event != null && !ClassUtils.resolvePrimitiveIfNecessary(eventType).isInstance(event)) {
+            String message = "The handler takes a %s, and an event of %s is not one, so the handler is not called."
+                    .formatted(eventType.getName(), event.getClass().getName());
+            if (event.getClass().isAssignableFrom(eventType)) {
+                message += " The event decoded as %s, a supertype of %s. Either the subscribed CloudEvent type is also mapped to %s, or the converter decoded the event as %s. Check the CloudEvent type mapping and the converter's decoding."
+                        .formatted(event.getClass().getName(), eventType.getName(), event.getClass().getName(), event.getClass().getName());
+            }
+            throw new IllegalArgumentException(message);
+        }
+        return event;
     }
 
     /**

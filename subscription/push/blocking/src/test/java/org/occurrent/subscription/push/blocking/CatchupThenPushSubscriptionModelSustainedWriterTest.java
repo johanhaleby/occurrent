@@ -34,6 +34,7 @@ class CatchupThenPushSubscriptionModelSustainedWriterTest {
     void a_catch_up_whose_events_a_sustained_writer_keeps_matching_goes_live_because_the_writes_wait_for_the_drain() throws Exception {
         // Given
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("stream", List.of(event("h1"), event("h2"), event("h3")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, new InMemoryCheckpointStorage(), new CatchupThenLiveOptions(10, 1_000_000));

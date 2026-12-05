@@ -60,6 +60,7 @@ class RabbitMqCloudEventSourceNestedRefusalRedeliverTest extends RabbitMqTestSup
     @Test
     void a_nested_handovers_permanent_refusal_under_redeliver_does_not_stop_this_sources_own_healthy_model() throws Exception {
         PushSubscriptionModel otherLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        otherLiveFeed.liveFeedReady();
         InMemoryEventStore otherStore = new InMemoryEventStore();
         otherStore.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel otherWrapper = new CatchupThenPushSubscriptionModel(otherStore, otherLiveFeed, null);

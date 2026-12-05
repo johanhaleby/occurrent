@@ -73,6 +73,7 @@ class CatchupThenPushReadinessAmbiguousIdTest {
         // The failing model: its catch-up fold throws, permanently failing its handover, so
         // isReadyForLiveDelivery("orders") answers false forever from this point on.
         PushSubscriptionModel failingLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        failingLiveFeed.liveFeedReady();
         InMemoryEventStore failingStore = new InMemoryEventStore();
         failingStore.write("s1", List.of(CloudEventBuilder.v1()
                 .withId("historical")
@@ -91,6 +92,7 @@ class CatchupThenPushReadinessAmbiguousIdTest {
         // The healthy model has nothing to replay and reaches live immediately.
         BlockingQueue<CloudEvent> healthyReceived = new LinkedBlockingQueue<>();
         PushSubscriptionModel healthyLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        healthyLiveFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel healthyWrapper = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), healthyLiveFeed, null);
         healthyWrapper.subscribe("orders", null, StartAt.subscriptionModelDefault(), healthyReceived::add)
                 .waitUntilStarted(Duration.ofSeconds(5));

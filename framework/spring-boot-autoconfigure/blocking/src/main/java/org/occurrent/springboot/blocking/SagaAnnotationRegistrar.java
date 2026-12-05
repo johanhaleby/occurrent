@@ -190,7 +190,8 @@ class SagaAnnotationRegistrar {
             publishSagaInstances(id, SagaInstances.of(stateStore));
             applicationContext.getBean(ManualStartPushSources.class).register(id, () -> {
                 refuseIfSagaSubscriptionBeanNameIsTaken(id);
-                SagaSubscription deferred = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waitUntilStarted);
+                boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
+                SagaSubscription deferred = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
                 sagaSubscriptions.add(deferred);
                 // Runs on whichever thread called ManualStartPushSources.start, long after startup and possibly while
                 // the context is closing. Checked after run(), because that is what subscribes, and abandoned on the
@@ -200,7 +201,7 @@ class SagaAnnotationRegistrar {
                     return false;
                 }
                 registerSagaSubscriptionSingleton(id, deferred);
-                watchBackgroundCatchUpIfNobodyElseWill(annotation, id, deferred, waitUntilStarted);
+                watchBackgroundCatchUpIfNobodyElseWill(annotation, id, deferred, waits);
                 return true;
             });
             return;
@@ -210,7 +211,8 @@ class SagaAnnotationRegistrar {
         // Held until the startup scan is done, like every other asynchronous start, since a saga dispatches commands
         // that write
         BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {
-            SagaSubscription sagaSubscription = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waitUntilStarted);
+            boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
+            SagaSubscription sagaSubscription = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
             sagaSubscriptions.add(sagaSubscription);
             // Reached on the refresh thread at startup, and from postProcessAfterInitialization for a saga on a bean
             // Spring Boot builds later, which is the path that can overlap close().
@@ -220,13 +222,13 @@ class SagaAnnotationRegistrar {
             }
             registerSagaSubscriptionSingleton(id, sagaSubscription);
             if (push) {
-                watchBackgroundCatchUpIfNobodyElseWill(annotation, id, sagaSubscription, waitUntilStarted);
+                watchBackgroundCatchUpIfNobodyElseWill(annotation, id, sagaSubscription, waits);
             }
             publishSagaInstances(id, sagaSubscription.instances());
         });
     }
 
-    // Under startupMode = BACKGROUND nobody joins the replay, so a failure would reach no one. Worse, the model forgets
+    // Under startupMode = BACKGROUND, or before liveFeedReady(), nobody joins the replay, so a failure would reach no one. Worse, the model forgets
     // a replay that failed while keeping the registration that now refuses events, so isCatchingUp answers false and
     // the status would report a dead saga as live. Join it on a thread of this registrar's own purely to record it,
     // the same watch the push projection registrar runs.

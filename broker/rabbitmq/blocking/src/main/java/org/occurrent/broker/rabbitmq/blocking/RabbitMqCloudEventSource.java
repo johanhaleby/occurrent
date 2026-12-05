@@ -91,14 +91,21 @@ import static java.util.Objects.requireNonNull;
  * declareTopology(false)} skips all of this for a deployment whose platform team owns the queue and its bindings
  * itself, per #415. A binding only narrows what arrives. A {@link SubscriptionFilter} on anything other than the
  * event type is invisible to it, and {@code acceptOrDefer(...)} still applies the subscription's own filter
- * regardless of what was bound. The queue and its bindings must exist before the first subscription starts on
- * {@code model}, or on a {@link CatchupThenPushSubscriptionModel} in front of it. With {@code declareTopology} left
- * {@code true}, building this source first creates them, and with {@code declareTopology(false)} whoever owns the
- * topology must create them first. RabbitMQ delivers a published message only to the queues bound at that moment, so
- * an event published after that subscription starts and before they exist never reaches this queue, and one stored
- * after a catch-up's last read is not read by the catch-up either. The broker returns a {@code mandatory} publish,
- * the kind {@link RabbitMqCloudEventSink} makes, as unroutable only when no queue matches it, so a publish that some
- * other queue matches succeeds without reporting that this queue is missing.
+ * regardless of what was bound. RabbitMQ delivers a published message only to the queues bound at that moment, so an
+ * event published before the queue and its bindings exist never reaches this queue. {@link Builder#build()} calls
+ * {@link PushSubscriptionModel#liveFeedReady()} on {@code model} once the queue is declared and bound, and a
+ * {@link CatchupThenPushSubscriptionModel} in front of {@code model} doesn't read the event store before that call. So
+ * this source can be built before or after that catch-up's {@code subscribe}, and an event published before the bind
+ * is still in the history the replay reads. That call can't be undone, so once a source has made it on {@code model},
+ * a catch-up doesn't wait for a source built later on another queue, and an event stored after the replay's last read
+ * and published before that queue is bound reaches neither, as in 0.34.0. In a Spring Boot application, the javadoc of
+ * {@code RabbitMqCloudEventSourceFactory} says what an annotated subscription does when this source isn't built yet.
+ * A subscription on {@code model} with no catch-up in front reads no history, so for it the queue and its bindings
+ * have to exist before the first event it should get is published. With {@code declareTopology(false)} the build
+ * declares nothing, so whoever owns the topology creates the queue and its bindings before this source is built. The
+ * broker returns a {@code mandatory} publish, the kind {@link RabbitMqCloudEventSink} makes, as unroutable only when
+ * no queue matches it, so a publish that some other queue matches succeeds without reporting that this queue is
+ * missing.
  * <p>
  * <strong>{@link Builder#build()} retries a broker briefly unreachable, per #867, on the {@code Connection} it was
  * given.</strong> Opening the channel, declaring the queue and its bindings, and setting QoS all happen inside
@@ -357,6 +364,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                     queue, consumeChannel.getClass().getName());
         }
         scheduler.scheduleWithFixedDelay(this::reconcileConsumption, 0, pollInterval.toMillis(), TimeUnit.MILLISECONDS);
+        // Last, so a declare or a bind that threw never tells the model its queue is in place
+        model.liveFeedReady();
     }
 
     // Coarse lifecycle control, per the class javadoc: consumes while the model has a running subscription and
@@ -1045,9 +1054,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * for a deployment whose platform team owns the queue and its bindings itself, per #415. This source then
          * only consumes from {@code queue} and never calls {@code queueDeclare} or {@code queueBind}. With
          * {@code false}, building this source creates nothing, so whoever owns the topology must create the queue and
-         * every binding before the first subscription starts on the model, or on a
-         * {@link CatchupThenPushSubscriptionModel} in front of it. The Topology paragraph of the class javadoc says
-         * what is lost otherwise.
+         * every binding before this source is built. The Topology paragraph of the class javadoc says what is lost
+         * otherwise.
          */
         public Builder declareTopology(boolean declareTopology) {
             this.declareTopology = declareTopology;
@@ -1250,8 +1258,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         }
 
         // A step that fails is added to the failure build() is already throwing as suppressed instead of replacing it.
-        // The scheduler has no thread yet when start() fails, since scheduleWithFixedDelay(...) is the last thing it
-        // does, but shutting it down stays defensive against that ordering changing.
+        // The scheduler has no thread yet when start() fails, since nothing after scheduleWithFixedDelay(...) in it can throw,
+        // but shutting it down stays defensive against that ordering changing.
         private static void unwind(RuntimeException failure, Channel channel, @Nullable RabbitMqDeliveryFailureAction failureAction,
                                    @Nullable RabbitMqCloudEventSource source) {
             RabbitMqTeardown teardown = new RabbitMqTeardown(failure).run(() -> closeQuietly(channel));

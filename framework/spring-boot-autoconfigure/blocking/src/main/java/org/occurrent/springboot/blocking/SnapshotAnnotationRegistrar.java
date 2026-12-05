@@ -161,10 +161,12 @@ class SnapshotAnnotationRegistrar {
         startPositionSupport.applyStartupWorkarounds();
         if (stream) {
             StreamSubscriptions<E> streamSubscriptions = applicationContext.getBean(StreamSubscriptions.class);
-            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> streamSubscriptions.subscribe(id, filter(eventFilter), startAt, waitUntilStarted, consumer));
+            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> streamSubscriptions.subscribe(id, filter(eventFilter), startAt,
+                    waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Snapshot", id, streamSubscriptions.getSubscriptionModel()), consumer));
         } else {
             Subscriptions<E> subscriptions = applicationContext.getBean(Subscriptions.class);
-            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscriptions.subscribe(id, AgnosticSubscriptionFilter.filter(eventFilter), startAt, waitUntilStarted, consumer));
+            BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscriptions.subscribe(id, AgnosticSubscriptionFilter.filter(eventFilter), startAt,
+                    waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Snapshot", id, subscriptions.getSubscriptionModel()), consumer));
         }
     }
 
@@ -193,6 +195,7 @@ class SnapshotAnnotationRegistrar {
         DcbStartAt startAt = startPositionSupport.generateDcbStartAt(id, annotation.startAt(), annotation.startAtGlobalPosition(), annotation.resumeBehavior());
         startPositionSupport.applyStartupWorkarounds();
         DcbSubscriptions<E> dcbSubscriptions = applicationContext.getBean(DcbSubscriptions.class);
+        BackgroundStartup.refuseDcbUnderCatchupThenPush("@Snapshot", id, dcbSubscriptions.subscriptionModel());
         BiConsumer<DcbEventMetadata, E> fold = (dcbMetadata, event) -> {
             SnapshotSupport.DcbBase<S> base = SnapshotSupport.resolveDcbBase(store.findLatest(key), schemaVersion, view::initialState);
             DcbEventStream read;

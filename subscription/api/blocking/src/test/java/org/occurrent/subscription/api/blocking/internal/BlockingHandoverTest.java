@@ -4351,6 +4351,200 @@ class BlockingHandoverTest {
         assertThat(log).containsExactly("L1", "L2", "R1");
     }
 
+    // The fold of "L2" on the interrupted caller asks for a catch-up, which goes to a thread of its own. The retry read
+    // no marker before it waited for that thread's replay, and replayed the history again once it had the turn.
+    @Test
+    void a_catch_up_retried_while_the_thread_an_interrupted_catch_up_handed_its_ask_to_replays_folds_the_history_once() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
+        CountDownLatch deliveringL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        CountDownLatch retrying = new CountDownLatch(1);
+        AtomicBoolean marked = new AtomicBoolean();
+        AtomicInteger replays = new AtomicInteger();
+        BlockingHandover.Source<String> history = new BlockingHandover.Source<>() {
+            @Override
+            public boolean isAlreadyCaughtUp() {
+                return marked.get();
+            }
+
+            @Override
+            public Stream<String> replay() {
+                replays.incrementAndGet();
+                return Stream.of("R1");
+            }
+
+            @Override
+            public void markCaughtUp() {
+                marked.set(true);
+            }
+        };
+        AtomicReference<Thread> l2FoldedOn = new AtomicReference<>();
+        AtomicReference<Thread> handedOff = new AtomicReference<>();
+        BlockingHandover<String, String> handover = new BlockingHandover<>(payload -> {
+            log.add(payload);
+            switch (payload) {
+                case "L1" -> {
+                    deliveringL1.countDown();
+                    awaitLatch(releaseL1);
+                }
+                case "L2" -> {
+                    l2FoldedOn.set(Thread.currentThread());
+                    Thread.interrupted();
+                    self.get().catchUp(history);
+                }
+                case "R1" -> {
+                    replaying.countDown();
+                    awaitLatch(releaseReplay);
+                }
+                default -> {
+                }
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN, null, thread -> {
+            handedOff.set(thread);
+            thread.start();
+        });
+        self.set(handover);
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<BlockingHandover.CatchUpOutcome> interruptedOutcome = new AtomicReference<>();
+        AtomicReference<Boolean> retried = new AtomicReference<>();
+        AtomicReference<Throwable> callerFailure = new AtomicReference<>();
+        CountDownLatch interruptedCatchUpReturned = new CountDownLatch(1);
+        Thread caller = new Thread(() -> {
+            try {
+                interruptedOutcome.set(handover.catchUpReportingOutcome(history));
+                interruptedCatchUpReturned.countDown();
+                Thread.interrupted();
+                awaitOrFail(replaying);
+                retrying.countDown();
+                retried.set(handover.catchUp(history));
+            } catch (Throwable t) {
+                callerFailure.set(t);
+            }
+        }, "caller");
+        Thread delivering = new Thread(() -> handover.accept("L1"), "live-delivery");
+        delivering.start();
+        awaitOrFail(deliveringL1);
+        caller.start();
+        awaitWaiting(caller);
+        Thread buffering = new Thread(() -> handover.accept("L2"), "buffered-delivery");
+        buffering.start();
+        awaitWaiting(buffering);
+
+        // "L1" stays in its fold until the interrupted catch-up has returned, so its end cannot wake that wait first
+        caller.interrupt();
+        awaitOrFail(interruptedCatchUpReturned);
+        releaseL1.countDown();
+        awaitOrFail(retrying);
+        awaitWaiting(caller);
+        releaseReplay.countDown();
+        caller.join(5_000);
+        delivering.join(5_000);
+        buffering.join(5_000);
+        Thread handedOffThread = handedOff.get();
+        if (handedOffThread != null) {
+            handedOffThread.join(5_000);
+        }
+
+        assertThat(caller.isAlive()).as("caller still in its retry").isFalse();
+        assertThat(handedOffThread).as("thread the interrupted catch-up handed its ask to").isNotNull();
+        assertThat(handedOffThread.isAlive()).as("handed-off thread still replaying").isFalse();
+        assertSoftly(softly -> {
+            softly.assertThat(callerFailure.get()).as("what the caller threw").isNull();
+            softly.assertThat(interruptedOutcome.get()).as("outcome of the interrupted catch-up").isEqualTo(BlockingHandover.CatchUpOutcome.INTERRUPTED);
+            softly.assertThat(l2FoldedOn.get()).as("thread the buffered payload was folded on").isSameAs(caller);
+            softly.assertThat(retried.get()).as("what the retry returned").isTrue();
+            softly.assertThat(replays).as("replays of the history, by the handed-off thread and the retry together").hasValue(1);
+            softly.assertThat(log).as("folds of the history").filteredOn("R1"::equals).hasSize(1);
+        });
+    }
+
+    // Building the thread runs the childValue(..) of every inheritable thread-local of the caller. When that threw, the
+    // asks stayed on the departing caller, and every later call found them taken.
+    @Test
+    void a_failed_build_of_the_thread_an_interrupted_catch_up_hands_its_ask_to_leaves_the_ask_for_a_later_call_on_another_thread() throws Exception {
+        IllegalStateException buildFailure = new IllegalStateException("no child value for you");
+        InheritableThreadLocal<String> inherited = new InheritableThreadLocal<>() {
+            @Override
+            protected String childValue(String parentValue) {
+                throw buildFailure;
+            }
+        };
+
+        assertThatAnAskAHandOffFailedForAfterAnInterruptedCatchUpIsLeftForALaterCall(() -> inherited.set("the caller's"), Thread::start, buildFailure);
+    }
+
+    @Test
+    void a_failed_start_of_the_thread_an_interrupted_catch_up_hands_its_ask_to_leaves_the_ask_for_a_later_call_on_another_thread() throws Exception {
+        IllegalStateException startFailure = new IllegalStateException("no thread for you");
+
+        assertThatAnAskAHandOffFailedForAfterAnInterruptedCatchUpIsLeftForALaterCall(() -> {
+        }, thread -> {
+            throw startFailure;
+        }, startFailure);
+    }
+
+    private static void assertThatAnAskAHandOffFailedForAfterAnInterruptedCatchUpIsLeftForALaterCall(Runnable onCaller, Consumer<Thread> startAskedCatchUpThread,
+                                                                                                    RuntimeException handOffFailure) throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
+        CountDownLatch deliveringL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        FakeSource asked = source(List.of("R1"), false);
+        AtomicReference<Thread> l2FoldedOn = new AtomicReference<>();
+        BlockingHandover<String, String> handover = new BlockingHandover<>(payload -> {
+            log.add(payload);
+            if (payload.equals("L1")) {
+                deliveringL1.countDown();
+                awaitLatch(releaseL1);
+            } else if (payload.equals("L2")) {
+                l2FoldedOn.set(Thread.currentThread());
+                Thread.interrupted();
+                self.get().catchUp(asked);
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN, null, startAskedCatchUpThread);
+        self.set(handover);
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
+        Thread caller = new Thread(() -> {
+            onCaller.run();
+            try {
+                handover.catchUpReportingOutcome(asked);
+            } catch (Throwable t) {
+                interruptedWhenThrown.set(Thread.currentThread().isInterrupted());
+                thrown.set(t);
+            }
+        }, "caller");
+        Thread delivering = new Thread(() -> handover.accept("L1"), "live-delivery");
+        delivering.start();
+        awaitOrFail(deliveringL1);
+        caller.start();
+        awaitWaiting(caller);
+        Thread buffering = new Thread(() -> handover.accept("L2"), "buffered-delivery");
+        buffering.start();
+        awaitWaiting(buffering);
+        // "L1" stays in its fold until the interrupted catch-up has returned, so its end cannot wake that wait first
+        caller.interrupt();
+        caller.join(5_000);
+        releaseL1.countDown();
+        delivering.join(5_000);
+        buffering.join(5_000);
+
+        assertThat(caller.isAlive()).as("caller still in its interrupted catch-up").isFalse();
+        assertThat(l2FoldedOn.get()).as("thread the buffered payload was folded on").isSameAs(caller);
+        assertThat(thrown.get()).as("what the interrupted catch-up whose hand-off failed threw").isSameAs(handOffFailure);
+        assertThat(interruptedWhenThrown).as("caller interrupted when it threw").isTrue();
+
+        // The live delivery of "L1" can take the ask over as it returns, so this call may find it replayed already
+        handover.catchUp(source(List.of(), true));
+
+        assertThat(asked.replayCallCount).as("replays once a later call on another thread took the ask over").isEqualTo(1);
+        assertThat(log).containsExactly("L1", "L2", "R1");
+    }
+
     private static void awaitLatchThroughInterrupts(CountDownLatch latch) {
         boolean interrupted = false;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);

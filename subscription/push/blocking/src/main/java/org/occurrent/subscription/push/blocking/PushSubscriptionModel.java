@@ -27,6 +27,7 @@ import org.occurrent.subscription.api.blocking.Pushable;
 import org.occurrent.subscription.api.blocking.RegisteringSubscribable;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,7 +76,9 @@ import java.util.function.Consumer;
  * ever reacts to events fed to it here and now. It is a full {@link org.occurrent.subscription.api.blocking.SubscriptionModel}, so stopping it, or pausing
  * a subscription, drops rather than defers events that arrive in the meantime (ADR 85). {@link #accept(CloudEvent)}
  * returns normally either way, so a listener that acknowledges on its return acknowledges those events too, and
- * stopping this model while the push feed keeps running loses them for good. For catch-up from the event store
+ * stopping this model while the push feed keeps running loses them for good. A subscription made on this model
+ * directly gets only what its feeder hands over, so with a RabbitMQ source built after the subscription, an event
+ * published before the source bound its queue never reaches the subscription. For catch-up from the event store
  * before attaching the push feed, wrap it in the replay-then-push catch-up model. The shared register-and-route
  * machinery lives in {@link RegisteringSubscribable}.
  */
@@ -89,6 +92,7 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     // how "nobody is observing" is told from "an observer that happens to do nothing", so the match check this model
     // does purely for the observer's benefit is skipped for every existing caller that configured none.
     private final boolean observing;
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     /**
      * Creates a model that refuses a subscription filter on a {@code data} payload field, which is what it has always
@@ -117,6 +121,38 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
         super(Consumers.ONE, dataFieldReader);
         this.observer = Objects.requireNonNull(observer, PushObserver.class.getSimpleName() + " cannot be null");
         this.observing = observer != PushObserver.noop();
+    }
+
+    /**
+     * Records that whatever feeds this model is in place, so every event published from now on reaches this model.
+     * {@code RabbitMqCloudEventSource} calls it once it has declared and bound its queue, and
+     * {@code KafkaCloudEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an
+     * HTTP endpoint or an {@code InMemoryEventStore} listener, calls it once, as soon as it is ready to receive events.
+     * Calling it again does nothing.
+     * <p>
+     * A {@link CatchupThenPushSubscriptionModel} in front of this model doesn't read the event store until this call
+     * has been made, so an event that its replay doesn't read is one the feeder receives. A
+     * {@code KafkaCloudEventSource} whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it
+     * skips the records published before its first poll. Until this call the catch-up logs a warning
+     * every 10 seconds that names this method, and a stop, a cancel or a shutdown ends the wait without a replay.
+     * Meanwhile {@link #accept(CloudEvent)} buffers the events for that catch-up. Once the buffer holds the
+     * {@code maxBufferedEvents} that catch-up was built with, 100,000 by default, the next event fails the catch-up for
+     * good, and {@link #accept(CloudEvent)} throws for that event and every later one the subscription would receive.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
+    }
+
+    // Package-private, so CatchupThenPushSubscriptionModel can wait for liveFeedReady() before it replays
+    LiveFeedFence liveFeedFence() {
+        return liveFeedFence;
     }
 
     /**

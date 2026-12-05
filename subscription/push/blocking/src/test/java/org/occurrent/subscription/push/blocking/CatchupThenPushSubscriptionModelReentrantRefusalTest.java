@@ -70,6 +70,10 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
     private final PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
             (CloudEvent ce, RoutingOutcome outcome) -> observed.add(new Observed(ce, outcome)));
 
+    {
+        liveFeed.liveFeedReady();
+    }
+
     private record Observed(CloudEvent event, RoutingOutcome outcome) {
     }
 

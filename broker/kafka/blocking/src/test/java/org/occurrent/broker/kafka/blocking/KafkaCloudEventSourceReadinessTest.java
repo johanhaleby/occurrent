@@ -183,6 +183,8 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
     void a_record_that_arrives_during_a_catch_up_replay_is_never_committed_and_is_delivered_once_live_with_no_readiness_source_configured() throws Exception {
         String groupId = "group-" + UUID.randomUUID();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -231,6 +233,8 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
         String groupId = "group-" + UUID.randomUUID();
         String parkingTopic = createTopic(1);
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The replay is parked before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);

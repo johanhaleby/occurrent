@@ -767,6 +767,8 @@ class KafkaCloudEventSourceTest extends KafkaTestSupport {
                 ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        // The catch-up runs before the source is built, so the feed is declared ready up front
+        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlaced("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);

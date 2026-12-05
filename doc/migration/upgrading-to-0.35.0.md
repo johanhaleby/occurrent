@@ -124,6 +124,8 @@ other sections compile fine and behave differently, so read them first.
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
   Compiles unchanged.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -241,6 +243,9 @@ other sections compile fine and behave differently, so read them first.
 - [A recording callback that throws fails only its own event on a blocking catch-up](#a-recording-callback-that-throws-fails-only-its-own-event-on-a-blocking-catch-up).
   A throw from `alreadyDeliveredByReplay(..)` for a held event fails that event alone, where 0.34.0 failed the whole
   catch-up. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A feeder you write yourself behind a blocking catch-up calls `liveFeedReady()` once, or the catch-up replays
+  nothing and logs a warning. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -332,6 +337,10 @@ other sections compile fine and behave differently, so read them first.
 - [A second push registration on a feed a parent context holds fails at startup](#a-second-push-registration-on-a-feed-a-parent-context-holds-fails-at-startup).
   A child context that registers a second `@Projection` or `@Saga` on a `PushSubscriptionModel` bean of its parent
   fails its refresh, where 0.34.0 refused it only within one context. Compiles unchanged.
+- [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+  A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, on a `ManualStartSubscriptionModel` or a
+  `CompetingConsumerSubscriptionModel` around a `CatchupThenPushSubscriptionModel` throws
+  `UnsupportedSubscriptionFilterException` at startup. Compiles unchanged.
 
 ### Brokers
 
@@ -344,6 +353,10 @@ other sections compile fine and behave differently, so read them first.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+- [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
+  A source built after its catch-up started no longer loses an event published before the source bound its queue,
+  except a Kafka source set to `latest`. An annotated subscription, projection, saga or snapshot whose source isn't
+  built yet when it would wait for its catch-up catches up in the background and logs a warning. Compiles unchanged.
 
 #### Kafka
 
@@ -361,6 +374,12 @@ other sections compile fine and behave differently, so read them first.
 - [The snapshot stores and PositionBackfill retry a failing MongoDB call](#the-snapshot-stores-and-positionbackfill-retry-a-failing-mongodb-call).
   `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
   default, where 0.34.0 failed on the first one. Compiles unchanged.
+
+### CloudEvent type mapping
+
+- [A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back](#a-simple-reflectioncloudeventtypemapper-refuses-a-class-it-cant-map-back).
+  An annotated subscription for such a class fails at startup, and an application service throws when it converts an
+  event of that class. Compiles unchanged.
 
 ### The rewrite recipe
 
@@ -5446,3 +5465,161 @@ exception from the filter still reaches the caller with the observer told nothin
 
 There is no code to change. A `PushObserver` that counts outcomes counts such an event as `DELIVERED`, where 0.34.0
 left it out.
+
+## A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back
+
+A simple `ReflectionCloudEventTypeMapper`, from `simple(Class)`, `simple(Function)` or
+`fromClassName(ClassName.simple(..))`, writes an event under the simple name of its class and reads it back by looking
+that name up. When the lookup returns neither the same class nor a superclass or interface of it other than `Object`,
+`getCloudEventType` throws an
+`IllegalArgumentException` that names the class, the type and the class the type maps back to. 0.34.0 returned the
+simple name, so with a converter that reads the class back through the mapper, such as `JacksonCloudEventConverter`,
+the event was written and then read back as another class, or couldn't be read. A converter that reads the class from
+its payload, such as an `XStreamCloudEventConverter` given the mapper as its type getter, wrote and read such an event
+in 0.34.0, and it now gets the exception when it writes one.
+
+### Who is affected
+
+An application whose simple mapper is given a concrete event class that is one of these, and whose simple name doesn't
+map back to a superclass or interface of it other than `Object`:
+
+- a class whose simple name maps back to `Object`
+- a class in another package than the one the mapper looks the name up in
+- a nested, local or anonymous class, such as a record declared inside a sealed interface
+- a class in the unnamed package
+- the same class loaded by another class loader than the mapper's
+- a class the `simple(Function)` function doesn't return for its simple name, including a function that returns `null`
+  or throws for it
+
+An interface or an abstract class, such as a sealed root a filter is derived from, still gets its simple name. So does
+a class whose `simple(Function)` function returns a superclass or interface of it other than `Object` for its
+name, such as a sealed interface that the converter reads into the concrete class the payload names. A concrete base
+class reads back as the subtype only with a polymorphic decoder, such as Jackson with `@JsonTypeInfo`, and a plain
+decoder reads it as the base, and a handler for the subtype then fails the delivery of that event rather than
+skipping it. A handler for the subtype fails on any event that decodes as its concrete parent, as in 0.34.0, and giving
+a concrete class and its subclass one CloudEvent type causes it. In a new mapping, give each concrete class a
+CloudEvent type of its own, or make the shared root abstract or a sealed interface, before any of its events are
+stored.
+`qualified()` is unchanged.
+
+### What changes
+
+An annotated subscription (`@Subscription`, `@SynchronousSubscription` or `@DcbSubscription`) whose event type is or
+covers such a class fails at startup with the mapper's message. An application service throws it when it converts an
+event of that class. Any other call that asks for the CloudEvent type of the class, such as deriving a filter from it,
+throws it too.
+
+### What to do
+
+When the event classes have unique simple names, give the mapper a `simple(Function)` that returns the right class for
+each name. The types stay the same, so the events already stored read back as before. For records declared inside a
+sealed interface `OrderEvent`:
+
+```java
+ReflectionCloudEventTypeMapper<OrderEvent> typeMapper = ReflectionCloudEventTypeMapper.simple(name -> switch (name) {
+    case "OrderPlaced" -> OrderEvent.OrderPlaced.class;
+    case "OrderShipped" -> OrderEvent.OrderShipped.class;
+    default -> throw new IllegalArgumentException("Unknown event type " + name);
+});
+```
+
+Moving each event class to a top-level class in the package the mapper looks names up in keeps the types the same too.
+
+Switching to `qualified()` writes new events under the fully qualified class name, and `qualified()` can't read the
+events already stored under a simple name. It fits an application with no stored events, or one that rewrites the
+types of its stored events. Changing the type also changes the default id of a Kotlin `subscribe<E>()`, so a durable
+subscription no longer finds the position it stored under the old id.
+
+An `XStreamCloudEventConverter` reads the class from the XML and uses the mapper only for the CloudEvent type. Remove
+its `typeGetter(..)` to get XStream's default, `Class::getSimpleName`, which gives every class the simple name it had
+and looks nothing up. `qualified()` works with XStream too, and gives new events other types than the stored ones.
+
+Two classes with the same simple name in different packages had their events stored under the same type, and 0.34.0
+read every one of them as the class that type maps back to. Rename one of the classes so its new
+events get a type of their own. The events already stored under the shared type can't be told apart by their type.
+
+There is no OpenRewrite recipe, since the fix depends on where your event classes live and what is already stored.
+
+## A blocking catch-up waits for its live feed before it replays
+
+A blocking `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a blocking `DomainEventFeed` or
+`CatchupProjectionFeed`, no longer read the event store until whatever feeds the model or the feed has called
+`liveFeedReady()` on it. In 0.34.0 a RabbitMQ source built after the catch-up had started reading could lose an
+event. The event was stored after the replay's last read and published before the source bound its queue, so it
+reached neither the replay nor the queue. With another queue bound to its routing key, the publish succeeded and
+nothing was logged. Once the catch-up had written its marker, a restart didn't replay the event either.
+
+`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
+call when they are built. A source built after the catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses
+events. A Kafka source whose `auto.offset.reset` is set to `latest` is the exception, since it skips the records
+published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
+subscription on a `PushSubscriptionModel` with no catch-up in front.
+
+A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
+and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
+this one:
+
+```
+@Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
+```
+
+Waiting would hold the startup for good when the source is built after the application context refreshes, in an
+`ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
+method that isn't `@Lazy` makes the call before that method returns, so its subscriptions still wait for their
+catch-up at startup.
+
+A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, can't run on a `CatchupThenPushSubscriptionModel`, so it
+never catches up in the background this way. It fails the startup instead, see
+[A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
+
+A feeder you write yourself behind a blocking catch-up, such as an HTTP endpoint, a listener of your own on a broker
+client, or `new InMemoryEventStore(pushModel::accept)`, makes the call once, as soon as it is ready to receive events:
+
+```java
+PushSubscriptionModel pushModel = new PushSubscriptionModel(DataFieldReader.refusing());
+CatchupThenPushSubscriptionModel catchupThenPush = new CatchupThenPushSubscriptionModel(eventStore, pushModel, checkpointStorage);
+// Once your feeder can hand events to pushModel
+pushModel.liveFeedReady();
+```
+
+On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered.
+
+Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
+
+```
+The catch-up of subscription my-projection is still waiting for liveFeedReady() on the PushSubscriptionModel it wraps, and replays nothing until it is called. ...
+```
+
+Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so code of
+your own that waits for the catch-up at startup waits as long as the catch-up does. On a `CatchupProjectionFeed` or
+`DomainEventFeed`, `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `catchUp()` the view calls from its
+fold doesn't wait, and the replay it asks for waits once the fold has returned, on the thread that delivered the event
+for `acceptAndWait(..)` and on a virtual thread of its own for `acceptOrDefer(..)`. A `stop()`,
+`cancelSubscription(id)` or `shutdown()` on the model, or a `stopCatchUp()` on the feed, ends the wait without a replay
+or a marker. A `start(..)` on the model, `start(false)` included, made before the stopped catch-up has given up its
+subscription id overtakes the `stop()`, and the replay runs when `liveFeedReady()` is called. It loses no events. A
+replay that gave up its id before any start is launched again by `start(true)` or `resumeSubscription(id)`, and waits
+again. The subscription is on the `PushSubscriptionModel` while it waits, so `accept(..)` buffers the events for it,
+and once the buffer holds `maxBufferedEvents`, 100,000 by default, the catch-up fails for good and `accept(..)` throws
+for every later event the subscription would receive. On the feed, a failure recorded while `catchUp(..)` or
+`catchUpAll()` waits ends the wait, and the call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
+`IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread interrupted,
+so a later call replays the history. With `declareTopology(false)` on a RabbitMQ source, the source doesn't create
+the queue or its bindings, so create them before the source is built.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
+[ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
+
+## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
+
+The blocking Spring Boot starter throws `UnsupportedSubscriptionFilterException` when it registers a
+`@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, whose subscription model wraps a
+`CatchupThenPushSubscriptionModel`. A `ManualStartSubscriptionModel` or a `CompetingConsumerSubscriptionModel` around
+it, in either order, is refused this way, and so is any other `SubscriptionModelWrapper` around it.
+
+A `CatchupThenPushSubscriptionModel` can't replay a DCB subscription, and refuses one when it's asked to subscribe it.
+Without a wrapper, that refusal fails the startup. A wrapper could put the subscribe off until the subscription was
+started or the node took its lease, so in 0.34.0 the application could start with a handler that never ran.
+
+Run the DCB subscription on a subscription model without a `CatchupThenPushSubscriptionModel` in it. The code compiles
+unchanged, and there is no OpenRewrite recipe, since the fix is in which subscription model you configure.

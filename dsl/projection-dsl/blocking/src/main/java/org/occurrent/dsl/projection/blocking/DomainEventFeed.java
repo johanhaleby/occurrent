@@ -34,6 +34,8 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.SubscriptionFilterMatcher;
 import org.occurrent.subscription.UnreadableLiveFilterException;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
+import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.SingleConsumerMessages;
 
 import java.util.Objects;
@@ -89,6 +91,7 @@ public final class DomainEventFeed<E> {
     // unregister, so this is only ever set once in practice, but reading it is what names the collision. Paired with
     // the Filter it was registered with, so the CloudEvent accept methods always read the two together.
     private final AtomicReference<@Nullable Registered<E>> feed = new AtomicReference<>();
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     /**
      * @param reader          The store read used to replay history during the projection's catch-up.
@@ -180,15 +183,49 @@ public final class DomainEventFeed<E> {
      * @throws IllegalArgumentException if a projection is already registered on this feed
      */
     public void register(String id, MaterializedView<E> view, Filter replayFilter) {
+        // Taken before the reader runs, so a register(..) the reader makes on this thread doesn't take it
+        Object registrationKey = CatchUpWanted.registrationKey();
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
         CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options);
-        if (!feed.compareAndSet(null, new Registered<>(registering, replayFilter))) {
+        if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
         }
+        // Read after the slot is claimed, and liveFeedReady() reads the slot after it opens the fence, so a call that
+        // runs at the same moment as this registration reaches the registered feed from one side or the other
+        if (liveFeedFence.isOpen()) {
+            registering.liveFeedReady();
+        }
+    }
+
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it.
+     * {@code RabbitMqDomainEventSource} calls it once it has declared and bound its queue, and
+     * {@code KafkaDomainEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an HTTP
+     * endpoint, calls it once, as soon as it is ready to receive events. It can come before or after
+     * {@link #register}. Calling it again does nothing.
+     * <p>
+     * {@link #catchUpAll()} and {@link #catchUp(String)} don't read the store until this call, so a source built after
+     * the catch-up was asked for still gets every event the replay doesn't read. A {@code KafkaDomainEventSource}
+     * whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records published
+     * before its first poll, as its builder's javadoc says. {@link #goLive(String)} doesn't wait for it.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+        Registered<E> registered = feed.get();
+        if (registered != null) {
+            registered.catchupFeed().liveFeedReady();
+        }
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
     }
 
     /**
@@ -492,24 +529,50 @@ public final class DomainEventFeed<E> {
     // there is only ever one filter here, and its own javadoc for why it is not turned into a matcher until then.
     // liveMatcher caches the outcome of that first build, one cache per registration since a new register() call
     // creates a new Registered with a fresh, empty cache.
+    // key is the one the register(..) call that made this registration took, which a catch-up names to CatchUpWanted
     private static final class Registered<E> {
         private final CatchupProjectionFeed<E> catchupFeed;
+        private final Object key;
         private final Filter replayFilter;
         private final AtomicReference<@Nullable LiveMatcher> liveMatcher = new AtomicReference<>();
 
-        private Registered(CatchupProjectionFeed<E> catchupFeed, Filter replayFilter) {
+        private Registered(CatchupProjectionFeed<E> catchupFeed, Object key, Filter replayFilter) {
             this.catchupFeed = catchupFeed;
+            this.key = key;
             this.replayFilter = replayFilter;
         }
 
         private CatchupProjectionFeed<E> catchupFeed() {
             return catchupFeed;
         }
+
+        private Object key() {
+            return key;
+        }
     }
 
     /**
      * Run the one-time catch-up of the registered projection (replay history, then go live). Call once, after the
      * projection is registered and the live feed is wired.
+     * <p>
+     * It doesn't read the store until {@link #liveFeedReady()} has been called, and until then waits on the calling
+     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
+     * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop,
+     * unless the projection's code asked for this replay after the stop. A call on another thread that waits for this
+     * catch-up to end doesn't keep this catch-up waiting.
+     * A failure the feed records while it waits ends the wait too, and the call throws it. A call the projection makes
+     * from its fold returns without waiting, and the replay it asks for waits once the fold has returned. When the
+     * thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
+     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
+     * failure and leaves the thread interrupted, so a later call replays the history. A call interrupted while it waits
+     * for a catch-up already running throws an {@link IllegalStateException} too and leaves the thread interrupted,
+     * unless {@link #stopCatchUp()} was called after it was made, and then it returns.
+     * <p>
+     * When the Spring Boot starter that registered a {@code @Projection} on this feed closes its context, it withdraws
+     * that registration, and a call made after that returns at once without a replay or a marker, whoever makes it and
+     * on whatever thread, the projection's own fold included. A projection you registered yourself is never withdrawn,
+     * also when it is the same view the starter tried to register. The starter doesn't wait for a call made before the
+     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -528,12 +591,21 @@ public final class DomainEventFeed<E> {
      *                               feed nobody registered on caught up "successfully" and then silently fed nothing.
      */
     public void catchUpAll() {
-        registeredProjection().catchupFeed().catchUp();
+        Registered<E> registered = registeredProjection();
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
+    }
+
+    // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
+    private boolean catchUpStillWanted(Registered<E> registered) {
+        return CatchUpWanted.stillWanted(registered.key());
     }
 
     /**
      * Run the one-time catch-up of the projection registered under {@code id}. Use this over {@link #catchUpAll()}
-     * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently.
+     * when the caller knows which projection it means and wants a mismatch to fail rather than pass silently. It waits
+     * for {@link #liveFeedReady()} as {@link #catchUpAll()} does, and a stop, a failure or an interrupt ends that wait
+     * the same way. Once the Spring Boot starter has withdrawn the registration it made on this feed, it returns at once
+     * as {@link #catchUpAll()} does.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
      * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
@@ -547,14 +619,16 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().catchUp();
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
     }
 
     /**
      * Go live without a catch-up: skip straight past the one-time replay for the projection registered under
      * {@code id}, draining whatever live events it already buffered. Use this over {@link #catchUp(String)} when this
      * feed's events are not in the local event store, so there is nothing to replay. No completion marker is written,
-     * so a later {@link #catchUp(String)} on the same projection still replays the full history.
+     * so a later {@link #catchUp(String)} on the same projection still replays the full history. With nothing
+     * replayed, the projection gets only what its feeder hands over, so with a RabbitMQ source built after this call,
+     * an event published before the source bound its queue never reaches the projection.
      * <p>
      * A call while {@link #catchUp(String)} or {@link #catchUpAll()} is still replaying that projection, or while this
      * feed delivers the events it held or writes its marker, returns only once that catch-up has ended and the
@@ -591,7 +665,8 @@ public final class DomainEventFeed<E> {
      * replay that started before the feed went live throws rather than returning, so its listener does not
      * acknowledge the event, and so does one waiting on a catch-up that has not started yet. One waiting on a replay
      * started after {@link #goLive(String)} returns normally, since the feed still applies the events that arrived
-     * while that replay ran.
+     * while that replay ran. A catch-up still waiting for {@link #liveFeedReady()} stops waiting and replays nothing,
+     * even when {@link #liveFeedReady()} is called right after this.
      * <p>
      * Stopping is what a caller cannot do for itself. Backgrounding is not, since a caller that wants the replay off
      * its own thread can run {@link #catchUpAll()} on a thread it owns, which is what the Spring starter does for

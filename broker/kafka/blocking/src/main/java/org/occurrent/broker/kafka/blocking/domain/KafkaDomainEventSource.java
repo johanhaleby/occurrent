@@ -828,6 +828,7 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
                 KafkaTopology.subscribe(consumer, destinations);
                 KafkaDomainEventSource<E> source = new KafkaDomainEventSource<>(consumer, feed, pollTimeout, closeTimeout, commitRetryStrategy, failureAction, groupId.toString());
                 source.loopThread.start();
+                feed.liveFeedReady();
                 return source;
             } catch (RuntimeException e) {
                 consumer.close();
