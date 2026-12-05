@@ -547,6 +547,60 @@ class RegisteringSubscribableRouteReportingMatchTest {
         assertThat(observed).containsExactly(RoutingOutcome.DELIVERED);
     }
 
+    /**
+     * An empty completion means the action never said whether the event landed, so reporting success would be
+     * a claim nobody made. Every path that calls an action fails it, not only the one that reports an outcome.
+     */
+    @Test
+    void route_of_a_single_event_fails_naming_the_subscription_and_the_event_when_the_action_completes_empty() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        model.subscribeRaw("sub", (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        StepVerifier.create(model.routeRaw(cloudEvent("event-7")))
+                .verifyErrorSatisfies(error -> {
+                    assertThat(error).isExactlyInstanceOf(IllegalStateException.class);
+                    assertThat(error).hasMessage("The action of subscription \"sub\" completed without reporting whether event event-7 landed.");
+                });
+    }
+
+    @Test
+    void route_of_several_events_fails_naming_the_subscription_and_the_event_when_the_action_completes_empty() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        model.subscribeRaw("sub", (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        StepVerifier.create(model.routeRaw(List.of(cloudEvent("event-7"), cloudEvent("event-8"))))
+                .verifyErrorSatisfies(error -> {
+                    assertThat(error).isExactlyInstanceOf(IllegalStateException.class);
+                    assertThat(error).hasMessage("The action of subscription \"sub\" completed without reporting whether event event-7 landed.");
+                });
+    }
+
+    @Test
+    void routeIsolated_fails_naming_the_subscription_and_the_event_once_the_batch_is_offered_when_the_action_completes_empty() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        model.subscribeRaw("sub", (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        StepVerifier.create(model.routeIsolatedRaw(List.of(cloudEvent("event-7"))))
+                .verifyErrorSatisfies(error -> {
+                    assertThat(error).isExactlyInstanceOf(IllegalStateException.class);
+                    assertThat(error).hasMessage("The action of subscription \"sub\" completed without reporting whether event event-7 landed.");
+                });
+    }
+
+    @Test
+    void routeIsolated_does_not_call_an_action_that_completes_empty_for_an_event_its_filter_does_not_match_so_nothing_fails() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        List<String> offered = new ArrayList<>();
+        model.subscribeRaw("sub", StreamSubscriptionFilter.filter(Filter.type("SomethingElse")), cloudEvent -> {
+            offered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+
+        StepVerifier.create(model.routeIsolatedRaw(List.of(cloudEvent("event-7")))).verifyComplete();
+
+        assertThat(offered).isEmpty();
+    }
+
     // A plain Error, deliberately not a VirtualMachineError, ThreadDeath or LinkageError: Reactor's
     // Exceptions.throwIfFatal rethrows those three rather than turning them into an error signal, which
     // would prove nothing about what matchObserver is told.
@@ -575,6 +629,18 @@ class RegisteringSubscribableRouteReportingMatchTest {
 
         Mono<Void> acceptRaw(CloudEvent cloudEvent, boolean bufferIfNotLive, BiConsumer<CloudEvent, RoutingOutcome> matchObserver) {
             return routeReportingMatch(cloudEvent, bufferIfNotLive, matchObserver);
+        }
+
+        Mono<Void> routeRaw(CloudEvent cloudEvent) {
+            return route(cloudEvent);
+        }
+
+        Mono<Void> routeRaw(Iterable<CloudEvent> cloudEvents) {
+            return route(cloudEvents);
+        }
+
+        Mono<Void> routeIsolatedRaw(Iterable<CloudEvent> cloudEvents) {
+            return routeIsolated(cloudEvents);
         }
 
         Mono<Void> acceptOrDeferRaw(CloudEvent cloudEvent, BiConsumer<CloudEvent, RoutingOutcome> matchObserver) {
