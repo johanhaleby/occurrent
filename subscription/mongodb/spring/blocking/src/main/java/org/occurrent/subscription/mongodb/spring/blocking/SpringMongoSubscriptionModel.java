@@ -481,9 +481,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     /**
-     * Synchronized because a subscription moves between the two maps in two steps, so an unsynchronized reader can
-     * land between them and miss an id that exists. It also keeps a caller from seeing the ids of a model that
-     * {@link #shutdown()} has already flagged as shut down but not yet cleared.
+     * Synchronized so a caller doesn't see the ids of a model that {@link #shutdown()} has already flagged as shut down
+     * but not yet cleared.
      */
     @Override
     public synchronized Set<String> subscriptionIds() {

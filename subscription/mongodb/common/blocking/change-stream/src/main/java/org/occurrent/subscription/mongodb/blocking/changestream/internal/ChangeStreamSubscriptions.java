@@ -85,8 +85,6 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -173,8 +171,9 @@ public final class ChangeStreamSubscriptions {
     private final Model model;
     private final Class<?> modelClass;
     private final Logger log;
-    private final ConcurrentMap<String, InternalSubscription> runningSubscriptions = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, InternalSubscription> pausedSubscriptions = new ConcurrentHashMap<>();
+    // Each subscription's run and whether it is paused, in one entry, so a pause or a resume changes it in one write.
+    // isRunning(..) and isPaused(..) read it without the model's monitor and find the subscription running or paused
+    private final ConcurrentMap<String, Held> held = new ConcurrentHashMap<>();
     private final List<HistoryLossListener> historyLossListeners = new CopyOnWriteArrayList<>();
     private final List<QuietPositionListener> quietPositionListeners = new CopyOnWriteArrayList<>();
     private final List<StartRefusalListener> startRefusalListeners = new CopyOnWriteArrayList<>();
@@ -267,17 +266,17 @@ public final class ChangeStreamSubscriptions {
         // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. On a
         // running model a run that opens at the present asks for it first.
         if (running && !holdPaused) {
-            runningSubscriptions.put(subscriptionId, internalSubscription);
-            startSubscription(subscriptionId, internalSubscription, () -> runningSubscriptions.remove(subscriptionId, internalSubscription));
+            held.put(subscriptionId, Held.running(internalSubscription));
+            startSubscription(subscriptionId, internalSubscription, () -> removeRunning(subscriptionId, internalSubscription));
         } else {
             // Opens nothing until start() or a resume does, like a subscription that stop() paused. The present is
             // asked for on the executor, so this returns without waiting for MongoDB, and a change stream that opens
             // at the answer waits for it.
-            pausedSubscriptions.put(subscriptionId, internalSubscription);
+            held.put(subscriptionId, Held.paused(internalSubscription));
             try {
                 model.execute(presentAtSubscribe::ask);
             } catch (RuntimeException e) {
-                pausedSubscriptions.remove(subscriptionId, internalSubscription);
+                held.remove(subscriptionId, Held.paused(internalSubscription));
                 throw e;
             }
         }
@@ -650,7 +649,7 @@ public final class ChangeStreamSubscriptions {
         return () -> {
             RuntimeException failure = firstStart.failure(number);
             if (failure != null) {
-                runningSubscriptions.computeIfPresent(subscriptionId, (__, run) -> run);
+                held.computeIfPresent(subscriptionId, (__, current) -> current);
             }
             return failure;
         };
@@ -667,8 +666,8 @@ public final class ChangeStreamSubscriptions {
     private void refuseStart(String subscriptionId, InternalSubscription internalSubscription, UnsupportedStartAtException refusal) {
         log.debug("Cannot open the change stream of subscription {} at its start position.", subscriptionId, refusal);
         AtomicBoolean refused = new AtomicBoolean();
-        runningSubscriptions.computeIfPresent(subscriptionId, (__, current) -> {
-            if (current != internalSubscription) {
+        held.computeIfPresent(subscriptionId, (__, current) -> {
+            if (current.paused() || current.run() != internalSubscription) {
                 return current;
             }
             internalSubscription.recordFailureToStart(refusal);
@@ -688,8 +687,8 @@ public final class ChangeStreamSubscriptions {
     // run keeps it. The history loss listeners were asked about a loss before the restart, and there is no position to
     // tell them it restarts from. The handle a resume returned for this run throws the refusal from its next wait on,
     // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
-    // run starts. The refusal is recorded before the run is removed from runningSubscriptions, as refuseStart does, so a
-    // start(true) that finds the run gone reads the refusal
+    // run starts. The refusal is recorded before the run is changed to paused, as refuseStart records it before it
+    // removes the run, so a start(true) that finds the run no longer running reads the refusal
     private void heldPausedWithoutAPosition(String subscriptionId, InternalSubscription internalSubscription, NoPositionAtThePresent noPosition) {
         UnsupportedStartAtException refusal = noPosition.heldRefusalOf(subscriptionId, internalSubscription.currentStartAt.get());
         if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(refusal))) {
@@ -809,13 +808,13 @@ public final class ChangeStreamSubscriptions {
     // Whether the subscription is still running on this run, which a pause, a resume, a cancel and a shutdown end
     private boolean isRunningOn(String subscriptionId, InternalSubscription internalSubscription) {
         synchronized (monitor) {
-            return !shutdown && runningSubscriptions.get(subscriptionId) == internalSubscription;
+            return !shutdown && runningRun(subscriptionId) == internalSubscription;
         }
     }
 
-    // Under the model's monitor, which every pause, resume and cancel holds, so the subscription is in one of the two
-    // maps at every moment and a cancel can't come between the two steps. Only while it is still on this run, as for
-    // refuseStart(..). Closes the cursor as a pause does, and waits for no action while the monitor is held
+    // Under the model's monitor, which every pause, resume and cancel holds. Only while it is still on this run, as for
+    // refuseStart(..). Changes it to paused before it closes the cursor, as a pause does, and waits for no action while
+    // the monitor is held
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription) {
         return pausedOnThisRun(subscriptionId, internalSubscription, () -> {
         });
@@ -824,16 +823,13 @@ public final class ChangeStreamSubscriptions {
     // beforeItLeaves runs only when the run is paused, while it is still in the map
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable beforeItLeaves) {
         synchronized (monitor) {
-            if (shutdown || runningSubscriptions.get(subscriptionId) != internalSubscription) {
+            if (shutdown || runningRun(subscriptionId) != internalSubscription) {
                 return false;
             }
             beforeItLeaves.run();
-            runningSubscriptions.remove(subscriptionId, internalSubscription);
-            try {
-                internalSubscription.close();
-            } finally {
-                pausedSubscriptions.put(subscriptionId, internalSubscription);
-            }
+            // The executor thread only removes a running run, so under the monitor this is still the run's entry
+            pauseRunning(subscriptionId, internalSubscription);
+            internalSubscription.close();
             return true;
         }
     }
@@ -905,12 +901,12 @@ public final class ChangeStreamSubscriptions {
     }
 
     // While the run held for refusal is still the subscription's paused run. A resume, a start(true) and a cancel take
-    // that run out of pausedSubscriptions, and a shutdown empties it, so a pause or a stop after a resume, and a later
-    // subscribe with the same id, put another run there
+    // that run out of the paused ones, and a shutdown removes it, so a pause or a stop after a resume, and a later
+    // subscribe with the same id, hold another run paused
     public boolean isHeldPausedFor(String subscriptionId, UnsupportedStartAtException refusal) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
         requireNonNull(refusal, UnsupportedStartAtException.class.getSimpleName() + " cannot be null");
-        InternalSubscription paused = pausedSubscriptions.get(subscriptionId);
+        InternalSubscription paused = pausedRun(subscriptionId);
         return !shutdown && paused != null && paused.isHeldFor(refusal);
     }
 
@@ -1052,15 +1048,10 @@ public final class ChangeStreamSubscriptions {
     }
 
     public void cancelSubscription(String subscriptionId) {
-        InternalSubscription internalSubscription = runningSubscriptions.remove(subscriptionId);
-        if (internalSubscription != null) {
-            internalSubscription.cancel();
-            internalSubscription.firstStart.cancelled(subscriptionId);
-        }
-        InternalSubscription pausedSubscription = pausedSubscriptions.remove(subscriptionId);
-        if (pausedSubscription != null) {
-            pausedSubscription.cancel();
-            pausedSubscription.firstStart.cancelled(subscriptionId);
+        Held removed = held.remove(subscriptionId);
+        if (removed != null) {
+            removed.run().cancel();
+            removed.run().firstStart.cancelled(subscriptionId);
         }
     }
 
@@ -1071,15 +1062,16 @@ public final class ChangeStreamSubscriptions {
         synchronized (monitor) {
             shutdown = true;
             running = false;
-            runningSubscriptions.keySet().forEach(model::cancelSubscription);
-            runningSubscriptions.clear();
+            idsThatAre(false).forEach(model::cancelSubscription);
             // Cancelled too, so a question for the present still waiting for an executor thread isn't asked while the
             // executor shuts down below
-            pausedSubscriptions.forEach((subscriptionId, run) -> {
-                run.cancel();
-                run.firstStart.cancelled(subscriptionId);
+            held.forEach((subscriptionId, current) -> {
+                if (current.paused()) {
+                    current.run().cancel();
+                    current.run().firstStart.cancelled(subscriptionId);
+                }
             });
-            pausedSubscriptions.clear();
+            held.clear();
         }
         model.shutdownExecutor();
     }
@@ -1096,13 +1088,13 @@ public final class ChangeStreamSubscriptions {
                 return;
             }
             running = false;
-            // A copy of the keys, since pauseSubscription moves each id from runningSubscriptions to
-            // pausedSubscriptions as it goes, and forEach over a map that its own callback changes can visit an entry
-            // that has already moved, or miss one that has not. Every id is paused even when an earlier pause throws,
-            // and the first failure is thrown once they all are
+            // A copy of the ids, since pauseSubscription changes each one from running to paused as it goes, and
+            // forEach over a map that its own callback changes can visit an entry that has already changed, or miss
+            // one that has not. Every id is paused even when an earlier pause throws, and the first failure is thrown
+            // once they all are
             pausedByAStop = new LinkedHashMap<>();
             try {
-                for (String subscriptionId : new ArrayList<>(runningSubscriptions.keySet())) {
+                for (String subscriptionId : idsThatAre(false)) {
                     try {
                         model.pauseSubscription(subscriptionId);
                     } catch (UnknownSubscriptionException | SubscriptionNotRunningException e) {
@@ -1141,20 +1133,20 @@ public final class ChangeStreamSubscriptions {
             }
             running = true;
             if (resumeSubscriptionsAutomatically) {
-                // A copy of the keys for the same reason as in stop(), since resumeSubscription moves each id out of
-                // pausedSubscriptions as it goes
-                for (String subscriptionId : new ArrayList<>(pausedSubscriptions.keySet())) {
+                // A copy of the ids for the same reason as in stop(), since resumeSubscription changes each one from
+                // paused to running as it goes
+                for (String subscriptionId : idsThatAre(true)) {
                     // An override may already have resumed or cancelled this subscription while resuming an earlier one
-                    if (!pausedSubscriptions.containsKey(subscriptionId)) {
+                    if (pausedRun(subscriptionId) == null) {
                         continue;
                     }
                     try {
                         Subscription subscription = model.resumeSubscription(subscriptionId);
                         // Only the executor thread writes to this map without the monitor, and it only removes a run
-                        // that lost its history or was refused. A run held paused is removed under the monitor. So this
-                        // is the run the resume started, or nothing to wait for. A refused or held run has recorded its
-                        // failure by the time it's gone, which the handle throws
-                        InternalSubscription run = runningSubscriptions.get(subscriptionId);
+                        // that lost its history or was refused. A run held without a position is changed to paused
+                        // under the monitor. So this is the run the resume started, or nothing to wait for. A refused or
+                        // held run has recorded its failure by the time it's no longer running, which the handle throws
+                        InternalSubscription run = runningRun(subscriptionId);
                         if (run != null) {
                             resumed.put(subscriptionId, new ResumedByStart(subscription, run));
                         } else {
@@ -1188,7 +1180,7 @@ public final class ChangeStreamSubscriptions {
         Subscription subscription = resumedByStart.subscription();
         InternalSubscription internalSubscription = resumedByStart.run();
         while (!subscription.waitUntilStarted(Duration.ofMillis(100))) {
-            if (shutdown || runningSubscriptions.get(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
+            if (shutdown || runningRun(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
                 // Asked once more, since a refused or held run has recorded its failure by then, which the handle
                 // throws
                 subscription.waitUntilStarted(Duration.ZERO);
@@ -1215,20 +1207,63 @@ public final class ChangeStreamSubscriptions {
     }
 
     public Set<String> subscriptionIds() {
-        return Stream.concat(runningSubscriptions.keySet().stream(), pausedSubscriptions.keySet().stream())
-                .collect(Collectors.toUnmodifiableSet());
+        return Set.copyOf(held.keySet());
     }
 
+    // Reads the one entry of the id without the model's monitor, so it waits for no pause, resume, start or stop
     public boolean isRunning(String subscriptionId) {
-        return !shutdown && runningSubscriptions.containsKey(subscriptionId);
+        return !shutdown && runningRun(subscriptionId) != null;
     }
 
+    // Reads the one entry of the id without the model's monitor, so it waits for no pause, resume, start or stop
     public boolean isPaused(String subscriptionId) {
-        return !shutdown && pausedSubscriptions.containsKey(subscriptionId);
+        return !shutdown && pausedRun(subscriptionId) != null;
     }
 
     private boolean isKnown(String subscriptionId) {
-        return runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId);
+        return held.containsKey(subscriptionId);
+    }
+
+    // A subscription's run, and whether it is paused
+    private record Held(InternalSubscription run, boolean paused) {
+        static Held running(InternalSubscription run) {
+            return new Held(run, false);
+        }
+
+        static Held paused(InternalSubscription run) {
+            return new Held(run, true);
+        }
+    }
+
+    private @Nullable InternalSubscription runningRun(String subscriptionId) {
+        Held current = held.get(subscriptionId);
+        return current == null || current.paused() ? null : current.run();
+    }
+
+    private @Nullable InternalSubscription pausedRun(String subscriptionId) {
+        Held current = held.get(subscriptionId);
+        return current != null && current.paused() ? current.run() : null;
+    }
+
+    // A copy, so a caller can pause or resume each id as it goes
+    private List<String> idsThatAre(boolean paused) {
+        List<String> ids = new ArrayList<>();
+        held.forEach((subscriptionId, current) -> {
+            if (current.paused() == paused) {
+                ids.add(subscriptionId);
+            }
+        });
+        return ids;
+    }
+
+    // Removes the id only while it holds this run running
+    private boolean removeRunning(String subscriptionId, InternalSubscription run) {
+        return held.remove(subscriptionId, Held.running(run));
+    }
+
+    // Moves the id from running on this run to paused on it, in one write
+    private boolean pauseRunning(String subscriptionId, InternalSubscription run) {
+        return held.replace(subscriptionId, Held.running(run), Held.paused(run));
     }
 
     // Separates "no such subscription here" from "wrong state for this call", which a caller holding several models
@@ -1255,7 +1290,7 @@ public final class ChangeStreamSubscriptions {
             throw new SubscriptionAlreadyRunningException(subscriptionId);
         }
 
-        InternalSubscription internalSubscription = pausedSubscriptions.get(subscriptionId);
+        InternalSubscription internalSubscription = pausedRun(subscriptionId);
         if (internalSubscription == null) {
             throw new SubscriptionNotRunningException(subscriptionId);
         }
@@ -1265,19 +1300,19 @@ public final class ChangeStreamSubscriptions {
         // Shares the same currentStartAt reference so a resume continues from the last change-stream document
         // read before the subscription was paused, not the original StartAt, unless repositionTo replaces it.
         InternalSubscription resumed = internalSubscription.replacedBy(reposition);
-        pausedSubscriptions.remove(subscriptionId);
-        runningSubscriptions.put(subscriptionId, resumed);
+        // One write replaces the paused run with the resumed one, so the subscription is paused or running at every moment
+        held.put(subscriptionId, Held.running(resumed));
         try {
             model.execute(() -> runUntilStopped(subscriptionId, resumed));
         } catch (RejectedExecutionException e) {
             if (model.executorIsShutDown()) {
-                pausedAgain(subscriptionId, internalSubscription, resumed);
+                pausedAgain(subscriptionId, internalSubscription);
                 throw e;
             }
             log.warn("The executor has no thread for resumed subscription {}, so it is handed to the executor again until it takes it. The subscription counts as running meanwhile.", subscriptionId, e);
             Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed));
         } catch (RuntimeException e) {
-            pausedAgain(subscriptionId, internalSubscription, resumed);
+            pausedAgain(subscriptionId, internalSubscription);
             throw e;
         }
 
@@ -1330,9 +1365,9 @@ public final class ChangeStreamSubscriptions {
                 subscriptionId, unreadable.asString());
     }
 
-    private void pausedAgain(String subscriptionId, InternalSubscription paused, InternalSubscription resumed) {
-        runningSubscriptions.remove(subscriptionId, resumed);
-        pausedSubscriptions.put(subscriptionId, paused);
+    // Replaces the resumed run in one write. The executor never took the resumed run, so nothing else removed it
+    private void pausedAgain(String subscriptionId, InternalSubscription paused) {
+        held.put(subscriptionId, Held.paused(paused));
     }
 
     // With a backoff, until the executor takes the run, a pause or a cancel closes it, or the model or the executor
@@ -1379,17 +1414,22 @@ public final class ChangeStreamSubscriptions {
             throw new SubscriptionNotRunningException(subscriptionId);
         }
 
-        InternalSubscription internalSubscription = runningSubscriptions.remove(subscriptionId);
+        // Changed to paused in one write before the cursor closes, so the subscription is running or paused at every
+        // moment, whatever closing it ends in
+        AtomicReference<@Nullable InternalSubscription> toClose = new AtomicReference<>();
+        held.computeIfPresent(subscriptionId, (__, current) -> {
+            if (current.paused()) {
+                return current;
+            }
+            toClose.set(current.run());
+            return Held.paused(current.run());
+        });
+        InternalSubscription internalSubscription = toClose.get();
         if (internalSubscription == null) {
             return () -> {
             };
         }
-        // Paused whatever closing it ends in, so the subscription is never missing from both maps
-        try {
-            internalSubscription.close();
-        } finally {
-            pausedSubscriptions.put(subscriptionId, internalSubscription);
-        }
+        internalSubscription.close();
         Map<String, InternalSubscription> stopping = pausedByAStop;
         if (stopping != null) {
             stopping.put(subscriptionId, internalSubscription);
@@ -2111,6 +2151,6 @@ public final class ChangeStreamSubscriptions {
 
     @Override
     public String toString() {
-        return "runningSubscriptions=" + runningSubscriptions.keySet() + ", pausedSubscriptions=" + pausedSubscriptions.keySet() + ", shutdown=" + shutdown + ", running=" + running;
+        return "runningSubscriptions=" + idsThatAre(false) + ", pausedSubscriptions=" + idsThatAre(true) + ", shutdown=" + shutdown + ", running=" + running;
     }
 }
