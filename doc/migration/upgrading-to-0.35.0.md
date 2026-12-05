@@ -5929,8 +5929,30 @@ constructor have the same JVM signature, so the library still links, and the cod
 - **Rewriting a boundary changes its snapshot key.** `DcbSnapshotKeys.canonicalKey` follows the structure of the
   `DcbCriteria`, and a boundary of event classes resolves to a different one than tags alone did. The first command after
   the deploy reads the whole boundary and saves a snapshot under the new key. The conflict check also narrows to the
-  named event types. Nothing stored changes format, and code on 0.34.0 and on 0.35.0 can run side by side. During
-  the deploy, each node reads what its own boundary names.
+  named event types. Nothing stored changes format. During the deploy, each node reads what its own boundary names, so
+  a node on 0.34.0 and a node on 0.35.0 can read different events until every node runs 0.35.0.
+- **Keep every type string the decider reads.** A boundary of event classes reads only the events stored under the
+  string the converter returns for each class now, and its append condition checks only those. If the boundary you
+  replace reads by tags, or names the type string of an event you renamed, a class selector drops those events from
+  the state, and a concurrent write under that string passes the append condition. Keep each such string in a
+  `DcbCriteria` and combine it with the class selector:
+
+  ```java
+  DecisionBoundary.anyOf(
+          DecisionBoundary.<DomainEvent>events(ClinicianRegistered.class).taggedWith(clinician(command)),
+          DecisionBoundary.of(DcbCriteria.type("ClinicianAdded").tags(clinician(command))));
+  ```
+
+  This reads the old events only while your converter can still decode the old string, otherwise every command that
+  reads them fails before the decider runs.
+- **Reactor services.** A boundary of event classes runs on the blocking application services only. The reactor
+  `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
+  converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
+  Keep `DcbDecider.from(..)` and the other criteria forms for a decider that a reactor service runs.
+- **Kotlin modules compiled against 0.34.0.** The `execute` extensions are `inline`, so a module compiled against
+  0.34.0 keeps the old body, which resolves the boundary without the application service. It throws
+  `IllegalStateException` for a decider with event classes. Rebuild each Kotlin module that calls `execute` on a DCB
+  application service before you give it such a decider. A decider built from a `DcbCriteria` works without a rebuild.
 
 ### What to do
 

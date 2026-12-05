@@ -39,6 +39,10 @@ import java.util.concurrent.atomic.AtomicReference
  * it, is a programming error and throws [IllegalArgumentException] rather than being treated as a no-op, and a batch
  * that mixes a recognized and an unrecognized command throws that same unrecognized-command error rather than the
  * boundary-mismatch one, so the message points at the actual cause.
+ *
+ * A boundary that names event classes throws [IllegalStateException] here, since this has no application service to
+ * turn a class into a CloudEvent type. A Kotlin module compiled against 0.34.0 still calls this from its inlined
+ * `execute` bodies, so it has to be rebuilt before it gets a decider with such a boundary.
  */
 @PublishedApi
 // Bodies inlined by callers compiled against an earlier version call this, so its JVM signature must not change.

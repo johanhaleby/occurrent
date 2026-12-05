@@ -206,5 +206,10 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 - Once `DcbApplicationService` has `getCloudEventType`, a hand-written decorator around it has to forward that method
   for a class-based boundary. One that doesn't makes such a boundary fail with `UnsupportedOperationException`.
   Boundaries built from `DcbCriteria` never call it.
+- Until the reactor pull request is merged, a boundary that names event classes runs on the blocking services only. The
+  reactor executors still resolve the boundary without a converter and throw `IllegalStateException` for it, so a
+  decider that a reactor service runs keeps the criteria forms.
+- A Kotlin module compiled against 0.34.0 keeps the inlined `execute` bodies that call `dcbCriteriaFor`, which has no
+  application service and throws for a boundary of event classes. Such a module has to be rebuilt before it gets one.
 - The queries and the subscriptions keep `DcbCriteriaBuilder`. Both use the same expansion helper and the same
   `tagsAnyOf`. Accepting a `DecisionBoundary` in them is an additive overload for later.
