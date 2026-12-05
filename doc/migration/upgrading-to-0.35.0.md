@@ -5931,40 +5931,9 @@ constructor have the same JVM signature, so the library still links, and the cod
   the deploy reads the whole boundary and saves a snapshot under the new key. The conflict check also narrows to the
   named event types. Nothing stored changes format. During the deploy, each node reads what its own boundary names, so
   a node on 0.34.0 and a node on 0.35.0 can read different events until every node runs 0.35.0.
-- **Keep every type string the decider reads.** A boundary of event classes reads only the events stored under the
-  string the converter returns for each class now, and its append condition checks only those. If the boundary you
-  replace reads by tags, or names the type string of an event you renamed, a class selector drops those events from
-  the state, and a concurrent write under that string passes the append condition. Keep each such string in a
-  `DcbCriteria`, read through `DecisionBoundary.of(..)` inside `anyOf(..)`. The deployment that reads both strings,
-  the version a rollback goes back to, names both explicitly:
-
-  ```java
-  DecisionBoundary.anyOf(
-          DecisionBoundary.of(DcbCriteria.type("ClinicianAdded").tags(clinician(command))),
-          DecisionBoundary.of(DcbCriteria.type("ClinicianRegistered").tags(clinician(command))));
-  ```
-
-  The converter has to decode both strings, and its `getCloudEventType` has to return the string it writes, here
-  `ClinicianAdded`. Otherwise every command that reads the old events fails before the decider runs.
-
-  The rule is that every command handler whose event store may hold events under a type string decodes, reads and
-  conflict-checks that string for as long as the store may hold such events. A rollout or a rollback changes which
-  string is written, never which strings are read. A handler that reads only one of two strings in use misses the events
-  under the other, so its append can succeed on a stale decision, for example a second registration for an entity that
-  is already registered under the new string.
-
-  - **Roll it out in two steps.** First deploy a version in which every command handler decodes, reads and
-    conflict-checks both strings and still writes the old one. Only then let any node write the new one.
-  - **Roll back no further than that version.** After one event under the new string has committed, a version that
-    reads only the old string filters that event out before it decodes it, and builds its append condition from the
-    same criteria. The earliest safe rollback target is the version that reads both strings. A rollback may go back to
-    writing the old string, but every handler keeps reading both.
-  - **A one-step cutover follows the same rule.** Stop every command handler that reads only the old string, and start
-    handlers that read both. You can't roll back to a handler that reads only the old string after that, for as long
-    as the store holds events under the new one.
-
-  After the cutover, once the converter writes `ClinicianRegistered`, a class selector can name the new string, and the
-  old string stays in a `DcbCriteria` for as long as the store holds events under it:
+- **A class selector reads the type string `getCloudEventType` returns.** Before you move a decider from `DcbCriteria`
+  to class selectors, check that this string equals the type string stored for every event the decider reads. Where
+  they differ, for example for events stored under an older name, keep that string in a `DcbCriteria` alternative:
 
   ```java
   DecisionBoundary.anyOf(
@@ -5972,18 +5941,11 @@ constructor have the same JVM signature, so the library still links, and the cod
           DecisionBoundary.of(DcbCriteria.type("ClinicianAdded").tags(clinician(command))));
   ```
 
-  This form can't serve the deployment that still writes `ClinicianAdded`. A class selector resolves to one string, the
-  one the converter writes, so both alternatives would select `ClinicianAdded`.
-
-  A class selector uses what `getCloudEventType` returns for the class, and the two-argument `GenericCloudEventConverter`
-  returns the simple class name whatever string its write function emits. `GenericDcbApplicationService` refuses an
-  append when the two differ, as described in
+  A class selector that doesn't match the stored string drops those events from the state, and a concurrent write under
+  that string passes the append condition. The converter has to decode the older string too. When the string
+  `getCloudEventType` returns differs from the one the converter writes, `GenericDcbApplicationService` refuses the
+  append, as described in
   [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
-  The three-argument constructor takes the lookup that makes them agree:
-
-  ```java
-  new GenericCloudEventConverter<DomainEvent>(toDomainEvent, toCloudEvent, type -> type.getName());
-  ```
 - **Reactor services.** A boundary of event classes runs on the blocking application services only. The reactor
   `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
   converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
