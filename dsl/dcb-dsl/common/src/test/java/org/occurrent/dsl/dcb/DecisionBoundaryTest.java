@@ -254,6 +254,24 @@ class DecisionBoundaryTest {
     }
 
     @Test
+    void a_type_string_with_surrounding_whitespace_lands_in_the_criteria_as_written_inside_any_of() {
+        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.anyOf(
+                DecisionBoundary.<ShopEvent>events(Ordered.class).taggedWith(course),
+                DecisionBoundary.<ShopEvent>taggedWith(student));
+
+        assertThat(boundary.toCriteria(type -> "Ordered ")).isEqualTo(
+                DcbCriteria.anyOf(DcbCriteria.types("Ordered ").tags(course), DcbCriteria.tags(student)));
+    }
+
+    @Test
+    void a_type_string_with_surrounding_whitespace_lands_in_the_criteria_as_written_through_a_sealed_types_expansion() {
+        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(ShopEvent.class);
+
+        assertThat(boundary.toCriteria(type -> type.getSimpleName() + " ")).isEqualTo(
+                DcbCriteria.types("ShopEvent ", "Ordered ", "Cancelled "));
+    }
+
+    @Test
     void a_blank_type_string_is_refused_naming_the_class() {
         DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class);
 
