@@ -55,10 +55,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A replay of x takes itself out of the current attempts to park once it reads the model as stopped, which can come
- * after a {@code stop()} set the flag and before that stop lists the current attempts. The stop then misses the replay, but it
- * owes the park all the same, so a {@code start(false)} that comes before the park must not run the replay again. A
- * {@code start(true)} does run it, as it runs what a stop parked. The replay parks either from the check before an event,
+ * A replay of x parks itself once it reads the model as stopped, which can come after a {@code stop()} set the flag and
+ * before that stop lists the current attempts. The stop then misses the replay, but it owes the park all the same, so a
+ * {@code start(false)} that comes after the park and before the replay checks whether to run again must not run it
+ * again. A {@code start(true)} does run it, as it runs what a stop parked. The replay parks either from the check before an event,
  * where the stop does not wait for it, or from the end of the replay, under the handover lock, where the stop waits for
  * the handover and gives up after the lifecycle wait of 10 s, which the give-up tests here take.
  */
@@ -73,10 +73,10 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
     private final CountDownLatch releaseTheAction = new CountDownLatch(1);
     private final CountDownLatch inTheStopBeforeItLists = new CountDownLatch(1);
     private final CountDownLatch releaseTheStop = new CountDownLatch(1);
-    private final CountDownLatch inThePark = new CountDownLatch(1);
-    private final CountDownLatch releaseThePark = new CountDownLatch(1);
+    private final CountDownLatch heldBeforeTheCheck = new CountDownLatch(1);
+    private final CountDownLatch releaseTheCheck = new CountDownLatch(1);
     private final AtomicBoolean stopHeld = new AtomicBoolean();
-    private final AtomicBoolean parkHeld = new AtomicBoolean();
+    private final AtomicBoolean checkHeld = new AtomicBoolean();
     private final AtomicInteger actionCalls = new AtomicInteger();
     private final AtomicReference<List<String>> framesOfThePark = new AtomicReference<>(List.of());
     private final CopyOnWriteArrayList<String> idsDeliveredToX = new CopyOnWriteArrayList<>();
@@ -95,11 +95,11 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
                 awaitLatch(releaseTheStop);
             }
         });
-        model.runBetweenTheRemoveAndThePark(() -> {
-            if (parkHeld.compareAndSet(false, true)) {
+        model.runBetweenTheParkAndTheCheck(() -> {
+            if (checkHeld.compareAndSet(false, true)) {
                 framesOfThePark.set(Arrays.stream(Thread.currentThread().getStackTrace()).map(StackTraceElement::getMethodName).toList());
-                inThePark.countDown();
-                awaitLatch(releaseThePark);
+                heldBeforeTheCheck.countDown();
+                awaitLatch(releaseTheCheck);
             }
         });
     }
@@ -108,7 +108,7 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
     void release_everything_and_shut_down() {
         releaseTheAction.countDown();
         releaseTheStop.countDown();
-        releaseThePark.countDown();
+        releaseTheCheck.countDown();
         CompletableFuture<Void> shutdown = CompletableFuture.runAsync(() -> {
             model.shutdown();
             inMemory.shutdown();
@@ -129,9 +129,9 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(stop.get(30, TimeUnit.SECONDS)).as("what the stop threw once it gave up on the handover").isInstanceOf(IllegalStateException.class);
         List<String> deliveredBeforeStart = List.copyOf(idsDeliveredToX);
 
-        // When start(false) comes before the park, and then the replay parks
+        // When start(false) comes after the park, and then the replay checks whether to run again
         model.start(false);
-        releaseThePark.countDown();
+        releaseTheCheck.countDown();
 
         // Then x stays parked and delivers nothing more
         assertThatXStaysParkedAndDeliversNothingMoreThan(deliveredBeforeStart);
@@ -150,9 +150,10 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(stop.get(30, TimeUnit.SECONDS)).as("what the stop threw once it gave up on the handover").isInstanceOf(IllegalStateException.class);
         int deliveredBeforeStart = idsDeliveredToX.size();
 
-        // When start(true) comes before the park, and then the replay parks
-        model.start(true);
-        releaseThePark.countDown();
+        // When start(true) comes after the park, and then the replay checks whether to run again
+        CompletableFuture<Void> start = aStartTrueWaitingForTheHandoverLockOfX();
+        releaseTheCheck.countDown();
+        assertThat(start).as("start(true) once the replay of x gave its handover lock back").succeedsWithin(10, TimeUnit.SECONDS);
 
         // Then the replay runs again and x is not left parked
         eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after start(true)").hasSizeGreaterThan(deliveredBeforeStart));
@@ -168,9 +169,9 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(stop.get(30, TimeUnit.SECONDS)).as("what the stop threw").isNull();
         List<String> deliveredBeforeStart = List.copyOf(idsDeliveredToX);
 
-        // When start(false) comes before the park, and then the replay parks
+        // When start(false) comes after the park, and then the replay checks whether to run again
         model.start(false);
-        releaseThePark.countDown();
+        releaseTheCheck.countDown();
 
         // Then x stays parked and delivers nothing more
         assertThatXStaysParkedAndDeliversNothingMoreThan(deliveredBeforeStart);
@@ -188,9 +189,10 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         releaseTheStop.countDown();
         assertThat(stop.get(30, TimeUnit.SECONDS)).as("what the stop threw").isNull();
 
-        // When start(true) comes before the park, and then the replay parks
-        model.start(true);
-        releaseThePark.countDown();
+        // When start(true) comes after the park, and then the replay checks whether to run again
+        CompletableFuture<Void> start = aStartTrueWaitingForTheHandoverLockOfX();
+        releaseTheCheck.countDown();
+        assertThat(start).as("start(true) once the replay of x gave its handover lock back").succeedsWithin(10, TimeUnit.SECONDS);
 
         // Then the replay runs again, delivers the event it had not reached, and x is not left parked
         eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after start(true)").contains(history.get(1).getId()));
@@ -209,9 +211,9 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
     }
 
     // The replay of x is held in its action after its first event, or in the handover under its lock. A stop then sets
-    // the stopped flag and is held before it lists the current attempts, and the replay reads the model as stopped and is
-    // held between leaving the current attempts and its park. The stop comes back still held, so the caller releases it,
-    // after which it lists no replay of x.
+    // the stopped flag and is held before it lists the current attempts, and the replay reads the model as stopped,
+    // parks and is held before it checks whether to run again, with its handover lock held. The stop comes back still
+    // held, so the caller releases it, after which it lists no replay of x.
     private CompletableFuture<@Nullable Throwable> aStopThatMissesTheReplayOfX(List<CloudEvent> history, String parkedFrom) throws Exception {
         beginARelaunchBeforeTheRace();
         boolean fromTheEnd = parkedFrom.equals("endReplayIfStillCurrent");
@@ -240,13 +242,32 @@ class CatchupSubscriptionModelStartFalseKeepsAReplayAStopMissedParkedTest {
         }, daemonExecutor("stop-of-the-model"));
         assertThat(inTheStopBeforeItLists.await(10, TimeUnit.SECONDS)).as("whether the stop set the stopped flag and is held before it lists the current attempts").isTrue();
         releaseTheAction.countDown();
-        assertThat(inThePark.await(10, TimeUnit.SECONDS)).as("whether the replay of x left the current attempts and is held before its park").isTrue();
+        assertThat(heldBeforeTheCheck.await(10, TimeUnit.SECONDS)).as("whether the replay of x parked and is held before it checks whether to run again").isTrue();
         assertThat(framesOfThePark.get()).as("the frames of the park of x").contains(parkedFrom);
         if (!parkedFrom.equals("endReplayIfStillCurrent")) {
             assertThat(framesOfThePark.get()).as("the frames of the park of x").doesNotContain("endReplayIfStillCurrent");
         }
         assertThat(idsDeliveredToX).as("the events x delivered before it parked").containsExactly(history.get(0).getId());
         return stop;
+    }
+
+    // start(true) finds x parked and waits for the handover lock the held replay has, so it runs on its own thread and
+    // the replay is released once it waits there
+    private CompletableFuture<Void> aStartTrueWaitingForTheHandoverLockOfX() {
+        CompletableFuture<Thread> startingThread = new CompletableFuture<>();
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
+            startingThread.complete(Thread.currentThread());
+            model.start(true);
+        }, daemonExecutor("start-of-the-model"));
+        eventually(5, () -> assertThat(waitsForTheHandoverLock(startingThread.getNow(null))).as("whether start(true) waits for the handover lock of x").isTrue());
+        return start;
+    }
+
+    // Parked in the handover lock's timed wait, which gives up after ten seconds, so the replay is released well within that
+    private static boolean waitsForTheHandoverLock(@Nullable Thread thread) {
+        return thread != null
+                && (thread.getState() == Thread.State.TIMED_WAITING || thread.getState() == Thread.State.WAITING)
+                && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("lockHandover"));
     }
 
     private void holdTheReplay() {
