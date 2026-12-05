@@ -465,7 +465,9 @@ class DcbDeciderTest {
     fun criteria_view_of_a_class_based_boundary_throws_and_points_at_criteriaFor_with_a_type_getter() {
         val dcbDecider = classBasedCourseDecider()
 
-        assertThatThrownBy { dcbDecider.criteria().apply(RegisterCourse("course-1")) }
+        val criteriaView = dcbDecider.criteria()
+
+        assertThatThrownBy { criteriaView.apply(RegisterCourse("course-1")) }
             .isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining("criteriaFor(command, typeGetter)")
     }
@@ -502,7 +504,9 @@ class DcbDeciderTest {
             )
         }, courseTags)
 
-        assertThatThrownBy { dcbDecider.criteria().apply(RegisterCourse("course-1")) }
+        val criteriaView = dcbDecider.criteria()
+
+        assertThatThrownBy { criteriaView.apply(RegisterCourse("course-1")) }
             .isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining("criteriaFor(command, typeGetter)")
         assertThatThrownBy { dcbDecider.criteriaFor(RegisterCourse("course-1")) }

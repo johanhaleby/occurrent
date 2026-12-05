@@ -5956,11 +5956,11 @@ constructor have the same JVM signature, so the library still links, and the cod
   `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
   converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
   Keep `DcbDecider.from(..)` and the other criteria forms for a decider that a reactor service runs.
-- **Kotlin modules compiled against 0.34.0.** The `execute` extensions and the `compose` functions for `DcbDecider`
-  are `inline`, so a module compiled against 0.34.0 keeps their old bodies, which resolve the boundary without the
-  application service. They throw `IllegalStateException` for a decider with event classes. Rebuild each Kotlin module
-  that calls `execute` on a DCB application service or `compose` on `DcbDecider`s before you give it such a decider. A
-  decider built from a `DcbCriteria` works without a rebuild.
+- **Kotlin modules compiled against 0.34.0.** The `execute` extensions and the two-decider, infix and three-decider
+  `compose` functions for `DcbDecider` are `inline`, so a module compiled against 0.34.0 keeps their old bodies, which
+  resolve the boundary without the application service. They throw `IllegalStateException` for a decider with event
+  classes. Rebuild each Kotlin module that calls `execute` on a DCB application service or `compose` on `DcbDecider`s
+  before you give it such a decider. A decider built from a `DcbCriteria` works without a rebuild.
 
 ### What to do
 
@@ -5971,5 +5971,6 @@ and forward `getCloudEventType(Class)` in each class of yours that wraps a `DcbA
 
 `UpgradeToOccurrent_0_35` includes `org.occurrent.MigrateDcbDeciderConstructor_0_35`, which rewrites the constructor in
 Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code, or a
-constructor call whose second argument already returns a `DecisionBoundary`. See
+constructor call whose second argument is a `Function` returning a `DecisionBoundary`, or a type that implements or
+extends one. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).

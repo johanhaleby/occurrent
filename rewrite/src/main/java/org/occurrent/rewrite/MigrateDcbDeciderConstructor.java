@@ -33,12 +33,14 @@ import java.util.List;
  * {@code from} takes the same three arguments and keeps the {@code DcbCriteria} it returns as it is. Explicit type
  * arguments move to the call, {@code DcbDecider.<C, S, E>from(...)}. A record pattern on {@code DcbDecider} is left
  * alone, since what its second binding is used for is a judgement about the code that follows it. A constructor call
- * whose second argument returns a {@code DecisionBoundary} is 0.35.0 code already and is left alone too. Java only, a
- * Kotlin caller needs the manual steps in doc/migration/upgrading-to-0.35.0.md.
+ * whose second argument is a {@code Function} returning a {@code DecisionBoundary}, or a type that implements or
+ * extends one, is 0.35.0 code already and is left alone too. Java only, a Kotlin caller needs the manual steps in
+ * doc/migration/upgrading-to-0.35.0.md.
  */
 public class MigrateDcbDeciderConstructor extends Recipe {
 
     private static final String DCB_DECIDER = "org.occurrent.dsl.dcb.DcbDecider";
+    private static final String FUNCTION = "java.util.function.Function";
     private static final String DECISION_BOUNDARY = "org.occurrent.dsl.dcb.DecisionBoundary";
 
     // JavaTemplate parses the template with its own parser, which doesn't see the classpath of the source being
@@ -86,9 +88,9 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                "`DcbCriteria` function passed to the canonical constructor stops compiling. This rewrites " +
                "`new DcbDecider<>(decider, criteria, tags)` into `DcbDecider.from(decider, criteria, tags)`, which takes the same " +
                "arguments and reads, appends and keys snapshots with the same `DcbCriteria`. Explicit type arguments move to the " +
-               "call. A record pattern on `DcbDecider` is left alone, and so is a constructor call whose second argument returns a " +
-               "`DecisionBoundary`, which is 0.35.0 code already. See doc/migration/upgrading-to-0.35.0.md. Java only, a " +
-               "Kotlin caller needs the manual steps instead.";
+               "call. A record pattern on `DcbDecider` is left alone, and so is a constructor call whose second argument is a " +
+               "`Function` returning a `DecisionBoundary`, or a type that implements or extends one, which is 0.35.0 code " +
+               "already. See doc/migration/upgrading-to-0.35.0.md. Java only, a Kotlin caller needs the manual steps instead.";
     }
 
     @Override
@@ -131,9 +133,27 @@ public class MigrateDcbDeciderConstructor extends Recipe {
 
             // A function returning a DecisionBoundary is 0.35.0 code already, and from doesn't accept one
             private boolean returnsDecisionBoundary(Expression boundary) {
-                return boundary.getType() instanceof JavaType.Parameterized function
-                       && function.getTypeParameters().size() == 2
-                       && TypeUtils.isAssignableTo(DECISION_BOUNDARY, function.getTypeParameters().get(1));
+                JavaType returned = functionReturnType(boundary.getType());
+                return returned != null && TypeUtils.isAssignableTo(DECISION_BOUNDARY, returned);
+            }
+
+            // The return type argument of the java.util.function.Function the type is or extends, as that supertype
+            // declares it, or null when the type is no Function or is a raw one
+            private JavaType functionReturnType(JavaType type) {
+                if (!(type instanceof JavaType.FullyQualified fq)) {
+                    return null;
+                }
+                if (TypeUtils.isOfClassType(fq, FUNCTION)) {
+                    return fq instanceof JavaType.Parameterized function && function.getTypeParameters().size() == 2
+                            ? function.getTypeParameters().get(1) : null;
+                }
+                for (JavaType.FullyQualified supertype : fq.getInterfaces()) {
+                    JavaType returned = functionReturnType(supertype);
+                    if (returned != null) {
+                        return returned;
+                    }
+                }
+                return functionReturnType(fq.getSupertype());
             }
 
             // rewrite-kotlin represents a Kotlin call with the same J nodes the Java LST uses, and K.CompilationUnit

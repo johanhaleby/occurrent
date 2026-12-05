@@ -21,7 +21,8 @@ description: >-
   DcbDecider's second component is a Function<C, DecisionBoundary<E>> named boundary now (ADR 188), so a DcbCriteria
   function passed to the canonical constructor stops compiling. Rewrites new DcbDecider<>(decider, criteria, tags)
   into DcbDecider.from(decider, criteria, tags), which takes the same arguments and reads, appends and keys snapshots
-  with the same DcbCriteria. Explicit type arguments move to the call. A record pattern on DcbDecider is left alone.
-  Java only. See doc/migration/upgrading-to-0.35.0.md.
+  with the same DcbCriteria. Explicit type arguments move to the call. A record pattern on DcbDecider is left alone, and
+  so is a call whose second argument is a Function returning a DecisionBoundary, or a type that implements or extends
+  one. Java only. See doc/migration/upgrading-to-0.35.0.md.
 recipeList:
   - org.occurrent.rewrite.MigrateDcbDeciderConstructor
