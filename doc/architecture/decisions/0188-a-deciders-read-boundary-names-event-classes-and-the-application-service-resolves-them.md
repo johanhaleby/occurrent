@@ -7,8 +7,8 @@ Date: 2026-12-03
 Accepted. Amends [ADR 66](0066-kotlin-first-dcb-criteria-construction.md), because a `DcbCriteriaBuilder` seeded with
 a boundary no longer refuses `tagsAnyOf`. #1224 and #1273, for 0.35.0.
 
-#1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`. The rest of this record is
-decided for #1273 and not built yet. #1615 builds `DecisionBoundary`. The layer after #1615 builds
+#1614 builds `DcbCriterion.tagsAnyOf` and the seeded `DcbCriteriaBuilder.tagsAnyOf`, and #1615 builds
+`DecisionBoundary`. The rest of this record is decided for #1273 and not built yet. The layer after #1615 builds
 `DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary` and the OpenRewrite recipe, and
 the consequences below that name them apply from that layer on. That layer also amends
 [ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary and adds a
@@ -102,6 +102,19 @@ and `events(A::class, ...)` takes any number of classes. Each call in the block 
 `Class` rather than `KClass` or `KType`, because the type getter takes a `Class`, Java callers can build it, and
 generic arguments mean nothing to an erased type mapping. `anyOf` takes `DecisionBoundary<? extends E>`, so a selector
 over `CourseEvent` and one over `StudentEvent` combine into a `DecisionBoundary<DomainEvent>`.
+
+Java infers the type of a call that another call follows from that call's arguments alone. So
+`DecisionBoundary.events(CourseDefined.class).taggedWith(course)` is an `EventSelector<CourseDefined>`, and
+`DecisionBoundary.taggedWith(tenant).taggedWithAnyOf(course, student)` is an `EventSelector<Object>`. Neither can be
+returned as a `DecisionBoundary<DomainEvent>`, and the second can't be an alternative in an `anyOf` of `DomainEvent`
+either. The caller names the base type, `DecisionBoundary.<DomainEvent>events(..)` or
+`DecisionBoundary.<DomainEvent>taggedWith(..)`, and the javadoc of the three factories shows it. Kotlin callers of the
+factories write `DecisionBoundary.taggedWith<DomainEvent>(..)`, and `decisionBoundary<DomainEvent> { }` needs neither.
+Making the selector's narrowing methods generic would remove the need only with an unchecked cast, which also lets a
+`CourseDefined` selector be typed as a selector of `String`. The layer that changes
+`DcbDecider` can take a `Function<C, DecisionBoundary<? extends E>>`, and that layer decides whether it does. With it,
+a lambda whose chain starts from classes compiles without the type named. It doesn't fix a chain that starts from tags,
+which still needs it. The decision below is `DecisionBoundary<E>`.
 
 **The application service resolves the boundary with the `CloudEventConverter` it writes events with.**
 `DcbApplicationService` gets a default `getCloudEventType(Class<? extends E>)` that throws

@@ -107,9 +107,8 @@ class DcbCriteriaBuilder<E : Any> private constructor(
         return if (boundary != null) boundary.types(mapped) else DcbCriteria.types(mapped)
     }
 
-    @Suppress("UNCHECKED_CAST")
     private fun expandedCloudEventTypes(declaredTypes: Set<Class<out E>>): List<String> =
-        EventTypeExpansion.cloudEventTypes(declaredTypes, { typeGetter.getCloudEventType(it as Class<out E>) }, ::cannotBuildCriterionOn)
+        DeclaredEventTypes.cloudEventTypesOf(declaredTypes, typeGetter)
 
     /** A criterion matching events containing all the supplied DCB tags (all-of). */
     fun tags(first: Tag, vararg rest: Tag): DcbCriterion =
@@ -164,28 +163,4 @@ class DcbCriteriaBuilder<E : Any> private constructor(
             "$method() cannot refine a boundary criterion. Call criteria() without a boundary instead."
         }
     }
-}
-
-private fun cannotBuildCriterionOn(eventType: Class<*>): IllegalArgumentException {
-    if (eventType.isArray) {
-        return IllegalArgumentException(
-            "${eventType.typeName} cannot be a declared event type, since this expansion does not support an array. " +
-                "An array class is already concrete, so there is no narrower type to name, and it is refused for " +
-                "consistency with the other declared shapes rather than because nothing can be an instance of one. " +
-                "Build the DcbCriterion yourself with DcbCriteria.type(String)/types(String, ...) if you do mean to " +
-                "match an array type."
-        )
-    }
-    if (eventType.isPrimitive) {
-        return IllegalArgumentException(
-            "${eventType.typeName} cannot be a declared event type, since no event is ever an instance of a primitive type. Declare the concrete event types instead."
-        )
-    }
-    return IllegalArgumentException(
-        "the concrete event types dispatch would accept for ${eventType.name} cannot all be enumerated, so a criterion " +
-            "derived from it would miss some of them. Declare the concrete event types instead, make ${eventType.simpleName} " +
-            "and every level below it final or sealed, or build the DcbCriterion yourself with the raw type string, " +
-            "which is the way out when a CloudEventTypeMapper of your own maps the whole hierarchy onto a single " +
-            "CloudEvent type string."
-    )
 }
