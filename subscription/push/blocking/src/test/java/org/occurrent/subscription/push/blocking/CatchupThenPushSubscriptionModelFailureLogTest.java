@@ -69,6 +69,7 @@ class CatchupThenPushSubscriptionModelFailureLogTest {
     @Test
     void a_failed_catch_up_logs_how_to_change_what_is_stored_when_several_instances_run_it() {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         model = new CatchupThenPushSubscriptionModel(failingReader(), liveFeed, null);
 
         var subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), cloudEvent -> {

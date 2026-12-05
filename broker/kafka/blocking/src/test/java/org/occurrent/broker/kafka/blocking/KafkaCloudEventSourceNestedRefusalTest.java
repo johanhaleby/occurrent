@@ -71,6 +71,7 @@ class KafkaCloudEventSourceNestedRefusalTest extends KafkaTestSupport {
         // otherWrapper's own catch-up fold throws, so its inner live feed's accept(...) throws
         // PreDispatchRefusalException on every later call, unrelated to the source under test here.
         PushSubscriptionModel otherLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
+        otherLiveFeed.liveFeedReady();
         InMemoryEventStore otherStore = new InMemoryEventStore();
         otherStore.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel otherWrapper = new CatchupThenPushSubscriptionModel(otherStore, otherLiveFeed, null);

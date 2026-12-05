@@ -178,6 +178,7 @@ class WritingARefusedEventToTheEventStoreMongoTest {
                 .build();
         CatchupProjectionFeed<Counted> feedB = CatchupProjectionFeed.create("counter-b", holdingProjection,
                 ViewStateRepository.create(repoB::get, repoB::put), eventStore, converter, Counted::eventId, new InMemoryCheckpointStorage());
+        feedB.liveFeedReady();
         AtomicBoolean subscriptionCalledFeedB = new AtomicBoolean();
         AtomicBoolean subscriptionReturnedFromFeedB = new AtomicBoolean();
         AtomicReference<Throwable> thrownByAcceptAndWait = new AtomicReference<>();
@@ -240,7 +241,9 @@ class WritingARefusedEventToTheEventStoreMongoTest {
                     return state + 1;
                 })
                 .build();
-        return CatchupProjectionFeed.create(feedId, projection, ViewStateRepository.create(repo::get, repo::put), eventStore, converter, Counted::eventId, null);
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(feedId, projection, ViewStateRepository.create(repo::get, repo::put), eventStore, converter, Counted::eventId, null);
+        feed.liveFeedReady();
+        return feed;
     }
 
     private static void awaitOrFail(CountDownLatch latch) {

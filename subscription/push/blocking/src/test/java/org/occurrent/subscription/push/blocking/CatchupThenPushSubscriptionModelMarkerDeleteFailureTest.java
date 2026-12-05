@@ -56,6 +56,7 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
             }
         };
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("stream", List.of(event("1"), event("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);

@@ -74,6 +74,7 @@ class CoalescingMaterializedViewTest {
         MaterializedView<Ticked> view = Projections.materializedView(tickProjection(), repository);
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, null);
+        feed.liveFeedReady();
 
         feed.catchUp();
 
@@ -100,6 +101,7 @@ class CoalescingMaterializedViewTest {
                 tickProjection(), repository, org.occurrent.retry.RetryStrategy.none(), new MaterializedViewOptions(1));
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, null);
+        feed.liveFeedReady();
 
         feed.catchUp();
 
@@ -127,6 +129,7 @@ class CoalescingMaterializedViewTest {
                 tickProjection(), repository, org.occurrent.retry.RetryStrategy.none(), new MaterializedViewOptions(5));
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, null);
+        feed.liveFeedReady();
 
         feed.catchUp();
 
@@ -151,6 +154,7 @@ class CoalescingMaterializedViewTest {
                 tickProjection(), repository, org.occurrent.retry.RetryStrategy.retry().maxAttempts(3), MaterializedViewOptions.defaults());
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, null);
+        feed.liveFeedReady();
 
         feed.catchUp();
 
@@ -177,6 +181,7 @@ class CoalescingMaterializedViewTest {
         MaterializedView<Ticked> view = Projections.materializedView(tickProjection(), repository);
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, marker);
+        feed.liveFeedReady();
 
         Throwable thrown = catchThrowable(feed::catchUp);
 
@@ -207,6 +212,7 @@ class CoalescingMaterializedViewTest {
                 tickProjection(), repository, org.occurrent.retry.RetryStrategy.none(), new MaterializedViewOptions(100));
         CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
                 "ticks", view, org.occurrent.filter.Filter.all(), store, converter, Ticked::eventId, marker);
+        feed.liveFeedReady();
 
         Thread replay = new Thread(feed::catchUp);
         replay.start();
@@ -227,6 +233,7 @@ class CoalescingMaterializedViewTest {
         CatchupProjectionFeed<Ticked> restarted = CatchupProjectionFeed.create(
                 "ticks", Projections.materializedView(tickProjection(), repository), org.occurrent.filter.Filter.all(),
                 store, tickedConverter(), Ticked::eventId, marker);
+        restarted.liveFeedReady();
         restarted.catchUp();
 
         assertThat(repository.get("a")).isEqualTo(2);

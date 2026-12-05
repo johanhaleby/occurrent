@@ -65,6 +65,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void an_overlapping_cancel_and_resubscribe_lets_the_replacement_read_its_own_history_as_history() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -146,6 +147,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void catches_up_from_the_store_then_delivers_the_live_feed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         // Forward every written event to the feed, exactly as an application forwarding to a broker would.
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         // History written before the projection existed. The feed dropped it (no subscribers yet), so it must be
@@ -166,6 +168,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void subscribe_paused_on_a_running_model_replays_nothing_until_it_is_resumed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -188,6 +191,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void an_event_both_replayed_and_delivered_live_during_catch_up_is_delivered_once() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent e2 = cloudEvent("2", "Updated");
         CloudEvent e3 = cloudEvent("3", "Updated");
@@ -208,6 +212,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_live_event_sharing_only_its_id_with_a_replayed_event_is_delivered_and_not_reported_as_replayed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CloudEvent fromA = cloudEvent("1", "Created");
         CloudEvent fromB = CloudEventBuilder.v1(fromA).withSource(URI.create("urn:producer:b")).build();
         PositionOrderedReader reader = reader(() -> Stream.of(fromA).peek(__ -> feed.accept(fromB)), 1);
@@ -238,6 +243,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_late_committing_event_not_in_the_replay_arrives_via_the_feed_and_is_not_lost() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent e2 = cloudEvent("2", "Updated");
         CloudEvent late = cloudEvent("late", "Updated");
@@ -265,6 +271,7 @@ class CatchupThenPushSubscriptionModelTest {
 
         // First run catches up and records the marker.
         PushSubscriptionModel feed1 = new PushSubscriptionModel();
+        feed1.liveFeedReady();
         sink.set(feed1);
         List<String> firstRun = new ArrayList<>();
         new CatchupThenPushSubscriptionModel(store, feed1, marker)
@@ -274,6 +281,7 @@ class CatchupThenPushSubscriptionModelTest {
 
         // Restart: fresh feed and model, same store and marker. The replay is skipped.
         PushSubscriptionModel feed2 = new PushSubscriptionModel();
+        feed2.liveFeedReady();
         sink.set(feed2);
         List<String> secondRun = new ArrayList<>();
         CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(store, feed2, marker);
@@ -306,6 +314,7 @@ class CatchupThenPushSubscriptionModelTest {
         });
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         sink.set(feed);
         List<String> delivered = new ArrayList<>();
 
@@ -330,6 +339,7 @@ class CatchupThenPushSubscriptionModelTest {
         });
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
         PushSubscriptionModel feed1 = new PushSubscriptionModel();
+        feed1.liveFeedReady();
         sink.set(feed1);
         new CatchupThenPushSubscriptionModel(store, feed1, marker)
                 .subscribe("old-id", null, StartAt.subscriptionModelDefault(), ce -> {
@@ -338,6 +348,7 @@ class CatchupThenPushSubscriptionModelTest {
         assertThat(marker.exists("old-id")).as("marker stored under the old id").isTrue();
 
         PushSubscriptionModel feed2 = new PushSubscriptionModel();
+        feed2.liveFeedReady();
         sink.set(feed2);
         List<String> delivered = new ArrayList<>();
         new CatchupThenPushSubscriptionModel(store, feed2, marker)
@@ -351,6 +362,7 @@ class CatchupThenPushSubscriptionModelTest {
     void subscribing_again_after_a_cancel_replays_the_history_as_a_first_subscribe_does() throws InterruptedException {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
@@ -370,6 +382,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void overflowing_the_live_buffer_during_replay_fails_loud() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent l1 = cloudEvent("l1", "Updated");
         CloudEvent l2 = cloudEvent("l2", "Updated");
@@ -398,6 +411,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel feed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        feed.liveFeedReady();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent l1 = cloudEvent("l1", "Updated");
         CloudEvent l2 = cloudEvent("l2", "Updated");
@@ -419,6 +433,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_dcb_subscription_filter_cannot_be_replayed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         PositionOrderedReader reader = readerThatOnFirstElementPushes(List.of(), null, feed);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -432,6 +447,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_non_default_start_at_is_rejected() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         PositionOrderedReader reader = readerThatOnFirstElementPushes(List.of(), null, feed);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -445,6 +461,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_catch_up_failure_keeps_the_registration_refusing() {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         PositionOrderedReader failingReader = failingReader();
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader, liveFeed, null);
@@ -472,6 +489,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_catch_up_that_fails_on_an_interrupt_is_retried_and_its_handle_waits_for_the_retry() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created"), cloudEvent("h2", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(
@@ -501,6 +519,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_catch_up_that_keeps_failing_on_an_interrupt_is_given_up_after_three_retries_and_its_handle_throws() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created")));
         AtomicInteger reads = new AtomicInteger();
@@ -522,6 +541,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void resuming_a_catch_up_given_up_after_failing_on_an_interrupt_counts_its_retries_from_zero() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created")));
         AtomicInteger reads = new AtomicInteger();
@@ -547,6 +567,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_retry_after_an_interrupt_that_reads_further_than_every_attempt_before_it_counts_from_zero_again() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created"), cloudEvent("h2", "Created"), cloudEvent("h3", "Created"),
                 cloudEvent("h4", "Created"), cloudEvent("h5", "Created")));
@@ -577,6 +598,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_retry_after_an_interrupt_that_reads_further_only_into_events_written_since_the_catch_up_started_does_not_count_from_zero_again() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created")));
         AtomicInteger reads = new AtomicInteger();
@@ -605,6 +627,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_catch_up_failure_with_an_interrupted_exception_as_its_cause_on_a_thread_that_is_not_interrupted_is_not_retried() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("h1", "Created"), cloudEvent("h2", "Created")));
         AtomicInteger reads = new AtomicInteger();
@@ -669,6 +692,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         PositionOrderedReader failingReader = failingReader();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader, liveFeed, null);
 
@@ -695,6 +719,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         PositionOrderedReader failingReader = failingReader();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader, liveFeed, null);
 
@@ -720,6 +745,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         RuntimeException handlerFailure = new IllegalStateException("handler boom");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(Stream::empty, 0), liveFeed, null);
 
@@ -739,6 +765,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         RuntimeException handlerFailure = new IllegalStateException("handler boom");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(Stream::empty, 0), liveFeed, null);
 
@@ -764,9 +791,11 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new ArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
 
         // A second model, with its own live feed, whose catch-up fails and which therefore refuses everything.
         PushSubscriptionModel otherFeed = new PushSubscriptionModel();
+        otherFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel otherModel = new CatchupThenPushSubscriptionModel(failingReader(), otherFeed, null);
         var otherSubscription = otherModel.subscribe("other", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
         });
@@ -790,6 +819,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void the_same_subscription_id_can_be_used_again_once_a_failed_catch_up_is_cancelled() {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
 
         CatchupThenPushSubscriptionModel failingModel = new CatchupThenPushSubscriptionModel(failingReader(), liveFeed, null);
         var failed = failingModel.subscribe("sub", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
@@ -819,7 +849,9 @@ class CatchupThenPushSubscriptionModelTest {
         // One feed per subscription, which is what ADR 90 asks for anyway. Sharing one feed between the two only ever
         // worked here because the failure released the slot, and it no longer does.
         PushSubscriptionModel failedFeed = new PushSubscriptionModel();
+        failedFeed.liveFeedReady();
         PushSubscriptionModel healthyFeed = new PushSubscriptionModel();
+        healthyFeed.liveFeedReady();
 
         CatchupThenPushSubscriptionModel failingModel = new CatchupThenPushSubscriptionModel(failingReader(), failedFeed, null);
         var failed = failingModel.subscribe("failed", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
@@ -853,6 +885,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_subscription_reports_running_once_it_has_handed_over_to_the_live_feed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -876,6 +909,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_subscription_reports_catching_up_while_its_replay_is_still_in_flight() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -905,6 +939,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void an_id_the_model_has_never_seen_is_not_catching_up() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -915,6 +950,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void stopping_the_model_stops_delivering_the_live_feed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         List<String> delivered = new ArrayList<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -929,6 +965,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_paused_subscription_withholds_live_events_and_resuming_brings_it_back() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         List<String> delivered = new ArrayList<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -949,6 +986,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void cancelling_a_subscription_releases_it_from_the_live_feed() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         List<String> delivered = new ArrayList<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -964,6 +1002,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void wait_until_started_returns_only_once_the_whole_replay_has_been_folded() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
 
@@ -995,6 +1034,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void events_pushed_during_a_background_replay_are_delivered_after_the_drain() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(__ -> {
         });
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
@@ -1034,6 +1074,7 @@ class CatchupThenPushSubscriptionModelTest {
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
 
         PushSubscriptionModel feed1 = new PushSubscriptionModel();
+        feed1.liveFeedReady();
         sink.set(feed1);
         CountDownLatch firstFolded = new CountDownLatch(1);
         CountDownLatch releaseFold = new CountDownLatch(1);
@@ -1061,6 +1102,7 @@ class CatchupThenPushSubscriptionModelTest {
         assertThat(marker.exists("proj")).isFalse();
 
         PushSubscriptionModel feed2 = new PushSubscriptionModel();
+        feed2.liveFeedReady();
         sink.set(feed2);
         List<String> secondRun = new CopyOnWriteArrayList<>();
         new CatchupThenPushSubscriptionModel(store, feed2, marker)
@@ -1075,6 +1117,7 @@ class CatchupThenPushSubscriptionModelTest {
     void starting_the_model_again_replays_a_catch_up_that_was_stopped() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
 
@@ -1128,6 +1171,7 @@ class CatchupThenPushSubscriptionModelTest {
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
 
         CountDownLatch oldReplayParked = new CountDownLatch(1);
@@ -1193,6 +1237,7 @@ class CatchupThenPushSubscriptionModelTest {
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
 
         CountDownLatch oldReplayParkedOnLastEvent = new CountDownLatch(1);
@@ -1265,6 +1310,7 @@ class CatchupThenPushSubscriptionModelTest {
     void an_old_replays_late_completion_does_not_write_the_new_subscriptions_marker_or_consume_its_pending_pause() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
@@ -1339,6 +1385,7 @@ class CatchupThenPushSubscriptionModelTest {
     void an_old_replays_ownership_lapsing_before_its_completion_does_not_consume_the_new_subscriptions_pending_pause() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
@@ -1403,6 +1450,7 @@ class CatchupThenPushSubscriptionModelTest {
     void a_completing_replay_and_a_concurrent_cancel_plus_resubscribe_never_deadlock_on_the_models_monitor() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
@@ -1472,6 +1520,7 @@ class CatchupThenPushSubscriptionModelTest {
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
 
@@ -1540,6 +1589,7 @@ class CatchupThenPushSubscriptionModelTest {
     void relaunching_an_interrupted_replay_still_completes_normally_after_an_old_replays_stale_completion_was_refused_on_both_paths() throws Exception {
         BlockingDeleteCheckpointStorage marker = new BlockingDeleteCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
@@ -1670,6 +1720,7 @@ class CatchupThenPushSubscriptionModelTest {
     void starting_the_model_without_resuming_subscriptions_leaves_a_stopped_replay_for_resume_to_pick_up() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
 
@@ -1708,6 +1759,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_failed_catch_up_is_not_replayed_by_starting_the_model_again() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), feed, null);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
@@ -1727,6 +1779,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void an_error_from_the_fold_surfaces_unchanged_and_leaves_the_registration_refusing() {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         PositionOrderedReader reader = reader(() -> {
             throw new NoClassDefFoundError("lazily loaded class boom");
         }, 0);
@@ -1750,6 +1803,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_caller_that_never_waits_still_gets_a_refusing_registration_on_failure() throws Exception {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), liveFeed, null);
 
         // Deliberately no waitUntilStarted, which is what startupMode = BACKGROUND does.
@@ -1776,6 +1830,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void an_id_the_model_has_never_seen_is_not_ready_for_live_delivery() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
 
@@ -1785,6 +1840,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void is_ready_for_live_delivery_is_false_while_the_replay_is_still_running_and_true_once_it_drains() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
@@ -1816,6 +1872,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void is_ready_for_live_delivery_is_false_while_a_live_event_is_only_buffered_ahead_of_the_drain() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(__ -> {
         });
         store.write("s1", List.of(cloudEvent("1", "Created")));
@@ -1848,6 +1905,7 @@ class CatchupThenPushSubscriptionModelTest {
     void is_ready_for_live_delivery_stays_false_across_a_stop_mid_replay_and_becomes_true_once_a_relaunch_drains() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
 
@@ -1881,6 +1939,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void is_ready_for_live_delivery_is_permanently_false_after_a_catch_up_failure() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), feed, null);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
@@ -1900,6 +1959,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void is_ready_for_live_delivery_is_false_once_a_subscription_is_cancelled() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
@@ -1920,6 +1980,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         PushSubscriptionModel feed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent cloudEvent, RoutingOutcome outcome) -> outcomes.add(outcome));
+        feed.liveFeedReady();
         CountDownLatch replayReached = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
@@ -1945,6 +2006,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void accept_or_defer_after_a_stop_before_the_replay_finished_returns_unavailable() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CountDownLatch replayReached = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
@@ -1968,6 +2030,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void accept_or_defer_returns_delivered_once_the_live_event_has_been_handled() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -1982,6 +2045,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void accept_or_defer_returns_delivered_for_a_live_copy_of_an_event_the_replay_already_applied() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Stream.of(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -1997,6 +2061,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void accept_or_defer_returns_deferred_while_an_earlier_delivery_of_the_same_event_is_still_running() throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CountDownLatch firstDeliveryRunning = new CountDownLatch(1);
         CountDownLatch releaseFirstDelivery = new CountDownLatch(1);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -2130,6 +2195,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     private static void assertThatACatchUpFailingOnAHandlerFailureForgetsTheReplay(Exception handlerFailure) {
         PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
         CloudEvent replayed = cloudEvent("1", "Created");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Stream.of(replayed), 1), liveFeed, null);
 

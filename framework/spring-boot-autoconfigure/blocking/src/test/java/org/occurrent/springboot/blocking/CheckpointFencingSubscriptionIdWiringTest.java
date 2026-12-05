@@ -304,7 +304,9 @@ class CheckpointFencingSubscriptionIdWiringTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, TestEvent::eventId);
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, TestEvent::eventId);
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

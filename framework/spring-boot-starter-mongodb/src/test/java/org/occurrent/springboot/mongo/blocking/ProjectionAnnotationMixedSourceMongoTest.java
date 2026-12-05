@@ -145,7 +145,9 @@ class ProjectionAnnotationMixedSourceMongoTest {
         // The external push feed a broker listener would drive. Only the source = PUSH projection binds to it.
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         @Bean
