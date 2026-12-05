@@ -213,7 +213,9 @@ public final class SubscriptionAnnotations {
      * class are not skipped. That includes an instance of a supertype of the handler's type, since a decoder that reads
      * no subtype returns one for an event stored as the handler's type. It also includes a class outside the hierarchy
      * that the mapper gave a subscribed type, such as a class with the same simple name in another package, and a
-     * sibling that maps to another type than the one delivered, as when a decoder disagrees with the mapper.
+     * sibling that maps to another type than the one delivered, as when a decoder disagrees with the mapper. When a
+     * concrete class shares its CloudEvent type with a subclass, a handler for the subclass therefore fails on the
+     * class's own events, since nothing tells them from a subclass event that a plain decoder read as the class.
      * {@link #bindArguments} then fails the call for any such class, so a durable subscription does not move past an
      * event the handler never handled.
      */
@@ -285,8 +287,13 @@ public final class SubscriptionAnnotations {
     // A reflective call unboxes a wrapper into a primitive parameter, so an int parameter takes an Integer
     private static @Nullable Object requireInstanceOf(Class<?> eventType, @Nullable Object event) {
         if (event != null && !ClassUtils.resolvePrimitiveIfNecessary(eventType).isInstance(event)) {
-            throw new IllegalArgumentException("The handler takes a %s, and an event of %s is not one, so the handler is not called."
-                    .formatted(eventType.getName(), event.getClass().getName()));
+            String message = "The handler takes a %s, and an event of %s is not one, so the handler is not called."
+                    .formatted(eventType.getName(), event.getClass().getName());
+            if (event.getClass().isAssignableFrom(eventType)) {
+                message += " %s is a concrete class that %s extends, so %s shares its CloudEvent type with it. Make %s abstract or a sealed interface, or give it a CloudEvent type of its own."
+                        .formatted(event.getClass().getName(), eventType.getName(), eventType.getName(), event.getClass().getName());
+            }
+            throw new IllegalArgumentException(message);
         }
         return event;
     }
