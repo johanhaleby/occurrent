@@ -512,6 +512,41 @@ class RegisteringSubscribableRouteReportingMatchTest {
         assertThat(observed).containsExactly(RoutingOutcome.DELIVERED);
     }
 
+    /**
+     * The regression this guards. An action whose {@code route} completes empty reported nothing, so it used to
+     * complete the routing silently with the matchObserver told nothing, and a handover that depended on the
+     * report would never learn whether the event landed. It is an action failure like any other.
+     */
+    @Test
+    void an_action_that_completes_empty_fails_naming_the_subscription_and_the_event_and_the_matchObserver_is_told_delivered_once() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        model.subscribeRaw("sub", (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        List<RoutingOutcome> observed = new ArrayList<>();
+        StepVerifier.create(model.acceptRaw(cloudEvent("event-7"), (cloudEvent, outcome) -> observed.add(outcome)))
+                .verifyErrorSatisfies(error -> {
+                    assertThat(error).isInstanceOf(IllegalStateException.class);
+                    assertThat(error).hasMessageContaining("\"sub\"").hasMessageContaining("event-7");
+                });
+
+        assertThat(observed).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
+    @Test
+    void route_redeliverable_still_errors_when_the_action_completes_empty() {
+        RawConsumersOneModel model = new RawConsumersOneModel(DataFieldReader.refusing());
+        model.subscribeRaw("sub", (cloudEvent, bufferIfNotLive) -> Mono.empty());
+
+        List<RoutingOutcome> observed = new ArrayList<>();
+        StepVerifier.create(model.acceptOrDeferRaw(cloudEvent("event-7"), (cloudEvent, outcome) -> observed.add(outcome)))
+                .verifyErrorSatisfies(error -> {
+                    assertThat(error).isInstanceOf(IllegalStateException.class);
+                    assertThat(error).hasMessageContaining("\"sub\"").hasMessageContaining("event-7");
+                });
+
+        assertThat(observed).containsExactly(RoutingOutcome.DELIVERED);
+    }
+
     // A plain Error, deliberately not a VirtualMachineError, ThreadDeath or LinkageError: Reactor's
     // Exceptions.throwIfFatal rethrows those three rather than turning them into an error signal, which
     // would prove nothing about what matchObserver is told.

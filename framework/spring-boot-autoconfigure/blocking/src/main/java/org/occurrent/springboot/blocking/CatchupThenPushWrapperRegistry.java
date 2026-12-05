@@ -53,10 +53,10 @@ import java.util.Optional;
  * The registration is recorded in the context whose bean factory holds the feed as a singleton, the registering
  * context or one of its parents, so a context that inherits a feed bean is checked against registrations made in its
  * parents and in its siblings. A context gives back the registrations it recorded in a parent when it is closed, or
- * when its refresh fails, so a child started again can register again. A feed no context in the hierarchy holds as a
- * singleton, one a {@code FactoryBean} creates say, is recorded in the registering context only. So is every
- * registration when the registering context's bean factory is not a {@link DefaultSingletonBeanRegistry}, and the bean
- * factory of every Spring Boot context is one.
+ * when its refresh fails, so its own earlier registrations don't make a refresh after a restart fail. A feed no
+ * context in the hierarchy holds as a singleton, one a {@code FactoryBean} creates say, is recorded in the registering
+ * context only. So is every registration when the registering context's bean factory is not a
+ * {@link DefaultSingletonBeanRegistry}, and the bean factory of every Spring Boot context is one.
  * <p>
  * The wrapper itself is published in the registering context, so a broker source finds it only when it is declared
  * in that context or in a child of it.

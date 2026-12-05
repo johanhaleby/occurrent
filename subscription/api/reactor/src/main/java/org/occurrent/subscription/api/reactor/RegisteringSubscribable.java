@@ -126,7 +126,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          *         at all), so {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} can tell it apart from a
          *         handler that errored after genuinely being invoked. {@link Refusal} names the one other case it
          *         reports. Any other error is taken to mean the opposite: dispatch was attempted and the handler
-         *         behind it failed.
+         *         behind it failed. A {@link Mono} that completes empty is treated as an action failure.
          */
         Mono<Boolean> route(CloudEvent cloudEvent, boolean bufferIfNotLive);
 
@@ -704,6 +704,9 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                     // matchObserver failure on the success path below can never re-enter this same handler and be
                     // misclassified as an action failure.
                     return Mono.defer(() -> registration.action().route(cloudEvent, bufferIfNotLive))
+                            // An action that completes empty reported nothing, so it fails like any other action error.
+                            .switchIfEmpty(Mono.error(() -> new IllegalStateException("The action of subscription \"" + registration.id()
+                                    + "\" completed without reporting whether event " + cloudEvent.getId() + " landed.")))
                             .onErrorResume(error -> {
                                 // An action that ended in an Error delivered nothing, so matchObserver is told
                                 // nothing rather than DELIVERED, and the Error propagates on its own. The blocking

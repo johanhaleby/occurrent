@@ -5427,8 +5427,8 @@ application with one context is not affected.
 The starter records each registration in the context whose bean factory holds the feed bean. The context that
 registers a second `@Projection` or `@Saga` on that feed fails its refresh with an `IllegalArgumentException` that names
 both registrations and the context the first was registered in. The context that registered first keeps running. A
-child context gives its registrations back when it's closed, or when its own refresh fails, so a child started again
-can register on the feed again.
+child context gives its registrations back when it's closed, or when its own refresh fails, so its own earlier
+registrations don't make a refresh after a restart fail.
 
 ### What to do
 
