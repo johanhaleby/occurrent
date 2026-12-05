@@ -44,8 +44,9 @@ otherwise, and the topic keeps the records whether a consumer group exists or no
 
 **A blocking catch-up doesn't read the event store until its live feed says it is in place.** `PushSubscriptionModel`,
 `DomainEventFeed` and `CatchupProjectionFeed` get `liveFeedReady()`, which a feeder calls once whatever feeds them is
-in place. It opens a fence that stays open. A second call does nothing. `DomainEventFeed` passes the call on to the
-feed registered on it, whether the projection registers before or after the call.
+in place. It opens a fence that stays open. A second call does nothing. So the fence covers the first topology only,
+and a catch-up doesn't wait for a source built later on another queue, as in 0.34.0. `DomainEventFeed` passes the
+call on to the feed registered on it, whether the projection registers before or after the call.
 
 **Every shipped source makes the call.** `RabbitMqCloudEventSource` and `RabbitMqDomainEventSource` make it last in
 `start`, once the queue is declared and bound, so after a declare or a bind that throws, the fence stays closed. With
@@ -53,19 +54,29 @@ feed registered on it, whether the projection registers before or after the call
 the topology creates the queue and its bindings before the source is built. `KafkaCloudEventSource` and
 `KafkaDomainEventSource` make it at the end of `build()`.
 
-**The wait sits in front of `BlockingHandover`.** `CatchupThenPushSubscriptionModel` waits on the replay's own thread,
-before `handover.catchUp(..)`, so the store head the replay records is read after the bind. `CatchupProjectionFeed`
-waits in `catchUp()` on the calling thread, before `handover.catchUp(..)`. Nothing inside `BlockingHandover` changes,
-so the handover rules of ADRs 131, 177 and 187 apply unchanged once the wait is over.
+**The model waits in front of `BlockingHandover`, and the feed waits in the replay the handover runs.**
+`CatchupThenPushSubscriptionModel` waits on the replay's own thread, before `handover.catchUp(..)`, so the store head
+the replay records is read after the bind. `CatchupProjectionFeed` waits in the `replay()` of the source it hands to
+`handover.catchUp(..)`, right before the first read. A `catchUp()` the view calls from its fold reaches the handover
+without waiting, and the handover defers its replay until the fold has returned, as it did before the fence. The
+replay waits then, on the thread that runs it. The feed handles the events fed during that wait the way it does during
+a replay, and a catch-up that finds its marker written doesn't wait. Nothing inside `BlockingHandover` changes, so the
+handover rules of ADRs 131, 177 and 187 apply unchanged.
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
-whether the attempt still owns its id, every 50 ms. A `start(..)`, `start(false)` included, made before the next ask
-overtakes the stop, and the replay runs once `liveFeedReady()` is called, as a replay a stop had not reached did in
-0.34.0. It loses no events. After a stopped wait the subscription is in the state a stopped
-replay puts it in, with its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits
-again. A cancel removes the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only
-a `stopCatchUp()` made after that count ends its wait, so a later `catchUp()` on the same feed still replays. The
+whether the attempt still owns its id, every 50 ms. A `start(..)`, `start(false)` included, made before the attempt
+gives up its id overtakes the stop, and the replay runs once `liveFeedReady()` is called. The attempt gives up its id
+and asks whether a start came after the stop in one step under the model's monitor, and launches the replay again when
+one did and the id was still its own. So a `start(false)` and a `resumeSubscription(id)` that come after the attempt
+saw the stop and before it gave up its id don't leave a started subscription with nothing replaying, and an attempt a
+cancel ended doesn't launch the replay a later `subscribePaused(id, ..)` holds back. It loses no events. After a
+stopped wait that gave up its id before any start, the subscription is in the state a stopped replay puts it in, with
+its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits again. A cancel removes
+the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only a `stopCatchUp()` made
+after the count of every `catchUp()` so far ends the wait, so a later `catchUp()` on the same feed still replays. The
+handover runs the catch-ups the view asked for from its folds as one replay, through the replay of the one that
+reached it last, and that one can have counted before a stop that another one in the same replay came after. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
 `@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
 it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
@@ -94,7 +105,7 @@ retries the handle `subscribe` returned throws, and the interrupt is back on the
 `PushSubscriptionModel.accept(..)` buffers the events for it. Once the buffer holds `maxBufferedEvents`, 100,000 by
 default, the next event fails the catch-up for good. The wait asks for that every 50 ms too, and the model then
 fails the catch-up the way it fails a replay, with no marker and a registration that refuses every later event.
-On the feed, a failure recorded while `catchUp()` waits, from a `goLive()` for example, ends the wait with that failure.
+On the feed, a failure recorded while `catchUp()` waits ends the wait with that failure.
 
 **The wait holds no lock.** It runs without the model's monitor and without a handover lock, so a `start(..)`,
 `stop()`, `cancelSubscription(id)` or `shutdown()` made while a catch-up waits takes effect at once, in the order
@@ -151,8 +162,13 @@ after the bind, so the queue holds it.
 * The wrong order is no longer silent. An annotated subscription that would wait for a catch-up whose source isn't
   built yet catches up in the background and logs a warning that names its id. 0.34.0 started and lost events with
   nothing logged.
-* A call to `CatchupProjectionFeed.catchUp()` that the view makes while it applies an event waits for the fence too.
-  When a feeder delivers events without having made the call, the view's handling of that event waits until it does.
+* A call to `CatchupProjectionFeed.catchUp()` that the view makes while it applies an event returns without waiting,
+  and the replay it asks for waits once the view has returned. When a feeder delivers events with `acceptAndWait(..)`
+  without having made the call, that `acceptAndWait(..)` runs the replay and waits until the call is made. With
+  `acceptOrDefer(..)` the replay waits on a virtual thread of its own.
+* A `goLive()` on a `CatchupProjectionFeed` whose catch-up waits for the fence waits too, as it waits for a replay.
+* A catch-up that a stop ends still records `Live` in `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed`, as
+  in 0.34.0.
 * `DomainEventFeed.goLive` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history,
   so a source built after them still misses what was published before its bind. Their javadoc says so.
 * The reactor catch-up has the same build order and no fence. That, and a restart that adds a binding behind a written

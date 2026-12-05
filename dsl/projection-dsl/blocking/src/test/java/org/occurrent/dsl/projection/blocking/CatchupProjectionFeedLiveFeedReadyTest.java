@@ -31,8 +31,8 @@ import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
-import org.occurrent.subscription.internal.HandoverMessages;
 import org.slf4j.LoggerFactory;
 
 import java.net.URI;
@@ -40,16 +40,17 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
- * What the wait of {@link CatchupProjectionFeed#catchUp()} for {@link CatchupProjectionFeed#liveFeedReady()} does when
- * the feed fails meanwhile, and what it logs while it goes on (ADR 189).
+ * What the wait of {@link CatchupProjectionFeed#catchUp()} for {@link CatchupProjectionFeed#liveFeedReady()} holds up
+ * meanwhile, and what it logs while it goes on (ADR 189).
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -59,6 +60,8 @@ class CatchupProjectionFeedLiveFeedReadyTest {
     }
 
     private static final String FEED_ID = "counter";
+    // How long a call is seen to keep waiting before the wait is taken to hold
+    private static final Duration GRACE_PERIOD = Duration.ofMillis(300);
 
     private final CloudEventConverter<Counted> converter = new JacksonCloudEventConverter.Builder<Counted>(new ObjectMapper(), URI.create("urn:occurrent:test"))
             .idMapper(Counted::eventId).build();
@@ -74,27 +77,75 @@ class CatchupProjectionFeedLiveFeedReadyTest {
     }
 
     @Test
-    void a_go_live_whose_drain_fails_while_catch_up_waits_for_the_live_feed_ends_the_wait_and_catch_up_throws_that_failure() {
+    void a_go_live_called_while_catch_up_waits_for_the_live_feed_waits_too_and_both_end_once_the_live_feed_is_ready_with_the_history_replayed() {
         // Given
-        IllegalStateException foldFailure = new IllegalStateException("fold failed");
-        MaterializedView<Counted> failingView = event -> {
-            throw foldFailure;
-        };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, failingView, Filter.all(), store, converter, Counted::eventId, null);
-        Called buffering = callOnAnotherThread("buffering-accept", () -> feed.acceptAndWait(new Counted("buffered")));
-        awaitIn(buffering, "acceptAndWait");
+        store.write("s", converter.toCloudEvents(List.of(new Counted("1"))));
+        List<String> folded = new CopyOnWriteArrayList<>();
+        MaterializedView<Counted> view = event -> folded.add(event.eventId());
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, null);
         Called catchUp = callOnAnotherThread("waiting-catch-up", feed::catchUp);
         awaitIn(catchUp, "awaitOpen");
 
-        // When
-        Throwable goLiveFailure = catchThrowable(feed::goLive);
+        try {
+            // When
+            Called goLive = callOnAnotherThread("go-live", feed::goLive);
 
-        // Then
-        assertThat(goLiveFailure).as("what goLive() threw").isSameAs(foldFailure);
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting for liveFeedReady()").isFalse());
-        assertThat(catchUp.failure()).as("what catchUp() threw").isInstanceOf(IllegalStateException.class).hasMessage(HandoverMessages.catchUpFailed("projection feed")).hasCauseReference(foldFailure);
-        assertThat(feed.isLiveFeedReady()).as("live feed ready").isFalse();
-        assertThat(feed.refusesPermanently()).as("feed refuses for good").isTrue();
+            // Then
+            await().during(GRACE_PERIOD).atMost(GRACE_PERIOD.plusSeconds(10)).untilAsserted(() -> {
+                assertThat(goLive.thread().isAlive()).as("goLive() still waiting while the live feed is not ready").isTrue();
+                assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting while the live feed is not ready").isTrue();
+            });
+            assertThat(folded).as("events folded while the live feed is not ready").isEmpty();
+
+            // When
+            feed.liveFeedReady();
+
+            // Then
+            await().atMost(10, SECONDS).untilAsserted(() -> {
+                assertThat(goLive.thread().isAlive()).as("goLive() still waiting once the live feed is ready").isFalse();
+                assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting once the live feed is ready").isFalse();
+            });
+            assertThat(goLive.failure()).as("what goLive() threw").isNull();
+            assertThat(catchUp.failure()).as("what catchUp() threw").isNull();
+            assertThat(folded).as("events folded once the live feed is ready").containsExactly("1");
+        } finally {
+            feed.liveFeedReady();
+        }
+    }
+
+    // The fold of "2" calls catchUp() while the fence is closed. The handover defers a call made from a fold only once
+    // handover.catchUp(..) is entered, so a wait before it would hold the delivery thread inside the fold.
+    @Test
+    void accept_or_defer_returns_while_the_live_feed_is_not_ready_when_the_fold_asks_for_a_catch_up_and_the_history_is_replayed_once_it_is_ready() {
+        // Given
+        store.write("s", converter.toCloudEvents(List.of(new Counted("1"))));
+        List<String> folded = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+        MaterializedView<Counted> view = event -> {
+            folded.add(event.eventId());
+            if (event.eventId().equals("2")) {
+                feedRef.get().catchUp();
+            }
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, null);
+        feedRef.set(feed);
+        feed.goLive();
+        FutureTask<RoutingOutcome> accepting = new FutureTask<>(() -> feed.acceptOrDefer(new Counted("2")));
+        Thread thread = new Thread(accepting, "accept-or-defer-caller");
+        threads.add(thread);
+
+        try {
+            // When
+            thread.start();
+
+            // Then
+            assertThat(accepting).as("acceptOrDefer while the live feed is not ready")
+                    .succeedsWithin(Duration.ofSeconds(5)).isEqualTo(RoutingOutcome.DELIVERED);
+            assertThat(folded).as("events folded while the live feed is not ready").containsExactly("2");
+        } finally {
+            feed.liveFeedReady();
+        }
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(folded).as("events folded once the live feed is ready").containsExactly("2", "1"));
     }
 
     @Test

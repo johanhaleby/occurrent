@@ -34,7 +34,10 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -151,6 +154,70 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
     }
 
     @Test
+    void a_start_and_a_resume_that_come_after_a_stop_but_before_the_replay_leaves_still_replay_the_history() throws InterruptedException {
+        // Given
+        liveFeed.liveFeedReady();
+        store.write("stream", List.of(event("E1"), event("E2")));
+        AtomicReference<Thread> replayThread = new AtomicReference<>();
+        AtomicBoolean first = new AtomicBoolean(true);
+        CountDownLatch inFold = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> {
+            if (first.compareAndSet(true, false)) {
+                replayThread.set(Thread.currentThread());
+                inFold.countDown();
+                awaitUninterruptibly(release);
+            }
+            handled.add(e.getId());
+        });
+        assertThat(inFold.await(10, SECONDS)).as("replay reached the fold").isTrue();
+
+        // When
+        // The monitor is held, so the replay thread cannot get past the block in leaveStoppedReplay. Once its stack shows
+        // that method it has decided to leave, and the start and the resume then land in between. The fence wait leaves
+        // through the same method, so this serves that exit too.
+        synchronized (model) {
+            model.stop();
+            release.countDown();
+            await().atMost(10, SECONDS).until(() -> Stream.of(replayThread.get().getStackTrace()).anyMatch(f -> f.getMethodName().equals("leaveStoppedReplay")));
+            model.start(false);
+            model.resumeSubscription(SUBSCRIPTION_ID);
+        }
+
+        // Then
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received").contains("E2"));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker once the replay has finished").isTrue());
+    }
+
+    @Test
+    void an_attempt_a_cancel_ended_does_not_launch_the_replay_a_subscribe_paused_holds_back() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+        // When
+        // Inside the monitor, so the old attempt no longer owns the id whenever it checks
+        synchronized (model) {
+            model.cancelSubscription(SUBSCRIPTION_ID);
+            model.subscribePaused(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        }
+        liveFeed.liveFeedReady();
+
+        // Then
+        await().during(1, SECONDS).atMost(5, SECONDS).untilAsserted(() -> {
+            assertThat(handled).as("events the handler received").isEmpty();
+            assertThat(model.isCatchingUp(SUBSCRIPTION_ID)).as("catching up").isFalse();
+            assertThat(model.isPaused(SUBSCRIPTION_ID)).as("paused").isTrue();
+        });
+
+        // When
+        model.resumeSubscription(SUBSCRIPTION_ID);
+
+        // Then
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(handled).as("events the handler received after the resume").containsExactly("E"));
+    }
+
+    @Test
     void a_cancel_during_the_wait_ends_it_with_no_replay_and_no_marker() {
         // Given
         store.write("stream", List.of(event("E")));
@@ -208,6 +275,15 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
             assertThat(handled).as("events the handler received").isEmpty();
             assertThat(marker.exists(SUBSCRIPTION_ID)).as("marker").isFalse();
         });
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     private static CloudEvent event(String id) {

@@ -5323,16 +5323,17 @@ The catch-up of subscription my-projection is still waiting for liveFeedReady() 
 
 Meanwhile `isReadyForLiveDelivery(..)` answers `false`, and on the model `isCatchingUp(id)` answers `true`, so code of
 your own that waits for the catch-up at startup waits as long as the catch-up does. On a `CatchupProjectionFeed` or
-`DomainEventFeed`, `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `stop()`, `cancelSubscription(id)`
-or `shutdown()` on the model, or a `stopCatchUp()` on the feed, ends the wait without a replay or a marker. The model
-checks for a stop every 50 ms, so a `start(..)` made before the next check, `start(false)` included, overtakes the
-`stop()`, and the replay runs when `liveFeedReady()` is called. It loses no events, and a replay a stop hadn't reached
-did the same in 0.34.0. A replay the stop did reach is launched again by `start(true)` or `resumeSubscription(id)`, and
-waits again. The subscription is on the `PushSubscriptionModel` while it waits,
-so `accept(..)` buffers the events for it, and once the buffer holds `maxBufferedEvents`, 100,000 by default, the
-catch-up fails for good and `accept(..)` throws for every later event the subscription would receive. On the feed, a
-failure recorded while `catchUp(..)` or `catchUpAll()` waits, from a `goLive(..)` for example, ends the wait, and the
-call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
+`DomainEventFeed`, `catchUp(..)` and `catchUpAll()` wait on the calling thread. A `catchUp()` the view calls from its
+fold doesn't wait, and the replay it asks for waits once the fold has returned, on the thread that delivered the event
+for `acceptAndWait(..)` and on a virtual thread of its own for `acceptOrDefer(..)`. A `stop()`,
+`cancelSubscription(id)` or `shutdown()` on the model, or a `stopCatchUp()` on the feed, ends the wait without a replay
+or a marker. A `start(..)` on the model, `start(false)` included, made before the stopped catch-up has given up its
+subscription id overtakes the `stop()`, and the replay runs when `liveFeedReady()` is called. It loses no events. A
+replay that gave up its id before any start is launched again by `start(true)` or `resumeSubscription(id)`, and waits
+again. The subscription is on the `PushSubscriptionModel` while it waits, so `accept(..)` buffers the events for it,
+and once the buffer holds `maxBufferedEvents`, 100,000 by default, the catch-up fails for good and `accept(..)` throws
+for every later event the subscription would receive. On the feed, a failure recorded while `catchUp(..)` or
+`catchUpAll()` waits ends the wait, and the call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
 `IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread interrupted,
 so a later call replays the history. With `declareTopology(false)` on a RabbitMQ source, the source doesn't create
 the queue or its bindings, so create them before the source is built.
