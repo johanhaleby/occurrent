@@ -246,6 +246,26 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
     }
 
+    /**
+     * One {@code findOneAndUpdate} without upsert, see {@link MongoCommons#buildWriteVersionStamp(long)}, so the version
+     * is stored with the checkpoint, and the mark removed, in the same atomic write that answers the checkpoint.
+     */
+    @Override
+    public Mono<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
+        requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        if (writeVersion < 0) {
+            return Mono.error(new IllegalArgumentException("writeVersion cannot be negative, was " + writeVersion));
+        }
+        return mongo.getCollection(checkpointCollection)
+                .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
+                        Filters.eq(ID, subscriptionId),
+                        singletonList(MongoCommons.buildWriteVersionStamp(writeVersion)),
+                        new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(false))))
+                .retryWhen(retry)
+                // Interpreted outside retryWhen, so a refusal is signalled once and never retried
+                .flatMap(afterDocument -> Mono.justOrEmpty(MongoCommons.interpretWriteVersionStamp(subscriptionId, afterDocument, writeVersion)));
+    }
+
     private static Retry defaultRetry() {
         return Retry.backoff(5, Duration.ofMillis(100))
                 .maxBackoff(Duration.ofSeconds(2))
