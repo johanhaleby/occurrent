@@ -96,7 +96,9 @@ import static java.util.Objects.requireNonNull;
  * {@link PushSubscriptionModel#liveFeedReady()} on {@code model} once the queue is declared and bound, and a
  * {@link CatchupThenPushSubscriptionModel} in front of {@code model} doesn't read the event store before that call. So
  * this source can be built before or after that catch-up's {@code subscribe}, and an event published before the bind
- * is still in the history the replay reads. In a Spring Boot application, the javadoc of
+ * is still in the history the replay reads. That call can't be undone, so once a source has made it on {@code model},
+ * a catch-up doesn't wait for a source built later on another queue, and an event stored after the replay's last read
+ * and published before that queue is bound reaches neither, as in 0.34.0. In a Spring Boot application, the javadoc of
  * {@code RabbitMqCloudEventSourceFactory} says what an annotated subscription does when this source isn't built yet.
  * A subscription on {@code model} with no catch-up in front reads no history, so for it the queue and its bindings
  * have to exist before the first event it should get is published. With {@code declareTopology(false)} the build

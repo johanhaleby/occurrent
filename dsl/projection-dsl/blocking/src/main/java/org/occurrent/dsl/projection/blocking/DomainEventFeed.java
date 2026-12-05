@@ -556,12 +556,14 @@ public final class DomainEventFeed<E> {
      * projection is registered and the live feed is wired.
      * <p>
      * It doesn't read the store until {@link #liveFeedReady()} has been called, and until then waits on the calling
-     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
-     * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop.
-     * A failure the feed records while it waits, from a {@link #goLive(String)} for example, ends the wait too, and
-     * the call throws it. When the thread is interrupted while it waits, or is already interrupted when the wait
-     * starts, it throws an {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays
-     * nothing, records no failure and leaves the thread interrupted, so a later call replays the history.
+     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits,
+     * with no catch-up asked for after it, ends the wait without a replay or a marker, even when
+     * {@link #liveFeedReady()} is called right after the stop.
+     * A failure the feed records while it waits ends the wait too, and the call throws it. A call the projection makes
+     * from its fold returns without waiting, and the replay it asks for waits once the fold has returned. When the
+     * thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
+     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
+     * failure and leaves the thread interrupted, so a later call replays the history.
      * <p>
      * When the Spring Boot starter that registered a {@code @Projection} on this feed closes its context, it withdraws
      * that registration, and a call made after that returns at once without a replay or a marker, whoever makes it and

@@ -24,7 +24,8 @@ import java.util.function.BooleanSupplier;
 /**
  * Internal, not part of the public API. Records that whatever feeds a push model or a domain event feed has its
  * topology in place, such as a broker queue that is declared and bound, so a catch-up in front of it can tell. Once
- * opened it stays open.
+ * opened it stays open, so it covers the first topology only. A catch-up doesn't wait for a source built later on
+ * another queue, as in 0.34.0.
  */
 public final class LiveFeedFence {
 

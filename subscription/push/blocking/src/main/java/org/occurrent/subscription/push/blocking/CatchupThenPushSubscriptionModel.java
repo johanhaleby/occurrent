@@ -68,9 +68,10 @@ import java.util.stream.Stream;
  * it waits, this model logs a warning every 10 seconds that names the call, and
  * {@link #isReadyForLiveDelivery(String)} answers {@code false}. A {@link #cancelSubscription(String)} or a
  * {@link #shutdown()} ends the wait without a replay or a marker. So does a {@link #stop()} the wait reaches, and a
- * replay launched again after that waits again. The wait checks every 50 ms, so a {@link #start(boolean)} made
- * before the next check, {@code start(false)} included, overtakes the stop, and the replay runs once
- * {@code liveFeedReady()} is called. It loses no events. The subscription is on the live feed while it waits, so events fed
+ * replay launched again after that waits again. The wait checks for a stop every 50 ms, and a
+ * {@link #start(boolean)}, {@code start(false)} included, made before the stopped wait has given up its subscription
+ * id overtakes the stop, so the replay runs once {@code liveFeedReady()} is called. It loses no events. The
+ * subscription is on the live feed while it waits, so events fed
  * through {@link PushSubscriptionModel#accept(Iterable)} meanwhile are buffered, and one that finds the buffer full
  * fails the catch-up the way it does during a replay, as below. An interrupt while it waits is retried and given up
  * like a replay that fails on an interrupt. See ADR 189.
@@ -187,10 +188,6 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Set by stop(), cleared by start(...). Read by the replay so stopping the model interrupts a replay in flight, not
     // just the live feed the replay has not handed over to yet.
     private volatile boolean stopped = false;
-    // Whether the most recent start(..) asked for subscriptions to be resumed automatically. A replay that a stop
-    // interrupted relaunches itself only when that answer is yes, since start(false) means the operator wants to
-    // pick each subscription back up through resumeSubscription rather than have them all come back at once.
-    private boolean startResumesSubscriptionsAutomatically = false;
     private volatile boolean shuttingDown = false;
     // Subscriptions whose replay is running. The live feed cannot answer for them: it knows the id (this model
     // registers there first) but it is buffering rather than delivering, so it would report a subscription that is
@@ -653,15 +650,20 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // entry last is what makes "launcher present, nothing replaying" mean stopped. The same holds for a replay stopped
     // while it waited for liveFeedReady(), whose relaunch waits again.
     private boolean leaveStoppedReplay(String subscriptionId, @Nullable Future<Boolean> replay) {
-        // Under the monitor with the relaunch check, so a start(true) racing this either finds the entry still here
-        // and leaves it alone, or finds it gone and relaunches. Without that the start could see a replay still
-        // running, do nothing, and leave a launcher no one ever calls again.
+        // Giving up the id and deciding whether a start came first are one step under the monitor. A start(..) or a
+        // resumeSubscription(id) either finds the entry still here and leaves the relaunch to this step, or finds it
+        // gone and relaunches itself. A start(false) and a resumeSubscription(id) that came after the stop and before
+        // this step would otherwise return a started handle while nothing replays and nothing relaunches.
         synchronized (this) {
+            // Owned is what completeIfStillOwned checks. A replay a cancelSubscription(id) ended no longer holds the
+            // id, and launching here would run a replay a later subscribePaused(id, ..) holds back
+            boolean owned = replay != null && replayingSubscriptions.get(subscriptionId) == replay;
             forget(subscriptionId, replay);
+            // A start(..) came after the stop, start(false) included, so it overtakes the stop
+            if (owned && !stopped && !shuttingDown) {
+                relaunchInterruptedReplay(subscriptionId);
+            }
         }
-        // The lifecycle state is read where the replay is installed rather than here, because a stop() or a
-        // start(false) taking the monitor in between would make an answer read here stale by the time it was acted on.
-        relaunchInterruptedReplay(subscriptionId, true);
         return false;
     }
 
@@ -673,19 +675,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // resumeSubscription, or two starts) would otherwise both see nothing replaying and put two replays on one
     // handover, and the replay path folds every event without consulting the de-dup cache, so the history would be
     // applied twice. Lifecycle calls are rare enough that the lock costs nothing.
-    private @Nullable Future<Boolean> relaunchInterruptedReplay(String subscriptionId) {
-        return relaunchInterruptedReplay(subscriptionId, false);
-    }
-
-    // onlyWhenStartResumesSubscriptionsAutomatically is for a replay relaunching itself after a stop. It asks the
-    // lifecycle state here, where the replay is installed, so a stop() or a start(false) cannot slip in between
-    // the question and the answer being acted on. An explicit resumeSubscription passes false and is unaffected.
-    private synchronized @Nullable Future<Boolean> relaunchInterruptedReplay(String subscriptionId,
-                                                                             boolean onlyWhenStartResumesSubscriptionsAutomatically) {
-        if (onlyWhenStartResumesSubscriptionsAutomatically
-                && (stopped || shuttingDown || !startResumesSubscriptionsAutomatically)) {
-            return null;
-        }
+    private synchronized @Nullable Future<Boolean> relaunchInterruptedReplay(String subscriptionId) {
         Supplier<Future<Boolean>> launch = interruptibleReplays.get(subscriptionId);
         if (launch == null || replayingSubscriptions.containsKey(subscriptionId)) {
             return null;
@@ -890,8 +880,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * writes no marker. The events not yet delivered stay buffered for the catch-up {@link #start(boolean)} runs.
      * <p>
      * A replay that waits for {@link PushSubscriptionModel#liveFeedReady()} sees the stop at its next check, within
-     * 50 ms, and ends without a replay or a marker. A {@link #start(boolean)} made before that check overtakes the
-     * stop, and the replay runs when the call comes.
+     * 50 ms, and ends without a replay or a marker. A {@link #start(boolean)}, {@code start(false)} included, made
+     * before a replay this stop reached has given up its subscription id overtakes the stop, and the subscription
+     * replays from the beginning without a {@link #resumeSubscription(String)}.
      * <p>
      * Live events fed while stopped are dropped rather than refused, the dropped-not-deferred contract every stopped
      * subscription model has (ADR 85). That is bounded here only because the stop is reversible: the window closes at
@@ -907,18 +898,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * Starts the live feed and, when {@code resumeSubscriptionsAutomatically}, replays the history again for every
      * subscription whose catch-up {@link #stop()} interrupted.
      * <p>
-     * A replay that still waits for {@link PushSubscriptionModel#liveFeedReady()}, and that a {@link #stop()} has not
-     * yet reached, is overtaken by this call, {@code start(false)} included, and replays when the call comes.
+     * A replay that a {@link #stop()} reached and that hasn't given up its subscription id yet is overtaken by this
+     * call, {@code start(false)} included, and replays again, once {@link PushSubscriptionModel#liveFeedReady()} has
+     * been called.
      * <p>
      * A stop is not a failure, so nothing was marked and the replay starts from the beginning rather than from a
-     * cursor this model does not keep. Under {@code start(false)} the interrupted replays are left for
-     * {@link #resumeSubscription(String)} to pick up one at a time, which is what "do not resume subscriptions
-     * automatically" has to mean for a subscription whose catch-up is the thing that was stopped.
+     * cursor this model does not keep. Under {@code start(false)} the replays that gave up their id before this call
+     * are left for {@link #resumeSubscription(String)} to pick up one at a time, which is what "do not resume
+     * subscriptions automatically" has to mean for a subscription whose catch-up is the thing that was stopped.
      */
     @Override
     public synchronized void start(boolean resumeSubscriptionsAutomatically) {
         stopped = false;
-        startResumesSubscriptionsAutomatically = resumeSubscriptionsAutomatically;
         // Before the replays, so the registrations they hand over to are unpaused by the time one finishes.
         liveFeed.start(resumeSubscriptionsAutomatically);
         if (resumeSubscriptionsAutomatically) {

@@ -43,7 +43,8 @@ import java.util.Objects;
  * Where there is a subscription model to ask, {@link CatchingUp}, {@link Live} and {@link NotStarted} are derived from
  * it rather than recorded, so a model that was stopped and started again, replaying its history a second time, reports
  * {@link CatchingUp} again rather than staying at whatever it reached the first time. A {@code DomainEventFeed} cannot
- * be asked, so those ids carry a recorded state instead.
+ * be asked, so those ids carry a recorded state instead. A catch-up of such a feed that {@code stopCatchUp()} ends
+ * still records {@link Live}, as in 0.34.0, although its replay didn't finish.
  * <p>
  * Read-only on purpose, mirroring the DSL module's {@code SagaInstancesRegistry} / {@code SagaInstancesRegistryImpl}
  * split: registering a source and recording its progress is the framework's job and has no legitimate caller in

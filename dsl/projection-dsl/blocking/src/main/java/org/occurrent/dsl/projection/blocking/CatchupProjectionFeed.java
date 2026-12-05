@@ -107,6 +107,9 @@ public final class CatchupProjectionFeed<E> {
     // Counts stopCatchUp() calls. A replay stops at its next event once a stop arrives after its catch-up was asked
     // for, so an ask from the view's own code cannot undo a stop the running replay has not seen yet.
     private final AtomicLong stops = new AtomicLong();
+    // The stop count the newest catchUp() call saw. The handover runs the calls it deferred from the view's own code as
+    // one replay, through the replay() of the call that reached it last, which can be older than another call in it
+    private final AtomicLong stopsWhenNewestAsked = new AtomicLong();
     private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     private CatchupProjectionFeed(String id, MaterializedView<E> view, Filter replayFilter, PositionOrderedReader reader,
@@ -366,16 +369,19 @@ public final class CatchupProjectionFeed<E> {
      * call waits as {@link #goLive()} describes. Call this once,
      * after wiring the live feed, so events arriving during the replay are captured.
      * <p>
-     * It doesn't read the store until {@link #liveFeedReady()} has been called. Until then it waits on the calling
-     * thread and logs a warning every 10 seconds that names that method. A {@link #stopCatchUp()} made while it waits
-     * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop.
-     * A failure this feed records while it waits, from a {@link #goLive()} for example, ends the wait too, and the
-     * call throws it the way {@link #acceptAndWait(Object)} would. When the thread is interrupted while it waits, or is
-     * already interrupted when the wait starts, it throws an {@link IllegalStateException} with the
-     * {@link InterruptedException} as its cause, replays nothing, writes no marker, records no failure and leaves the
-     * thread interrupted. A later {@code catchUp()} waits again.
-     * A call the view makes from its fold waits too, so a feeder that delivers events without having called
-     * {@link #liveFeedReady()} holds the fold until it does. See ADR 189.
+     * It doesn't read the store until {@link #liveFeedReady()} has been called. Until then the replay waits on the
+     * thread it runs on and logs a warning every 10 seconds that names that method. This feed handles the events it is
+     * fed during the wait the way it does during a replay, and a {@link #goLive()} waits for it. A catch-up that finds
+     * its marker written replays nothing and doesn't wait. A {@link #stopCatchUp()} made while it waits, with no
+     * {@code catchUp()} after it, ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is
+     * called right after the stop. A failure this
+     * feed records while it waits ends the wait too, and the call throws it the way {@link #acceptAndWait(Object)}
+     * would. When the thread is interrupted while it waits, or is already interrupted when the wait starts, it throws
+     * an {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, writes no
+     * marker, records no failure and leaves the thread interrupted. A later {@code catchUp()} waits again.
+     * A call the view makes from its fold returns without waiting, as described below, and the replay it asks for
+     * waits once the fold has returned. So a feeder that delivers events with {@link #acceptAndWait(Object)} without
+     * having called {@link #liveFeedReady()} waits in that call until it does. See ADR 189.
      * <p>
      * Runs on the calling thread. A caller that wants it off that thread runs it on a thread it owns, and calls
      * {@link #stopCatchUp()} to bring it back down. Before it replays, it waits for every event this feed is still
@@ -443,31 +449,15 @@ public final class CatchupProjectionFeed<E> {
         if (!stillWanted.getAsBoolean()) {
             return;
         }
+        stopsWhenNewestAsked.accumulateAndGet(stopsWhenAsked, Math::max);
         // A catch-up asked for on a feed whose catch-up had already failed still replays, the way the handover runs
-        // one, so only a failure recorded during the wait ends it, such as one of a replay goLive() ran
+        // one, so only a failure recorded during the wait ends it, such as one of a catchUp() on another thread whose
+        // marker lookup throws
         boolean refusedWhenAsked = handover.refusesPermanently();
-        // Before the replay's first read, so the history it reads ends no earlier than what reaches the broker queue
-        // once it is bound (ADR 189). A stop that ends the wait already told the handover through stopIfNotCatchingUp.
-        try {
-            if (!liveFeedFence.awaitOpen(() -> stops.get() == stopsWhenAsked && (refusedWhenAsked || !handover.refusesPermanently()),
-                    LiveFeedFence.WARNING_INTERVAL,
-                    () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
-                            + "nothing until it is called. The RabbitMQ and Kafka sources call it on the "
-                            + "DomainEventFeed when they are built. A feeder written by hand calls it once whatever "
-                            + "feeds this feed is in place.", id))) {
-                if (!refusedWhenAsked) {
-                    handover.throwIfRefusesPermanently();
-                }
-                return;
-            }
-        } catch (InterruptedException e) {
-            // Thrown rather than returned, so a caller that records a returned catch-up as live, or retries only a
-            // thrown one, never takes this for a replay that ran. The handover was not entered, so nothing is recorded.
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("The catch-up of projection feed " + id + " was interrupted while it "
-                    + "waited for liveFeedReady() and replayed nothing. A later catchUp() replays the history.", e);
-        }
         handover.catchUp(new BlockingHandover.Source<>() {
+            // Set once the view has been told the replay started, which happens only after the wait in replay()
+            private boolean viewToldReplayStarted;
+
             @Override
             public boolean isAlreadyCaughtUp() {
                 return CatchupProjectionFeed.this.isAlreadyCaughtUp();
@@ -475,6 +465,21 @@ public final class CatchupProjectionFeed<E> {
 
             @Override
             public Stream<Delivered<E>> replay() {
+                // Waits here rather than before handover.catchUp(..), so a catch-up the view asks for from its fold is
+                // deferred by the handover before anything waits. The history then ends no earlier than what reaches
+                // the broker queue once it is bound (ADR 189).
+                if (!awaitLiveFeedReady(refusedWhenAsked)) {
+                    if (!refusedWhenAsked) {
+                        handover.throwIfRefusesPermanently();
+                    }
+                    // The stop that ended the wait is newer than every call in this replay, so keepReplaying() answers
+                    // false for each and nothing is marked
+                    return Stream.empty();
+                }
+                if (view instanceof ReplayAware replayAware) {
+                    replayAware.replayStarted();
+                }
+                viewToldReplayStarted = true;
                 return reader.readInPositionOrder(replayFilter, PositionRange.fromBeginning())
                         // Replay decodes CloudEvents, so metadata is available here (unlike the live acceptAndWait(E) path).
                         .map(cloudEvent -> Delivered.replayed(EventMetadata.from(cloudEvent), converter.toDomainEvent(cloudEvent)));
@@ -491,13 +496,6 @@ public final class CatchupProjectionFeed<E> {
             }
 
             @Override
-            public void replayStarted() {
-                if (view instanceof ReplayAware replayAware) {
-                    replayAware.replayStarted();
-                }
-            }
-
-            @Override
             public void replayCompleted() {
                 if (view instanceof ReplayAware replayAware) {
                     replayAware.replayCompleted();
@@ -506,7 +504,7 @@ public final class CatchupProjectionFeed<E> {
 
             @Override
             public void replayAbandoned() {
-                if (view instanceof ReplayAware replayAware) {
+                if (viewToldReplayStarted && view instanceof ReplayAware replayAware) {
                     replayAware.replayAbandoned();
                 }
             }
@@ -519,6 +517,28 @@ public final class CatchupProjectionFeed<E> {
                 }
             }
         });
+    }
+
+    // False when a stop newer than the newest catchUp() call ends the wait, or a failure recorded during it unless the
+    // handover had already failed when the catch-up was asked for. A stop that only some calls predate doesn't end it,
+    // since a call after the stop may be in the same replay. A stop made while the thread is parked is seen once the
+    // fence opens, since awaitOpen asks once more then.
+    private boolean awaitLiveFeedReady(boolean refusedWhenAsked) {
+        try {
+            return liveFeedFence.awaitOpen(() -> stops.get() == stopsWhenNewestAsked.get() && (refusedWhenAsked || !handover.refusesPermanently()),
+                    LiveFeedFence.WARNING_INTERVAL,
+                    () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
+                            + "nothing until it is called. The RabbitMQ and Kafka sources call it on the "
+                            + "DomainEventFeed when they are built. A feeder written by hand calls it once whatever "
+                            + "feeds this feed is in place.", id));
+        } catch (InterruptedException e) {
+            // Thrown rather than returned, so a caller that records a returned catch-up as live, or retries only a
+            // thrown one, never takes this for a replay that ran. The handover records no failure on an interrupted
+            // thread.
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("The catch-up of projection feed " + id + " was interrupted while it "
+                    + "waited for liveFeedReady() and replayed nothing. A later catchUp() replays the history.", e);
+        }
     }
 
     /**

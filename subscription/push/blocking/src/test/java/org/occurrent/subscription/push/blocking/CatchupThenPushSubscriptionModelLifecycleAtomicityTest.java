@@ -188,16 +188,16 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
     }
 
     /**
-     * start(false) says the operator wants to pick each subscription back up themselves. A replay that a stop
-     * interrupted must not bring itself back just because the model is running again, and must still be there for
-     * resumeSubscription to launch.
+     * A start(..) that comes after a stop but before the replay the stop interrupted has given up its subscription
+     * id overtakes the stop, start(false) included. The replay then launches again and reads the history from the
+     * start, so nobody has to call resumeSubscription for it.
      * <p>
-     * The start has to land after the replay has already decided to stop, or the replay simply carries on and
-     * never reaches the decision this is about. Parking in the reader's own close, which runs once the replay has
-     * broken out of its loop, is what puts it there.
+     * The start has to come after the replay has already decided to stop, or the replay just goes on and never
+     * reaches that decision. Parking in the reader's own close, which runs once the replay has broken out of its
+     * loop, is what puts it there.
      */
     @Test
-    void a_replay_a_stop_interrupted_does_not_relaunch_itself_after_start_false() throws Exception {
+    void a_replay_a_stop_interrupted_launches_again_after_a_start_false_that_comes_before_it_gives_up_its_id() throws Exception {
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         CountDownLatch closing = new CountDownLatch(1);
@@ -211,8 +211,10 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
         List<String> handled = new CopyOnWriteArrayList<>();
+        CountDownLatch replayedAgain = new CountDownLatch(3);
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
             handled.add(ce.getId());
+            replayedAgain.countDown();
             if (handled.size() == 1) {
                 replaying.countDown();
                 awaitLatch(releaseReplay);
@@ -226,20 +228,14 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
                 .as("the replay has decided to stop and is unwinding, before its own re-check runs")
                 .isTrue();
 
-        // Started without asking for subscriptions back, while the replay is parked in that unwind.
+        // Started without asking for subscriptions back, while the replay is parked in that unwind
         model.start(false);
         releaseClose.countDown();
 
-        Thread.sleep(1500);
-        assertThat(model.isCatchingUp("sub"))
-                .as("start(false) leaves an interrupted replay for resumeSubscription to pick up")
-                .isFalse();
-        assertThat(handled).as("nothing was replayed by the model itself").containsExactly("1");
-
-        var resumed = model.resumeSubscription("sub");
-        assertThat(resumed.waitUntilStarted(Duration.ofSeconds(5))).isTrue();
-        assertThat(handled).as("resumeSubscription launches the replay start(false) left alone")
-                .containsExactly("1", "1", "2");
+        assertThat(replayedAgain.await(5, TimeUnit.SECONDS))
+                .as("the start overtakes the stop and the replay launches again")
+                .isTrue();
+        assertThat(handled).as("the new replay reads the history from the start").containsExactly("1", "1", "2");
     }
 
     private static void sleepQuietly(long millis) {
