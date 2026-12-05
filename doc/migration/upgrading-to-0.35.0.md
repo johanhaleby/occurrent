@@ -140,6 +140,12 @@ other sections compile fine and behave differently, so read them first.
   A `CheckpointStorage` of your own gets the version stored with the first position in one write only once it
   implements the three-argument `resolveFirstCheckpointRace`, and with a checkpoint already stored only once it
   implements `storeWriteVersion`. Compiles unchanged.
+- [A save from a later position is refused once a start position moved it earlier](#a-save-from-a-later-position-is-refused-once-a-start-position-moved-it-earlier).
+  On the MongoDB checkpoint storages, a durable subscription stops delivering at a refused save until it is paused and
+  resumed, which `CompetingConsumerSubscriptionModel` does. Compiles unchanged.
+- [A first-position race compares a resume token by where its delivery started](#a-first-position-race-compares-a-resume-token-by-where-its-delivery-started).
+  On the MongoDB checkpoint storages, `resolveFirstCheckpointRace` writes an earlier operation time over a stored
+  resume token whose delivery started later, where 0.34.0 answered empty. Compiles unchanged.
 - [A quiet position whose save throws a checked exception is logged](#a-quiet-position-whose-save-throws-a-checked-exception-is-logged).
   A checked exception that a `CheckpointStorage` throws from the save of a quiet position no longer reaches the
   wrapped subscription model. Compiles unchanged.
@@ -684,6 +690,113 @@ that had lost its lease can write over the first position, which delivers events
 version stored with the first position in one write, override the three-argument `resolveFirstCheckpointRace` as its
 javadoc describes. One that doesn't override `storeWriteVersion` stores no version with a checkpoint already stored,
 and the subscription starts from that checkpoint as in 0.34.0. Override it as its javadoc describes to close that.
+There is no OpenRewrite recipe for this.
+
+## A save from a later position is refused once a start position moved it earlier
+
+### Who is affected
+
+An application whose blocking `DurableSubscriptionModel` has a `CheckpointWriteVersionSource` and stores its
+checkpoints in `NativeMongoCheckpointStorage` or `SpringMongoCheckpointStorage`, with the same subscription started on
+more than one node, as under `CompetingConsumerSubscriptionModel`. Compiles unchanged. `ReactorCheckpointStorage`
+refuses the same saves. `ReactorDurableSubscriptionModel` makes one only after a cancel of the id whose checkpoint
+delete a subscribe of the same id took over, and then saves once more, as below.
+
+### What changes
+
+Node H stores its first position and its version, and delivers from that position. When node B starts the same
+subscription at the present, at an earlier position, B's position is stored and keeps H's version. In 0.34.0 the next
+save of H stored a later position over B's, and no node delivered the events between the two.
+
+From 0.35.0 the MongoDB checkpoint storages refuse that save. A `notOlderThan` write of a resume token or an operation
+time throws `CheckpointWriteConditionNotFulfilledException`, with a stored version that isn't newer than the version
+of the write, until a write replaces the stored checkpoint. Storing a version with the stored checkpoint, as a plain
+`resumeSubscription(id)` does, ends the refusal too.
+
+The durable model calls `handleStoredPositionMovedEarlier` on each `StartRefusalListener` added with
+`addStartRefusalListener`, or logs an error when none is added, and throws the refusal on. The MongoDB subscription
+models log it and stop delivering to the subscription, and nothing resumes it on its own.
+`CompetingConsumerSubscriptionModel` pauses the subscription and resumes it while this node holds the lease. The
+resume replays from B's position, so the events after H's position are delivered again.
+
+A `resumeSubscription(id, startAt)`, on the durable model or on a stream catch-up model, and the position the durable
+model stores after a lost change stream history, store this node's version with the stored checkpoint when the storage
+refuses them this way, and write once more.
+
+`ReactorDurableSubscriptionModel` saves its checkpoints with `CheckpointWriteCondition.any()`, which isn't refused and
+removes the mark, so on the reactor stack H's next save stores its later position over B's, as in 0.34.0. B starts
+from its earlier position and delivers the events between the two, but when B stops before it has delivered them all
+and a save of H's is the last one stored, the events B hadn't delivered are skipped.
+[#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks that. The model saves with `notOlderThan` only
+after a cancel whose checkpoint delete a subscribe of the same id on that node took over. When the storage refuses
+that save this way, the model logs a warning and saves the checkpoint once more with `any()`, which keeps the stored
+version, so the delete the cancel started is still refused.
+
+### What to do
+
+Under `CompetingConsumerSubscriptionModel`, nothing. Without it, add a `StartRefusalListener` to the durable model, or
+watch for the error log, and pause and resume the subscription with `pauseSubscription(id)` and
+`resumeSubscription(id)`. Make the listener's work asynchronous, since the model calls it on the delivering thread,
+which a pause from that thread would wait for.
+
+If you treat every `CheckpointWriteConditionNotFulfilledException` as a moved lease, a stored version that isn't newer
+than the version of the write means this refusal instead.
+
+There is no OpenRewrite recipe for this.
+
+## A first-position race compares a resume token by where its delivery started
+
+### Who is affected
+
+An application that stores checkpoints in `NativeMongoCheckpointStorage`, `SpringMongoCheckpointStorage` or
+`ReactorCheckpointStorage` and starts the same subscription on more than one node, and code of your own that calls
+the two-argument `resolveFirstCheckpointRace` on one of them. Compiles unchanged.
+
+### What changes
+
+From 0.35.0 these storages store a `lineageOrigin` field with a checkpoint, the operation time of the first position
+its delivery started from. An operation time written over nothing stored gets itself as its `lineageOrigin`, and any
+other checkpoint written over nothing stored gets none. The exception is a save in `ReactorCheckpointStorage`, over
+nothing stored, of the checkpoint that storage last read for the id with a `lineageOrigin`. That save stores the
+origin it read. A read that finds nothing, or a checkpoint without one, doesn't change what that storage remembers,
+and it remembers at most 1024 ids, dropping first the id whose last save, or last read that found a `lineageOrigin`,
+came longest ago. A first-position race that writes an operation time as its candidate sets it to that operation
+time, and every other write keeps the stored one.
+
+Node H stores its first position and then the resume token of an event it delivered. Node B read an earlier position
+before that and stores it only now. In 0.34.0 the two-argument `resolveFirstCheckpointRace` answered empty for H's
+resume token, B kept it, and no node delivered the events between B's position and H's. From 0.35.0 the call writes
+B's position over the resume token when its `lineageOrigin` is later than B's position, stores the
+`positionMovedEarlier` mark with it, and answers B's position. That mark refuses H's next `notOlderThan` save, as
+[a save from a later position is refused once a start position moved it earlier](#a-save-from-a-later-position-is-refused-once-a-start-position-moved-it-earlier)
+describes. B starts there. The
+three-argument `resolveFirstCheckpointRace` compares the same way.
+
+A checkpoint that a version before 0.35.0 stored has no `lineageOrigin`, and is compared as in 0.34.0. So is a
+checkpoint that a node still on 0.34.0 writes again, since that write doesn't keep the field. An ordinary restart keeps
+its stored checkpoint, because its `lineageOrigin` is earlier than the position the restart reads.
+
+A resume token or a generic checkpoint that 0.35.0 stores without `lineageOrigin` is compared as in 0.34.0 too, so B
+keeps it, and when B starts from it the events between B's position and the first position of the delivery
+that stored it are skipped. 0.35.0 stores one that way whenever it writes a checkpoint that isn't an operation time
+over nothing stored, apart from the `ReactorCheckpointStorage` save above, and a resume token or generic checkpoint
+written over a checkpoint stored without one keeps none. For example:
+
+- The first checkpoint a node stores is a resume token, such as the first event save of a subscribe at an explicit
+  `StartAt.now()`, which records no first position.
+- A `cancelSubscription(id)` on another node deletes the checkpoint while H goes on delivering, and H's next write
+  isn't of an operation time, such as the save of an event, a quiet save, or a `resumeSubscription(id, startAt)` at a
+  resume token.
+- A `ReactorDurableSubscriptionModel` subscribe takes over the checkpoint delete of a cancel and writes the resume
+  token back over nothing stored, after that `ReactorCheckpointStorage` read the id with a different checkpoint stored
+  with a `lineageOrigin`, or dropped the read from what it remembers.
+
+### What to do
+
+Nothing, unless code of your own reads the checkpoint documents. Those now have the `lineageOrigin` field. Upgrade
+every node of an application to 0.35.0 before you rely on this, since a node on 0.34.0 removes the field each time it
+writes a checkpoint.
+
 There is no OpenRewrite recipe for this.
 
 ## A quiet position whose save throws a checked exception is logged
