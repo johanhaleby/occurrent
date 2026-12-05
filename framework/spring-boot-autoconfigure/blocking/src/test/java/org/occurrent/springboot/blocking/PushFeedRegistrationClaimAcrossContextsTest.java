@@ -130,6 +130,8 @@ class PushFeedRegistrationClaimAcrossContextsTest {
     void a_catch_up_push_projection_keeps_receiving_events_from_the_parents_feed_after_a_second_child_is_refused_on_it() {
         childRunner(FirstProjection.class).run(first -> {
             PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+            // A catch-up registration started before liveFeedReady() replays nothing, and every source calls it when built
+            feed.liveFeedReady();
             first.getBean(ManualStartPushSources.class).start("first");
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(feed.isRunning("first")).as("the first child's projection is running on the parent's feed before the second child registers").isTrue());
@@ -150,6 +152,8 @@ class PushFeedRegistrationClaimAcrossContextsTest {
     void a_catch_up_push_saga_keeps_receiving_events_from_the_parents_feed_after_a_second_child_is_refused_on_it() {
         childRunner(CatchupSaga.class).run(first -> {
             PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+            // A catch-up registration started before liveFeedReady() replays nothing, and every source calls it when built
+            feed.liveFeedReady();
             first.getBean(ManualStartPushSources.class).start("catchup-saga");
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(feed.isRunning("catchup-saga")).as("the first child's saga is running on the parent's feed before the second child registers").isTrue());
