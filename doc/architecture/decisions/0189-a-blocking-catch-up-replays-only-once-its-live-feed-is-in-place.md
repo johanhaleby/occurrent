@@ -104,7 +104,9 @@ when it throws on an interrupted thread, so a return would record a catch-up tha
 `catchUp()` interrupted while it waits for a catch-up already running throws an `IllegalStateException` too and leaves
 the thread interrupted, unless a `stopCatchUp()` came after it. The feed reads the interrupt from what the handover's
 `catchUpReportingOutcome` returns rather than from the thread's flag, since a fold the handover runs after the wait can
-clear the flag. On
+clear the flag. For the same reason the handover doesn't run on that thread a replay such a fold asked for, which
+would wait at a feed that isn't ready as if the thread were never interrupted. It leaves that replay for the next call
+into the feed. On
 `CatchupThenPushSubscriptionModel` the wait is retried and given up like a replay that fails on an interrupt, so after 3
 retries the handle `subscribe` returned throws, and the interrupt is back on the thread.
 
