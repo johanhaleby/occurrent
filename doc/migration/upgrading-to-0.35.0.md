@@ -5408,7 +5408,10 @@ A simple `ReflectionCloudEventTypeMapper`, from `simple(Class)`, `simple(Functio
 that name up. When the lookup returns neither the same class nor a superclass or interface of it other than `Object`,
 `getCloudEventType` throws an
 `IllegalArgumentException` that names the class, the type and the class the type maps back to. 0.34.0 returned the
-simple name, so the event was written and then read back as another class, or couldn't be read.
+simple name, so with a converter that reads the class back through the mapper, such as `JacksonCloudEventConverter`,
+the event was written and then read back as another class, or couldn't be read. A converter that reads the class from
+its payload, such as an `XStreamCloudEventConverter` given the mapper as its type getter, wrote and read such an event
+in 0.34.0, and it now gets the exception when it writes one.
 
 ### Who is affected
 
@@ -5461,6 +5464,10 @@ Switching to `qualified()` writes new events under the fully qualified class nam
 events already stored under a simple name. It fits an application with no stored events, or one that rewrites the
 types of its stored events. Changing the type also changes the default id of a Kotlin `subscribe<E>()`, so a durable
 subscription no longer finds the position it stored under the old id.
+
+An `XStreamCloudEventConverter` reads the class from the XML and uses the mapper only for the CloudEvent type. Remove
+its `typeGetter(..)` to get XStream's default, `Class::getSimpleName`, which gives every class the simple name it had
+and looks nothing up. `qualified()` works with XStream too, and gives new events other types than the stored ones.
 
 Two classes with the same simple name in different packages had their events stored under the same type, and 0.34.0
 read every one of them as the class that type maps back to. Rename one of the classes so its new
