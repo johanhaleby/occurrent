@@ -301,7 +301,9 @@ class DomainEventFeedProjectionPushStartupModeTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, TestEvent::id);
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

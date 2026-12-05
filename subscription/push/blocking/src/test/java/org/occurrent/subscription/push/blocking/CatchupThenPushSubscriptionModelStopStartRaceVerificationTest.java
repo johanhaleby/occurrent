@@ -72,6 +72,7 @@ class CatchupThenPushSubscriptionModelStopStartRaceVerificationTest {
         }), 2);
 
         PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
         List<String> folded = new CopyOnWriteArrayList<>();

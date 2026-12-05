@@ -88,7 +88,9 @@ class ProjectionPushCatchupTunablesTest {
 
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel pushModel = new PushSubscriptionModel();
+            pushModel.liveFeedReady();
+            return pushModel;
         }
 
         @Bean
