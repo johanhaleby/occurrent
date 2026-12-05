@@ -718,16 +718,19 @@ class ProjectionAnnotationRegistrar {
             CheckpointStorage catchupMarker = SubscriptionAnnotations.resolveCatchupBean(applicationContext, "@Projection", CheckpointStorage.class, id);
             CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, pushModel, catchupMarker,
                     catchupThenLiveOptions(applicationContext.getBean(OccurrentProperties.class)), writeVersionSource);
+            // Published so a CloudEvent-level broker source, wired in a separate starter module that never depends
+            // on this one, can look this exact object up and gate its own consumption on
+            // model::isReadyForLiveDelivery. See CatchupThenPushSubscriptionModelPublisher.
+            // Before close() can reach the model, since publishing claims the feed. A model whose claim is refused
+            // would otherwise be shut down with this context, and its shutdown shuts down the feed, which another
+            // context's registration may be running on.
+            CatchupThenPushSubscriptionModelPublisher.publish(applicationContext, "@Projection", id, pushModel, model, log);
             // Retained so close() can stop it. Its replay runs on its own thread, so a context that closes without
             // stopping it leaves that replay folding into a store that is closing with it.
             pushModels.add(model);
             // Asked rather than recorded, so a model that is stopped and started again, replaying a second time,
             // reports catching up again instead of staying at whatever it reached the first time.
             withPushCatchupStatus(status -> status.register(id, () -> model.isCatchingUp(id), () -> model.isRunning(id)));
-            // Published so a CloudEvent-level broker source, wired in a separate starter module that never depends
-            // on this one, can look this exact object up and gate its own consumption on
-            // model::isReadyForLiveDelivery. See CatchupThenPushSubscriptionModelPublisher.
-            CatchupThenPushSubscriptionModelPublisher.publish(applicationContext, "@Projection", id, pushModel, model, log);
             subscribable = model;
             catchupModel = model;
         } else {

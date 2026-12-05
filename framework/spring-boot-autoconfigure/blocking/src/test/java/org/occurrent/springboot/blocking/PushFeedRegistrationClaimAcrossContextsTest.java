@@ -28,6 +28,7 @@ import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Saga;
 import org.occurrent.annotation.Source;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.command.CommandDispatcher;
 import org.occurrent.dsl.saga.SagaEffect;
 import org.occurrent.dsl.saga.SagaStateStore;
@@ -48,13 +49,16 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.NestedExceptionUtils;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -122,6 +126,45 @@ class PushFeedRegistrationClaimAcrossContextsTest {
                 childRunner(NoCatchupSaga.class).run(second -> assertRefusedOnParentFeed(second, "@Saga 'the-saga'", "@Saga 'the-saga'")));
     }
 
+    @Test
+    void a_catch_up_push_projection_keeps_receiving_events_from_the_parents_feed_after_a_second_child_is_refused_on_it() {
+        childRunner(FirstProjection.class).run(first -> {
+            PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+            first.getBean(ManualStartPushSources.class).start("first");
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(feed.isRunning("first")).as("the first child's projection is running on the parent's feed before the second child registers").isTrue());
+
+            childRunner(SecondProjection.class).run(second -> assertRefusedOnParentFeed(second, "@Projection 'second'", "@Projection 'first'"));
+
+            feed.accept(orderPlaced("e1", "order-1", 1L));
+            @SuppressWarnings("unchecked")
+            ViewStateRepository<Integer, String> views = first.getBean(ViewStateRepository.class);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(views.findById("order-1"))
+                            .as("the first child's projection applies an event pushed to the parent's feed after the second child was refused and closed")
+                            .contains(1));
+        });
+    }
+
+    @Test
+    void a_catch_up_push_saga_keeps_receiving_events_from_the_parents_feed_after_a_second_child_is_refused_on_it() {
+        childRunner(CatchupSaga.class).run(first -> {
+            PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+            first.getBean(ManualStartPushSources.class).start("catchup-saga");
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(feed.isRunning("catchup-saga")).as("the first child's saga is running on the parent's feed before the second child registers").isTrue());
+
+            childRunner(SecondCatchupSaga.class).run(second -> assertRefusedOnParentFeed(second, "@Saga 'second-saga'", "@Saga 'catchup-saga'"));
+
+            feed.accept(orderPlaced("e1", "order-1", 1L));
+            RecordingDispatcher dispatcher = first.getBean(RecordingDispatcher.class);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(dispatcher.issued)
+                            .as("the first child's saga issues the command for an event pushed to the parent's feed after the second child was refused and closed")
+                            .containsExactly(new ShipOrder("order-1")));
+        });
+    }
+
     private ApplicationContextRunner childRunner(Class<?>... configurations) {
         OccurrentProperties properties = manualStartProperties();
         return new ApplicationContextRunner()
@@ -176,6 +219,25 @@ class PushFeedRegistrationClaimAcrossContextsTest {
     }
 
     record OrderState(String orderId) {
+    }
+
+    private static CloudEvent orderPlaced(String eventId, String orderId, long streamVersion) {
+        return CloudEventBuilder.v1()
+                .withId(eventId)
+                .withSource(URI.create("urn:test"))
+                .withType(OrderPlaced.class.getSimpleName())
+                .withSubject(orderId)
+                .withExtension(new OccurrentCloudEventExtension(orderId, streamVersion))
+                .build();
+    }
+
+    static final class RecordingDispatcher implements CommandDispatcher<OrderCommand> {
+        final CopyOnWriteArrayList<OrderCommand> issued = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void dispatch(OrderCommand command) {
+            issued.add(command);
+        }
     }
 
     private static org.occurrent.dsl.projection.Projection<Integer, OrderEvent, String> countingProjection() {
@@ -273,9 +335,8 @@ class PushFeedRegistrationClaimAcrossContextsTest {
         }
 
         @Bean
-        CommandDispatcher<OrderCommand> commandDispatcher() {
-            return command -> {
-            };
+        RecordingDispatcher commandDispatcher() {
+            return new RecordingDispatcher();
         }
     }
 
@@ -319,6 +380,36 @@ class PushFeedRegistrationClaimAcrossContextsTest {
 
     static class NoCatchupSagaHolder {
         @Saga(id = "the-saga", source = Source.PUSH, subscriptionModelName = "pushModel", catchup = Catchup.NONE)
+        org.occurrent.dsl.saga.Saga<OrderEvent, OrderState, OrderCommand> saga() {
+            return shipsOnEveryPlaced();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CatchupSaga {
+        @Bean
+        CatchupSagaHolder catchupSaga() {
+            return new CatchupSagaHolder();
+        }
+    }
+
+    static class CatchupSagaHolder {
+        @Saga(id = "catchup-saga", source = Source.PUSH, subscriptionModelName = "pushModel")
+        org.occurrent.dsl.saga.Saga<OrderEvent, OrderState, OrderCommand> saga() {
+            return shipsOnEveryPlaced();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class SecondCatchupSaga {
+        @Bean
+        SecondCatchupSagaHolder secondCatchupSaga() {
+            return new SecondCatchupSagaHolder();
+        }
+    }
+
+    static class SecondCatchupSagaHolder {
+        @Saga(id = "second-saga", source = Source.PUSH, subscriptionModelName = "pushModel")
         org.occurrent.dsl.saga.Saga<OrderEvent, OrderState, OrderCommand> saga() {
             return shipsOnEveryPlaced();
         }
