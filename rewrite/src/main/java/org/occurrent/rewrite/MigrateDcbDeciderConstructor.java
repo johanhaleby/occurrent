@@ -32,9 +32,8 @@ import java.util.List;
  * {@code Function<C, DecisionBoundary<E>>} now, so a criteria function stops compiling in the constructor, and
  * {@code from} takes the same three arguments and keeps the {@code DcbCriteria} it returns as it is. Explicit type
  * arguments move to the call, {@code DcbDecider.<C, S, E>from(...)}. A record pattern on {@code DcbDecider} is left
- * alone, since what its second binding is used for is a judgement about the code that follows it. A constructor call
- * whose second argument is a {@code Function} returning a {@code DecisionBoundary}, or a type that implements or
- * extends one, is 0.35.0 code already and is left alone too. Java only, a Kotlin caller needs the manual steps in
+ * alone, since what its second binding is used for is a judgement about the code that follows it. A call that already
+ * compiles against the 0.35.0 constructor is left as it is too. Java only, a Kotlin caller needs the manual steps in
  * doc/migration/upgrading-to-0.35.0.md.
  */
 public class MigrateDcbDeciderConstructor extends Recipe {
@@ -88,9 +87,9 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                "`DcbCriteria` function passed to the canonical constructor stops compiling. This rewrites " +
                "`new DcbDecider<>(decider, criteria, tags)` into `DcbDecider.from(decider, criteria, tags)`, which takes the same " +
                "arguments and reads, appends and keys snapshots with the same `DcbCriteria`. Explicit type arguments move to the " +
-               "call. A record pattern on `DcbDecider` is left alone, and so is a constructor call whose second argument is a " +
-               "`Function` returning a `DecisionBoundary`, or a type that implements or extends one, which is 0.35.0 code " +
-               "already. See doc/migration/upgrading-to-0.35.0.md. Java only, a Kotlin caller needs the manual steps instead.";
+               "call. A record pattern on `DcbDecider` is left alone, and a call that already compiles against the 0.35.0 " +
+               "constructor is left as it is. See doc/migration/upgrading-to-0.35.0.md. Java only, a Kotlin caller needs the " +
+               "manual steps instead.";
     }
 
     @Override
@@ -110,10 +109,10 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                     type = parameterized.getClazz().getType();
                     typeArguments = parameterized.getPadding().getTypeParameters();
                 }
-                List<Expression> args = n.getArguments();
-                if (!TypeUtils.isOfClassType(type, DCB_DECIDER) || returnsDecisionBoundary(args.get(1))) {
+                if (!TypeUtils.isOfClassType(type, DCB_DECIDER) || resolvesToTheBoundaryConstructor(n)) {
                     return n;
                 }
+                List<Expression> args = n.getArguments();
 
                 // A qualified constructor call stays qualified, since the file may import no DcbDecider or another one
                 J rawClazz = clazz instanceof J.ParameterizedType parameterized ? parameterized.getClazz() : clazz;
@@ -131,29 +130,16 @@ public class MigrateDcbDeciderConstructor extends Recipe {
                 return from.withPrefix(n.getPrefix());
             }
 
-            // A function returning a DecisionBoundary is 0.35.0 code already, and from doesn't accept one
-            private boolean returnsDecisionBoundary(Expression boundary) {
-                JavaType returned = functionReturnType(boundary.getType());
-                return returned != null && TypeUtils.isAssignableTo(DECISION_BOUNDARY, returned);
-            }
-
-            // The return type argument of the java.util.function.Function the type is or extends, as that supertype
-            // declares it, or null when the type is no Function or is a raw one
-            private JavaType functionReturnType(JavaType type) {
-                if (!(type instanceof JavaType.FullyQualified fq)) {
-                    return null;
-                }
-                if (TypeUtils.isOfClassType(fq, FUNCTION)) {
-                    return fq instanceof JavaType.Parameterized function && function.getTypeParameters().size() == 2
-                            ? function.getTypeParameters().get(1) : null;
-                }
-                for (JavaType.FullyQualified supertype : fq.getInterfaces()) {
-                    JavaType returned = functionReturnType(supertype);
-                    if (returned != null) {
-                        return returned;
-                    }
-                }
-                return functionReturnType(fq.getSupertype());
+            // A call that resolves to the 0.35.0 constructor compiles already, and from doesn't take its boundary. Only
+            // the raw class of the Function's return type is read, so this holds whether javac bound C and E or not
+            private boolean resolvesToTheBoundaryConstructor(J.NewClass newClass) {
+                JavaType.Method constructor = newClass.getConstructorType();
+                return constructor != null
+                       && constructor.getParameterTypes().size() == 3
+                       && constructor.getParameterTypes().get(1) instanceof JavaType.Parameterized function
+                       && TypeUtils.isOfClassType(function, FUNCTION)
+                       && function.getTypeParameters().size() == 2
+                       && TypeUtils.isAssignableTo(DECISION_BOUNDARY, function.getTypeParameters().get(1));
             }
 
             // rewrite-kotlin represents a Kotlin call with the same J nodes the Java LST uses, and K.CompilationUnit

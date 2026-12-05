@@ -5970,7 +5970,6 @@ recipe. Fix a record pattern by hand if it uses the second binding as a `DcbCrit
 and forward `getCloudEventType(Class)` in each class of yours that wraps a `DcbApplicationService`.
 
 `UpgradeToOccurrent_0_35` includes `org.occurrent.MigrateDcbDeciderConstructor_0_35`, which rewrites the constructor in
-Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code, or a
-constructor call whose second argument is a `Function` returning a `DecisionBoundary`, or a type that implements or
-extends one. See
+Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code, and a
+call that already compiles against the 0.35.0 constructor is left as it is. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).

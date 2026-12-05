@@ -172,6 +172,60 @@ class MigrateDcbDeciderConstructor_0_35Test implements RewriteTest {
     }
 
     @Test
+    void leavesAConstructorCallWhoseBoundaryIsAnInterfaceExtendingAFunctionOverBothItsTypeParametersAsInputAndOutputUntouched() {
+        rewriteRun(
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.application.service.dcb.TagGenerator;
+                        import org.occurrent.dsl.dcb.DcbDecider;
+                        import org.occurrent.dsl.dcb.DecisionBoundary;
+                        import org.occurrent.dsl.decider.Decider;
+
+                        import java.util.function.Function;
+
+                        class Deciders {
+                            interface BoundaryFn<C, R> extends Function<C, R> {
+                            }
+
+                            DcbDecider<String, Integer, Object> build(Decider<String, Integer, Object> decider, BoundaryFn<String, DecisionBoundary<Object>> boundary, TagGenerator<Object> tags) {
+                                return new DcbDecider<>(decider, boundary, tags);
+                            }
+                        }
+                        """
+                )
+        );
+    }
+
+    @Test
+    void leavesAConstructorCallWhoseBoundaryIsAnInterfaceExtendingAFunctionOverItsOwnReturnTypeParameterUntouched() {
+        rewriteRun(
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.application.service.dcb.TagGenerator;
+                        import org.occurrent.dsl.dcb.DcbDecider;
+                        import org.occurrent.dsl.dcb.DecisionBoundary;
+                        import org.occurrent.dsl.decider.Decider;
+
+                        import java.util.function.Function;
+
+                        class Deciders {
+                            interface B<R> extends Function<String, R> {
+                            }
+
+                            DcbDecider<String, Integer, Object> build(Decider<String, Integer, Object> decider, B<DecisionBoundary<Object>> boundary, TagGenerator<Object> tags) {
+                                return new DcbDecider<>(decider, boundary, tags);
+                            }
+                        }
+                        """
+                )
+        );
+    }
+
+    @Test
     void stillRewritesAConstructorCallWhoseBoundaryIsAFunctionReturningDcbCriteria() {
         rewriteRun(
                 spec -> spec.typeValidationOptions(TypeValidation.builder().identifiers(false).constructorInvocations(false).build()),
