@@ -58,13 +58,15 @@ class OneTypeForAHierarchyHandlerTest {
     @Test
     @SuppressWarnings("unchecked")
     void a_handler_for_one_subtype_skips_a_sibling_the_mapper_gives_the_same_type_and_the_subscription_moves_on_to_the_next_matching_event() throws Exception {
+        OneTypeForTheHierarchyMapper typeMapper = new OneTypeForTheHierarchyMapper();
         CloudEventConverter<Object> converter = new JacksonCloudEventConverter.Builder<Object>(new ObjectMapper(), URI.create("urn:occurrent:test"))
-                .typeMapper(new OneTypeForTheHierarchyMapper())
+                .typeMapper(typeMapper)
                 .build();
         assertThat(converter.getCloudEventType(Y.class))
                 .as("[the CloudEvent type of the sibling]")
                 .isEqualTo(converter.getCloudEventType(X.class));
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, typeMapper);
         Subscriptions<Object> subscriptions = mock(Subscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(converter);
         when(context.getBean(Subscriptions.class)).thenReturn(subscriptions);
@@ -130,8 +132,9 @@ class OneTypeForAHierarchyHandlerTest {
         }
 
         @Override
+        @SuppressWarnings("unchecked")
         public <E> Class<E> getDomainEventType(String cloudEventType) {
-            throw new UnsupportedOperationException("Not needed to register a handler");
+            return (Class<E>) Root.class;
         }
     }
 }

@@ -182,35 +182,41 @@ class EventOutsideTheHandlersTypeHandlerTest {
     }
 
     private static CloudEventConverter<Object> converter() {
+        return converter(new TypeMapper(Root.class));
+    }
+
+    private static CloudEventConverter<Object> converter(TypeMapper typeMapper) {
         return new JacksonCloudEventConverter.Builder<Object>(new ObjectMapper(), URI.create("urn:occurrent:test"))
-                .typeMapper(new TypeMapper())
+                .typeMapper(typeMapper)
                 .build();
     }
 
     private static Wiring wire(Path path) throws Exception {
         Handler handler = path == Path.DCB ? new DcbHandler() : new SubscriptionHandler();
-        return wire(path, handler, handler.getClass().getDeclaredMethod("on", X.class));
+        return wire(path, handler, handler.getClass().getDeclaredMethod("on", X.class), Root.class);
     }
 
     // The handler method is declared on a generic base whose type variable the bean's class binds to X, so it erases to Root.
     private static Wiring wireGeneric(Path path) throws Exception {
         if (path == Path.DCB) {
-            return wire(path, new GenericDcbHandler(), GenericDcbBase.class.getDeclaredMethod("on", Root.class));
+            return wire(path, new GenericDcbHandler(), GenericDcbBase.class.getDeclaredMethod("on", Root.class), Root.class);
         }
-        return wire(path, new GenericSubscriptionHandler(), GenericSubscriptionBase.class.getDeclaredMethod("on", Root.class));
+        return wire(path, new GenericSubscriptionHandler(), GenericSubscriptionBase.class.getDeclaredMethod("on", Root.class), Root.class);
     }
 
     // The handler takes Citrus, so it subscribes to the CloudEvent types of Citrus and Orange and of Lemon. Apple is a
     // sibling in the sealed hierarchy that has the type of Orange.
     private static Wiring wireCitrus(Path path) throws Exception {
         Handler handler = path == Path.DCB ? new CitrusDcbHandler() : new CitrusSubscriptionHandler();
-        return wire(path, handler, handler.getClass().getDeclaredMethod("on", Citrus.class));
+        return wire(path, handler, handler.getClass().getDeclaredMethod("on", Citrus.class), Fruit.class);
     }
 
     @SuppressWarnings("unchecked")
-    private static Wiring wire(Path path, Handler handler, Method handlerMethod) throws Exception {
-        CloudEventConverter<Object> converter = converter();
+    private static Wiring wire(Path path, Handler handler, Method handlerMethod, Class<?> sharedTypeReadBack) throws Exception {
+        TypeMapper typeMapper = new TypeMapper(sharedTypeReadBack);
+        CloudEventConverter<Object> converter = converter(typeMapper);
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, typeMapper);
         Subscriptions<Object> subscriptions = mock(Subscriptions.class);
         DcbSubscriptions<Object> dcbSubscriptions = mock(DcbSubscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(converter);
@@ -411,7 +417,14 @@ class EventOutsideTheHandlersTypeHandlerTest {
 
     // X, Y, Orange, Apple and the class with X's simple name outside Root share one CloudEvent type, Z, Lemon and the
     // unrelated class have one of their own, and one class has none.
+    // The shared type is read back as the sealed supertype the test gives it.
     static class TypeMapper implements CloudEventTypeMapper<Object> {
+        private final Class<?> sharedTypeReadBack;
+
+        TypeMapper(Class<?> sharedTypeReadBack) {
+            this.sharedTypeReadBack = sharedTypeReadBack;
+        }
+
         @Override
         public String getCloudEventType(Class<?> type) {
             if (type == WithoutCloudEventType.class) {
@@ -427,7 +440,7 @@ class EventOutsideTheHandlersTypeHandlerTest {
         @SuppressWarnings("unchecked")
         public <E> Class<E> getDomainEventType(String cloudEventType) {
             if (Root.class.getSimpleName().equals(cloudEventType)) {
-                return (Class<E>) X.class;
+                return (Class<E>) sharedTypeReadBack;
             }
             throw new UnsupportedOperationException("Not needed by these tests");
         }

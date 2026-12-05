@@ -85,10 +85,12 @@ class ConcreteSealedBaseHandlerTest {
 
     @SuppressWarnings("unchecked")
     private static Wiring wire(Object handler, Method handlerMethod, String subscriptionId) throws Exception {
+        OneTypeMapper typeMapper = new OneTypeMapper();
         CloudEventConverter<Object> converter = new JacksonCloudEventConverter.Builder<Object>(new ObjectMapper(), URI.create("urn:occurrent:test"))
-                .typeMapper(new OneTypeMapper())
+                .typeMapper(typeMapper)
                 .build();
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, typeMapper);
         Subscriptions<Object> subscriptions = mock(Subscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(converter);
         when(context.getBean(Subscriptions.class)).thenReturn(subscriptions);
@@ -158,8 +160,9 @@ class ConcreteSealedBaseHandlerTest {
         }
 
         @Override
+        @SuppressWarnings("unchecked")
         public <E> Class<E> getDomainEventType(String cloudEventType) {
-            throw new UnsupportedOperationException("Not needed to register a handler");
+            return (Class<E>) Base.class;
         }
     }
 }

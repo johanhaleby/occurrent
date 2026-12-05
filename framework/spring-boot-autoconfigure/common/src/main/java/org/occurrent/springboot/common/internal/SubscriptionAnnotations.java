@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.annotation.*;
 import org.occurrent.annotation.StreamSubscription.StartPosition;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.dcb.DcbEventMetadata;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
@@ -204,14 +205,24 @@ public final class SubscriptionAnnotations {
 
     /**
      * Returns the test a registrar runs on each event and the metadata it was delivered with before it calls the
-     * handler, true for an event to skip. An event is skipped only when its class is a record, an enum or a final class,
-     * it is not an instance of the type the handler's event parameter has, its class is not a supertype of that type,
-     * its class is a subtype of a sealed supertype of that type, and its class maps to exactly the
-     * {@link EventMetadata#getCloudEventType()} it was delivered under, a type that {@code subscribedCloudEventTypes}
-     * contains. That is a sibling of the handler's type that a {@code CloudEventTypeMapper} gave the same CloudEvent
-     * type, as it does when it maps a whole sealed hierarchy onto one type. No subclass of a record, an enum or a final
-     * class can be an instance of the handler's type, so such an event isn't one stored as that type that a decoder
-     * read back as a supertype.
+     * handler, true for an event to skip. The skip needs a {@code cloudEventTypeMapper} that reads the
+     * {@link EventMetadata#getCloudEventType()} the event was delivered under back as a sealed supertype of the event's
+     * class, the way a mapper that gives a whole sealed hierarchy one CloudEvent type reads that type back as the sealed
+     * root. On top of that, an event is skipped only when its class is a record, an enum or a final class, it is not an
+     * instance of the type the handler's event parameter has, its class is not a supertype of that type, its class is a
+     * subtype of a sealed supertype of that type, and its class maps to exactly the delivered CloudEvent type, a type
+     * that {@code subscribedCloudEventTypes} contains. No subclass of a record, an enum or a final class can be an
+     * instance of the handler's type, so such an event isn't one stored as that type that a decoder read back as a
+     * supertype.
+     * <p>
+     * Nothing is skipped when {@code cloudEventTypeMapper} is {@code null}, as with a converter of your own and no
+     * {@code CloudEventTypeMapper} bean, or when the mapper reads the delivered type back as the event's own class, as
+     * a type that isn't a sealed supertype of it, or throws for it. A converter that decodes into the class the mapper
+     * reads back decodes every event stored under that type as that class, so such an event could be one stored as the
+     * handler's type.
+     * <p>
+     * The skip trusts the class the converter decoded. A decoder mistake the check can't see, such as a wrong Jackson
+     * subtype setting or subtype names changed between versions, isn't caught, and the event is skipped like a sibling.
      * <p>
      * A sibling of any other class isn't skipped, a sealed or {@code non-sealed} one included, even when no subclass of
      * it can be an instance of the handler's type.
@@ -227,7 +238,10 @@ public final class SubscriptionAnnotations {
      * not move past an event the handler never handled.
      */
     @SuppressWarnings("unchecked")
-    public static <E> BiPredicate<Object, EventMetadata> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter) {
+    public static <E> BiPredicate<Object, EventMetadata> siblingSkip(List<HandlerParameter> parameters, List<String> subscribedCloudEventTypes, CloudEventConverter<E> cloudEventConverter, @Nullable CloudEventTypeMapper<E> cloudEventTypeMapper) {
+        if (cloudEventTypeMapper == null) {
+            return (event, eventMetadata) -> false;
+        }
         Class<?> parameterType = eventTypeOf(parameters);
         List<Class<?>> sealedSupertypes = sealedSupertypesOf(parameterType);
         Set<String> subscribed = Set.copyOf(subscribedCloudEventTypes);
@@ -239,8 +253,10 @@ public final class SubscriptionAnnotations {
                 return false;
             }
             try {
-                return deliveredCloudEventType.equals(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
-            } catch (RuntimeException classWithNoCloudEventType) {
+                Class<?> readBack = cloudEventTypeMapper.getDomainEventType(deliveredCloudEventType);
+                return readBack != null && readBack != event.getClass() && readBack.isSealed() && readBack.isInstance(event)
+                        && deliveredCloudEventType.equals(cloudEventConverter.getCloudEventType((Class<E>) event.getClass()));
+            } catch (RuntimeException typeWithNoClassOrClassWithNoCloudEventType) {
                 return false;
             }
         };

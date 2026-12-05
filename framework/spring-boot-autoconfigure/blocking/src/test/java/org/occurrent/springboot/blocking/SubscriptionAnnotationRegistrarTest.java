@@ -69,6 +69,7 @@ class SubscriptionAnnotationRegistrarTest {
     @SuppressWarnings("unchecked")
     void a_handler_asking_for_two_start_positions_leaves_the_valid_handler_before_it_unsubscribed_and_unreserved() throws Exception {
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, null);
         Subscriptions<TestEvent> subscriptions = mock(Subscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(new NoopCloudEventConverter());
         when(context.getBean(Subscriptions.class)).thenReturn(subscriptions);
@@ -101,6 +102,7 @@ class SubscriptionAnnotationRegistrarTest {
     @SuppressWarnings("unchecked")
     void a_dcb_handler_in_a_context_without_dcb_subscriptions_leaves_the_valid_handler_before_it_unsubscribed_and_unreserved() throws Exception {
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, null);
         Subscriptions<TestEvent> subscriptions = mock(Subscriptions.class);
         when(context.getBean(CloudEventConverter.class)).thenReturn(new NoopCloudEventConverter());
         when(context.getBean(Subscriptions.class)).thenReturn(subscriptions);
@@ -174,6 +176,7 @@ class SubscriptionAnnotationRegistrarTest {
     @SuppressWarnings("unchecked")
     private static SubscriptionAnnotationRegistrar registrarOver(Subscriptions<TestEvent> subscriptions, Subscriptions<TestEvent> synchronousSubscriptions, StartupSubscribes startupSubscribes) {
         ApplicationContext context = mock(ApplicationContext.class);
+        TypeMapperBean.on(context, null);
         when(context.getBean(CloudEventConverter.class)).thenReturn(new NoopCloudEventConverter());
         when(context.getBean(Subscriptions.class)).thenReturn(subscriptions);
         when(context.getBean(OccurrentBlockingBeanNames.SYNCHRONOUS_SUBSCRIPTION_DSL_BEAN_NAME, Subscriptions.class)).thenReturn(synchronousSubscriptions);
