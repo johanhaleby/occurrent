@@ -18,8 +18,10 @@ package org.occurrent.eventstore.api.dcb;
 
 import org.jspecify.annotations.NullMarked;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
@@ -89,6 +91,55 @@ public record DcbCriterion(Set<String> types, Set<Tag> tags, Set<String> exclude
      */
     public DcbCriterion tags(Collection<Tag> tags) {
         return new DcbCriterion(types, copyTagsWithoutNulls(tags), excludedTypes);
+    }
+
+    /**
+     * Returns criteria matching an event that matches this criterion and has any one of the supplied DCB tags. There
+     * is one alternative per supplied tag, and each keeps this criterion's types, tags and excluded types and adds that
+     * one tag. So {@code DcbCriteria.types("A", "B").tags(tenant).tagsAnyOf(course, student)} is the same criteria as
+     * {@code DcbCriteria.anyOf(DcbCriteria.types("A", "B").tags(tenant, course), DcbCriteria.types("A", "B").tags(tenant, student))},
+     * and it matches an {@code A} or a {@code B} tagged with the tenant and with the course or the student.
+     * <p>
+     * {@link #tags(Tag, Tag...)} replaces this criterion's tags, while {@code tagsAnyOf} adds to them. One tag gives a
+     * single criterion, the one {@code tags} with that tag added gives, and a tag supplied twice gives one alternative.
+     * <p>
+     * Every alternative gets all of this criterion's types. It's the right shortcut only when each tag needs the same
+     * types. When the events read by course and the events read by student differ, build one criterion per tag and
+     * combine them with {@link DcbCriteria#anyOf(DcbCriteria, DcbCriteria...)}. Putting every type in one
+     * {@code tagsAnyOf} matches pairs nobody asked for, such as a student event tagged with the course, and leaving one
+     * out means it's neither read nor checked when appending.
+     */
+    public DcbCriteria tagsAnyOf(Tag first, Tag... rest) {
+        requireNonNull(first, "First tag cannot be null");
+        requireNonNull(rest, "Additional tags cannot be null");
+        List<Tag> alternatives = new ArrayList<>(rest.length + 1);
+        alternatives.add(first);
+        for (Tag tag : rest) {
+            alternatives.add(requireNonNull(tag, "Tag cannot be null"));
+        }
+        return withEachTagOf(alternatives);
+    }
+
+    /**
+     * Returns criteria matching an event that matches this criterion and has any one of the supplied DCB tags, the
+     * way {@link #tagsAnyOf(Tag, Tag...)} does.
+     */
+    public DcbCriteria tagsAnyOf(Collection<Tag> tags) {
+        requireNonNull(tags, "Tags cannot be null");
+        if (tags.isEmpty()) {
+            throw new IllegalArgumentException("tagsAnyOf needs at least one tag");
+        }
+        return withEachTagOf(tags);
+    }
+
+    private DcbCriteria withEachTagOf(Collection<Tag> alternatives) {
+        List<DcbCriterion> criteria = new ArrayList<>(alternatives.size());
+        for (Tag alternative : new LinkedHashSet<>(alternatives)) {
+            Set<Tag> withAlternative = new LinkedHashSet<>(tags);
+            withAlternative.add(requireNonNull(alternative, "Tag cannot be null"));
+            criteria.add(new DcbCriterion(types, withAlternative, excludedTypes));
+        }
+        return DcbCriteria.anyOf(criteria);
     }
 
     /**
