@@ -247,23 +247,10 @@ class DecisionBoundaryTest {
     }
 
     @Test
-    void a_type_string_with_leading_whitespace_is_refused_naming_the_class_and_the_string() {
+    void a_type_string_with_surrounding_whitespace_lands_in_the_criteria_as_written() {
         DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class);
 
-        assertThatThrownBy(() -> boundary.toCriteria(type -> " Ordered"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(Ordered.class.getName())
-                .hasMessageContaining("\" Ordered\"");
-    }
-
-    @Test
-    void a_type_string_with_trailing_whitespace_is_refused_naming_the_class_and_the_string() {
-        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class);
-
-        assertThatThrownBy(() -> boundary.toCriteria(type -> "Ordered "))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(Ordered.class.getName())
-                .hasMessageContaining("\"Ordered \"");
+        assertThat(boundary.toCriteria(type -> "Ordered ")).isEqualTo(DcbCriteria.types("Ordered "));
     }
 
     @Test
@@ -274,28 +261,6 @@ class DecisionBoundaryTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(Ordered.class.getName())
                 .hasMessageContaining("\"  \"");
-    }
-
-    @Test
-    void a_padded_type_string_is_refused_inside_any_of() {
-        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.anyOf(
-                DecisionBoundary.<ShopEvent>taggedWith(student),
-                DecisionBoundary.<ShopEvent>events(Cancelled.class).taggedWith(course));
-
-        assertThatThrownBy(() -> boundary.toCriteria(type -> type.getSimpleName() + " "))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(Cancelled.class.getName())
-                .hasMessageContaining("\"Cancelled \"");
-    }
-
-    @Test
-    void a_padded_type_string_for_a_type_a_sealed_type_expands_to_names_that_concrete_class() {
-        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(ShopEvent.class);
-
-        assertThatThrownBy(() -> boundary.toCriteria(type -> type == Cancelled.class ? "Cancelled " : type.getSimpleName()))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(Cancelled.class.getName())
-                .hasMessageContaining("\"Cancelled \"");
     }
 
     @Test
@@ -312,13 +277,6 @@ class DecisionBoundaryTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(ShopEvent.class.getName())
                 .cause().isSameAs(failure);
-    }
-
-    @Test
-    void a_type_string_without_surrounding_whitespace_still_resolves() {
-        DecisionBoundary<ShopEvent> boundary = DecisionBoundary.events(Ordered.class);
-
-        assertThat(boundary.toCriteria(type -> "Ordered")).isEqualTo(DcbCriteria.types("Ordered"));
     }
 
     @Test

@@ -46,10 +46,9 @@ final class DeclaredEventTypes {
     }
 
     /**
-     * Like {@link #cloudEventTypesOf}, for {@link DecisionBoundary}, and a getter result that {@code DcbCriterion} would
-     * change is refused with an {@link IllegalArgumentException} naming the event class and the string. {@code DcbCriterion}
-     * strips the type strings it is given, so a getter result with surrounding whitespace would give a criterion that
-     * holds another string than the one the converter stores, and the boundary would miss the events it names.
+     * Like {@link #cloudEventTypesOf}, for {@link DecisionBoundary}, and a blank getter result is refused with an
+     * {@link IllegalArgumentException} naming the event class and the string. Any other result is kept as written,
+     * whitespace included, since {@code DcbCriterion} matches a type exactly as written.
      */
     static <E> List<String> exactCloudEventTypesOf(Set<Class<? extends E>> declaredTypes, CloudEventTypeGetter<? super E> typeGetter) {
         requireNonNull(typeGetter, "typeGetter cannot be null");
@@ -57,9 +56,9 @@ final class DeclaredEventTypes {
         List<String> cloudEventTypes = EventTypeExpansion.cloudEventTypesOf(types, cloudEventTypeOf(typeGetter));
         for (int i = 0; i < types.size(); i++) {
             String cloudEventType = cloudEventTypes.get(i);
-            if (cloudEventType == null || cloudEventType.isBlank() || !cloudEventType.equals(cloudEventType.strip())) {
+            if (cloudEventType == null || cloudEventType.isBlank()) {
                 throw new IllegalArgumentException("The type getter gave \"" + cloudEventType + "\" for " + types.get(i).getName() + ", which a DecisionBoundary refuses " +
-                        "because it is blank or has surrounding whitespace.");
+                        "because it is blank.");
             }
         }
         return cloudEventTypes;
