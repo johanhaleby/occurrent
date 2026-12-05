@@ -340,8 +340,9 @@ public final class BlockingHandover<T, K> {
     // a catch-up that replays nothing leaves it in place, and cleared with replayedIds when a replay is abandoned.
     private @Nullable Source<T> source = null;
     // A catch-up with something to replay that this handover's own code asked for. It would wait for that code, so the
-    // thread that asked first runs it once it has returned from this handover's code, or, after an interrupt made that
-    // thread give up or leave it, the next thread that returns from a call into this handover. Held until its replay
+    // thread that asked first runs it once it has returned from this handover's code, or hands it to a thread of its own
+    // from acceptIfLive(..) or a catch-up whose wait was interrupted, or, after an interrupt made the thread running it
+    // give up or leave it, the next thread that returns from a call into this handover. Held until its replay
     // takes the replay turn, so asking again before then, from any thread, adds an ask to it rather than a second
     // replay.
     private @Nullable AskedCatchUp<T> askedByOwnCode = null;
@@ -712,8 +713,9 @@ public final class BlockingHandover<T, K> {
     /**
      * Whether this engine refuses every live payload from now on and will go on refusing. True once a
      * {@link #catchUp(Source)} attempt has thrown a failure it records, which is every failure except one on an
-     * interrupted thread, and never false again after that, since the failure it records is
-     * never cleared. False while replaying, while buffering, and once live.
+     * interrupted thread, or once {@link #acceptReportingDelivery(Object)} has found the live buffer full, and never
+     * false again after that, since the failure it records is never cleared. False while replaying, while buffering,
+     * and once live.
      * <p>
      * Distinct from {@link #isReadyForLiveDelivery()}, which is also false during a replay that is going to
      * succeed. A caller deciding whether to stop for good needs to tell those two apart, and reading this after
@@ -722,6 +724,22 @@ public final class BlockingHandover<T, K> {
     public boolean refusesPermanently() {
         synchronized (lock) {
             return catchUpFailure != null;
+        }
+    }
+
+    /**
+     * Throws the failure {@link #refusesPermanently()} answers {@code true} for, wrapped the way a payload refused for
+     * it is, and does nothing when there is none.
+     *
+     * @throws PreDispatchRefusalException with the recorded failure as its cause.
+     */
+    public void throwIfRefusesPermanently() {
+        Throwable failure;
+        synchronized (lock) {
+            failure = catchUpFailure;
+        }
+        if (failure != null) {
+            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
         }
     }
 
@@ -779,7 +797,9 @@ public final class BlockingHandover<T, K> {
      * delivers the buffer itself and returns {@code true}, while that catch-up can still fail writing its marker.
      * <p>
      * A replay also waits for a catch-up that is already replaying, until that catch-up returns or throws, so two
-     * replays never fold into the view at once and each drain and marker belongs to the replay before it.
+     * replays never fold into the view at once and each drain and marker belongs to the replay before it. Once that
+     * catch-up has returned, the replay asks {@link Source#isAlreadyCaughtUp()} again before it starts, and when the
+     * catch-up before it wrote the marker, it delivers the buffer and goes live without replaying.
      * <p>
      * A catch-up whose failure reaches this handover on an interrupted thread is not recorded as a failed catch-up,
      * since a store client can fail every read once the thread is interrupted. This handover does not refuse later
@@ -803,13 +823,14 @@ public final class BlockingHandover<T, K> {
      * not that it has run. Its replay runs once that code has returned, on the thread of the first call that asked for
      * it, and replays like any other catch-up. On that thread it runs before the {@link #accept(Object)},
      * {@link #acceptReportingDelivery(Object)} or {@code catchUp} call made from outside this handover's own code
-     * returns, unless an interrupt makes that thread give up or leave it as described below. When that call is
-     * {@link #acceptIfLive(Object)}, the
+     * returns, unless an interrupt makes that thread give it up, leave it or hand it off as described below. When that
+     * call is {@link #acceptIfLive(Object)}, the
      * replay runs on a virtual thread that call starts instead, before {@link #acceptIfLive(Object)} returns without
-     * waiting for it. When that thread does not start, {@link #acceptIfLive(Object)} logs a warning and throws what
-     * the start threw, or, when the delivery threw too, throws what the delivery threw with the start's failure added
-     * as suppressed. The calls stay asked for, as described below for an interrupt. A call from any thread
-     * that asks before that replay takes its turn asks for the same replay, so a call on another thread can return
+     * waiting for it. When that thread cannot be built or does not start, {@link #acceptIfLive(Object)} logs a warning
+     * and throws what building or starting it threw, or, when the delivery threw too, throws what the delivery threw
+     * with that failure added as suppressed. The calls stay asked for, as described below for an interrupt. A call
+     * from any thread that asks before that replay takes its turn asks for the same replay, so a call on another thread
+     * can return
      * before the replay has run. That replay keeps replaying while the {@link Source} of any call it stands for answers
      * {@link Source#keepReplaying()} with {@code true}, and makes every other call on the source of the call that asked
      * last.
@@ -833,12 +854,23 @@ public final class BlockingHandover<T, K> {
      * over when it is made from outside this handover's own code, on any thread, and is a {@code catchUp}, or an
      * {@link #accept(Object)} or {@link #acceptReportingDelivery(Object)} that delivers its payload live or finds it
      * delivered already. Before that call returns or throws, their replay has run, been refused, or been given up or
-     * put back again as above. An {@link #acceptIfLive(Object)} that returns starts a virtual thread for them
-     * instead, and returns without waiting for their replay. A
+     * put back again as above. An {@link #acceptIfLive(Object)} that returns, and a {@code catchUp} interrupted as
+     * described below, start a virtual thread for them instead, and return without waiting for their replay. A
      * call on another thread that finds them taken over returns without waiting for that replay. The call that takes
      * them over can be on a thread where no code asked, and a {@code catchUp} throws the failure of that replay like
      * any replay it runs. Calls left this way replay only when such a call comes, so if none comes, their replay does
      * not run.
+     * <p>
+     * A {@code catchUp} interrupted while it waits for the deliveries or for a replay already running runs none of these
+     * replays on its thread, since a fold it ran after the wait can have cleared the flag, and a replay would then wait
+     * as if the thread had never been interrupted. It starts a virtual thread for the calls made on its thread the way
+     * {@link #acceptIfLive(Object)} does, and returns with the thread interrupted without waiting for their replay.
+     * When that thread cannot be built or does not start, it logs a warning and throws what building or starting it
+     * threw, with the thread interrupted, and the calls stay asked for as above. A {@code catchUp} that throws on an
+     * interrupted thread starts that thread too, rather than run the calls on a thread where their replay would give
+     * them up or put them back as soon as it waits. When that thread cannot be built or does not start, it adds what
+     * building or starting it threw as suppressed to what it throws. A {@code catchUp} retried while the replay on
+     * that thread runs waits for it, and replays nothing when that replay wrote the marker.
      * <p>
      * Code that calls this for a payload a replay delivers asks for another catch-up each time a replay delivers that
      * payload, and with a source whose {@link Source#isAlreadyCaughtUp()} always answers {@code false} those replays do
@@ -853,26 +885,99 @@ public final class BlockingHandover<T, K> {
      * marker is written. A handover that was not live before stops with the payloads not yet delivered kept in the
      * buffer, and one that was live delivers them and stays live. {@code false} too when the calling thread was
      * interrupted while waiting for
-     * the deliveries or the replay already running to end. The interrupt stays on the thread. An interrupted wait for
+     * the deliveries or the replay already running to end. The interrupt stays on the thread, even when a fold this
+     * call ran after the wait cleared it, and {@link #catchUpReportingOutcome(Source)} tells this {@code false} apart
+     * from a stop. An interrupted wait for
      * the deliveries changes nothing on the handover, and the replay an interrupted call waited for still goes live
      * when it ends. A failure throws rather than returning either, and so does a failure of a replay that code this
      * handover ran asked for, when this call runs it on a thread that the failure did not find interrupted.
      */
     public boolean catchUp(Source<T> source) {
+        return catchUpReportingOutcome(source) == CatchUpOutcome.CAUGHT_UP;
+    }
+
+    /**
+     * Runs a catch-up the way {@link #catchUp(Source)} does, and returns why it ended. Use it to tell an interrupted
+     * wait from a stop. The thread's interrupt flag can't tell them apart, since a fold this handover runs before the
+     * call returns can clear the flag or set it.
+     *
+     * @return {@link CatchUpOutcome#CAUGHT_UP} where {@link #catchUp(Source)} returns {@code true},
+     * {@link CatchUpOutcome#INTERRUPTED} when the calling thread was interrupted while it waited for the deliveries or
+     * for a replay already running, and {@link CatchUpOutcome#STOPPED} for every other {@code false}.
+     */
+    public CatchUpOutcome catchUpReportingOutcome(Source<T> source) {
         Objects.requireNonNull(source, "source cannot be null");
-        boolean caughtUp;
+        CatchUpOutcome outcome;
         try {
-            caughtUp = catchUpNow(source, null);
+            outcome = catchUpNow(source, null);
         } catch (Throwable e) {
-            runCatchUpsAskedByOwnCode(false);
+            if (isInterruption()) {
+                // Run on a thread of their own, since on this interrupted thread their replay would give them up or
+                // leave them for a later call as soon as it waits
+                try {
+                    handOffCatchUpsAskedByOwnCode();
+                } catch (Throwable startFailure) {
+                    if (startFailure != e) {
+                        e.addSuppressed(startFailure);
+                    }
+                }
+            } else {
+                runCatchUpsAskedByOwnCode(false);
+            }
             throw e;
         }
+        if (outcome == CatchUpOutcome.INTERRUPTED) {
+            try {
+                // Run on a thread of their own rather than here, since a fold can have cleared the flag and the replay
+                // would then wait, for a live feed that is not ready say, as if this thread had never been interrupted
+                handOffCatchUpsAskedByOwnCode();
+            } finally {
+                // Set again, since a fold this call ran after the wait can have cleared it
+                Thread.currentThread().interrupt();
+            }
+            return outcome;
+        }
         runCatchUpsAskedByOwnCode(true);
-        return caughtUp;
+        return outcome;
+    }
+
+    /**
+     * Why a {@link #catchUpReportingOutcome(Source)} call returned.
+     */
+    public enum CatchUpOutcome {
+        /**
+         * The catch-up finished and the handover is live, or, for a call from code this handover is running, the
+         * catch-up was asked for.
+         */
+        CAUGHT_UP,
+        /**
+         * {@link Source#keepReplaying()} stopped it, or it was refused.
+         */
+        STOPPED,
+        /**
+         * The calling thread was interrupted while it waited for the deliveries or for a replay already running. The
+         * call returns with the thread interrupted, even when a fold it ran after the wait cleared the flag.
+         */
+        INTERRUPTED
+    }
+
+    /**
+     * Whether the replay holding the replay turn would go on replaying, which is when the {@link Source} of a call it
+     * stands for answers {@link Source#keepReplaying()} with {@code true}. Asked from that replay's
+     * {@link Source#replay()} before it reads, so its wait counts only the calls merged into this replay and not a
+     * call waiting for a later turn. {@code false} when no replay holds the turn.
+     */
+    public boolean runningReplayKeepsReplaying() {
+        Source<T> running;
+        synchronized (lock) {
+            // An ended replay's source stays in the field
+            running = replayTurnHeld ? source : null;
+        }
+        return running != null && running.keepReplaying();
     }
 
     // The asked request is the one this call runs, when this handover's own code asked for it.
-    private boolean catchUpNow(Source<T> source, @Nullable AskedCatchUp<T> asked) {
+    private CatchUpOutcome catchUpNow(Source<T> source, @Nullable AskedCatchUp<T> asked) {
         synchronized (lock) {
             // A fresh catch-up revives a handover a previous one stopped, so stopping is recoverable by replaying
             // again rather than only by building a new one.
@@ -927,7 +1032,7 @@ public final class BlockingHandover<T, K> {
                             if (asked != null) {
                                 asked.gaveUp = true;
                             }
-                            return false;
+                            return CatchUpOutcome.INTERRUPTED;
                         }
                         if (asked == null && latestFailure != null && latestFailure != failureBeforeWaiting) {
                             failedWhileWaiting = latestFailure.cause();
@@ -940,7 +1045,7 @@ public final class BlockingHandover<T, K> {
                     if (asked != null && everyAnsweredAskRefusedUnderLock(asked)) {
                         // Refused without a report, the same as a replay whose every ask was refused. The failure can
                         // come while this call waited or before it took this lock.
-                        return false;
+                        return CatchUpOutcome.STOPPED;
                     }
                     if (failedWhileWaiting == null) {
                         if (replayRunning || draining) {
@@ -948,7 +1053,7 @@ public final class BlockingHandover<T, K> {
                             // replay or drain running on this thread. It delivers the buffer when it ends, and goes
                             // live even if it is stopped.
                             liveWhenReplayStops = true;
-                            return true;
+                            return CatchUpOutcome.CAUGHT_UP;
                         }
                         // Claimed under the same lock that read replayRunning and draining, so neither a replay nor a
                         // second drain can start between the two and deliver into the view next to this drain.
@@ -965,7 +1070,7 @@ public final class BlockingHandover<T, K> {
                     refusedForAnotherFailure = true;
                     throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failedWhileWaiting);
                 }
-                return deliverBufferAndGoLive(source);
+                return deliverBufferAndGoLive(source) ? CatchUpOutcome.CAUGHT_UP : CatchUpOutcome.STOPPED;
             }
             if (Objects.requireNonNull(callDepth.get()) > 1) {
                 // Called from this handover's own code, which holds up everything the replay would wait for.
@@ -977,7 +1082,7 @@ public final class BlockingHandover<T, K> {
                     // were made in, and each answers keepReplaying() and a failure for itself.
                     askedByOwnCode.asks.add(new Ask<>(source, Thread.currentThread(), latestFailure));
                 }
-                return true;
+                return CatchUpOutcome.CAUGHT_UP;
             }
             boolean stoppedMidReplay = false;
             boolean interrupted = false;
@@ -1037,9 +1142,6 @@ public final class BlockingHandover<T, K> {
                     // a live handover. Reading live again here is what makes the two one step.
                     liveWhenReplayStops = wasLive || live;
                     live = false;
-                    // Every key belongs to the source a suppression reports to, so a new replay starts from none.
-                    replayedIds.clear();
-                    this.source = source;
                     replayRunning = true;
                     replayTurnHeld = true;
                     replayTurnsTaken++;
@@ -1051,7 +1153,7 @@ public final class BlockingHandover<T, K> {
                 }
             }
             if (everyAskRefused) {
-                return false;
+                return CatchUpOutcome.STOPPED;
             }
             if (alreadyFailed != null) {
                 refusedForAnotherFailure = true;
@@ -1063,7 +1165,23 @@ public final class BlockingHandover<T, K> {
                     // they are delivered here rather than being left behind a handover that is live again.
                     deliverBufferAndGoLive();
                 }
-                return false;
+                return CatchUpOutcome.INTERRUPTED;
+            }
+            // Read again under the turn, since the catch-up that held the turn while this call waited can have written
+            // the marker
+            if (source.isAlreadyCaughtUp()) {
+                synchronized (lock) {
+                    // Drains the way a catch-up with nothing to replay does, holding the turn until it returns.
+                    replayRunning = false;
+                    draining = true;
+                }
+                return deliverBufferAndGoLive(source) ? CatchUpOutcome.CAUGHT_UP : CatchUpOutcome.STOPPED;
+            }
+            synchronized (lock) {
+                // Every key belongs to the source a suppression reports to, so a new replay starts from none. Written
+                // only now, so a turn that replays nothing leaves the keys and the source of the replay before it.
+                replayedIds.clear();
+                this.source = source;
             }
             source.replayStarted();
             replayOpen = true;
@@ -1118,7 +1236,7 @@ public final class BlockingHandover<T, K> {
                     // What buffered while the replay ran reaches the view now that it has thrown its replay batch away.
                     deliverBufferAndGoLive();
                 }
-                return false;
+                return CatchUpOutcome.STOPPED;
             }
             // Ordered before the live buffer drain and before markCaughtUp(), so anything a replay-aware view
             // buffered is durable before either runs (ADR 110).
@@ -1130,10 +1248,10 @@ public final class BlockingHandover<T, K> {
             }
             if (!deliverBufferAndGoLive(source)) {
                 // Stopped after the history was read. No marker, so the next catch-up replays the history again.
-                return false;
+                return CatchUpOutcome.STOPPED;
             }
             source.markCaughtUp();
-            return true;
+            return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
             // Record the failure so a live payload fed after a failed catch-up fails fast instead of buffering until
             // overflow and hiding the error.
@@ -1202,7 +1320,7 @@ public final class BlockingHandover<T, K> {
                 // it.
                 Thread.currentThread().interrupt();
                 if (asked != null) {
-                    return false;
+                    return CatchUpOutcome.STOPPED;
                 }
                 throw e;
             }
@@ -1322,32 +1440,39 @@ public final class BlockingHandover<T, K> {
         }
     }
 
-    // For acceptIfLive(..), whose caller never waits for a replay. The asks this thread would run go to a thread of
-    // their own, in the same record and order, and that thread runs them the way runCatchUpsAskedByOwnCode(..) does.
-    // An ask another thread runs is left to it.
+    // For acceptIfLive(..), whose caller never waits for a replay, and for a catch-up whose wait was interrupted, whose
+    // thread must not wait for one either, since a fold can have cleared its flag. The asks this thread would run go to
+    // a thread of their own, in the same record and order, and that thread runs them the way
+    // runCatchUpsAskedByOwnCode(..) does. An ask another thread runs is left to it.
     private void handOffCatchUpsAskedByOwnCode() {
         if (callDepth.get() != null) {
             return;
         }
-        Thread runner;
-        AskedCatchUp<T> asked;
-        synchronized (lock) {
-            asked = askedByOwnCode;
-            if (asked == null || (asked.askedOn != null && asked.askedOn != Thread.currentThread())) {
-                return;
-            }
-            runner = Thread.ofVirtual().name("occurrent-asked-catch-up-" + describe())
-                    .unstarted(() -> runCatchUpsAskedByOwnCode(false));
-            asked.askedOn = runner;
-        }
+        Thread runner = null;
+        AskedCatchUp<T> asked = null;
         try {
+            synchronized (lock) {
+                asked = askedByOwnCode;
+                if (asked == null || (asked.askedOn != null && asked.askedOn != Thread.currentThread())) {
+                    return;
+                }
+                // Built inside this try, since building it runs the childValue(..) of every inherited thread-local,
+                // which can throw
+                runner = Thread.ofVirtual().name("occurrent-asked-catch-up-" + describe())
+                        .unstarted(() -> runCatchUpsAskedByOwnCode(false));
+                asked.askedOn = runner;
+            }
             startAskedCatchUpThread.accept(runner);
         } catch (Throwable e) {
-            // A thread that never ran must not keep the asks, or every later call finds them taken and no ask from
-            // this handover's own code replays again. Left without a thread, they are taken over by a later call the
-            // way the asks an interrupt leaves are, see catchUp(..).
+            if (asked == null) {
+                throw e;
+            }
+            // A thread that never ran must not keep the asks, and neither must this thread, which returns from the
+            // handover here, or every later call finds them taken and no ask from this handover's own code replays again. Left
+            // without a thread, they are taken over by a later call the way the asks an interrupt leaves are, see
+            // catchUp(..).
             synchronized (lock) {
-                if (asked.askedOn == runner) {
+                if (asked.askedOn == runner || asked.askedOn == Thread.currentThread()) {
                     asked.askedOn = null;
                 }
                 lock.notifyAll();

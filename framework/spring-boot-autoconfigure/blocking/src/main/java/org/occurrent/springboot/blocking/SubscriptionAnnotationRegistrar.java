@@ -332,7 +332,8 @@ class SubscriptionAnnotationRegistrar {
         StreamSubscriptions<E> subscribable = applicationContext.getBean(StreamSubscriptions.class);
         startPositionSupport.applyStartupWorkarounds();
 
-        return () -> BackgroundStartup.subscribe(startupSubscribes, subscription.startupMode(), () -> subscribable.subscribe(id, filter(filter), startAt, shouldWaitUntilStarted, consumer));
+        return () -> BackgroundStartup.subscribe(startupSubscribes, subscription.startupMode(), () -> subscribable.subscribe(id, filter(filter), startAt,
+                shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp(subscription.annotationName(), id, subscribable.getSubscriptionModel()), consumer));
     }
 
     @SuppressWarnings("unchecked")
@@ -361,7 +362,8 @@ class SubscriptionAnnotationRegistrar {
         Subscriptions<E> subscribable = applicationContext.getBean(Subscriptions.class);
         startPositionSupport.applyStartupWorkarounds();
 
-        return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscribable.subscribe(id, AgnosticSubscriptionFilter.filter(filter), startAt, shouldWaitUntilStarted, consumer));
+        return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> subscribable.subscribe(id, AgnosticSubscriptionFilter.filter(filter), startAt,
+                shouldWaitUntilStarted && BackgroundStartup.waitsForCatchUp("@Subscription", id, subscribable.getSubscriptionModel()), consumer));
     }
 
     @SuppressWarnings("unchecked")
@@ -430,6 +432,7 @@ class SubscriptionAnnotationRegistrar {
         boolean shouldWaitUntilStarted = mayBlockForReplay && SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory, annotation.startupMode()) && SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext);
 
         DcbSubscriptions<E> dcbSubscriptions = applicationContext.getBean(DcbSubscriptions.class);
+        BackgroundStartup.refuseDcbUnderCatchupThenPush("@DcbSubscription", id, dcbSubscriptions.subscriptionModel());
         startPositionSupport.applyStartupWorkarounds();
 
         return () -> BackgroundStartup.subscribe(startupSubscribes, annotation.startupMode(), () -> {

@@ -8,7 +8,9 @@ Accepted. Decides [#412](https://github.com/johanhaleby/occurrent/issues/412), t
 tracked by [#388](https://github.com/johanhaleby/occurrent/issues/388). This ADR decides a design and writes no code.
 The modules it names are built by #413 through #417. What a catch-up marker means on the reactor stack, and what a
 subscribe after a cancel replays on either stack, is amended by
-[ADR 179](0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md).
+[ADR 179](0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md). Decision 1 is amended by
+[ADR 189](0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md), under which a blocking catch-up
+doesn't replay until its source calls `liveFeedReady()`.
 
 **Scope.** Blocking only. The reactor variants are [#418](https://github.com/johanhaleby/occurrent/issues/418) and are
 not decided here, beyond the requirement that nothing below prevents them. Spring Boot auto-configuration is

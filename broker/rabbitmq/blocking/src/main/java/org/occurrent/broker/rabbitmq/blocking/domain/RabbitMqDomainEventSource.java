@@ -156,10 +156,15 @@ import static java.util.Objects.requireNonNull;
  * how long a replay can run, or leave the queue unbounded, before pointing this source at it.
  * <p>
  * A message reaches this source's queue only if the queue and a matching binding exist when the message is
- * published, whether that is during a replay or after {@code goLive}. Build this source before calling
- * {@code catchUp}, {@code catchUpAll} or {@code goLive} on the feed, or with {@code declareTopology(false)} have
- * whoever owns the topology create them before then. The Topology paragraph of {@link RabbitMqCloudEventSource} says
- * what is lost otherwise.
+ * published. {@link Builder#build()} calls {@link DomainEventFeed#liveFeedReady()} on the feed once the queue is
+ * declared and bound, and {@code catchUp} and {@code catchUpAll} on the feed don't read the event store before that
+ * call. So this source can be built before or after either call, and an event published before the bind is still in
+ * the history the replay reads. In a Spring Boot application, the javadoc of
+ * {@code RabbitMqDomainEventSourceFactory} says what a {@code @Projection} on the feed does when this source isn't
+ * built yet. {@code goLive} reads no history, so build this source before calling it. With
+ * {@code declareTopology(false)} the build declares nothing, so whoever owns the topology creates the queue and its
+ * bindings before this source is built. The Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost
+ * otherwise.
  * <p>
  * <strong>A permanently failed catch-up stops this source, the same as {@link UnreadableLiveFilterException}.</strong>
  * Once the registered projection's own catch-up-then-live handover has failed, that failure never clears, so
@@ -1098,8 +1103,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * for a deployment whose platform team owns the queue and its bindings itself, per #415. This source then
          * only consumes from {@code queue} and never calls {@code queueDeclare} or {@code queueBind}. With
          * {@code false}, building this source creates nothing, so whoever owns the topology must create the queue and
-         * every binding before {@code catchUp}, {@code catchUpAll} or {@code goLive} is called on the feed. The
-         * Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost otherwise.
+         * every binding before this source is built. The Topology paragraph of {@link RabbitMqCloudEventSource} says
+         * what is lost otherwise.
          */
         public Builder<E> declareTopology(boolean declareTopology) {
             this.declareTopology = declareTopology;
