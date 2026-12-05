@@ -5941,14 +5941,15 @@ constructor have the same JVM signature, so the library still links, and the cod
           DecisionBoundary.of(DcbCriteria.type("ClinicianAdded").tags(clinician(command))));
   ```
 
-  Upgrading to 0.35.0 writes events under the same type strings as before. Changing the string an event is written
-  under is a separate change with its own rollout, which this guide doesn't cover.
+  Moving a decider to class selectors doesn't change the type strings a converter writes. Keep the `DcbCriteria`
+  alternative for every other string while events stored under it can match, or while an older node can still write it,
+  for example after giving each class one type, as described in
+  [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
 
   A class selector that doesn't match the stored string drops those events from the state, and a concurrent write under
   that string passes the append condition. The converter has to decode the older string too. When the string
   `getCloudEventType` returns differs from the one the converter writes, `GenericDcbApplicationService` refuses the
-  append, as described in
-  [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
+  append.
 - **Reactor services.** A boundary of event classes runs on the blocking application services only. The reactor
   `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
   converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
