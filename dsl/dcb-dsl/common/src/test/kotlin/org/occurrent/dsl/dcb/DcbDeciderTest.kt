@@ -114,6 +114,36 @@ class DcbDeciderTest {
         assertThat(dcbDecider.decider().isTerminal(false)).isFalse()
     }
 
+    @Test
+    fun java_DcbDecider_createWithBoundary_factory_with_isTerminal_stops_folding_once_terminal() {
+        val dcbDecider = DcbDecider.createWithBoundary(
+            false,
+            { command: RegisterCourse, _: Boolean -> listOf(CourseRegistered(command.courseId)) },
+            { _: Boolean, _: CourseRegistered -> true },
+            Function<RegisterCourse, DecisionBoundary<CourseRegistered>?> { DecisionBoundary.all() },
+            TagGenerator<CourseRegistered> { event -> setOf(Tag.of("course", event.courseId)) },
+            { state: Boolean -> state }
+        )
+
+        assertThat(dcbDecider.decider().isTerminal(true)).isTrue()
+        assertThat(dcbDecider.decider().isTerminal(false)).isFalse()
+    }
+
+    @Test
+    fun dcbDeciderWithBoundary_from_parts_with_isTerminal_stops_folding_once_terminal() {
+        val dcbDecider = dcbDeciderWithBoundary(
+            false,
+            { command: RegisterCourse, _: Boolean -> listOf(CourseRegistered(command.courseId)) },
+            { _: Boolean, _: CourseRegistered -> true },
+            { _: RegisterCourse -> DecisionBoundary.all<CourseRegistered>() },
+            { event: CourseRegistered -> setOf(Tag.of("course", event.courseId)) },
+            { state -> state }
+        )
+
+        assertThat(dcbDecider.decider().isTerminal(true)).isTrue()
+        assertThat(dcbDecider.decider().isTerminal(false)).isFalse()
+    }
+
     // ---- adapt ----
 
     @Test

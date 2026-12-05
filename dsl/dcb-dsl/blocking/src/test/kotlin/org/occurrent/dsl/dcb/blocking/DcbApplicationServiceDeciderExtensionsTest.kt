@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertAll
 import org.occurrent.application.converter.CloudEventConverter
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService
 import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationService
 import org.occurrent.application.service.dcb.TagGenerator
@@ -323,6 +324,34 @@ class DcbApplicationServiceDeciderExtensionsTest {
         val dcbDecider = dcbDeciderWithBoundary(nameDecider(), { _: NameCommand -> boundary }, noTags)
 
         assertThat(dcbDecider.boundary().apply(DefineName("Jane Doe"))).isSameAs(boundary)
+    }
+
+    @Test
+    fun a_class_based_boundary_is_resolved_with_the_cloud_event_type_of_the_services_converter() {
+        val prefixedConverter = JacksonCloudEventConverter.Builder<DomainEvent>(ObjectMapper(), URI.create("urn:test"))
+            .idMapper(DomainEvent::eventId)
+            .typeMapper(object : CloudEventTypeMapper<DomainEvent> {
+                override fun getCloudEventType(type: Class<out DomainEvent>): String = "custom:" + type.name
+
+                @Suppress("UNCHECKED_CAST")
+                override fun <E : DomainEvent> getDomainEventType(cloudEventType: String): Class<E> =
+                    Class.forName(cloudEventType.removePrefix("custom:")) as Class<E>
+            })
+            .build()
+        val service = GenericDcbApplicationService(
+            eventStore,
+            prefixedConverter,
+            { event: DomainEvent -> setOf(tagFor(event)) },
+            GenericDcbApplicationService.defaultRetryStrategy()
+        )
+        val existing = NameDefined("event-0", time, "name", "Jane Doe")
+        eventStore.append(prefixedConverter.toCloudEvents(listOf(existing)).map { DcbCloudEvents.withTags(it, setOf(Tag.of("name", "name"))) })
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+
+        val result = service.execute(DefineName("Jane Doe"), dcbDecider)
+
+        assertThat(result).isNull()
+        assertThat(prefixedConverter.toDomainEvents(eventStore.read(nameQuery("name")).stream()).toList()).containsExactly(existing)
     }
 
     private fun classBasedNameBoundary(): DecisionBoundary<DomainEvent> =
