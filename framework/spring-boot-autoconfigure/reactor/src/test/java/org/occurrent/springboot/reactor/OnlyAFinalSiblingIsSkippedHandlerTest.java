@@ -50,40 +50,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Reactive counterpart of the blocking {@code ASubclassCouldBeTheHandlersTypeSiblingHandlerTest}. A handler for an
- * interface is skipped on a sibling under a shared sealed supertype only when no subclass of that sibling can be an
- * instance of the interface. Otherwise the event could be a stored instance of the handler's type that decoded as the
- * sibling, so the delivery fails and the handler is not called.
+ * Reactive counterpart of the blocking {@code OnlyAFinalSiblingIsSkippedHandlerTest}. A handler skips an event of a
+ * sibling class under a sealed supertype it shares with the handler's type only when that class is a record, an enum or
+ * a final class. Any other sibling, a sealed or non-sealed one included, fails the delivery and the handler is not
+ * called, even when no subclass of it can be an instance of the handler's type.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
-class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
+class OnlyAFinalSiblingIsSkippedHandlerTest {
 
     private static final String CLOUD_EVENT_TYPE = "OneType";
 
     @Test
-    void a_sealed_class_sibling_whose_permitted_leaf_implements_the_handlers_interface_is_not_skipped_and_fails_the_delivery() throws Exception {
-        DiamondHandler handler = new DiamondHandler();
-        Wiring wiring = wire(handler, DiamondHandler.class.getDeclaredMethod("on", Diamond.Wanted.class), "diamond-handler");
-
-        Throwable failure = wiring.deliver(new Diamond.Base());
-
-        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
-        assertThat(handler.received).as("[events the handler received]").isEmpty();
-    }
-
-    @Test
-    void a_non_sealed_class_sibling_is_not_skipped_for_an_interface_handler_and_fails_the_delivery() throws Exception {
-        OpenDiamondHandler handler = new OpenDiamondHandler();
-        Wiring wiring = wire(handler, OpenDiamondHandler.class.getDeclaredMethod("on", OpenDiamond.Wanted.class), "open-diamond-handler");
-
-        Throwable failure = wiring.deliver(new OpenDiamond.Base());
-
-        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
-        assertThat(handler.received).as("[events the handler received]").isEmpty();
-    }
-
-    @Test
-    void a_final_class_sibling_that_does_not_implement_the_handlers_interface_is_skipped() throws Exception {
+    void a_final_class_sibling_under_the_handlers_sealed_supertype_is_skipped() throws Exception {
         DisjointHandler handler = new DisjointHandler();
         Wiring wiring = wire(handler, DisjointHandler.class.getDeclaredMethod("on", Disjoint.Wanted.class), "disjoint-handler");
 
@@ -94,22 +72,88 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
     }
 
     @Test
-    void a_sealed_class_sibling_whose_permitted_leaves_are_all_disjoint_from_the_handlers_interface_is_skipped() throws Exception {
-        SealedDisjointHandler handler = new SealedDisjointHandler();
-        Wiring wiring = wire(handler, SealedDisjointHandler.class.getDeclaredMethod("on", SealedDisjoint.Wanted.class), "sealed-disjoint-handler");
+    void a_record_sibling_under_the_handlers_sealed_supertype_is_skipped() throws Exception {
+        RecordSiblingHandler handler = new RecordSiblingHandler();
+        Wiring wiring = wire(handler, RecordSiblingHandler.class.getDeclaredMethod("on", RecordSibling.Wanted.class), "record-sibling-handler");
 
-        Throwable failure = wiring.deliver(new SealedDisjoint.Sibling());
+        Throwable failure = wiring.deliver(new RecordSibling.Sibling());
 
         assertThat(failure).as("[failure reaching the subscription]").isNull();
         assertThat(handler.received).as("[events the handler received]").isEmpty();
     }
 
     @Test
-    void a_sealed_class_sibling_with_a_non_sealed_descendant_is_not_skipped_for_an_interface_handler_and_fails_the_delivery() throws Exception {
+    void an_enum_sibling_under_the_handlers_sealed_supertype_is_skipped() throws Exception {
+        EnumSiblingHandler handler = new EnumSiblingHandler();
+        Wiring wiring = wire(handler, EnumSiblingHandler.class.getDeclaredMethod("on", EnumSibling.Wanted.class), "enum-sibling-handler");
+
+        Throwable failure = wiring.deliver(EnumSibling.Sibling.ONE);
+
+        assertThat(failure).as("[failure reaching the subscription]").isNull();
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_sealed_class_sibling_whose_permitted_classes_are_all_final_is_not_skipped_and_fails_the_delivery() throws Exception {
+        SealedDisjointHandler handler = new SealedDisjointHandler();
+        Wiring wiring = wire(handler, SealedDisjointHandler.class.getDeclaredMethod("on", SealedDisjoint.Wanted.class), "sealed-disjoint-handler");
+
+        Throwable failure = wiring.deliver(new SealedDisjoint.Sibling());
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_sealed_class_sibling_with_a_non_sealed_subclass_is_not_skipped_and_fails_the_delivery() throws Exception {
         SealedOpenHandler handler = new SealedOpenHandler();
         Wiring wiring = wire(handler, SealedOpenHandler.class.getDeclaredMethod("on", SealedOpen.Wanted.class), "sealed-open-handler");
 
         Throwable failure = wiring.deliver(new SealedOpen.Sibling());
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_non_sealed_class_sibling_that_no_subclass_can_make_the_handlers_type_is_still_not_skipped_and_fails_the_delivery() throws Exception {
+        SealedOpenHandler handler = new SealedOpenHandler();
+        Wiring wiring = wire(handler, SealedOpenHandler.class.getDeclaredMethod("on", SealedOpen.Wanted.class), "sealed-open-handler");
+
+        Throwable failure = wiring.deliver(new SealedOpen.Open());
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_non_sealed_class_sibling_is_not_skipped_and_fails_the_delivery() throws Exception {
+        OpenDiamondHandler handler = new OpenDiamondHandler();
+        Wiring wiring = wire(handler, OpenDiamondHandler.class.getDeclaredMethod("on", OpenDiamond.Wanted.class), "open-diamond-handler");
+
+        Throwable failure = wiring.deliver(new OpenDiamond.Base());
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_sealed_class_sibling_whose_permitted_leaf_is_also_the_handlers_type_is_not_skipped_and_fails_the_delivery() throws Exception {
+        DiamondHandler handler = new DiamondHandler();
+        Wiring wiring = wire(handler, DiamondHandler.class.getDeclaredMethod("on", Diamond.Wanted.class), "diamond-handler");
+
+        Throwable failure = wiring.deliver(new Diamond.Base());
+
+        assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+        assertThat(handler.received).as("[events the handler received]").isEmpty();
+    }
+
+    @Test
+    void a_non_sealed_class_sibling_is_not_skipped_for_a_final_class_handler_and_fails_the_delivery() throws Exception {
+        NonSealedForFinalClassHandler handler = new NonSealedForFinalClassHandler();
+        Wiring wiring = wire(handler, NonSealedForFinalClassHandler.class.getDeclaredMethod("on", NonSealedForFinalClass.Wanted.class), "non-sealed-for-final-class-handler");
+
+        Throwable failure = wiring.deliver(new NonSealedForFinalClass.Sibling());
 
         assertThat(failure).as("[failure reaching the subscription]").isInstanceOf(RuntimeException.class).hasCauseInstanceOf(IllegalArgumentException.class);
         assertThat(handler.received).as("[events the handler received]").isEmpty();
@@ -154,35 +198,6 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
         }
     }
 
-    // A Leaf is both a Base and a Wanted, so a stored Leaf that decoded as Base reaches a handler for Wanted as a Base
-    static final class Diamond {
-        sealed interface Root permits Wanted, Base {
-        }
-
-        sealed interface Wanted extends Root permits Leaf {
-        }
-
-        static sealed class Base implements Root permits Leaf {
-        }
-
-        static final class Leaf extends Base implements Wanted {
-        }
-    }
-
-    static final class OpenDiamond {
-        sealed interface Root permits Wanted, Base {
-        }
-
-        sealed interface Wanted extends Root permits Leaf {
-        }
-
-        static non-sealed class Base implements Root {
-        }
-
-        static final class Leaf extends Base implements Wanted {
-        }
-    }
-
     static final class Disjoint {
         sealed interface Root permits Wanted, Sibling {
         }
@@ -194,6 +209,35 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
         }
 
         static final class Sibling implements Root {
+        }
+    }
+
+    static final class RecordSibling {
+        sealed interface Root permits Wanted, Sibling {
+        }
+
+        sealed interface Wanted extends Root permits Impl {
+        }
+
+        static final class Impl implements Wanted {
+        }
+
+        record Sibling() implements Root {
+        }
+    }
+
+    static final class EnumSibling {
+        sealed interface Root permits Wanted, Sibling {
+        }
+
+        sealed interface Wanted extends Root permits Impl {
+        }
+
+        static final class Impl implements Wanted {
+        }
+
+        enum Sibling implements Root {
+            ONE
         }
     }
 
@@ -237,21 +281,43 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
         }
     }
 
-    static class DiamondHandler {
-        final List<Diamond.Wanted> received = new ArrayList<>();
+    static final class OpenDiamond {
+        sealed interface Root permits Wanted, Base {
+        }
 
-        @Subscription(id = "diamond-handler")
-        void on(Diamond.Wanted event) {
-            received.add(event);
+        sealed interface Wanted extends Root permits Leaf {
+        }
+
+        static non-sealed class Base implements Root {
+        }
+
+        static final class Leaf extends Base implements Wanted {
         }
     }
 
-    static class OpenDiamondHandler {
-        final List<OpenDiamond.Wanted> received = new ArrayList<>();
+    // A Leaf is both a Base and a Wanted, so a stored Leaf that decoded as Base reaches a handler for Wanted as a Base
+    static final class Diamond {
+        sealed interface Root permits Wanted, Base {
+        }
 
-        @Subscription(id = "open-diamond-handler")
-        void on(OpenDiamond.Wanted event) {
-            received.add(event);
+        sealed interface Wanted extends Root permits Leaf {
+        }
+
+        static sealed class Base implements Root permits Leaf {
+        }
+
+        static final class Leaf extends Base implements Wanted {
+        }
+    }
+
+    static final class NonSealedForFinalClass {
+        sealed interface Root permits Wanted, Sibling {
+        }
+
+        static final class Wanted implements Root {
+        }
+
+        static non-sealed class Sibling implements Root {
         }
     }
 
@@ -260,6 +326,24 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
 
         @Subscription(id = "disjoint-handler")
         void on(Disjoint.Wanted event) {
+            received.add(event);
+        }
+    }
+
+    static class RecordSiblingHandler {
+        final List<RecordSibling.Wanted> received = new ArrayList<>();
+
+        @Subscription(id = "record-sibling-handler")
+        void on(RecordSibling.Wanted event) {
+            received.add(event);
+        }
+    }
+
+    static class EnumSiblingHandler {
+        final List<EnumSibling.Wanted> received = new ArrayList<>();
+
+        @Subscription(id = "enum-sibling-handler")
+        void on(EnumSibling.Wanted event) {
             received.add(event);
         }
     }
@@ -278,6 +362,33 @@ class ASubclassCouldBeTheHandlersTypeSiblingHandlerTest {
 
         @Subscription(id = "sealed-open-handler")
         void on(SealedOpen.Wanted event) {
+            received.add(event);
+        }
+    }
+
+    static class OpenDiamondHandler {
+        final List<OpenDiamond.Wanted> received = new ArrayList<>();
+
+        @Subscription(id = "open-diamond-handler")
+        void on(OpenDiamond.Wanted event) {
+            received.add(event);
+        }
+    }
+
+    static class DiamondHandler {
+        final List<Diamond.Wanted> received = new ArrayList<>();
+
+        @Subscription(id = "diamond-handler")
+        void on(Diamond.Wanted event) {
+            received.add(event);
+        }
+    }
+
+    static class NonSealedForFinalClassHandler {
+        final List<NonSealedForFinalClass.Wanted> received = new ArrayList<>();
+
+        @Subscription(id = "non-sealed-for-final-class-handler")
+        void on(NonSealedForFinalClass.Wanted event) {
             received.add(event);
         }
     }

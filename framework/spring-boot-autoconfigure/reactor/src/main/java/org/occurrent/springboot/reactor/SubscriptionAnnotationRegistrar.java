@@ -517,11 +517,11 @@ class SubscriptionAnnotationRegistrar {
     // non-Mono return, for example a void method, is treated as an already-completed action).
     // Resolves the object first, then the method against that object, so the two always agree even when a late
     // handler's target changes class once its bean is published.
-    // A sibling in the sealed hierarchy of the handler's type whose class the type mapper gives exactly the subscribed
-    // CloudEvent type it was delivered under is skipped with an empty Mono. Any other event of a class the handler
-    // doesn't take fails the call without calling the handler, and a null goes to the handler, so neither is
-    // acknowledged unless the handler completes. Arguments are bound inside the try so such a failure is wrapped like
-    // the argument mismatch of a reflective call.
+    // A record, enum or final sibling in the sealed hierarchy of the handler's type whose class the type mapper gives
+    // exactly the subscribed CloudEvent type it was delivered under is skipped with an empty Mono. Any other event of a
+    // class the handler doesn't take fails the call without calling the handler, a sealed or non-sealed sibling
+    // included, and a null goes to the handler, so neither is acknowledged unless the handler completes. Arguments are
+    // bound inside the try so such a failure is wrapped like the argument mismatch of a reflective call.
     private static Mono<Void> invokeMono(HandlerInvocation invocation, BiPredicate<Object, EventMetadata> skipsSibling, List<SubscriptionAnnotations.HandlerParameter> parameters, Object event, Object metadataArgument, EventMetadata eventMetadata) {
         if (skipsSibling.test(event, eventMetadata)) {
             return Mono.empty();

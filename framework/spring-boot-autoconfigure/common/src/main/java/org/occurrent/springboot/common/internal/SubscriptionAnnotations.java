@@ -204,21 +204,17 @@ public final class SubscriptionAnnotations {
 
     /**
      * Returns the test a registrar runs on each event and the metadata it was delivered with before it calls the
-     * handler, true for an event to skip. An event is skipped only when it is not an instance of the type the handler's
-     * event parameter has, its class is not a supertype of that type, its class is a subtype of a sealed supertype of
-     * that type, no subclass of its class can be an instance of that type, and its class maps to exactly the
+     * handler, true for an event to skip. An event is skipped only when its class is a record, an enum or a final class,
+     * it is not an instance of the type the handler's event parameter has, its class is not a supertype of that type,
+     * its class is a subtype of a sealed supertype of that type, and its class maps to exactly the
      * {@link EventMetadata#getCloudEventType()} it was delivered under, a type that {@code subscribedCloudEventTypes}
      * contains. That is a sibling of the handler's type that a {@code CloudEventTypeMapper} gave the same CloudEvent
-     * type, as it does when it maps a whole sealed hierarchy onto one type.
+     * type, as it does when it maps a whole sealed hierarchy onto one type. No subclass of a record, an enum or a final
+     * class can be an instance of the handler's type, so such an event isn't one stored as that type that a decoder
+     * read back as a supertype.
      * <p>
-     * No subclass of the event's class can be an instance of the handler's type when that class is final, a record or
-     * an enum, when it is sealed and every class it permits is not a subtype of the handler's type and meets one of
-     * these three conditions itself, or when both it and the handler's type are classes and neither is a subtype of the
-     * other, since a class extends only one superclass. A class that is neither final nor sealed can always get a
-     * subclass that implements an interface, so it is not skipped for a handler whose type is an interface. Neither is
-     * {@code Base} when a sealed {@code Root} permits {@code Wanted} and {@code Base} and a final {@code Leaf} extends
-     * {@code Base} and implements {@code Wanted}, so a handler for {@code Wanted} fails on a {@code Leaf} that decoded
-     * as {@code Base}.
+     * A sibling of any other class isn't skipped, a sealed or {@code non-sealed} one included, even when no subclass of
+     * it can be an instance of the handler's type.
      * <p>
      * A {@code null} event, {@code null} metadata, metadata with no CloudEvent type, and an event of any other class
      * are not skipped. That includes an instance of a supertype of the handler's type, since a decoder that reads no
@@ -238,8 +234,8 @@ public final class SubscriptionAnnotations {
         return (event, eventMetadata) -> {
             String deliveredCloudEventType = eventMetadata == null ? null : eventMetadata.getCloudEventType();
             if (event == null || deliveredCloudEventType == null || !subscribed.contains(deliveredCloudEventType)
-                    || parameterType.isInstance(event) || event.getClass().isAssignableFrom(parameterType) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))
-                    || !noSubclassCanBeInstanceOf(parameterType, event.getClass())) {
+                    || !(Modifier.isFinal(event.getClass().getModifiers()) || event.getClass().isRecord() || event.getClass().isEnum())
+                    || parameterType.isInstance(event) || event.getClass().isAssignableFrom(parameterType) || sealedSupertypes.stream().noneMatch(sealed -> sealed.isInstance(event))) {
                 return false;
             }
             try {
@@ -248,17 +244,6 @@ public final class SubscriptionAnnotations {
                 return false;
             }
         };
-    }
-
-    // Any class that is neither final nor sealed can get a subclass that implements an interface
-    private static boolean noSubclassCanBeInstanceOf(Class<?> handlerType, Class<?> type) {
-        if (Modifier.isFinal(type.getModifiers()) || type.isRecord() || type.isEnum()) {
-            return true;
-        } else if (type.isSealed()) {
-            return Arrays.stream(type.getPermittedSubclasses()).allMatch(permitted -> !handlerType.isAssignableFrom(permitted) && noSubclassCanBeInstanceOf(handlerType, permitted));
-        } else {
-            return !type.isInterface() && !handlerType.isInterface() && !handlerType.isAssignableFrom(type) && !type.isAssignableFrom(handlerType);
-        }
     }
 
     private static List<Class<?>> sealedSupertypesOf(Class<?> type) {
