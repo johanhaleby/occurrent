@@ -36,6 +36,8 @@ import org.occurrent.broker.kafka.blocking.KafkaCloudEventMapper;
 import org.occurrent.broker.kafka.blocking.KafkaDeliveryFailureAction;
 import org.occurrent.broker.kafka.blocking.KafkaDestination;
 import org.occurrent.broker.kafka.blocking.KafkaTopology;
+import org.occurrent.broker.kafka.blocking.internal.KafkaAdmissionGate;
+import org.occurrent.broker.kafka.blocking.internal.KafkaBuildTeardown;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -53,7 +55,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadFactory;
 
 import static java.util.Objects.requireNonNull;
 import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
@@ -128,6 +133,11 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * poll bound and the lifecycle recheck cadence, and for the commit-batching design, the commit retry, and what a
  * crash between a poll's deliveries and its commit costs. All of that applies here unchanged.
  * <p>
+ * <strong>Consumes nothing before its ready is accepted.</strong> {@link Builder#build()} starts the loop thread
+ * before it calls {@link DomainEventFeed#liveFeedReady()}, and the loop waits before its first poll until that call
+ * was accepted. A source whose call the feed refuses never polls, so it takes no record and commits nothing, and its
+ * loop thread closes the {@code Consumer}.
+ * <p>
  * <strong>Only the loop thread itself ever closes the {@code Consumer}</strong>, the same rule and the same reason
  * {@code KafkaCloudEventSource} states. {@link #close()} only signals and waits, the actual {@code Consumer.close()}
  * call lives in the loop thread's own {@code finally} block, reached whether the loop exits because {@link #close()}
@@ -170,6 +180,11 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
     private final RetryStrategy commitRetryStrategy;
     private final KafkaDeliveryFailureAction failureAction;
     private final Thread loopThread;
+    // The loop waits here before its first poll until build() admits or abandons this source
+    private final KafkaAdmissionGate admission = KafkaAdmissionGate.pending();
+    // Completed by the loop thread when its consumer close returned or threw, before the parking producer's close
+    // starts. Empty for a close that returned. Read by build() after an abandon
+    private final CompletableFuture<Optional<Throwable>> consumerCloseReport = new CompletableFuture<>();
 
     // Touched only by the loop thread. System.nanoTime()-based, like closeDeadlineNanos below, so a wall-clock
     // correction can never leave a paused partition paused far past pollTimeout. See KafkaCloudEventSource's own
@@ -186,17 +201,31 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
     private volatile boolean running = true;
     private volatile boolean permanentlyStopped = false;
 
+    // Kept with this signature for the tests that construct a source by reflection
     private KafkaDomainEventSource(KafkaConsumer<String, byte[]> consumer, DomainEventFeed<E> feed, Duration pollTimeout,
                                     Duration closeTimeout, RetryStrategy commitRetryStrategy,
                                     KafkaDeliveryFailureAction failureAction, String groupId) {
+        this(consumer, feed, pollTimeout, closeTimeout, commitRetryStrategy, failureAction, defaultLoopThreadFactory(groupId));
+    }
+
+    private KafkaDomainEventSource(KafkaConsumer<String, byte[]> consumer, DomainEventFeed<E> feed, Duration pollTimeout,
+                                    Duration closeTimeout, RetryStrategy commitRetryStrategy,
+                                    KafkaDeliveryFailureAction failureAction, ThreadFactory loopThreadFactory) {
         this.consumer = consumer;
         this.feed = feed;
         this.pollTimeout = pollTimeout;
         this.closeTimeout = closeTimeout;
         this.commitRetryStrategy = commitRetryStrategy;
         this.failureAction = failureAction;
-        this.loopThread = new Thread(this::runLoop, "kafka-domainevent-source-" + groupId);
-        this.loopThread.setDaemon(true);
+        this.loopThread = requireNonNull(loopThreadFactory.newThread(this::runLoop), "the loop thread cannot be null");
+    }
+
+    private static ThreadFactory defaultLoopThreadFactory(String groupId) {
+        return runnable -> {
+            Thread thread = new Thread(runnable, "kafka-domainevent-source-" + groupId);
+            thread.setDaemon(true);
+            return thread;
+        };
     }
 
     /**
@@ -219,9 +248,18 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
      *                       offset the topic no longer holds, then starts at the oldest record the topic still holds
      *                       rather than at its end, so a new group does not miss a record published while it joins. A
      *                       group whose committed offsets expired or were deleted therefore reads every record the
-     *                       topic still holds again, including those it already handled. A value set here wins, and
+     *                       topic still holds again, including those it already handled. A value set here wins.
      *                       {@code "latest"} instead skips every record published before the first poll fixes the
-     *                       position.
+     *                       position, and that poll comes after this source's {@code liveFeedReady()} was accepted.
+     *                       {@code "by_duration:<duration>"}, with an ISO-8601 duration such as {@code "PT1H"}, starts
+     *                       such a partition at the first record no older than that duration at the moment the
+     *                       position is reset, which for a new group is that same first poll. Every older record is
+     *                       skipped. Behind a catch-up that includes an event stored after the catch-up read the event
+     *                       store and published more than that duration before the reset. Either value is a scope the
+     *                       caller chooses over the default, so keep {@code "earliest"} when a catch-up is in front
+     *                       and no event may be skipped. {@code "none"} makes every poll throw while the group has no
+     *                       committed offset for a partition. This source then logs a warning and polls again after
+     *                       {@link Builder#pollTimeout(Duration)}, and delivers nothing until the group has one.
      * @param feed           The feed this source calls {@link DomainEventFeed#acceptOrDeferCloudEvent(CloudEvent)} on.
      */
     public static <E> Builder<E> builder(Map<String, Object> consumerConfig, DomainEventFeed<E> feed) {
@@ -230,6 +268,11 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
 
     private void runLoop() {
         try {
+            if (!admission.awaitDecision()) {
+                // Abandoned by build(), so the consumer polls nothing and the finally closes it on this thread
+                running = false;
+                return;
+            }
             while (running) {
                 try {
                     boolean shouldConsume = feed.hasProjection() && feed.isReadyForLiveDelivery();
@@ -291,8 +334,9 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
             throw e;
         } finally {
             // Only this thread ever closes the Consumer, see the class javadoc. Reached whether the loop above
-            // exits because running turned false, because of the permanent-stop break, or because the catch above
-            // stopped this source for good. A permanent stop forces
+            // exits because running turned false, because of the permanent-stop break, because the catch above
+            // stopped this source for good, or because build() abandoned this source before its first poll. A
+            // permanent stop forces
             // LEAVE_GROUP so a static member (group.instance.id configured) still departs immediately, since
             // nothing is coming back to reclaim its assignment, unlike an ordinary close of the same source.
             // The interrupt flag is cleared first. On an interrupted thread Consumer#close throws
@@ -300,6 +344,8 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
             // to closeTimeout for it to go out. A handler that sets the flag and then throws an Error gets here
             // without passing either of the other places that clear it.
             clearStrayInterrupt("closing the consumer");
+            // The consumer close is reported before the parking producer's close starts, so a build() that abandoned
+            // this source waits for the consumer only
             try {
                 if (permanentlyStopped) {
                     consumer.close(CloseOptions.timeout(closeTimeout)
@@ -307,8 +353,13 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
                 } else {
                     consumer.close(closeTimeout);
                 }
+                consumerCloseReport.complete(Optional.empty());
             } catch (RuntimeException e) {
+                consumerCloseReport.complete(Optional.of(e));
                 log.warn("Failed to close the Kafka consumer cleanly during shutdown.", e);
+            } catch (Throwable e) {
+                consumerCloseReport.complete(Optional.of(e));
+                throw e;
             } finally {
                 // A permanent stop never calls close() itself, nothing is coming back to trigger it, so the parking
                 // producer failureAction owns would otherwise leak until some other caller happens to close this
@@ -678,6 +729,7 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
         private Duration pollTimeout = Duration.ofSeconds(1);
         private Duration closeTimeout = Duration.ofSeconds(30);
         private RetryStrategy commitRetryStrategy = defaultCommitRetryStrategy();
+        private @Nullable ThreadFactory loopThreadFactory;
 
         private Builder(Map<String, Object> consumerConfig, DomainEventFeed<E> feed) {
             requireNonNull(consumerConfig, "consumerConfig cannot be null");
@@ -790,6 +842,27 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
             return this;
         }
 
+        // Lets a test own the thread the consume loop runs on
+        Builder<E> loopThreadFactory(ThreadFactory loopThreadFactory) {
+            this.loopThreadFactory = requireNonNull(loopThreadFactory, "loopThreadFactory cannot be null");
+            return this;
+        }
+
+        /**
+         * Builds the source, subscribes its consumer, starts its consume loop and calls
+         * {@link DomainEventFeed#liveFeedReady()} on the feed as the last step that can fail. The loop polls nothing
+         * before that call was accepted.
+         * <p>
+         * When the feed refuses the call, because a catch-up on it has already read the event store, this throws an
+         * {@link IllegalStateException} whose message is this source's type, group id and topics followed by the
+         * feed's own message, which says how to recover, with the feed's exception as its cause.
+         * <p>
+         * A build that fails before its ready was accepted closes the consumer and the parking producer it created.
+         * The failure it was failing with is the one it throws, and a failure to close the consumer is added to it as
+         * suppressed. Once the loop thread has started, that thread closes the consumer, and this waits up to
+         * {@link #closeTimeout(Duration)} for it. When the close takes longer, or the wait is interrupted, a
+         * suppressed note says so and names the thread that holds the consumer.
+         */
         public KafkaDomainEventSource<E> build() {
             if (bindings == null && resolver == null) {
                 throw new IllegalStateException("A resolver(...), or explicit bindings(...), is required");
@@ -821,19 +894,40 @@ public final class KafkaDomainEventSource<E> implements AutoCloseable {
             Map<String, Object> config = new HashMap<>(consumerConfig);
             // Kafka's own default, latest, lets a new group skip a record published before its first assignment
             config.putIfAbsent(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+            String sourceName = "KafkaDomainEventSource for group \"" + groupId + "\" on topics "
+                    + destinations.stream().map(KafkaDestination::topic).sorted().toList();
             KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(config, new StringDeserializer(), new ByteArrayDeserializer());
             KafkaDeliveryFailureAction failureAction = null;
+            KafkaDomainEventSource<E> source = null;
+            boolean loopStarted = false;
             try {
                 failureAction = KafkaDeliveryFailureAction.create(consumerConfig, deliveryFailurePolicy, parkingDestination, log);
                 KafkaTopology.subscribe(consumer, destinations);
-                KafkaDomainEventSource<E> source = new KafkaDomainEventSource<>(consumer, feed, pollTimeout, closeTimeout, commitRetryStrategy, failureAction, groupId.toString());
+                source = new KafkaDomainEventSource<>(consumer, feed, pollTimeout, closeTimeout, commitRetryStrategy, failureAction,
+                        loopThreadFactory == null ? defaultLoopThreadFactory(groupId.toString()) : loopThreadFactory);
                 source.loopThread.start();
-                feed.liveFeedReady();
+                loopStarted = true;
+                try {
+                    feed.liveFeedReady();
+                } catch (IllegalStateException refused) {
+                    throw new IllegalStateException(sourceName + ": " + refused.getMessage(), refused);
+                }
+                source.admission.admit();
                 return source;
-            } catch (RuntimeException e) {
-                consumer.close();
-                if (failureAction != null) {
-                    failureAction.close();
+            } catch (Throwable e) {
+                if (source != null && source.admission.isAdmitted()) {
+                    // Only the VM throws between the admit and the return, and an admitted source is not closed
+                    throw e;
+                }
+                if (loopStarted) {
+                    // Only the loop thread may close the consumer, so it is abandoned and closes it before any poll
+                    source.admission.abandon();
+                    KafkaBuildTeardown.awaitConsumerClose(e, source.consumerCloseReport, closeTimeout, source.loopThread.getName());
+                } else {
+                    KafkaBuildTeardown.closeSuppressing(e, consumer::close);
+                    if (failureAction != null) {
+                        KafkaBuildTeardown.closeSuppressing(e, failureAction::close);
+                    }
                 }
                 throw e;
             }
