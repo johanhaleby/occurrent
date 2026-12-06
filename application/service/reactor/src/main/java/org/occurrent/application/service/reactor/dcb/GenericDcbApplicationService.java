@@ -292,6 +292,16 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         return dcbEvents;
     }
 
+    /**
+     * Returns the CloudEvent type the {@link CloudEventConverter} of this service gives for {@code type}, with
+     * {@link CloudEventConverter#getCloudEventType(Class)}.
+     */
+    @Override
+    public String getCloudEventType(Class<? extends E> type) {
+        Objects.requireNonNull(type, "type cannot be null");
+        return cloudEventConverter.getCloudEventType(type);
+    }
+
     @SuppressWarnings("unchecked")
     private String cloudEventTypeOf(E domainEvent) {
         return cloudEventConverter.getCloudEventType((Class<? extends E>) domainEvent.getClass());

@@ -11,7 +11,8 @@ a boundary no longer refuses `tagsAnyOf`. #1224 and #1273, for 0.35.0.
 `DecisionBoundary`. #1636 builds `DcbApplicationService.getCloudEventType`, `DcbDecider` holding a `DecisionBoundary`
 and the OpenRewrite recipe for the blocking stack, and the consequences below that name them apply from there. It also
 amends [ADR 52](0052-couple-decider-with-dcb-boundary-and-tags.md) on the type of a decider's read boundary, and ADR 52's
-Status points here. The reactor `DcbApplicationService` and its executors follow in a later pull request.
+Status points here. The reactor `DcbApplicationService` and its executors resolve the boundary the same way, in a later
+pull request.
 
 ## Context
 
@@ -209,9 +210,10 @@ twice, and a typed decider and a raw one couldn't be composed without converting
 - A class selector reads the type string the converter's `getCloudEventType` returns, so before a decider moves from
   `DcbCriteria` to class selectors, that string has to equal the stored type string for every event it reads. Where it
   doesn't, the older string stays in a `DcbCriteria` alternative.
-- Until the reactor pull request is merged, a boundary that names event classes runs on the blocking services only. The
-  reactor executors still resolve the boundary without a converter and throw `IllegalStateException` for it, so a
-  decider that a reactor service runs keeps the criteria forms.
+- The reactor `DcbApplicationService` has `getCloudEventType` too, and the reactor executors resolve the boundary with
+  it, so a boundary that names event classes runs on the blocking and the reactor services. Resolution is a plain
+  function, so it needs no `Mono`, and a failure surfaces when the `Mono` is subscribed to. A reactor decorator has to
+  forward the method like a blocking one.
 - A Kotlin module compiled against 0.34.0 keeps the inlined `execute` bodies that call `dcbCriteriaFor` and the inlined
   `compose` bodies that apply `criteria()`. Neither has an application service, so both throw for a boundary of event
   classes. Such a module has to be rebuilt before it gets one.
