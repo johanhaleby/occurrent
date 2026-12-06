@@ -26,10 +26,26 @@ import org.occurrent.eventstore.api.dcb.Tag
 import org.occurrent.dsl.decider.compose as decidersCompose
 
 /**
- * A utility function for creating a [DcbDecider] a bit more nicely in Kotlin.
+ * A utility function for creating a [DcbDecider] a bit more nicely in Kotlin. The boundary is built the way
+ * [DcbDecider.from] builds it.
  */
 fun <C : Any, S, E : Any> dcbDecider(decider: Decider<C, S, E>, criteria: (C) -> DcbCriteria, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
     DcbDecider.from(decider, { c -> criteria(c) }, TagGenerator { e -> tags(e) })
+
+/**
+ * Creates a [DcbDecider] whose [boundary] returns a [DecisionBoundary] for a command, such as
+ * `decisionBoundary<DomainEvent> { events<StudentEnrolled, StudentDropped> { taggedWith(course) } }`. The application
+ * service that runs it turns the event classes into CloudEvent types with its own converter. It has its own name
+ * because a call with positional lambdas can't choose between [dcbDecider] and this by the type a lambda returns.
+ * A boundary that names event classes runs on the blocking application services only. A reactor service throws
+ * [IllegalStateException] for it, so a decider that a reactor service runs keeps [dcbDecider].
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
+ */
+fun <C : Any, S, E : Any> dcbDeciderWithBoundary(decider: Decider<C, S, E>, boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
+    DcbDecider.fromBoundary(decider, { c -> boundary(c) }, TagGenerator { e -> tags(e) })
 
 /**
  * Builds a [DcbDecider] directly from decision parts plus its DCB [criteria] and [tags], without naming an
@@ -45,6 +61,24 @@ fun <C : Any, S, E : Any> dcbDecider(
 ): DcbDecider<C, S, E> = dcbDecider(decider(initialState, decide, evolve, isTerminal), criteria, tags)
 
 /**
+ * Builds a [DcbDecider] directly from decision parts plus its [boundary] and [tags], without naming an intermediate
+ * [Decider]. The boundary is built the way [DcbDecider.fromBoundary] builds it, and a boundary that names event classes
+ * runs on the blocking application services only.
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
+ */
+fun <C : Any, S, E : Any> dcbDeciderWithBoundary(
+    initialState: S,
+    decide: (C, S) -> List<E>,
+    evolve: (S, E) -> S,
+    boundary: (C) -> DecisionBoundary<out E>,
+    tags: (E) -> Set<Tag>,
+    isTerminal: (S) -> Boolean = { false },
+): DcbDecider<C, S, E> = dcbDeciderWithBoundary(decider(initialState, decide, evolve, isTerminal), boundary, tags)
+
+/**
  * Wraps this [Decider] with the DCB [criteria] (the read boundary for a command) and [tags] (the tags for events it
  * emits) it needs to run against a DCB event store, producing a [DcbDecider].
  */
@@ -52,9 +86,21 @@ fun <C : Any, S, E : Any> Decider<C, S, E>.toDcb(criteria: (C) -> DcbCriteria, t
     dcbDecider(this, criteria, tags)
 
 /**
+ * Wraps this [Decider] with its [boundary] (the read boundary for a command) and [tags] (the tags for events it emits),
+ * producing a [DcbDecider] that the application service resolves with its own converter. A boundary that names event
+ * classes runs on the blocking application services only, see [dcbDeciderWithBoundary].
+ *
+ * The converter's `getCloudEventType` must return the type string the converter writes for every class the boundary
+ * names, because the store filters by type before it converts. The two-argument `GenericCloudEventConverter` returns
+ * the simple class name, so a converter that writes another type string needs the three-argument constructor.
+ */
+fun <C : Any, S, E : Any> Decider<C, S, E>.toDcbWithBoundary(boundary: (C) -> DecisionBoundary<out E>, tags: (E) -> Set<Tag>): DcbDecider<C, S, E> =
+    dcbDeciderWithBoundary(this, boundary, tags)
+
+/**
  * Combine two feature DcbDeciders into one whose state is the [Pair] of their states, mirroring the [Decider] two-ary
  * [compose][org.occurrent.dsl.decider.compose]. The deciders are adapted to the shared command type [C] and event type
- * [E] for you. The combined criteria is the union of the boundaries of whichever of [first]/[second] recognizes the
+ * [E] for you. The combined boundary is the union of the boundaries of whichever of [first]/[second] recognizes the
  * command, and the combined tags is the union of tags contributed by whichever recognizes the event.
  */
 inline fun <C : Any, reified C1 : C, S1, reified E1 : E, reified C2 : C, S2, reified E2 : E, E : Any> compose(
@@ -62,12 +108,12 @@ inline fun <C : Any, reified C1 : C, S1, reified E1 : E, reified C2 : C, S2, rei
     second: DcbDecider<C2, S2, E2>
 ): DcbDecider<C, Pair<S1, S2>, E> {
     val combinedDecider: Decider<C, Pair<S1, S2>, E> = decidersCompose(first.decider(), second.decider())
-    val combinedCriteria: (C) -> DcbCriteria? = { c ->
-        val parts = listOfNotNull(
-            if (c is C1) first.criteria().apply(c) else null,
-            if (c is C2) second.criteria().apply(c) else null
+    val combinedBoundary: (C) -> DecisionBoundary<E>? = { c ->
+        val parts = listOfNotNull<DecisionBoundary<out E>>(
+            if (c is C1) first.boundary().apply(c) else null,
+            if (c is C2) second.boundary().apply(c) else null
         )
-        if (parts.isEmpty()) null else DcbCriteria.anyOf(parts)
+        if (parts.isEmpty()) null else DecisionBoundary.anyOf<E>(parts)
     }
     val combinedTags = TagGenerator<E> { e ->
         buildSet {
@@ -75,7 +121,7 @@ inline fun <C : Any, reified C1 : C, S1, reified E1 : E, reified C2 : C, S2, rei
             if (e is E2) addAll(second.tags().tags(e))
         }
     }
-    return DcbDecider.from(combinedDecider, combinedCriteria, combinedTags)
+    return DcbDecider.fromBoundary(combinedDecider, combinedBoundary, combinedTags)
 }
 
 /**
@@ -97,13 +143,13 @@ inline fun <C : Any, reified C1 : C, S1, reified E1 : E, reified C2 : C, S2, rei
     third: DcbDecider<C3, S3, E3>
 ): DcbDecider<C, Triple<S1, S2, S3>, E> {
     val combinedDecider: Decider<C, Triple<S1, S2, S3>, E> = decidersCompose(first.decider(), second.decider(), third.decider())
-    val combinedCriteria: (C) -> DcbCriteria? = { c ->
-        val parts = listOfNotNull(
-            if (c is C1) first.criteria().apply(c) else null,
-            if (c is C2) second.criteria().apply(c) else null,
-            if (c is C3) third.criteria().apply(c) else null
+    val combinedBoundary: (C) -> DecisionBoundary<E>? = { c ->
+        val parts = listOfNotNull<DecisionBoundary<out E>>(
+            if (c is C1) first.boundary().apply(c) else null,
+            if (c is C2) second.boundary().apply(c) else null,
+            if (c is C3) third.boundary().apply(c) else null
         )
-        if (parts.isEmpty()) null else DcbCriteria.anyOf(parts)
+        if (parts.isEmpty()) null else DecisionBoundary.anyOf<E>(parts)
     }
     val combinedTags = TagGenerator<E> { e ->
         buildSet {
@@ -112,7 +158,7 @@ inline fun <C : Any, reified C1 : C, S1, reified E1 : E, reified C2 : C, S2, rei
             if (e is E3) addAll(third.tags().tags(e))
         }
     }
-    return DcbDecider.from(combinedDecider, combinedCriteria, combinedTags)
+    return DcbDecider.fromBoundary(combinedDecider, combinedBoundary, combinedTags)
 }
 
 /**

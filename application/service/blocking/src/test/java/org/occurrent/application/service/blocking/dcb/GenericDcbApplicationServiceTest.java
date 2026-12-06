@@ -137,6 +137,35 @@ class GenericDcbApplicationServiceTest {
         assertThat(attempts).hasValue(5);
     }
 
+    @Test
+    void getCloudEventType_returns_what_the_cloud_event_converter_returns_for_the_class() {
+        CloudEventConverter<DomainEvent> delegate = converter();
+        CloudEventConverter<DomainEvent> prefixingConverter = new CloudEventConverter<>() {
+            @Override
+            public CloudEvent toCloudEvent(DomainEvent domainEvent) {
+                return delegate.toCloudEvent(domainEvent);
+            }
+
+            @Override
+            public DomainEvent toDomainEvent(CloudEvent cloudEvent) {
+                return delegate.toDomainEvent(cloudEvent);
+            }
+
+            @Override
+            public String getCloudEventType(Class<? extends DomainEvent> type) {
+                return "custom." + type.getSimpleName();
+            }
+        };
+        GenericDcbApplicationService<DomainEvent> applicationService = new GenericDcbApplicationService<>(
+                new InMemoryEventStore(),
+                prefixingConverter,
+                event -> Set.of(Tag.parse(event.name())));
+
+        String type = applicationService.getCloudEventType(NameDefined.class);
+
+        assertThat(type).isEqualTo("custom.NameDefined");
+    }
+
     private static CloudEventConverter<DomainEvent> converter() {
         return new CloudEventConverter<>() {
             @Override

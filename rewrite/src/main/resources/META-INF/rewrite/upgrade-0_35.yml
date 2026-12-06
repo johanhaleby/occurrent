@@ -21,6 +21,7 @@ description: >-
   Migrates an application from Occurrent 0.34.0 to 0.35.0. See doc/migration/upgrading-to-0.35.0.md for what
   the release changes.
 recipeList:
+  - org.occurrent.MigrateDcbDeciderConstructor_0_35
   - org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35
   - org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35
   - org.occurrent.MoveAttemptNotMade_0_35

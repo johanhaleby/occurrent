@@ -1,0 +1,28 @@
+#
+# Copyright 2026 Johan Haleby
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#        http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+---
+type: specs.openrewrite.org/v1beta/recipe
+name: org.occurrent.MigrateDcbDeciderConstructor_0_35
+displayName: Replace the canonical DcbDecider constructor with DcbDecider.from
+description: >-
+  DcbDecider's second component is a Function<C, DecisionBoundary<E>> named boundary now (ADR 188), so a DcbCriteria
+  function passed to the canonical constructor stops compiling. Rewrites new DcbDecider<>(decider, criteria, tags)
+  into DcbDecider.from(decider, criteria, tags), which takes the same arguments and reads, appends and keys snapshots
+  with the same DcbCriteria. Explicit type arguments move to the call. A record pattern on DcbDecider is left alone, and
+  a call that already compiles against the 0.35.0 constructor is left as it is. Java only. See
+  doc/migration/upgrading-to-0.35.0.md.
+recipeList:
+  - org.occurrent.rewrite.MigrateDcbDeciderConstructor

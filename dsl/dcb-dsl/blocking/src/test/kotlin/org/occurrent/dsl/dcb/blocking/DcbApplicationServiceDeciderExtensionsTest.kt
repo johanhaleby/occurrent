@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertAll
 import org.occurrent.application.converter.CloudEventConverter
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService
 import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationService
 import org.occurrent.application.service.dcb.TagGenerator
@@ -34,7 +35,12 @@ import org.occurrent.domain.DomainEvent
 import org.occurrent.domain.NameDefined
 import org.occurrent.domain.NameWasChanged
 import org.occurrent.dsl.dcb.DcbDecider
+import org.occurrent.dsl.dcb.DecisionBoundary
+import org.occurrent.dsl.dcb.dcbDecider
+import org.occurrent.dsl.dcb.dcbDeciderWithBoundary
+import org.occurrent.dsl.dcb.decisionBoundary
 import org.occurrent.dsl.dcb.toDcb
+import org.occurrent.dsl.dcb.toDcbWithBoundary
 import org.occurrent.dsl.decider.Decider
 import org.occurrent.dsl.decider.decider
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents
@@ -228,6 +234,128 @@ class DcbApplicationServiceDeciderExtensionsTest {
             { assertThat(readNullFoldEvents()).`as`("both events appended, including the one decided while the state was null").hasSize(2) }
         )
     }
+
+    @Test
+    fun dcbDecider_with_a_boundary_reads_the_events_of_the_named_classes_through_executeAndReturnDecision() {
+        append(NameDefined("event-0", time, "name", "Jane Doe"))
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+
+        val decision = applicationService.executeAndReturnDecision(ChangeName("John Doe"), dcbDecider)
+
+        assertThat(decision.state).isEqualTo("John Doe")
+        assertThat(readNameEvents("name")).containsExactly(
+            NameDefined("event-0", time, "name", "Jane Doe"),
+            NameWasChanged("event-2", time, "name", "John Doe")
+        )
+    }
+
+    @Test
+    fun dcbDecider_from_an_initial_state_with_a_boundary_runs_through_execute_and_executeAndReturnState() {
+        val dcbDecider = dcbDeciderWithBoundary(
+            initialState = "",
+            decide = { command: NameCommand, state: String ->
+                when (command) {
+                    is DefineName -> if (state.isEmpty()) listOf(NameDefined("event-1", time, "name", command.name)) else emptyList()
+                    is ChangeName -> listOf(NameWasChanged("event-2", time, "name", command.name))
+                    NoOp -> emptyList()
+                }
+            },
+            evolve = { _: String, event: DomainEvent -> event.name() },
+            boundary = { _: NameCommand -> classBasedNameBoundary() },
+            tags = { event: DomainEvent -> setOf(tagFor(event)) }
+        )
+
+        val result = applicationService.execute(listOf(DefineName("Jane Doe"), ChangeName("John Doe")), dcbDecider)
+        val state = applicationService.executeAndReturnState(NoOp, dcbDecider)
+
+        assertThat(result).isNotNull()
+        assertThat(state).isEqualTo("John Doe")
+        assertThat(readNameEvents("name")).containsExactly(
+            NameDefined("event-1", time, "name", "Jane Doe"),
+            NameWasChanged("event-2", time, "name", "John Doe")
+        )
+    }
+
+    @Test
+    fun toDcb_with_a_boundary_runs_through_executeAndReturnEvents() {
+        append(NameDefined("event-0", time, "name", "Jane Doe"))
+        val dcbDecider = nameDecider().toDcbWithBoundary(boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+
+        val events = applicationService.executeAndReturnEvents(ChangeName("John Doe"), dcbDecider)
+
+        assertThat(events).containsExactly(NameWasChanged("event-2", time, "name", "John Doe"))
+        assertThat(readNameEvents("name")).hasSize(2)
+    }
+
+    @Test
+    fun decider_over_a_narrower_event_type_with_a_boundary_reads_the_events_of_the_named_classes() {
+        append(NameDefined("event-0", time, "name", "Jane Doe"))
+        val narrowDecider: Decider<DefineName, String?, NameDefined> = decider(
+            initialState = null,
+            decide = { command, _ -> listOf(NameDefined("event-1", time, "name", command.name)) },
+            evolve = { _, event -> event.name() }
+        )
+        val narrowDcbDecider = narrowDecider.toDcbWithBoundary(
+            boundary = { decisionBoundary<NameDefined> { events<NameDefined> { taggedWith(Tag.of("name", "name")) } } },
+            tags = { event -> setOf(tagFor(event)) }
+        )
+
+        val decision = applicationService.executeAndReturnDecision(DefineName("John Doe"), narrowDcbDecider)
+
+        assertThat(decision.state).isEqualTo("John Doe")
+        assertThat(decision.events).containsExactly(NameDefined("event-1", time, "name", "John Doe"))
+    }
+
+    @Test
+    fun a_positional_lambda_returning_a_criteria_picks_the_criteria_overload() {
+        val criteria = nameQuery("name")
+        val noTags: (DomainEvent) -> Set<Tag> = { emptySet() }
+
+        val dcbDecider = dcbDecider(nameDecider(), { _: NameCommand -> criteria }, noTags)
+
+        assertThat(dcbDecider.boundary().apply(DefineName("Jane Doe"))).isEqualTo(DecisionBoundary.of<DomainEvent>(criteria))
+    }
+
+    @Test
+    fun a_positional_lambda_returning_a_boundary_is_passed_to_dcbDeciderWithBoundary() {
+        val boundary = DecisionBoundary.events<DomainEvent>(NameDefined::class.java)
+        val noTags: (DomainEvent) -> Set<Tag> = { emptySet() }
+
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), { _: NameCommand -> boundary }, noTags)
+
+        assertThat(dcbDecider.boundary().apply(DefineName("Jane Doe"))).isSameAs(boundary)
+    }
+
+    @Test
+    fun a_class_based_boundary_is_resolved_with_the_cloud_event_type_of_the_services_converter() {
+        val prefixedConverter = JacksonCloudEventConverter.Builder<DomainEvent>(ObjectMapper(), URI.create("urn:test"))
+            .idMapper(DomainEvent::eventId)
+            .typeMapper(object : CloudEventTypeMapper<DomainEvent> {
+                override fun getCloudEventType(type: Class<out DomainEvent>): String = "custom:" + type.name
+
+                @Suppress("UNCHECKED_CAST")
+                override fun <E : DomainEvent> getDomainEventType(cloudEventType: String): Class<E> =
+                    Class.forName(cloudEventType.removePrefix("custom:")) as Class<E>
+            })
+            .build()
+        val service = GenericDcbApplicationService(
+            eventStore,
+            prefixedConverter,
+            { event: DomainEvent -> setOf(tagFor(event)) },
+            GenericDcbApplicationService.defaultRetryStrategy()
+        )
+        val existing = NameDefined("event-0", time, "name", "Jane Doe")
+        eventStore.append(prefixedConverter.toCloudEvents(listOf(existing)).map { DcbCloudEvents.withTags(it, setOf(Tag.of("name", "name"))) })
+        val dcbDecider = dcbDeciderWithBoundary(nameDecider(), boundary = { classBasedNameBoundary() }, tags = { event -> setOf(tagFor(event)) })
+
+        val result = service.execute(DefineName("Jane Doe"), dcbDecider)
+
+        assertThat(result).isNull()
+        assertThat(prefixedConverter.toDomainEvents(eventStore.read(nameQuery("name")).stream()).toList()).containsExactly(existing)
+    }
+
+    private fun classBasedNameBoundary(): DecisionBoundary<DomainEvent> =
+        decisionBoundary { events<NameDefined, NameWasChanged> { taggedWith(Tag.of("name", "name")) } }
 
     // executeAndReturnState returns the state directly and cannot carry null, so this decider uses a non-null String, with an empty string for "no name yet".
     private fun nameDecider(): Decider<NameCommand, String, DomainEvent> =

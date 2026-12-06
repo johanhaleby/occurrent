@@ -32,6 +32,10 @@ import static org.occurrent.rewrite.DcbMarkerVersionsStubs.DCB_EVENT_STREAM;
 import static org.occurrent.rewrite.DcbMarkerVersionsStubs.DCB_MARKER_VERSIONS;
 import static org.occurrent.rewrite.DcbMarkerVersionsStubs.DCB_READ_OPTIONS;
 import static org.occurrent.rewrite.DcbMarkerVersionsStubs.POSITION_RANGE;
+import static org.occurrent.rewrite.DcbDeciderStubs.DCB_CRITERIA;
+import static org.occurrent.rewrite.DcbDeciderStubs.DCB_DECIDER;
+import static org.occurrent.rewrite.DcbDeciderStubs.DECIDER;
+import static org.occurrent.rewrite.DcbDeciderStubs.TAG_GENERATOR;
 import static org.occurrent.rewrite.NativeMongoSubscriptionStubs.NATIVE_MONGO_SUBSCRIPTION;
 import static org.openrewrite.java.Assertions.java;
 
@@ -46,14 +50,16 @@ import static org.openrewrite.java.Assertions.java;
  */
 class UpgradeToOccurrent_0_35Test implements RewriteTest {
 
-    private static final String DCB_MARKER_VERSIONS_RECORD_PATTERN = "org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35";
+    private static final String DCB_DECIDER_CONSTRUCTOR = "org.occurrent.MigrateDcbDeciderConstructor_0_35";
+    private static final String DCB_MARKER_VERSIONS_RECORD_PATTERN ="org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35";
     private static final String NATIVE_MONGO_SUBSCRIPTION_RECORD_PATTERN = "org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35";
     private static final String SPRING_BOOT_COMMON_TO_INTERNAL = "org.occurrent.MoveSpringBootCommonTypesToInternal_0_35";
 
     @Override
     public void defaults(RecipeSpec spec) {
         spec.parser(JavaParser.fromJavaVersion().dependsOn(APPEND_ID, CLOUD_EVENT, POSITION_RANGE, DCB_CONSISTENCY_TOKEN,
-                        DCB_MARKER_VERSIONS, DCB_APPEND_RESULT, DCB_EVENT_STREAM, DCB_READ_OPTIONS, NATIVE_MONGO_SUBSCRIPTION))
+                        DCB_MARKER_VERSIONS, DCB_APPEND_RESULT, DCB_EVENT_STREAM, DCB_READ_OPTIONS, NATIVE_MONGO_SUBSCRIPTION,
+                        DECIDER, TAG_GENERATOR, DCB_CRITERIA, DCB_DECIDER))
                 .typeValidationOptions(TypeValidation.builder().identifiers(false).build());
     }
 
@@ -63,6 +69,64 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
 
         assertThat(recipe.validate().isValid()).isTrue();
         assertThat(recipe.getName()).isEqualTo("org.occurrent.UpgradeToOccurrent_0_35");
+    }
+
+    @Test
+    void theRecipeListsTheDcbDeciderConstructorSubRecipe() {
+        Recipe recipe = activate("org.occurrent.UpgradeToOccurrent_0_35");
+
+        assertThat(recipe.getRecipeList()).extracting(Recipe::getName).contains(DCB_DECIDER_CONSTRUCTOR);
+    }
+
+    @Test
+    void theDcbDeciderConstructorSubRecipeLoadsAndValidates() {
+        Recipe recipe = activate(DCB_DECIDER_CONSTRUCTOR);
+
+        assertThat(recipe.validate().isValid()).isTrue();
+        assertThat(recipe.getName()).isEqualTo(DCB_DECIDER_CONSTRUCTOR);
+        assertThat(recipe.getRecipeList()).extracting(Recipe::getName)
+                .containsExactly("org.occurrent.rewrite.MigrateDcbDeciderConstructor");
+    }
+
+    @Test
+    void replacesTheDcbDeciderConstructorWithFrom() {
+        rewriteRun(
+                spec -> spec.recipe(activate("org.occurrent.UpgradeToOccurrent_0_35")),
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.application.service.dcb.TagGenerator;
+                        import org.occurrent.dsl.dcb.DcbDecider;
+                        import org.occurrent.dsl.decider.Decider;
+                        import org.occurrent.eventstore.api.dcb.DcbCriteria;
+
+                        import java.util.function.Function;
+
+                        class Deciders {
+                            DcbDecider<String, Integer, Object> build(Decider<String, Integer, Object> decider, Function<String, DcbCriteria> criteria, TagGenerator<Object> tags) {
+                                return new DcbDecider<>(decider, criteria, tags);
+                            }
+                        }
+                        """,
+                        """
+                        package com.example;
+
+                        import org.occurrent.application.service.dcb.TagGenerator;
+                        import org.occurrent.dsl.dcb.DcbDecider;
+                        import org.occurrent.dsl.decider.Decider;
+                        import org.occurrent.eventstore.api.dcb.DcbCriteria;
+
+                        import java.util.function.Function;
+
+                        class Deciders {
+                            DcbDecider<String, Integer, Object> build(Decider<String, Integer, Object> decider, Function<String, DcbCriteria> criteria, TagGenerator<Object> tags) {
+                                return DcbDecider.from(decider, criteria, tags);
+                            }
+                        }
+                        """
+                )
+        );
     }
 
     @Test

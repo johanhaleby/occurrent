@@ -31,7 +31,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Ready-made {@link CommandDispatcher}s, the DCB twin of {@code org.occurrent.command.CommandDispatchers}. A {@link DcbDecider}
- * already carries its own {@code DcbCriteria} read boundary and {@code TagGenerator}, so unlike the stream-based
+ * already has its own {@code DecisionBoundary} read boundary and {@code TagGenerator}, so unlike the stream-based
  * {@code CommandDispatchers.decider(...)} there is no separate stream id resolver to supply.
  */
 public final class DcbCommandDispatchers {
@@ -56,8 +56,9 @@ public final class DcbCommandDispatchers {
      * boundary is derived exactly once, when the batch is grouped, and the run is then executed under the boundary
      * that grouped it.
      * <p>
-     * Boundaries are compared by value, and one built from the same criteria in a different order counts as a
-     * different boundary, which costs an extra append and never merges two that differ.
+     * Boundaries are compared by value, as the {@link DcbCriteria} that {@code applicationService} resolves them to with
+     * {@link DcbDeciderApplicationService#criteriaFor(Object, DcbDecider)}. One built from the same criteria in a
+     * different order counts as a different boundary, which costs an extra append and never merges two that differ.
      *
      * @param applicationService the DCB decider-backed application service to execute against
      * @param dcbDecider         the decider handling the commands, including its read boundary and tags
@@ -77,7 +78,7 @@ public final class DcbCommandDispatchers {
 
             @Override
             public void dispatchAll(List<C> commands) {
-                CommandGrouping.forEachRun(commands, dcbDecider::criteriaFor,
+                CommandGrouping.forEachRun(commands, command -> applicationService.criteriaFor(command, dcbDecider),
                         (criteria, group) -> applicationService.execute(criteria, group, dcbDecider));
             }
         };

@@ -20,12 +20,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.*;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
+import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
 import org.occurrent.application.service.blocking.dcb.DcbApplicationService;
 import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationService;
 import org.occurrent.command.CommandDispatcher;
 import org.occurrent.dsl.dcb.DcbDecider;
+import org.occurrent.dsl.dcb.DecisionBoundary;
 import org.occurrent.dsl.dcb.blocking.DcbDeciderApplicationService;
 import org.occurrent.dsl.decider.Decider;
+import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -116,6 +119,93 @@ class DcbCommandDispatchersTest {
             DcbDecider<OrderCommand, Boolean, OrderEvent> dcbDecider =
                     DcbDecider.from(shipOnce, command -> orderQuery(command.orderId()), event -> Set.of(tagFor(event)));
             return DcbCommandDispatchers.decider(deciderApplicationService, dcbDecider);
+        }
+
+        /** Same decider as above, but its boundary names the event class instead of holding a criteria. */
+        private CommandDispatcher<OrderCommand> classBasedDispatcher() {
+            Decider<OrderCommand, Boolean, OrderEvent> shipOnce = Decider.create(
+                    Boolean.FALSE,
+                    (OrderCommand command, Boolean alreadyShipped) -> {
+                        if (command instanceof ExplodeOrder) {
+                            throw new IllegalStateException("boom");
+                        }
+                        return alreadyShipped ? List.of() : List.of(new OrderShipped(command.orderId()));
+                    },
+                    (state, event) -> Boolean.TRUE
+            );
+            DcbDecider<OrderCommand, Boolean, OrderEvent> dcbDecider = DcbDecider.fromBoundary(
+                    shipOnce,
+                    (OrderCommand command) -> DecisionBoundary.<OrderEvent>events(OrderShipped.class).taggedWith(Tag.of("order", command.orderId())),
+                    event -> Set.of(tagFor(event)));
+            return DcbCommandDispatchers.decider(deciderApplicationService, dcbDecider);
+        }
+
+        @Test
+        void a_run_of_commands_whose_boundary_names_event_classes_becomes_a_single_atomic_append() {
+            // Given a run of two commands that resolve to the same criteria, whose second one the decider rejects
+            List<OrderCommand> commands = List.of(new ShipOrder("order-20"), new ExplodeOrder("order-20"));
+
+            // When
+            assertThatThrownBy(() -> classBasedDispatcher().dispatchAll(commands)).isInstanceOf(IllegalStateException.class).hasMessage("boom");
+
+            // Then nothing was appended, so the two were grouped by the criteria their boundaries resolve to
+            assertThat(readEvents("order-20")).isEmpty();
+        }
+
+        @Test
+        void a_boundary_naming_event_classes_is_resolved_with_the_cloud_event_type_of_the_services_converter() {
+            // Given a converter that writes every type under a prefix, and an order that is already shipped
+            CloudEventConverter<OrderEvent> prefixedConverter = new JacksonCloudEventConverter.Builder<OrderEvent>(new ObjectMapper(), URI.create("urn:test"))
+                    .typeMapper(new CloudEventTypeMapper<>() {
+                        @Override
+                        public String getCloudEventType(Class<? extends OrderEvent> type) {
+                            return "custom:" + type.getName();
+                        }
+
+                        @Override
+                        @SuppressWarnings("unchecked")
+                        public <E extends OrderEvent> Class<E> getDomainEventType(String cloudEventType) {
+                            try {
+                                return (Class<E>) Class.forName(cloudEventType.substring("custom:".length()));
+                            } catch (ClassNotFoundException e) {
+                                throw new IllegalStateException(e);
+                            }
+                        }
+                    })
+                    .build();
+            DcbApplicationService<OrderEvent> prefixedService = new GenericDcbApplicationService<>(
+                    eventStore, prefixedConverter, event -> Set.of(tagFor(event)), GenericDcbApplicationService.defaultRetryStrategy());
+            eventStore.append(prefixedConverter.toCloudEvents(List.of(new OrderShipped("order-23"))).stream()
+                    .map(event -> DcbCloudEvents.withTags(event, Set.of(Tag.of("order", "order-23")))).toList());
+            Decider<OrderCommand, Boolean, OrderEvent> shipOnce = Decider.create(
+                    Boolean.FALSE,
+                    (OrderCommand command, Boolean alreadyShipped) -> alreadyShipped ? List.of() : List.of(new OrderShipped(command.orderId())),
+                    (state, event) -> Boolean.TRUE
+            );
+            DcbDecider<OrderCommand, Boolean, OrderEvent> dcbDecider = DcbDecider.fromBoundary(
+                    shipOnce,
+                    (OrderCommand command) -> DecisionBoundary.<OrderEvent>events(OrderShipped.class).taggedWith(Tag.of("order", command.orderId())),
+                    event -> Set.of(tagFor(event)));
+            CommandDispatcher<OrderCommand> dispatcher = DcbCommandDispatchers.decider(new DcbDeciderApplicationService<>(prefixedService), dcbDecider);
+
+            // When
+            dispatcher.dispatchAll(List.of(new ShipOrder("order-23"), new ShipOrder("order-23")));
+
+            // Then the boundary found the shipped order, so nothing was appended
+            assertThat(prefixedConverter.toDomainEvents(eventStore.read(orderQuery("order-23")).stream()).toList()).containsExactly(new OrderShipped("order-23"));
+        }
+
+        @Test
+        void commands_whose_boundaries_name_event_classes_but_resolve_to_different_criteria_are_not_grouped() {
+            // Given order-21, order-22, then order-21 again, where the last one is rejected
+            List<OrderCommand> commands = List.of(new ShipOrder("order-21"), new ShipOrder("order-22"), new ExplodeOrder("order-21"));
+
+            // When
+            assertThatThrownBy(() -> classBasedDispatcher().dispatchAll(commands)).isInstanceOf(IllegalStateException.class).hasMessage("boom");
+
+            // Then the first two were appended separately
+            assertThat(readEvents("order-21")).containsExactly(new OrderShipped("order-21"));
+            assertThat(readEvents("order-22")).containsExactly(new OrderShipped("order-22"));
         }
 
         @Test

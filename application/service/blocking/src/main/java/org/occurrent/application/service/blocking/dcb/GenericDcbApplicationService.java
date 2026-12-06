@@ -290,6 +290,16 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         return eventStore instanceof DcbAppendConfirmation confirmation && confirmation.isConfirmed(appendResult);
     }
 
+    /**
+     * Returns the CloudEvent type the {@link CloudEventConverter} of this service gives for {@code type}, with
+     * {@link CloudEventConverter#getCloudEventType(Class)}.
+     */
+    @Override
+    public String getCloudEventType(Class<? extends E> type) {
+        Objects.requireNonNull(type, "type cannot be null");
+        return cloudEventConverter.getCloudEventType(type);
+    }
+
     // The domain failure reaches the caller even when asking the executor fails too
     private boolean isTransactionalInside(Throwable failure) {
         try {

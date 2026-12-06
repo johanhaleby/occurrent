@@ -4,7 +4,8 @@ Date: 2026-07-07
 
 ## Status
 
-Accepted
+Accepted. From 0.35.0 the read boundary is a `Function<C, DecisionBoundary<E>>` rather than a `Function<C, DcbCriteria>`,
+see [ADR 188](0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).
 
 ## Context
 
