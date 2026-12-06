@@ -290,12 +290,26 @@ public abstract class KafkaTestSupport {
      */
     protected void publishCloudEvent(String recordTopic, @Nullable Integer partition, @Nullable String key, CloudEvent cloudEvent,
                                       Map<String, String> extraHeaders) {
+        publishCloudEvent(recordTopic, partition, null, key, cloudEvent, extraHeaders);
+    }
+
+    /**
+     * As {@link #publishCloudEvent(String, String, CloudEvent)}, with the record's own timestamp set to
+     * {@code timestampMillis} rather than the producer's clock, for a test that places a record on either side of a
+     * time-based position such as {@code auto.offset.reset=by_duration}.
+     */
+    protected void publishCloudEventWithTimestamp(String recordTopic, long timestampMillis, @Nullable String key, CloudEvent cloudEvent) {
+        publishCloudEvent(recordTopic, null, timestampMillis, key, cloudEvent, Map.of());
+    }
+
+    private void publishCloudEvent(String recordTopic, @Nullable Integer partition, @Nullable Long timestampMillis, @Nullable String key,
+                                   CloudEvent cloudEvent, Map<String, String> extraHeaders) {
         Map<String, Object> producerConfig = Map.of(
                 ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers(),
                 ProducerConfig.ACKS_CONFIG, "all");
         try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(producerConfig, new StringSerializer(), new ByteArraySerializer())) {
             ProducerRecord<String, byte[]> record = KafkaMessageFactory
-                    .<String>createWriter(recordTopic, partition, null, key)
+                    .<String>createWriter(recordTopic, partition, timestampMillis, key)
                     .writeBinary(cloudEvent);
             extraHeaders.forEach((headerKey, value) -> record.headers().add(headerKey, value.getBytes(StandardCharsets.UTF_8)));
             producer.send(record).get(10, TimeUnit.SECONDS);
