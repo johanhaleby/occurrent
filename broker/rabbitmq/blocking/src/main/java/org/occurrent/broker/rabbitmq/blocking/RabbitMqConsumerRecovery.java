@@ -133,7 +133,13 @@ public final class RabbitMqConsumerRecovery {
             }
             Registration created = new Registration();
             recovering.addRecoveryListener(created);
-            recovering.addConsumerRecoveryListener(created);
+            try {
+                recovering.addConsumerRecoveryListener(created);
+            } catch (Throwable e) {
+                // No removal is set, so detach() would leave the first listener on the connection
+                new RabbitMqTeardown(e).run(() -> recovering.removeRecoveryListener(created));
+                throw e;
+            }
             // Both removals run, also when the first throws.
             removal = () -> new RabbitMqTeardown(null)
                     .run(() -> recovering.removeRecoveryListener(created))

@@ -147,7 +147,17 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             return new RabbitMqDeliveryFailureAction(consumeChannel, policy, null, null, log, listener);
         }
         RabbitMqConfirmPublisher parkingPublisher = new RabbitMqConfirmPublisher(connection, PARK_ACKNOWLEDGEMENT_TIMEOUT);
-        return new RabbitMqDeliveryFailureAction(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener);
+        try {
+            return new RabbitMqDeliveryFailureAction(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener);
+        } catch (Throwable e) {
+            // The caller gets no action to close, so the publisher made for it is closed here
+            try {
+                parkingPublisher.close();
+            } catch (Throwable closeFailure) {
+                RabbitMqTeardown.attachSuppressed(e, closeFailure);
+            }
+            throw e;
+        }
     }
 
     /**

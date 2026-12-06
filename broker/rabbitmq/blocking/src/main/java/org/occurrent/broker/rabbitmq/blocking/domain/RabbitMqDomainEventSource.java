@@ -40,6 +40,8 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTeardown;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -59,11 +61,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -166,6 +170,13 @@ import static java.util.Objects.requireNonNull;
  * bindings before this source is built. The Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost
  * otherwise.
  * <p>
+ * <strong>The queue keeps what is published to it before the ready.</strong> This source consumes nothing until
+ * {@link DomainEventFeed#liveFeedReady()} on the feed has been accepted, so an event published to the queue before
+ * then waits on the queue until this source starts consuming. That holds in both topology modes: the queue has to
+ * exist and keep those events, or they are lost. A queue whose message TTL or length limit drops them before this
+ * source consumes them loses them. With {@code declareTopology(false)} the build checks with a passive declare that
+ * the queue exists, and fails when it is missing.
+ * <p>
  * <strong>A permanently failed catch-up stops this source, the same as {@link UnreadableLiveFilterException}.</strong>
  * Once the registered projection's own catch-up-then-live handover has failed, that failure never clears, so
  * {@link DomainEventFeed#acceptOrDeferCloudEvent(CloudEvent)} refuses every later event. This source asks the feed rather
@@ -246,6 +257,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final Duration closeTimeout;
     private final RabbitMqInboundMapper inboundMapper;
     private final RabbitMqSourceListenerCalls listener;
+    // The poll waits here until the build admits this source after its accepted ready, or abandons it
+    private final RabbitMqAdmissionGate gate;
 
     private final Lock consumeLock = new ReentrantLock();
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
@@ -313,10 +326,20 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 RabbitMqSourceListenerCalls.none());
     }
 
-    // The listener is the one failureAction was built with, so both report to the same one
+    // The listener is the one failureAction was built with, so both report to the same one. Admitted, since a source made
+    // here rather than by a build has no ready to wait for.
     RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
                                        Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
                                        RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener) {
+        this(feed, consumeChannel, queue, prefetchCount, pollInterval, failureAction, closeTimeout, inboundMapper, listener,
+                RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue));
+    }
+
+    private RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
+                                      Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
+                                      RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener,
+                                      RabbitMqAdmissionGate gate, ScheduledExecutorService scheduler) {
+        this.gate = gate;
         this.listener = listener;
         this.inboundMapper = inboundMapper;
         this.feed = feed;
@@ -325,15 +348,38 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.prefetchCount = prefetchCount;
         this.pollInterval = pollInterval;
         this.failureAction = failureAction;
-        this.scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "rabbitmq-domainevent-source-" + queue);
-            thread.setDaemon(true);
-            return thread;
-        });
+        this.scheduler = scheduler;
         this.worker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-" + queue, queue, log);
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
+    }
+
+    private static ScheduledExecutorService defaultPollScheduler(String queue) {
+        return Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "rabbitmq-domainevent-source-" + queue);
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    // Three volatile reads, no lock and no broker call. A source whose ready was accepted and that is closed or stopped
+    // for good answers with the failure build() throws, any other answers null.
+    private @Nullable RabbitMqSourceException stoppedAfterReady() {
+        boolean wasClosed = closed;
+        ShutdownSignalException signal = closedForGood;
+        if (!wasClosed && !permanentlyStopped && signal == null) {
+            return null;
+        }
+        String message = sourceName(queue) + " had its liveFeedReady() accepted by the feed, and has since "
+                + (wasClosed ? "been closed" : "stopped for good") + ". This build() opens no second source, since the "
+                + "feed's live feed fence has passed and refuses a second liveFeedReady(). Restart the application, or "
+                + "create a new feed and build every source on it before its catch-up starts.";
+        return signal == null ? new RabbitMqSourceException(message) : new RabbitMqSourceException(message, signal);
+    }
+
+    private static String sourceName(String queue) {
+        return "RabbitMqDomainEventSource on queue \"" + queue + "\"";
     }
 
     // Runs on a thread of the client, so it only records the close for the poll to act on
@@ -356,13 +402,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return new Builder<>(connection, feed, queue);
     }
 
-    private void start(Builder<E> builder, Set<RabbitMqDestination> destinations) {
+    private void start(Builder<E> builder, Set<RabbitMqDestination> destinations, RabbitMqBuildHolder<RabbitMqDomainEventSource<E>> holder) {
         try {
             if (builder.declareTopology) {
                 consumeChannel.queueDeclare(queue, true, false, false, null);
                 for (RabbitMqDestination destination : destinations) {
                     consumeChannel.queueBind(queue, destination.exchange(), destination.routingKey());
                 }
+            } else {
+                // A missing queue fails the build here rather than losing what is published before it exists
+                consumeChannel.queueDeclarePassive(queue);
             }
             consumeChannel.basicQos(prefetchCount);
         } catch (IOException e) {
@@ -379,9 +428,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     + "recovery with topology recovery turned off. Build the source with the AutorecoveringConnection itself.",
                     queue, consumeChannel.getClass().getName());
         }
+        // The first poll waits at the gate, so nothing is consumed before the ready below is accepted
         scheduler.scheduleWithFixedDelay(this::reconcileConsumption, 0, pollInterval.toMillis(), TimeUnit.MILLISECONDS);
-        // Last, so a declare or a bind that threw never tells the feed its queue is in place
-        feed.liveFeedReady();
+        // Last that can fail, so a declare or a bind that threw never tells the feed its queue is in place
+        try {
+            feed.liveFeedReady();
+        } catch (IllegalStateException refused) {
+            throw holder.terminal(new IllegalStateException(sourceName(queue) + ": " + refused.getMessage(), refused));
+        }
+        gate.admit();
     }
 
     // Coarse lifecycle control, per the class javadoc. Consumes only once a projection is registered and ready for
@@ -392,6 +447,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // permanent stop just cancelled once the lock finally freed, feeding a live event straight back into the same
     // permanently refused filter this exists to stop redelivering into.
     private void reconcileConsumption() {
+        // Abandoned, or interrupted by the scheduler's shutdown, ends this poll without consuming
+        if (!gate.awaitDecision()) {
+            return;
+        }
         try {
             consumeLock.lock();
             try {
@@ -937,6 +996,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
      * channel with an unacked delivery on it already requeues that delivery at the broker on its own, so skipping
      * this line would still leave nothing stuck. Doing it explicitly means a delivery this source is holding is
      * redelivered the instant this method runs rather than whenever the broker notices the channel is gone.
+     * <p>
+     * A source closed after its {@link DomainEventFeed#liveFeedReady()} was accepted is not built again by the
+     * {@link Builder#build()} that made it. A build that finds its source closed when its retry ends throws instead of
+     * returning it, see {@link Builder#build()}.
      */
     @Override
     public void close() {
@@ -1049,6 +1112,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         private RabbitMqInboundMapper inboundMapper = RabbitMqInboundMapper.cloudEventHeaders();
         private RabbitMqSourceListener listener = new RabbitMqSourceListener() {
         };
+        private @Nullable Supplier<ScheduledExecutorService> pollScheduler;
 
         private Builder(Connection connection, DomainEventFeed<E> feed, String queue) {
             this.connection = requireNonNull(connection, "connection cannot be null");
@@ -1105,6 +1169,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * {@code false}, building this source creates nothing, so whoever owns the topology must create the queue and
          * every binding before this source is built. The Topology paragraph of {@link RabbitMqCloudEventSource} says
          * what is lost otherwise.
+         * <p>
+         * With {@code false}, {@link #build()} checks that {@code queue} exists with a passive declare,
+         * {@code queueDeclarePassive}, which creates nothing. A missing queue fails the build, and the default
+         * {@link #retryStrategy(RetryStrategy)} does not retry the broker's {@code NOT_FOUND}. The user the
+         * {@code Connection} was opened with needs whatever permission the broker asks for a passive declare of that
+         * queue.
          */
         public Builder<E> declareTopology(boolean declareTopology) {
             this.declareTopology = declareTopology;
@@ -1177,8 +1247,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
         /**
          * How a broker briefly unreachable while {@link #build()} runs is retried before it throws. This retries
-         * only opening a channel, declaring topology, and setting QoS on the {@code Connection} this builder was
-         * given. It neither creates nor reconnects that {@code Connection}, so surviving anything past the very
+         * only opening a channel, declaring topology or checking that the queue exists, and setting QoS on the
+         * {@code Connection} this builder was given. It neither creates nor reconnects that {@code Connection}, so surviving anything past the very
          * first attempt needs that {@code Connection}'s own automatic recovery already enabled. Exponential backoff from
          * 100 ms up to 2 seconds by default, ten attempts in total, matching the shape
          * {@code AGENTS.md} sets for every component that talks to an external store, capped at that count because a
@@ -1195,6 +1265,18 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * the broker's state, and never any other {@link RuntimeException}, since that is a bug this retry cannot
          * fix by trying again. Passing a {@link RetryStrategy} here replaces that classification too, so a caller
          * that wants a different bound or a wider retry configures its own.
+         * <p>
+         * Whatever the strategy, three things are never retried. A {@link DomainEventFeed#liveFeedReady()} that the
+         * feed refuses ends the build, since every later attempt would be refused too. Once the feed has accepted an
+         * attempt's ready, that attempt's source is the build's source, and a later call of the strategy gets that
+         * same source back rather than a new one, or the failure of {@link #build()} when that source has been closed
+         * or has stopped for good since. And the retry ends when {@link #build()} ends, so a strategy that calls
+         * again after that opens nothing and gets an {@link IllegalStateException}.
+         * <p>
+         * {@link #build()} waits for the strategy's callbacks, such as its {@code onRetryableError}. A callback that
+         * waits for a catch-up on the same feed can wait forever, since that catch-up does not read the event store
+         * before a ready is accepted, and the ready comes from this build, which waits for the callback. Start the
+         * catch-up after {@link #build()} returns.
          */
         public Builder<E> retryStrategy(RetryStrategy retryStrategy) {
             this.retryStrategy = requireNonNull(retryStrategy, RetryStrategy.class.getSimpleName() + " cannot be null");
@@ -1222,6 +1304,28 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             return this;
         }
 
+        // Lets a test own the thread the poll runs on
+        Builder<E> pollScheduler(Supplier<ScheduledExecutorService> pollScheduler) {
+            this.pollScheduler = requireNonNull(pollScheduler, "pollScheduler cannot be null");
+            return this;
+        }
+
+        /**
+         * Builds the source, declares or checks its queue, and calls {@link DomainEventFeed#liveFeedReady()} on the
+         * feed as the last step that can fail. The source consumes nothing before that call was accepted.
+         * <p>
+         * When the feed refuses the call, because a catch-up on it has already read the event store, this throws an
+         * {@link IllegalStateException} whose message is this source's type and queue followed by the feed's own
+         * message, which says how to recover, with the feed's exception as its cause. The refusal is not retried.
+         * <p>
+         * When the source whose ready was accepted is found closed or stopped for good when the retry ends, this
+         * throws a {@link RabbitMqSourceException} that says which, carries the channel's shutdown signal as its
+         * cause when there is one, and builds no second source, since the feed would refuse its ready. Restart the
+         * application, or create a new feed and build every source on it before its catch-up starts.
+         * <p>
+         * With {@link #declareTopology(boolean) declareTopology(false)} a queue that does not exist fails the build
+         * with a {@link RabbitMqSourceException}.
+         */
         public RabbitMqDomainEventSource<E> build() {
             if (declareTopology && bindings == null && resolver == null) {
                 throw new IllegalStateException("A resolver(...), or explicit bindings(...), is required unless declareTopology(false) is set");
@@ -1238,26 +1342,39 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             // the channel, the failure action, the scheduler, before rethrowing, but not a durable queue
             // declaration or binding it already completed on the broker. Redeclaring those on the next attempt
             // is a safe no-op, since queueDeclare and queueBind succeed again, unchanged, against a queue or
-            // binding that already exists exactly as declared.
-            return retryStrategy.execute(() -> buildOnce(destinations));
+            // binding that already exists exactly as declared. The holder makes the calls serial, stores a refused
+            // ready so the retry ends on it, and hands back the source whose ready was accepted.
+            RabbitMqBuildHolder<RabbitMqDomainEventSource<E>> holder =
+                    new RabbitMqBuildHolder<>(sourceName(queue), RabbitMqDomainEventSource::stoppedAfterReady);
+            AtomicInteger attempts = new AtomicInteger();
+            Supplier<RabbitMqDomainEventSource<E>> supplier = holder.supplier(() -> buildOnce(destinations, holder, attempts.incrementAndGet()));
+            return holder.end(() -> retryStrategy.execute(supplier, holder.retryWhileNotTerminal()));
         }
 
         // Validated above, before opening anything: a failure past this point has a channel (and, under PARK, a
         // parking sink) already open, so every later failure path in this method closes what it opened rather
-        // than leaking it.
-        private RabbitMqDomainEventSource<E> buildOnce(Set<RabbitMqDestination> destinations) {
+        // than leaking it. A source admitted after its accepted ready is the build's and is never closed here.
+        private RabbitMqDomainEventSource<E> buildOnce(Set<RabbitMqDestination> destinations,
+                                                       RabbitMqBuildHolder<RabbitMqDomainEventSource<E>> holder, int attempt) {
             Channel channel = openChannel(connection);
             RabbitMqDeliveryFailureAction failureAction = null;
+            ScheduledExecutorService scheduler = null;
             RabbitMqDomainEventSource<E> source = null;
+            RabbitMqAdmissionGate gate = RabbitMqAdmissionGate.pending();
             try {
                 RabbitMqSourceListenerCalls listenerCalls = new RabbitMqSourceListenerCalls(listener, queue, log);
                 failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
+                scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();
                 source = new RabbitMqDomainEventSource<>(feed, channel, queue, prefetchCount, pollInterval, failureAction, closeTimeout,
-                        inboundMapper, listenerCalls);
-                source.start(this, destinations);
+                        inboundMapper, listenerCalls, gate, scheduler);
+                source.start(this, destinations, holder);
                 return source;
-            } catch (RuntimeException e) {
-                unwind(e, channel, failureAction, source);
+            } catch (Throwable e) {
+                if (source != null && gate.isAdmitted()) {
+                    holder.holdAdmitted(source);
+                } else {
+                    unwind(e, queue, attempt, gate, channel, failureAction, scheduler, source);
+                }
                 throw e;
             }
         }
@@ -1286,29 +1403,49 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             }
         }
 
-        // A step that fails is added to the failure build() is already throwing as suppressed instead of replacing it.
-        // The scheduler has no thread yet when start() fails, since nothing after scheduleWithFixedDelay(...) in it can throw,
-        // but shutting it down stays defensive against that ordering changing.
-        private void unwind(RuntimeException failure, Channel channel, @Nullable RabbitMqDeliveryFailureAction failureAction,
-                            @Nullable RabbitMqDomainEventSource<E> source) {
-            RabbitMqTeardown teardown = new RabbitMqTeardown(failure).run(() -> closeQuietly(channel));
+        // Closes what an attempt that was never admitted opened. Every step runs whatever the one before it did, and a
+        // step that fails is added to the attempt's failure as suppressed, so that failure stays the one thrown.
+        // Abandoning comes first, so a poll waiting at the gate returns without consuming. The poll can already be
+        // running when start() fails, after a refused ready or an Error, so the scheduler is shut down too.
+        private static void unwind(Throwable failure, String queue, int attempt, RabbitMqAdmissionGate gate, Channel channel,
+                                   @Nullable RabbitMqDeliveryFailureAction failureAction,
+                                   @Nullable ScheduledExecutorService scheduler, @Nullable RabbitMqDomainEventSource<?> source) {
+            RabbitMqTeardown teardown = new RabbitMqTeardown(failure)
+                    .run(gate::abandon)
+                    .run(() -> closeConsumeChannel(channel, queue, attempt, failure));
             if (failureAction != null) {
                 teardown.run(failureAction::close);
             }
+            if (scheduler != null) {
+                teardown.run(scheduler::shutdownNow);
+            }
             if (source != null) {
-                teardown.run(source.scheduler::shutdownNow);
                 teardown.run(source.worker::stopAcceptingWork);
                 teardown.run(source.consumerRecovery::detach);
             }
         }
 
-        // Best effort: build() is already failing for another reason by the time this runs, so a failure here is
-        // logged rather than allowed to replace the failure the caller actually asked about.
-        private static void closeQuietly(Channel channel) {
+        // A channel the broker already closed, after a 404 say, throws on close() too, so the note says what isOpen()
+        // answered. Logged as well as suppressed, since a retry that then succeeds shows the failure it sits on to no
+        // one but its error listener. A close that threw the attempt's own failure is only logged, since a note
+        // caused by that failure and suppressed on it would point back at itself.
+        private static void closeConsumeChannel(Channel channel, String queue, int attempt, Throwable failure) {
             try {
                 channel.close();
-            } catch (IOException | ShutdownSignalException | TimeoutException e) {
-                log.warn("Failed to close the source's channel while unwinding a failed build().", e);
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                boolean open = channel.isOpen();
+                log.warn("Failed to close the consume channel {} of attempt {} to build the domain event source on queue "
+                        + "\"{}\" while unwinding that attempt. isOpen() answered {} after the close threw.", channel, attempt,
+                        queue, open, e);
+                if (e == failure) {
+                    return;
+                }
+                throw new RabbitMqSourceException("Attempt " + attempt + " to build the domain event source on queue \""
+                        + queue + "\" failed to close its consume channel " + channel + " while unwinding. isOpen() answered "
+                        + open + " after the close threw.", e);
             }
         }
     }
