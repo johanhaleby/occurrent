@@ -5952,10 +5952,11 @@ constructor have the same JVM signature, so the library still links, and the cod
   that string passes the append condition. The converter has to decode the older string too. When the string
   `getCloudEventType` returns differs from the one the converter writes, `GenericDcbApplicationService` refuses the
   append.
-- **Reactor services.** A boundary of event classes runs on the blocking application services only. The reactor
-  `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve the boundary without a
-  converter, so a decider with event classes fails with `IllegalStateException` when the publisher is subscribed to.
-  Keep `DcbDecider.from(..)` and the other criteria forms for a decider that a reactor service runs.
+- **Reactor services.** A boundary of event classes runs on the reactor application services too. The reactor
+  `DcbApplicationService` has the same `getCloudEventType(Class)`, `GenericDcbApplicationService` answers it with its
+  converter, and the reactor `DcbDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService` resolve
+  the boundary with it. A reactor class that wraps a `DcbApplicationService` has to forward the method as well, or the
+  `Mono` fails with `UnsupportedOperationException` when it is subscribed to for a boundary of event classes.
 - **Kotlin modules compiled against 0.34.0.** The `execute` extensions and the two-decider, infix and three-decider
   `compose` functions for `DcbDecider` are `inline`, so a module compiled against 0.34.0 keeps their old bodies, which
   resolve the boundary without the application service. They throw `IllegalStateException` for a decider with event

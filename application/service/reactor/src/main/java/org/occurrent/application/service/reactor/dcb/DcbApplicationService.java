@@ -75,4 +75,23 @@ public interface DcbApplicationService<E> {
         Objects.requireNonNull(appendResult, "appendResult cannot be null");
         return Mono.just(false);
     }
+
+    /**
+     * Returns the CloudEvent type this service writes and reads for the event class {@code type}. A
+     * {@code DcbDecider} whose read boundary names event classes asks the service for their types with this method, so
+     * the decider doesn't need a converter. The answer is a plain value, not a {@link Mono}.
+     * <p>
+     * {@link GenericDcbApplicationService} answers with its converter. Unless an implementation overrides it, this
+     * throws an {@link UnsupportedOperationException}, so a class that wraps another {@code DcbApplicationService}
+     * should forward it to the wrapped service. A boundary built from a {@code DcbCriteria} never calls it.
+     *
+     * @param type the event class
+     * @return the CloudEvent type of {@code type}
+     */
+    default String getCloudEventType(Class<? extends E> type) {
+        Objects.requireNonNull(type, "type cannot be null");
+        throw new UnsupportedOperationException(getClass().getName() + " doesn't implement getCloudEventType(Class), so it can't give the CloudEvent type of " +
+                type.getName() + " named in a DcbDecider boundary. GenericDcbApplicationService answers it with its converter. If " + getClass().getSimpleName() +
+                " wraps another DcbApplicationService, forward getCloudEventType(Class) to it. A boundary built from a DcbCriteria never calls it.");
+    }
 }

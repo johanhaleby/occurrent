@@ -16,6 +16,7 @@
 
 package org.occurrent.dsl.dcb.reactor
 
+import org.occurrent.application.converter.typemapper.CloudEventTypeGetter
 import org.occurrent.application.service.dcb.TagGenerator
 import org.occurrent.application.service.reactor.dcb.DcbApplicationService
 import org.occurrent.application.service.reactor.dcb.DcbExecuteOptions
@@ -39,11 +40,25 @@ import reactor.core.publisher.Mono
  * it, is a programming error and throws [IllegalArgumentException] rather than being treated as a no-op, and a batch
  * that mixes a recognized and an unrecognized command throws that same unrecognized-command error rather than the
  * boundary-mismatch one, so the message points at the actual cause.
+ *
+ * A boundary that names event classes throws [IllegalStateException] here, since this has no application service to
+ * turn a class into a CloudEvent type. A Kotlin module compiled against 0.34.0 still calls this from its inlined
+ * `execute` bodies, so it has to be rebuilt before it gets a decider with such a boundary.
  */
 @PublishedApi
-// Bodies inlined by callers compiled against an earlier version call this, so its JVM signature must not change
+// Bodies inlined by callers compiled against an earlier version call this, so its JVM signature must not change.
+// It can't reach the application service, so a boundary that names event classes throws here
+@Suppress("DEPRECATION")
 internal fun <C : Any, E : Any> dcbCriteriaFor(commands: List<C>, dcbDecider: DcbDecider<C, *, E>): DcbCriteria =
     dcbDecider.criteriaFor(commands)
+
+/**
+ * Resolve the read boundary for [commands] from [dcbDecider] the way [dcbCriteriaFor] does, turning each event class the
+ * boundary names into a CloudEvent type with [DcbApplicationService.getCloudEventType] of this application service.
+ */
+@PublishedApi
+internal fun <C : Any, SubE : E, E : Any> DcbApplicationService<E>.decisionCriteriaFor(commands: List<C>, dcbDecider: DcbDecider<C, *, SubE>): DcbCriteria =
+    dcbDecider.criteriaFor(commands, CloudEventTypeGetter<SubE> { type -> getCloudEventType(type) })
 
 /**
  * Execute a decider command. The [dcbDecider] carries the DCB decision boundary and the tags for the events it emits.
@@ -70,7 +85,7 @@ inline fun <C : Any, S, reified SubE : E, E : Any> DcbApplicationService<E>.exec
     // Deferred so criteria resolution, and the IllegalArgumentException it may throw, happens per subscription rather
     // than eagerly when the Mono is built.
     return Mono.defer {
-        val criteria = dcbCriteriaFor(commands, dcbDecider)
+        val criteria = decisionCriteriaFor(commands, dcbDecider)
         val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
         val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
         val options = DcbExecuteOptions.options<E>().tagGenerator(tags)
@@ -100,7 +115,7 @@ inline fun <C : Any, S, reified SubE : E, E : Any> DcbApplicationService<E>.exec
     // The Java service resolves the criteria and creates the decision reference per subscription
     val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
     val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
-    return DcbDeciderApplicationService(this).executeAndReturnDecision(commands, DcbDecider.from(widened, dcbDecider.criteria(), tags))
+    return DcbDeciderApplicationService(this).executeAndReturnDecision(commands, DcbDecider.fromBoundary(widened, dcbDecider.boundary(), tags))
 }
 
 /**
@@ -123,7 +138,7 @@ inline fun <C : Any, S : Any, reified SubE : E, E : Any> DcbApplicationService<E
     // Delegated so the null state is refused inside the decider callback, before the append, as the Java service does
     val widened: Decider<C, S, E> = dcbDecider.decider().adaptEvents()
     val tags = TagGenerator<E> { event -> if (event is SubE) dcbDecider.tags().tags(event) else emptySet() }
-    return DcbDeciderApplicationService(this).executeAndReturnState(commands, DcbDecider.from(widened, dcbDecider.criteria(), tags))
+    return DcbDeciderApplicationService(this).executeAndReturnState(commands, DcbDecider.fromBoundary(widened, dcbDecider.boundary(), tags))
 }
 
 /**

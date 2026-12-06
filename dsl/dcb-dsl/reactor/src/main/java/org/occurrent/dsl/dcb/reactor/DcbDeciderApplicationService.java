@@ -37,9 +37,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code DcbApplicationServiceDeciderExtensions.kt}. Construct it once around an existing DCB application service and
  * call {@link #execute} with a command and a decider.
  * <p>
- * The {@code DcbDecider} carries all three pieces DCB execution needs: the decision function, the {@link DcbCriteria}
- * read boundary derived from the command, and the {@link org.occurrent.application.service.dcb.TagGenerator} for the
- * events it writes. The decision itself is synchronous, only the read and append are reactive.
+ * The {@code DcbDecider} holds all three pieces DCB execution needs: the decision function, the
+ * {@link org.occurrent.dsl.dcb.DecisionBoundary} read boundary derived from the command, and the
+ * {@link org.occurrent.application.service.dcb.TagGenerator} for the events it writes. This facade resolves the boundary
+ * to a {@link DcbCriteria} with {@link DcbApplicationService#getCloudEventType(Class)} of the wrapped application
+ * service. The decision itself is synchronous, only the read and append are reactive.
  * <p>
  * The decider's event type must be the same as the application service's event type {@code E}. A feature decider whose
  * event type is narrower than {@code E} should first be widened with {@link DcbDecider#adapt(DcbDecider, Class, Class)}
@@ -69,7 +71,29 @@ public final class DcbDeciderApplicationService<E> {
     public <C, S extends @Nullable Object> Mono<DcbAppendResult> execute(List<C> commands, DcbDecider<C, S, E> dcbDecider) {
         // Deferred so boundary resolution (and the IllegalArgumentException it may throw) happens per subscription
         // rather than eagerly when the Mono is built.
-        return Mono.defer(() -> execute(dcbDecider.criteriaFor(commands), commands, dcbDecider));
+        return Mono.defer(() -> execute(criteriaFor(commands, dcbDecider), commands, dcbDecider));
+    }
+
+    /**
+     * Resolve the read boundary {@code dcbDecider} gives for {@code command} to a {@link DcbCriteria}, turning each
+     * event class it names into a CloudEvent type with {@link DcbApplicationService#getCloudEventType(Class)} of the
+     * wrapped application service. Throws {@link IllegalArgumentException} when the command is not recognized by the
+     * decider.
+     */
+    public <C> DcbCriteria criteriaFor(C command, DcbDecider<C, ?, E> dcbDecider) {
+        Objects.requireNonNull(dcbDecider, "dcbDecider cannot be null");
+        return dcbDecider.criteriaFor(command, applicationService::getCloudEventType);
+    }
+
+    /**
+     * Resolve the single read boundary {@code dcbDecider} gives for all of {@code commands}, the way
+     * {@link #criteriaFor(Object, DcbDecider)} resolves one. Throws {@link IllegalArgumentException} when
+     * {@code commands} is empty, when a command is not recognized by the decider, or when the commands resolve to
+     * different boundaries.
+     */
+    public <C> DcbCriteria criteriaFor(List<C> commands, DcbDecider<C, ?, E> dcbDecider) {
+        Objects.requireNonNull(dcbDecider, "dcbDecider cannot be null");
+        return dcbDecider.criteriaFor(commands, applicationService::getCloudEventType);
     }
 
     /**
@@ -77,7 +101,7 @@ public final class DcbDeciderApplicationService<E> {
      * the new events. For a caller that has already resolved the boundary and would otherwise make the decider derive
      * it a second time.
      * <p>
-     * {@code criteria} is expected to be the boundary {@code dcbDecider} resolves for these commands. This is not
+     * {@code criteria} is expected to be the boundary {@link #criteriaFor(List, DcbDecider)} resolves for these commands. This is not
      * enforced here, unlike {@link #execute(List, DcbDecider)}, which derives the boundary itself and rejects a batch
      * whose commands disagree. Passing a boundary the commands do not resolve to reads the wrong events and appends
      * under the wrong condition, which can under-scope the DCB append condition without anything raising an error.
@@ -144,7 +168,7 @@ public final class DcbDeciderApplicationService<E> {
         // Deferred so the AtomicReference is created per subscription. A shared reference would let concurrent or
         // repeat subscribers see each other's decision.
         return Mono.defer(() -> {
-            DcbCriteria criteria = dcbDecider.criteriaFor(commands);
+            DcbCriteria criteria = criteriaFor(commands, dcbDecider);
             DcbExecuteOptions<E> options = DcbExecuteOptions.<E>options().tagGenerator(dcbDecider.tags());
             AtomicReference<Decider.Decision<S, E>> decision = new AtomicReference<>();
             return applicationService.execute(criteria, options, events -> {

@@ -93,8 +93,8 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
      * {@code boundary} and {@code decider} are expected to agree on which commands they recognize, the same way as
      * for {@link #from}.
      * <p>
-     * A boundary that names event classes runs on the blocking application services only. A reactor service throws
-     * {@link IllegalStateException} for it, so a decider that a reactor service runs keeps {@link #from}.
+     * A boundary that names event classes runs on the blocking and the reactor application services, which turn the
+     * classes into CloudEvent types with their own converter.
      * <p>
      * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
      * boundary names, because the store filters by type before it converts. The two-argument
@@ -134,8 +134,8 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
      * terminal, see {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator, Predicate)} to
      * also supply an {@code isTerminal} predicate.
      * <p>
-     * A boundary that names event classes runs on the blocking application services only. A reactor service throws
-     * {@link IllegalStateException} for it, so a decider that a reactor service runs keeps {@link #create}.
+     * A boundary that names event classes runs on the blocking and the reactor application services, which turn the
+     * classes into CloudEvent types with their own converter.
      * <p>
      * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
      * boundary names, because the store filters by type before it converts. The two-argument
@@ -151,7 +151,7 @@ public record DcbDecider<C, S extends @Nullable Object, E>(
     /**
      * Like {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator)} but also supplies an
      * {@code isTerminal} predicate for the built decider. A boundary that names event classes runs on the blocking
-     * application services only, see {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator)}.
+     * and the reactor application services, see {@link #createWithBoundary(Object, BiFunction, BiFunction, Function, TagGenerator)}.
      * <p>
      * The converter's {@code getCloudEventType} must return the type string the converter writes for every class the
      * boundary names, because the store filters by type before it converts. The two-argument
