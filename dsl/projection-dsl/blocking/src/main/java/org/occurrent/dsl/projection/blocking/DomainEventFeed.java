@@ -208,8 +208,9 @@ public final class DomainEventFeed<E> {
      * after a catch-up was let through throws an {@link IllegalStateException}, as
      * {@link CatchupProjectionFeed#liveFeedReady()} describes, so build every source before the catch-up starts. A
      * {@code KafkaDomainEventSource}
-     * whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records published
-     * before its first poll, as its builder's javadoc says. {@link #goLive(String)} doesn't wait for it.
+     * whose {@code auto.offset.reset} is set to {@code latest} or {@code by_duration:<duration>} is the exception,
+     * since it skips the records published before its first poll, or before that duration back from it, as its
+     * builder's javadoc says. {@link #goLive(String)} doesn't wait for it.
      */
     public void liveFeedReady() {
         liveFeedFence.open();

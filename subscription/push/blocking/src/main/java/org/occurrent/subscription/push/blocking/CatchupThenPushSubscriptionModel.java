@@ -65,8 +65,9 @@ import java.util.stream.Stream;
  * built, so a source built after this model's {@code subscribe}, while the replay is still waiting, still gets every
  * event the replay doesn't read. A source whose call comes after the replay was let through fails its build, as
  * {@link PushSubscriptionModel#liveFeedReady()} describes, so build every source before the catch-up starts. A
- * Kafka source whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records
- * published before its first poll, as the {@code KafkaCloudEventSource} builder's javadoc says. While
+ * Kafka source whose {@code auto.offset.reset} is set to {@code latest} or {@code by_duration:<duration>} is the
+ * exception, since it skips the records published before its first poll, or before that duration back from it, as the
+ * {@code KafkaCloudEventSource} builder's javadoc says. While
  * it waits, this model logs a warning every 10 seconds that names the call, and
  * {@link #isReadyForLiveDelivery(String)} answers {@code false}. A {@link #cancelSubscription(String)} or a
  * {@link #shutdown()} ends the wait without a replay or a marker. So does a {@link #stop()} the wait reaches, and a
