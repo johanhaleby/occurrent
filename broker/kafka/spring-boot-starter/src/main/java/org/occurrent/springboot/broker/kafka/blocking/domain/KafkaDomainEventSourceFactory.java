@@ -25,6 +25,10 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
  * {@code KafkaCloudEventSourceFactory}. A source is inherently per-consumer, one consumer group per projection or
  * saga per ADR 90, so this is a factory rather than a single auto-configured source bean.
  * <p>
+ * Build every source on one feed in a {@code @Bean} method that isn't {@code @Lazy}, so that each is built before a
+ * catch-up on the feed starts. A source built after a catch-up on its feed started reading the event store, in an
+ * {@code ApplicationRunner} for example, fails its {@code build()} with an {@code IllegalStateException}.
+ * <p>
  * <strong>The returned builder's {@link KafkaDomainEventSource#close()} is the caller's to call once the consumer
  * is done with it.</strong> The source this builds is not a Spring bean, so nothing in the application context
  * closes it.

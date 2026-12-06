@@ -34,10 +34,13 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * declared the queue and its bindings. An annotated subscription, such as a {@code @Projection} or {@code @Saga},
  * that would wait for its catch-up and finds {@code build()} hasn't run yet catches up in the background instead and
  * logs a warning that names it. Build the source before a subscription on the model with no catch-up in front
- * starts. With
+ * starts. Build every source on one model in a {@code @Bean} method that isn't {@code @Lazy}, so that each is built
+ * before a catch-up on the model starts. A source built after a catch-up on its model started reading the event
+ * store, in an {@code ApplicationRunner} for example, fails its {@code build()} with an
+ * {@code IllegalStateException}. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates
- * the queue and its bindings before the source is built. The Topology paragraph of {@link RabbitMqCloudEventSource}
- * says what is lost otherwise.
+ * the queue and its bindings before the source is built, and {@code build()} fails when the queue is missing. The
+ * Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost otherwise.
  * <p>
  * <strong>The returned builder's {@link RabbitMqCloudEventSource#close()} is the caller's to call once the
  * consumer is done with it,</strong> the same way the hand-wired bootstraps already do. The source this builds is

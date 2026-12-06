@@ -266,6 +266,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A feeder you write yourself behind a blocking catch-up calls `liveFeedReady()` once, or the catch-up replays
   nothing and logs a warning. Compiles unchanged.
+- [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
+  A `liveFeedReady()` call after a catch-up on the same model or feed started reading the event store throws, so a
+  RabbitMQ or Kafka source built that late fails its `build()`. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -361,6 +364,9 @@ other sections compile fine and behave differently, so read them first.
   A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, on a `ManualStartSubscriptionModel` or a
   `CompetingConsumerSubscriptionModel` around a `CatchupThenPushSubscriptionModel` throws
   `UnsupportedSubscriptionFilterException` at startup. Compiles unchanged.
+- [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
+  A second RabbitMQ or Kafka source on one model or feed, built in an `ApplicationRunner`, a listener or a `@Lazy`
+  bean after the catch-up started, fails its `build()`. Compiles unchanged.
 
 ### Brokers
 
@@ -375,10 +381,19 @@ other sections compile fine and behave differently, so read them first.
   in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
-  except a Kafka source set to `latest`. An annotated subscription, projection, saga or snapshot whose source isn't
-  built yet when it would wait for its catch-up catches up in the background and logs a warning. Compiles unchanged.
+  except a Kafka source set to `latest` or `by_duration`. An annotated subscription, projection, saga or snapshot
+  whose source isn't built yet when it would wait for its catch-up catches up in the background and logs a warning.
+  With `declareTopology(false)` a missing queue fails `build()`. Compiles unchanged.
+- [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
+  A source built after a catch-up on its model or feed started reading fails its `build()`. Compiles unchanged.
+- [A RabbitMQ build hands its retry the source whose ready was accepted](#a-rabbitmq-build-hands-its-retry-the-source-whose-ready-was-accepted).
+  A retry after the accepted ready gets the same source, and a retry callback that waits for a catch-up or a delivery
+  can wait forever. Compiles unchanged.
 
 #### Kafka
+
+- [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
+  A source built after a catch-up on its model or feed started reading fails its `build()`. Compiles unchanged.
 
 ### Snapshots
 
@@ -5802,10 +5817,24 @@ reached neither the replay nor the queue. With another queue bound to its routin
 nothing was logged. Once the catch-up had written its marker, a restart didn't replay the event either.
 
 `RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
-call when they are built. A source built after the catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses
-events. A Kafka source whose `auto.offset.reset` is set to `latest` is the exception, since it skips the records
-published before its first poll. The 0.34.0 rule to build the source first now applies only to `goLive(id)` and to a
-subscription on a `PushSubscriptionModel` with no catch-up in front.
+call when they are built. A source built after the catch-up's `subscribe`, `catchUp` or `catchUpAll`, while the
+catch-up still waits for that call, no longer loses events. A source whose call comes after a catch-up on the same
+model or feed has started reading the event store fails its `build()` instead, see
+[A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
+So build every source on a model or feed before its catch-up starts. Only the first one can come later, because the
+catch-up waits for it. The 0.34.0 rule to build the source first still applies to `goLive(id)` and to a subscription
+on a `PushSubscriptionModel` with no catch-up in front, since neither of them waits.
+
+A Kafka source whose `auto.offset.reset` is set to `latest` or `by_duration:<duration>` is the exception, as it was in
+0.34.0. With `latest` it skips the records published before its first poll. With `by_duration:PT1H`, for example, a
+new consumer group starts at the first record that is at most an hour old at its first poll, so it skips an event
+stored after the catch-up read the event store and published more than an hour before that poll. Keep `earliest`, the
+default, on a Kafka source behind a catch-up.
+
+A RabbitMQ source consumes nothing until its `liveFeedReady()` call was accepted, so the events published to its queue
+before then wait on the queue. The queue has to keep them until the source consumes them, with `declareTopology(true)`
+and with `declareTopology(false)` alike. A message TTL or a length limit on the queue, set by an argument or by a
+broker policy, can drop them first, and they are lost.
 
 A `@Projection`, `@Saga`, `@Subscription`, `@StreamSubscription` or `@Snapshot` that would wait for its catch-up,
 and finds that nothing has called `liveFeedReady()` yet, catches up in the background instead and logs a warning like
@@ -5818,7 +5847,9 @@ this one:
 Waiting would hold the startup for good when the source is built after the application context refreshes, in an
 `ApplicationRunner` or an `ApplicationReadyEvent` listener for example. A RabbitMQ or Kafka source built in a `@Bean`
 method that isn't `@Lazy` makes the call before that method returns, so its subscriptions still wait for their
-catch-up at startup.
+catch-up at startup. Build every source on a model or feed in such a bean. A second source on the same model or feed,
+built in an `ApplicationRunner`, a listener or a `@Lazy` bean after the catch-up started reading, fails its
+`build()`.
 
 A `@DcbSubscription`, or a DCB `@Projection` or `@Snapshot`, can't run on a `CatchupThenPushSubscriptionModel`, so it
 never catches up in the background this way. It fails the startup instead, see
@@ -5856,11 +5887,114 @@ and once the buffer holds `maxBufferedEvents`, 100,000 by default, the catch-up 
 for every later event the subscription would receive. On the feed, a failure recorded while `catchUp(..)` or
 `catchUpAll()` waits ends the wait, and the call throws it. When the thread is interrupted while `catchUp(..)` or `catchUpAll()` waits, they throw an
 `IllegalStateException` with the `InterruptedException` as its cause, replay nothing and leave the thread interrupted,
-so a later call replays the history. With `declareTopology(false)` on a RabbitMQ source, the source doesn't create
-the queue or its bindings, so create them before the source is built.
+so a later call replays the history.
+
+With `declareTopology(false)` on a RabbitMQ source, the source doesn't create the queue or its bindings, so create
+them before the source is built. `build()` checks that the queue exists with a passive declare, which creates nothing,
+and throws a `RabbitMqSourceException` when it doesn't. In 0.34.0 `build()` returned. The default retry strategy
+doesn't retry that failure, so create the queue first, or pass a `retryStrategy(..)` that retries it. The user the
+`Connection` was opened with needs whatever permission RabbitMQ asks for a passive declare of the queue. I haven't
+checked which permission RabbitMQ 4.3.1 asks for.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
+
+## A source built after a catch-up started fails its build
+
+`liveFeedReady()` on a `PushSubscriptionModel`, a `DomainEventFeed` or a `CatchupProjectionFeed` throws an
+`IllegalStateException` once a catch-up on it has started reading the event store, and so does every later call.
+Before that, a second call does nothing, so any number of sources can make the call before the catch-up starts.
+
+`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource`, `KafkaCloudEventSource` and `KafkaDomainEventSource` make the
+call as the last step of `build()`. A source built after the catch-up started therefore fails its `build()` with an
+`IllegalStateException`. The message starts with the source's name, such as
+`RabbitMqCloudEventSource on queue "orders"` or `KafkaCloudEventSource for group "orders" on topics [orders]`, and goes
+on like this:
+
+```
+liveFeedReady() was called after a catch-up on this model or feed had already been let through to read the event store. ...
+```
+
+In 0.34.0 a RabbitMQ source built that late was built, and an event stored after the catch-up read the event store
+and published before the source bound its queue reached neither the catch-up nor the queue. Nothing was logged.
+
+A source consumes nothing until its call was accepted, so a refused source has taken no event. After an accepted call
+it delivers while `build()` is still running, so a handler can run before `build()` returns.
+
+### Who is affected
+
+- A second source on one model or feed, built after the catch-up started, for example in an `ApplicationRunner`, an
+  `ApplicationReadyEvent` listener or a `@Lazy` bean.
+- A source that is closed and built again on the same model or feed after the catch-up started, also on the same
+  queue and bindings.
+- A `build()` that failed and that your code calls again after the catch-up started.
+- A Kafka source in any of these cases. A Kafka source with the default `auto.offset.reset=earliest` didn't lose these
+  events in 0.34.0, since the topic keeps them, so for Kafka the refusal is stricter than it needs to be.
+
+The refused source is closed. A RabbitMQ source declares its queue and bindings before the call, so they stay on the
+broker. When another consumer reads from that queue, it gets the events those bindings route there. Give the source a
+queue of its own, or remove those bindings by hand.
+
+### What to do
+
+Build every source on a model or feed before its catch-up starts. In Spring Boot, build each source in a `@Bean`
+method that isn't `@Lazy`. To replace a source after the catch-up started, replace the model or feed along with it,
+or restart the application. When a `build()` fails, don't start the catch-up. Fix the cause and start the application
+again.
+
+### How to recover from a refused build
+
+A model or feed refuses every later call for as long as it lives. Create a new model or feed, or restart the
+application, and build every source on it before its catch-up starts.
+
+Then get back the events stored since the catch-up read the event store. The queue of a refused RabbitMQ source has
+only what was published after it was bound, and a subscription whose catch-up marker is stored doesn't replay. When
+the catch-up hadn't stored its marker yet, the restart replays the history on its own. Otherwise stop every instance,
+delete the stored marker and start again, as
+[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
+describes. The catch-up then replays the whole history, so the handler gets events it already handled again. When
+the read model can't take an event twice, delete its data first, as the rebuild steps in
+[How to recover](#how-to-recover) say. Replaying only the events the late source missed is
+[#1634](https://github.com/johanhaleby/occurrent/issues/1634).
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't change the order in which an
+application builds its sources. See
+[ADR 191](../architecture/decisions/0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md).
+
+## A RabbitMQ build hands its retry the source whose ready was accepted
+
+`RabbitMqCloudEventSource.Builder#build()` and `RabbitMqDomainEventSource.Builder#build()` run each attempt inside
+`retryStrategy(..)`. Once the model or feed has accepted an attempt's `liveFeedReady()`, that attempt's source is the
+build's source. When the retry strategy calls the build again after that, it gets the same source back, and nothing
+new is opened. In 0.34.0 each such call opened another channel and built another source on the same queue, and
+nothing closed the earlier one. A retry callback that throws to get a new source built no longer gets one.
+
+That changes what a retry callback can wait for:
+
+- A callback that waits for a delivery through the source, while a handler of that source waits for `build()` to
+  return, waits forever. There is one source, and its handler runs on one thread. In 0.34.0 the retry built another
+  source, which could take that delivery. Move one of the two waits after `build()` returned, or give the callback's
+  wait a timeout.
+- A callback that runs before the ready was accepted and waits for a catch-up on the same model or feed waits
+  forever too. The catch-up waits for the ready, and `build()` makes it only after the callback returned. In 0.34.0
+  that catch-up read the event store with nothing bound. Start the catch-up after `build()` returned. The catch-up's
+  warning while it waits says this too.
+
+A source that is closed, or stops for good, after its ready was accepted fails the `build()` with a
+`RabbitMqSourceException` that says which. In 0.34.0 the retry built a new source and `build()` returned it. Build the
+source again while no catch-up on the model or feed has started, and replace the model or feed when one has. A retry
+strategy of your own that closes the source it was handed gets the same failure.
+
+Only a retry strategy of your own can see two more changes. The build's supplier runs one call at a time, so a call
+from a second thread waits for the first. A call after `build()` ended throws an `IllegalStateException` and opens
+nothing. In 0.34.0 each call opened a channel and built a source.
+
+One thing is as it was in 0.34.0. A `build()` that throws after its source's ready was accepted, because the retry
+strategy threw after that, leaves that source consuming, and `build()` gives you nothing to close it with. Close the
+`Connection` the source was built with, which closes every other channel on it too, or restart the application.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell what a retry callback
+waits for.
 
 ## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
 

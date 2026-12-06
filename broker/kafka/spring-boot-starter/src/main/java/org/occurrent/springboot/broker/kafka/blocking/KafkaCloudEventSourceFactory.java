@@ -30,6 +30,10 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * makes, a missing resolver, {@code PARK} with no parking destination, {@code enable.auto.commit} left on, still
  * applies unchanged. This factory only fills in defaults and never relaxes what the builder already enforces.
  * <p>
+ * Build every source on one model in a {@code @Bean} method that isn't {@code @Lazy}, so that each is built before a
+ * catch-up on the model starts. A source built after a catch-up on its model started reading the event store, in an
+ * {@code ApplicationRunner} for example, fails its {@code build()} with an {@code IllegalStateException}.
+ * <p>
  * <strong>The returned builder's {@link KafkaCloudEventSource#close()} is the caller's to call once the consumer
  * is done with it,</strong> the same way the hand-wired bootstraps already do. The source this builds is not a
  * Spring bean, so nothing in the application context closes it.
