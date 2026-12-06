@@ -16,8 +16,8 @@
 
 package org.occurrent.example.domain.appointmentscheduling.model;
 
+import org.occurrent.dsl.dcb.DecisionBoundary;
 import org.occurrent.dsl.decider.Decider;
-import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.example.domain.appointmentscheduling.event.DomainEvent;
 import org.occurrent.example.domain.appointmentscheduling.event.PatientRegistered;
 import org.occurrent.example.domain.appointmentscheduling.model.Commands.RegisterPatient;
@@ -50,7 +50,7 @@ public final class Patient {
             },
             (state, event) -> event instanceof PatientRegistered ? State.REGISTERED : state);
 
-    public static DcbCriteria criteria(RegisterPatient command) {
-        return DcbCriteria.type(PatientRegistered.class.getSimpleName()).tags(Tags.patient(command.patientId()));
+    public static DecisionBoundary<DomainEvent> boundary(RegisterPatient command) {
+        return DecisionBoundary.<DomainEvent>events(PatientRegistered.class).taggedWith(Tags.patient(command.patientId()));
     }
 }

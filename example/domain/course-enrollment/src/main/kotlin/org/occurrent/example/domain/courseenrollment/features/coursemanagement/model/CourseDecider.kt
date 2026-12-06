@@ -17,7 +17,9 @@
 package org.occurrent.example.domain.courseenrollment.features.coursemanagement.model
 
 import org.occurrent.dsl.dcb.DcbDecider
-import org.occurrent.dsl.dcb.dcbDecider
+import org.occurrent.dsl.dcb.DecisionBoundary
+import org.occurrent.dsl.dcb.dcbDeciderWithBoundary
+import org.occurrent.dsl.dcb.decisionBoundary
 import org.occurrent.eventstore.api.dcb.DcbCriteria
 import org.occurrent.eventstore.api.dcb.Tag
 import org.occurrent.example.domain.courseenrollment.common.CourseId
@@ -25,27 +27,28 @@ import org.occurrent.example.domain.courseenrollment.common.DomainCommand
 import java.time.Instant
 import java.util.*
 
-/** The boundary for defining or cancelling a course (the course's own events). Also used by the course read side. */
+/** Every event tagged with the course. Used by the course read side, the decider itself reads only the course's own event classes (see [boundary]). */
 internal fun courseCriteria(courseId: CourseId): DcbCriteria = DcbCriteria.tags(CourseTags.course(courseId))
 
 /**
  * Decider for the course's own lifecycle, wired to its DCB boundary and event tags. Single boundary: the course (see
- * [courseCriteria]).
+ * [boundary]).
  */
-val courseDcbDecider: DcbDecider<CourseCommand, CourseState, CourseEvent> = dcbDecider(
+val courseDcbDecider: DcbDecider<CourseCommand, CourseState, CourseEvent> = dcbDeciderWithBoundary(
     initialState = CourseState.NotDefined,
     decide = ::decide,
     evolve = ::evolve,
-    criteria = ::criteria,
+    boundary = ::boundary,
     tags = ::tags
 )
 
-private fun criteria(command: CourseCommand): DcbCriteria {
+/** The course's own events, the classes [evolve] handles. Enrollment events tagged with the course stay out of the read and the conflict check. */
+private fun boundary(command: CourseCommand): DecisionBoundary<CourseEvent> {
     val courseId = when (command) {
         is CourseCommand.DefineCourse -> command.courseId
         is CourseCommand.CancelCourse -> command.courseId
     }
-    return courseCriteria(courseId)
+    return decisionBoundary { events<CourseEvent> { taggedWith(CourseTags.course(courseId)) } }
 }
 
 private fun tags(event: CourseEvent): Set<Tag> = when (event) {

@@ -17,8 +17,9 @@
 package org.occurrent.example.domain.courseenrollment.features.enrollment.model
 
 import org.occurrent.dsl.dcb.DcbDecider
-import org.occurrent.dsl.dcb.dcbDecider
-import org.occurrent.eventstore.api.dcb.DcbCriteria
+import org.occurrent.dsl.dcb.DecisionBoundary
+import org.occurrent.dsl.dcb.dcbDeciderWithBoundary
+import org.occurrent.dsl.dcb.decisionBoundary
 import org.occurrent.eventstore.api.dcb.Tag
 import org.occurrent.example.domain.courseenrollment.common.CourseId
 import org.occurrent.example.domain.courseenrollment.common.DomainCommand
@@ -36,25 +37,36 @@ import java.time.Instant
 import java.util.*
 
 /**
- * The cross-boundary decider, and the point of the example, wired to its DCB criteria and event tags. Its boundary
- * spans a course AND a student at once (see [criteria]), so one conditional append holds both the course-capacity
+ * The cross-boundary decider, and the point of the example, wired to its DCB boundary and event tags. Its boundary
+ * spans a course AND a student at once (see [boundary]), so one conditional append holds both the course-capacity
  * invariant and the per-student-limit invariant.
  *
  * Note how this differs from [org.occurrent.example.domain.courseenrollment.features.coursemanagement.model.courseDcbDecider] and [org.occurrent.example.domain.courseenrollment.features.studentmanagement.model.studentDcbDecider]: it does not emit [org.occurrent.example.domain.courseenrollment.common.CourseDefined] or
  * [org.occurrent.example.domain.courseenrollment.common.StudentRegistered], it only reads them (to learn the capacity and that the entities exist). Most deciders are
  * single-boundary like those two, this is the one that genuinely needs DCB.
  */
-val enrollmentDcbDecider: DcbDecider<EnrollmentCommand, EnrollmentState, DomainEvent> = dcbDecider(
+val enrollmentDcbDecider: DcbDecider<EnrollmentCommand, EnrollmentState, DomainEvent> = dcbDeciderWithBoundary(
     initialState = EnrollmentState(),
     decide = ::decide,
     evolve = ::evolve,
-    criteria = ::criteria,
+    boundary = ::boundary,
     tags = ::tags
 )
 
-/** The boundary spans the course's events AND the student's events, see [DcbDecider] for why. */
-private fun criteria(command: EnrollmentCommand): DcbCriteria =
-    DcbCriteria.tagsAnyOf(CourseTags.course(command.courseId), StudentTags.student(command.studentId))
+/**
+ * The boundary spans the course's events AND the student's events, see [DcbDecider] for why. It names the six event
+ * classes [evolve] handles, so an event of another class that has one of these tags stays out of the read and out of
+ * the conflict check.
+ */
+private fun boundary(command: EnrollmentCommand): DecisionBoundary<DomainEvent> {
+    val course = CourseTags.course(command.courseId)
+    val student = StudentTags.student(command.studentId)
+    return decisionBoundary {
+        events<StudentEnrolledInCourse, StudentUnenrolledFromCourse> { taggedWithAnyOf(course, student) }
+        events<CourseDefined, CourseCancelled> { taggedWith(course) }
+        events<StudentRegistered, StudentDeregistered> { taggedWith(student) }
+    }
+}
 
 private fun tags(event: DomainEvent): Set<Tag> = when (event) {
     is StudentEnrolledInCourse -> setOf(CourseTags.course(event.courseId), StudentTags.student(event.studentId))

@@ -16,8 +16,8 @@
 
 package org.occurrent.example.domain.appointmentscheduling.model;
 
+import org.occurrent.dsl.dcb.DecisionBoundary;
 import org.occurrent.dsl.decider.Decider;
-import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.example.domain.appointmentscheduling.event.DomainEvent;
 import org.occurrent.example.domain.appointmentscheduling.event.SlotDefined;
 import org.occurrent.example.domain.appointmentscheduling.model.Commands.DefineSlot;
@@ -47,7 +47,7 @@ public final class Slot {
             },
             (state, event) -> event instanceof SlotDefined ? State.DEFINED : state);
 
-    public static DcbCriteria criteria(DefineSlot command) {
-        return DcbCriteria.type(SlotDefined.class.getSimpleName()).tags(Tags.slot(command.slotId()));
+    public static DecisionBoundary<DomainEvent> boundary(DefineSlot command) {
+        return DecisionBoundary.<DomainEvent>events(SlotDefined.class).taggedWith(Tags.slot(command.slotId()));
     }
 }

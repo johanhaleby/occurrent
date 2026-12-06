@@ -11,9 +11,12 @@ This is the third DCB example in the repository, and it is built deliberately un
   wires everything by hand, and the website is served with Javalin and j2html.
 - **Native MongoDB.** It uses the native-driver `MongoEventStore` with the DCB capability turned on
   (`eventStoreCapabilities(STREAM, DCB)`), constructed from a plain `MongoClient`.
-- **Plain deciders.** The domain is written as ordinary `Decider`s. There is no `DcbDecider`. The read
-  boundary for each command is a `DcbCriteria` built at the call site in
-  [`AppointmentSchedulingService`](src/main/java/org/occurrent/example/domain/appointmentscheduling/application/AppointmentSchedulingService.java).
+- **Plain deciders.** The domain is written as ordinary `Decider`s, and
+  [`AppointmentSchedulingService`](src/main/java/org/occurrent/example/domain/appointmentscheduling/application/AppointmentSchedulingService.java)
+  pairs each one with its read boundary in a `DcbDecider`. Registering a clinician, a patient or a slot reads the
+  entity's own registration event, written as a `DecisionBoundary` of the event class and the entity's tag, so the
+  application service turns the class into the type string it writes the event with. Booking and cancelling read by
+  tags only, as a `DcbCriteria`.
 - **Annotation-based tags.** Events carry `@DcbTag` on their id fields, and an `AnnotationTagGenerator`
   turns each event into its tags, so there is no hand-written event-to-tag function. The small `Tags`
   helper still exists, but only to build the tags a read criterion matches on, not to tag events.
