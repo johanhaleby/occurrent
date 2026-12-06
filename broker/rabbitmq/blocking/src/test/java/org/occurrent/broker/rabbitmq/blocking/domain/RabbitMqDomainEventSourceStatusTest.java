@@ -97,8 +97,11 @@ class RabbitMqDomainEventSourceStatusTest extends RabbitMqTestSupport {
         assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
     }
 
-    private RabbitMqDomainEventSource.Builder<Object> builderOn(Connection connection) {
-        return RabbitMqDomainEventSource.builder(connection, feed(), "test-queue-" + UUID.randomUUID()).declareTopology(false).pollInterval(Duration.ofMillis(50));
+    private RabbitMqDomainEventSource.Builder<Object> builderOn(Connection connection) throws Exception {
+        String queue = "test-queue-" + UUID.randomUUID();
+        // declareTopology(false) checks that the queue exists, so it is declared here first
+        adminChannel.queueDeclare(queue, false, false, false, null);
+        return RabbitMqDomainEventSource.builder(connection, feed(), queue).declareTopology(false).pollInterval(Duration.ofMillis(50));
     }
 
     @SuppressWarnings("unchecked")

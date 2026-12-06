@@ -652,6 +652,43 @@ class RabbitMqConsumerRecoveryTest {
         return logged.list.stream().filter(event -> event.getLevel() == Level.WARN).toList();
     }
 
+    @Test
+    void a_failure_adding_the_consumer_recovery_listener_removes_the_recovery_listener_added_first_and_is_rethrown() {
+        IllegalStateException failure = new IllegalStateException("expected, the connection is closed");
+        doThrow(failure).when(connection).addConsumerRecoveryListener(any());
+
+        Throwable thrown = catchThrowable(() -> recovery.attachTo(connection, channel));
+
+        assertThat(thrown).as("what attachTo threw").isSameAs(failure);
+        assertThat(thrown.getSuppressed()).as("suppressed on it").isEmpty();
+        RecoveryListener added = capturedRecoveryListener();
+        verify(connection).removeRecoveryListener(added);
+    }
+
+    @Test
+    void a_removal_that_fails_too_is_suppressed_on_the_failure_adding_the_consumer_recovery_listener() {
+        IllegalStateException failure = new IllegalStateException("expected, the connection is closed");
+        IllegalStateException removalFailure = new IllegalStateException("expected, the removal fails too");
+        doThrow(failure).when(connection).addConsumerRecoveryListener(any());
+        doThrow(removalFailure).when(connection).removeRecoveryListener(any());
+
+        Throwable thrown = catchThrowable(() -> recovery.attachTo(connection, channel));
+
+        assertThat(thrown).as("what attachTo threw").isSameAs(failure);
+        assertThat(thrown.getSuppressed()).as("suppressed on it").containsExactly(removalFailure);
+    }
+
+    @Test
+    void a_detach_after_a_failed_attach_has_nothing_left_to_remove() {
+        doThrow(new IllegalStateException("expected, the connection is closed")).when(connection).addConsumerRecoveryListener(any());
+        catchThrowable(() -> recovery.attachTo(connection, channel));
+
+        recovery.detach();
+
+        verify(connection, times(1)).removeRecoveryListener(any());
+        verify(connection, never()).removeConsumerRecoveryListener(any());
+    }
+
     private RecoveryListener capturedRecoveryListener() {
         ArgumentCaptor<RecoveryListener> captor = ArgumentCaptor.forClass(RecoveryListener.class);
         verify(connection).addRecoveryListener(captor.capture());

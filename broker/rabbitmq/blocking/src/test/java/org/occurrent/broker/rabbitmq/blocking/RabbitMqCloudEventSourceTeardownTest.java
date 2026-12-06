@@ -425,7 +425,11 @@ class RabbitMqCloudEventSourceTeardownTest {
         Throwable thrown = catchThrowable(builder::build);
 
         assertThat(thrown).isInstanceOf(RabbitMqSourceException.class).hasCause(qosFailure);
-        assertThat(thrown.getSuppressed()).containsExactly(channelCloseFailure, parkingCloseFailure);
+        assertThat(thrown.getSuppressed()).hasSize(2);
+        Throwable channelCloseNote = thrown.getSuppressed()[0];
+        assertThat(channelCloseNote).isInstanceOf(RabbitMqSourceException.class).hasCause(channelCloseFailure)
+                .hasMessageContainingAll("Attempt 1", "consume channel", "isOpen()");
+        assertThat(thrown.getSuppressed()[1]).isSameAs(parkingCloseFailure);
         verify(channel).close();
         verify(parkingChannel).close();
     }
