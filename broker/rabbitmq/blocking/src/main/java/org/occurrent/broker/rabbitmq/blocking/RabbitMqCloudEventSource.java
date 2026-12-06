@@ -113,8 +113,8 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * <strong>The queue keeps what is published to it before the ready.</strong> This source consumes nothing until
  * {@link PushSubscriptionModel#liveFeedReady()} on {@code model} has been accepted, so an event published to the queue
- * before then waits on the queue until this source starts consuming. That holds in both topology modes: the queue has
- * to exist and keep those events, or they are lost. A queue whose message TTL or length limit drops them before this
+ * before then waits on the queue until this source starts consuming. In both topology modes the queue has to exist
+ * and keep those events, or they are lost. A queue whose message TTL or length limit drops them before this
  * source consumes them loses them. With {@code declareTopology(false)} the build checks with a passive declare that the
  * queue exists, and fails when it is missing.
  * <p>
@@ -1295,7 +1295,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * message, which says how to recover, with the model's exception as its cause. The refusal is not retried.
          * <p>
          * When the source whose ready was accepted is found closed or stopped for good when the retry ends, this
-         * throws a {@link RabbitMqSourceException} that says which, carries the channel's shutdown signal as its
+         * throws a {@link RabbitMqSourceException} that says which, has the channel's shutdown signal as its
          * cause when there is one, and builds no second source, since the model would refuse its ready. Restart the
          * application, or create a new model or feed and build every source on it before its catch-up starts.
          * <p>
