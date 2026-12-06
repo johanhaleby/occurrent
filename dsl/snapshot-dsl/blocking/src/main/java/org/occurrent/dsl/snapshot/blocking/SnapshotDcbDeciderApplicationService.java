@@ -16,6 +16,7 @@
 
 package org.occurrent.dsl.snapshot.blocking;
 
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.application.converter.typemapper.CloudEventTypeGetter;
@@ -31,14 +32,20 @@ import org.occurrent.dsl.snapshot.blocking.internal.SnapshotStoreSupport;
 import org.occurrent.dsl.snapshot.internal.SkippedSaves;
 import org.occurrent.dsl.snapshot.internal.SnapshotSupport;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
+import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbCriterion;
 import org.occurrent.eventstore.api.dcb.DcbSnapshotInvalidException;
+import org.occurrent.eventstore.api.dcb.Tag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -70,6 +77,10 @@ import java.util.function.Function;
  * A wrapper that gives the function to a second service as well can run the command again.
  * A snapshot that 0.34 saved at a DCB position is never used, so after an upgrade an execute reads the whole boundary
  * until one can save over it.
+ * <p>
+ * If an appended event falls outside the resolved criteria, the service skips the snapshot and logs a warning.
+ * The decision's state includes that event, which a read of the boundary from the beginning would leave out.
+ * The service also skips the save if it cannot verify that the appended events match.
  * <p>
  * Deliberate asymmetry with the stream executor: this executor only advances the base (calls
  * {@code maybeSaveBestEffort}) when the decision actually appended events, since a no-op decision returns no
@@ -180,9 +191,10 @@ public final class SnapshotDcbDeciderApplicationService<E> {
             executed = executeFrom(SnapshotSupport.DcbBase.initial(decider::initialState), criteria, commands, dcbDecider, new AtomicBoolean());
         }
 
-        Decider.Decision<S, E> decision = executed.decision();
-        int tailSize = executed.tailSize();
-        executed.appendResult().ifPresent(result ->
+        Executed<S, E> completed = executed;
+        Decider.Decision<S, E> decision = completed.decision();
+        int tailSize = completed.tailSize();
+        completed.appendResult().ifPresent(result ->
                 SnapshotStoreSupport.maybeSaveBestEffort(store, key, options.schemaVersion(), options.policy(),
                         () -> new SnapshotDecision<>(decision.state(), decision.events(), 0, tailSize + decision.events().size()),
                         snapshotDecision -> {
@@ -193,18 +205,27 @@ public final class SnapshotDcbDeciderApplicationService<E> {
                                 skippedSaves.skip(key, SkippedSaves.Reason.UNCONFIRMED);
                                 return Optional.empty();
                             }
+                            if (!appendedEventsMatch(key, criteria, result, completed)) {
+                                return Optional.empty();
+                            }
                             return Optional.of(Snapshot.atMarkerVersions(snapshotDecision.newState(), result.markerVersions().get(), result.lastSequencePosition(), options.schemaVersion()));
                         }));
-        return executed;
+        return completed;
     }
 
     private <C, S extends @Nullable Object> Executed<S, E> executeFrom(SnapshotSupport.DcbBase<S> base, DcbCriteria criteria, List<C> commands, DcbDecider<C, S, E> dcbDecider, AtomicBoolean lastAttemptMayHaveAppended) {
         Decider<C, S, E> decider = dcbDecider.decider();
-        DcbExecuteOptions<E> withTags = DcbExecuteOptions.<E>options().tagGenerator(dcbDecider.tags());
+        List<TaggedEvent<E>> taggedEvents = new ArrayList<>();
+        DcbExecuteOptions<E> withTags = DcbExecuteOptions.<E>options().tagGenerator(event -> {
+            Set<Tag> tags = dcbDecider.tags().tags(event);
+            taggedEvents.add(new TaggedEvent<>(event, Set.copyOf(tags)));
+            return tags;
+        });
         DcbExecuteOptions<E> executeOptions = base.markerVersions().map(markerVersions -> withTags.fromVersions(markerVersions, base.highestFoldedPosition())).orElseGet(withTags::withVersions);
         AtomicReference<Decider.Decision<S, E>> decisionRef = new AtomicReference<>();
         AtomicInteger tailSize = new AtomicInteger();
         Function<List<E>, List<E>> decide = tail -> {
+            taggedEvents.clear();
             tailSize.set(tail.size());
             S current = decider.evolve(base.state(), tail);
             Decider.Decision<S, E> decision = decider.decideOnState(current, commands);
@@ -223,9 +244,60 @@ public final class SnapshotDcbDeciderApplicationService<E> {
             throw e;
         }
         Decider.Decision<S, E> decision = Objects.requireNonNull(decisionRef.get(), "The decider produced no decision");
-        return new Executed<>(appendResult, decision, tailSize.get());
+        return new Executed<>(appendResult, decision, tailSize.get(), taggedEvents);
     }
 
-    private record Executed<S extends @Nullable Object, E>(Optional<DcbAppendResult> appendResult, Decider.Decision<S, E> decision, int tailSize) {
+    private boolean appendedEventsMatch(String key, DcbCriteria criteria, DcbAppendResult result, Executed<?, E> executed) {
+        List<TaggedEvent<E>> taggedEvents = executed.taggedEvents();
+        List<E> decidedEvents = executed.decision().events();
+        if (result.eventCount() != taggedEvents.size() || taggedEvents.size() != decidedEvents.size()) {
+            log.warn("Didn't save snapshot '{}' since the appended events could not be verified against the read criteria.", key);
+            return false;
+        }
+        boolean needsType = switch (criteria) {
+            case DcbCriteria.MatchAll ignored -> false;
+            case DcbCriterion item -> constrainsType(item);
+            case DcbCriteria.Items items -> items.items().stream().anyMatch(SnapshotDcbDeciderApplicationService::constrainsType);
+        };
+        for (int i = 0; i < taggedEvents.size(); i++) {
+            TaggedEvent<E> tagged = taggedEvents.get(i);
+            if (tagged.event() != decidedEvents.get(i)) {
+                log.warn("Didn't save snapshot '{}' since the appended events differ from the decided events.", key);
+                return false;
+            }
+            String type = needsType ? cloudEventType(tagged.event()).orElse(null) : tagged.event().getClass().getName();
+            if (type == null) {
+                log.warn("Didn't save snapshot '{}' since the CloudEvent type for '{}' is unavailable.", key, tagged.event().getClass().getName());
+                return false;
+            }
+            // The append result carries no CloudEvents. The matcher needs only their type and tags.
+            var event = CloudEventBuilder.v1().withId("snapshot-check").withSource(URI.create("urn:occurrent:snapshot")).withType(type).build();
+            if (!DcbCloudEvents.matches(DcbCloudEvents.withTags(event, tagged.tags()), criteria)) {
+                String eventType = needsType ? type : cloudEventType(tagged.event()).orElse(type);
+                log.warn("Didn't save snapshot '{}' since appended event type '{}' doesn't match the read criteria.", key, eventType);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean constrainsType(DcbCriterion item) {
+        return !item.types().isEmpty() || !item.excludedTypes().isEmpty();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Optional<String> cloudEventType(E event) {
+        try {
+            return Optional.of(applicationService.getCloudEventType((Class<? extends E>) event.getClass()));
+        } catch (UnsupportedOperationException ignored) {
+            return Optional.empty();
+        }
+    }
+
+    private record TaggedEvent<E>(E event, Set<Tag> tags) {
+    }
+
+    private record Executed<S extends @Nullable Object, E>(Optional<DcbAppendResult> appendResult, Decider.Decision<S, E> decision, int tailSize,
+                                                          List<TaggedEvent<E>> taggedEvents) {
     }
 }

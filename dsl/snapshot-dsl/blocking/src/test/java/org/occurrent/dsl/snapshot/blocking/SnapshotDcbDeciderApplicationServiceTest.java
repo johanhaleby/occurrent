@@ -148,6 +148,48 @@ class SnapshotDcbDeciderApplicationServiceTest {
     }
 
     @Test
+    void a_decision_outside_the_criteria_does_not_change_the_next_decisions_starting_state() {
+        List<String> startingStates = new ArrayList<>();
+        var decider = DcbDecider.from(decideRecordingStates(countingDecider(evolveCount, time), startingStates),
+                command -> nameDefinedCriteria(), event -> Set.of(tag()));
+        seed();
+        var withSnapshots = SnapshotDcbDecider.from(decider, store, SnapshotOptions.of(1, SnapshotPolicy.always()));
+
+        service.execute(new Change("outside"), withSnapshots);
+        Optional<Snapshot<String>> firstSnapshot = store.findLatest(DcbSnapshotKeys.canonicalKey(nameDefinedCriteria()));
+        service.execute(new Define("next"), withSnapshots);
+
+        var replayEventStore = new InMemoryEventStore();
+        var seed = new NameDefined(UUID.randomUUID().toString(), time, "name", "seed");
+        replayEventStore.append(List.of(DcbCloudEvents.withTags(converter.toCloudEvent(seed), Set.of(tag()))));
+        var replayService = new SnapshotDcbDeciderApplicationService<>(new GenericDcbApplicationService<>(
+                replayEventStore, converter, event -> Set.of(tag()), GenericDcbApplicationService.defaultRetryStrategy()));
+        var withoutSnapshots = SnapshotDcbDecider.from(decider, SnapshotStore.inMemory(), SnapshotOptions.of(1, SnapshotPolicy.never()));
+        replayService.execute(new Change("outside"), withoutSnapshots);
+        replayService.execute(new Define("next"), withoutSnapshots);
+
+        assertAll(
+                () -> assertThat(startingStates.get(1)).as("second decision's starting state").isEqualTo(startingStates.get(3)),
+                () -> assertThat(firstSnapshot).as("snapshot after the first decision").isEmpty()
+        );
+    }
+
+    @Test
+    void a_decision_inside_the_criteria_saves_a_snapshot() {
+        var decider = DcbDecider.from(countingDecider(evolveCount, time), command -> nameDefinedCriteria(), event -> Set.of(tag()));
+        seed();
+
+        service.execute(new Define("inside"), SnapshotDcbDecider.from(decider, store, SnapshotOptions.of(1, SnapshotPolicy.always())));
+
+        assertThat(store.findLatest(DcbSnapshotKeys.canonicalKey(nameDefinedCriteria())))
+                .hasValueSatisfying(snapshot -> assertThat(snapshot.state()).isEqualTo("inside"));
+    }
+
+    private DcbCriteria nameDefinedCriteria() {
+        return DcbCriteria.type(converter.getCloudEventType(NameDefined.class)).tags(tag());
+    }
+
+    @Test
     void first_execute_on_an_empty_boundary_appends_but_saves_no_snapshot() {
         // The read of an empty boundary has no marker to compare the append's epoch with
         Optional<DcbAppendResult> result = service.execute(new Define("A"), SnapshotDcbDecider.from(dcbDecider, store, SnapshotOptions.of(1, SnapshotPolicy.always())));
