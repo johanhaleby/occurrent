@@ -153,15 +153,9 @@ class RabbitMqDomainEventLevelBrokerExampleTest extends AbstractBrokerExampleTes
                     // delivered and are not folded again (the view above is unaffected), but are still acknowledged.
                     // A queue's ready count excludes a delivery still outstanding on a consumer, so a bare zero
                     // here would not tell an ack apart from the source simply holding the message unacknowledged.
-                    // Closing this source first requeues anything it never acknowledged, which turns "zero" back
-                    // into a real proof, then a fresh source on the same queue takes over for the live order below.
-                    await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
-                            assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
-                    source.close();
-                    // basicNack is fire-and-forget (no server reply) and close-ok is not ordered against the
-                    // broker actually re-enqueuing the channel's unacked deliveries, so a bare assertion straight
-                    // after close() can read zero while the requeue this proof depends on is still in flight.
-                    // Awaited, not asserted once, for the same reason the pre-close check above already is.
+                    // The same source stays up for the live order below, since a source built on this feed after its
+                    // catch-up ran is refused, and the closed-then-checked proof at the end covers the backlog too,
+                    // as anything it never acknowledged requeues on close.
                     await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                             assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
                     // The redelivered backlog reached the feed a second time and was acknowledged, proven above,
@@ -170,10 +164,6 @@ class RabbitMqDomainEventLevelBrokerExampleTest extends AbstractBrokerExampleTes
                     // recognised the redelivery as already delivered and did not fold it again, not the
                     // acknowledgement alone.
                     assertThat(foldsForOrderBeforeCatchup).hasValue(1);
-                    source = RabbitMqDomainEventSource.builder(rabbitConnection, feed, queue)
-                            .resolver(resolver)
-                            .pollInterval(Duration.ofMillis(50))
-                            .build();
 
                     // A second order, published only after the feed is already live. It never touches the catch-up
                     // replay, so its EventMetadata can only have reached the projection through the broker.
@@ -185,13 +175,15 @@ class RabbitMqDomainEventLevelBrokerExampleTest extends AbstractBrokerExampleTes
                     await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                             assertThat(store.get(orderAfterCatchup)).extracting(OrderStatusProjection.OrderStatusView::status).isEqualTo("SHIPPED"));
 
-                    // Same closed-then-checked shape as above, now proving the live order's delivery was itself
+                    // Closed before the final check, proving the backlog's redelivery and the live order's delivery were
                     // acknowledged rather than merely folded while still sitting unacknowledged on the source.
-                    // Awaited rather than asserted once, same reasoning as above: the requeue this proof depends on
-                    // is not ordered against close()'s own return.
+                    // basicNack is fire-and-forget (no server reply) and close-ok is not ordered against the broker
+                    // actually re-enqueuing the channel's unacked deliveries, so this is awaited rather than asserted
+                    // once.
                     source.close();
                     await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                             assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+                    assertThat(foldsForOrderBeforeCatchup).hasValue(1);
 
                     CloudEvent persistedPlaced = eventStore.read(orderAfterCatchup).events().findFirst().orElseThrow();
                     EventMetadata expectedMetadata = EventMetadata.from(persistedPlaced);

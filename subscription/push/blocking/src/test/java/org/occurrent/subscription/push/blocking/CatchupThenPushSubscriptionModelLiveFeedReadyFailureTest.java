@@ -16,9 +16,13 @@
 
 package org.occurrent.subscription.push.blocking;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
@@ -29,12 +33,12 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -56,17 +60,28 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyFailureTest {
     private static final String SUBSCRIPTION_ID = "projection";
     private static final String REPLAY_THREAD_PREFIX = "occurrent-push-catchup-";
 
-    private final ReplayThreadRecordingPushModel liveFeed = new ReplayThreadRecordingPushModel();
+    private final PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+    private final ReplayThreadRecordingAppender replayThreadRecorder = new ReplayThreadRecordingAppender();
+    private Logger modelLog;
     private final InMemoryEventStore store = new InMemoryEventStore();
     private final InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
     private final List<String> handled = new CopyOnWriteArrayList<>();
     private CatchupThenPushSubscriptionModel model;
+
+    @BeforeEach
+    void recordTheReplayThread() {
+        replayThreadRecorder.start();
+        modelLog = (Logger) LoggerFactory.getLogger(CatchupThenPushSubscriptionModel.class);
+        modelLog.addAppender(replayThreadRecorder);
+    }
 
     @AfterEach
     void shutDown() {
         if (model != null) {
             model.shutdown();
         }
+        modelLog.detachAppender(replayThreadRecorder);
+        replayThreadRecorder.stop();
     }
 
     @Test
@@ -146,19 +161,22 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyFailureTest {
     }
 
     private Thread awaitReplayThreadWaitingForTheLiveFeed() {
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(liveFeed.replayThread.get()).as("the replay thread").isNotNull());
-        Thread replayThread = liveFeed.replayThread.get();
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(methodsOf(replayThread)).as("methods the replay thread is in").contains("awaitOpen"));
+        // The replay thread is a virtual thread, so the first warning of the wait, which it logs itself, is the earliest
+        // call on it that a test can see without overriding anything on the live feed
+        await().atMost(LiveFeedFence.WARNING_INTERVAL.plusSeconds(20)).untilAsserted(() -> assertThat(replayThreadRecorder.replayThread.get()).as("the replay thread").isNotNull());
+        Thread replayThread = replayThreadRecorder.replayThread.get();
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(methodsOf(replayThread)).as("methods the replay thread is in").contains("awaitPass"));
         return replayThread;
     }
 
-    // The retry fetches the fence again, once its wait before the retry is over, so a count that went up is a retry that
-    // has started to wait, which the stack alone cannot tell from the wait the interrupt has not reached yet
+    // The wait the interrupt ended consumes the interrupt flag, so a cleared flag and a stack in the wait again is a retry that
+    // has begun to wait, which the stack alone cannot tell from the wait the interrupt has not reached yet
     private void interruptAndAwaitTheRetryWaitingForTheLiveFeed(Thread replayThread) {
-        int waitsBefore = liveFeed.waits.get();
         replayThread.interrupt();
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(liveFeed.waits.get()).as("times the replay thread has begun to wait").isGreaterThan(waitsBefore));
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(methodsOf(replayThread)).as("methods the retried replay thread is in").contains("awaitOpen"));
+        await().atMost(10, SECONDS).untilAsserted(() -> {
+            assertThat(replayThread.isInterrupted()).as("interrupt flag of the replay thread once the wait took it").isFalse();
+            assertThat(methodsOf(replayThread)).as("methods the retried replay thread is in").contains("awaitPass");
+        });
     }
 
     private static List<String> methodsOf(Thread thread) {
@@ -169,20 +187,17 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyFailureTest {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:occurrent:test")).withType("Created").build();
     }
 
-    // A replay thread is a virtual thread, which Thread.getAllStackTraces() does not list. The only call a test can see
-    // on it before the wait is the one that fetches the fence the wait is on.
-    private static final class ReplayThreadRecordingPushModel extends PushSubscriptionModel {
+    // Appends on the thread that logs, which for the wait's warning is the replay thread. That thread is virtual, so
+    // Thread.getAllStackTraces() does not list it.
+    private static final class ReplayThreadRecordingAppender extends AppenderBase<ILoggingEvent> {
         final AtomicReference<Thread> replayThread = new AtomicReference<>();
-        final AtomicInteger waits = new AtomicInteger();
 
         @Override
-        LiveFeedFence liveFeedFence() {
+        protected void append(ILoggingEvent event) {
             Thread caller = Thread.currentThread();
             if (caller.getName().startsWith(REPLAY_THREAD_PREFIX)) {
                 replayThread.compareAndSet(null, caller);
-                waits.incrementAndGet();
             }
-            return super.liveFeedFence();
         }
     }
 }

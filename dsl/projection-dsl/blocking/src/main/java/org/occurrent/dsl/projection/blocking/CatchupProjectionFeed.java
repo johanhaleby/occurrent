@@ -107,12 +107,14 @@ public final class CatchupProjectionFeed<E> {
     // Counts stopCatchUp() calls. A replay stops at its next event once a stop arrives after its catch-up was asked
     // for, so an ask from the view's own code cannot undo a stop the running replay has not seen yet.
     private final AtomicLong stops = new AtomicLong();
-    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
+    private final LiveFeedFence liveFeedFence;
 
     private CatchupProjectionFeed(String id, MaterializedView<E> view, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
-                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options) {
+                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options,
+                                        LiveFeedFence liveFeedFence) {
         this.id = id;
+        this.liveFeedFence = liveFeedFence;
         this.view = view;
         this.replayFilter = replayFilter;
         this.reader = reader;
@@ -190,7 +192,23 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(converter, "converter cannot be null");
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
-        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options);
+        return create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence());
+    }
+
+    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's sources open
+    static <E> CatchupProjectionFeed<E> create(
+            String id, MaterializedView<E> view, Filter replayFilter,
+            PositionOrderedReader reader, CloudEventConverter<E> converter, Function<E, String> eventId,
+            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence) {
+        Objects.requireNonNull(id, "id cannot be null");
+        Objects.requireNonNull(view, "view cannot be null");
+        Objects.requireNonNull(replayFilter, "replayFilter cannot be null");
+        Objects.requireNonNull(reader, "reader cannot be null");
+        Objects.requireNonNull(converter, "converter cannot be null");
+        Objects.requireNonNull(eventId, "eventId cannot be null");
+        Objects.requireNonNull(options, "options cannot be null");
+        Objects.requireNonNull(liveFeedFence, "liveFeedFence cannot be null");
+        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
     }
 
     /**
@@ -343,8 +361,11 @@ public final class CatchupProjectionFeed<E> {
     /**
      * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
      * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
-     * events. Calling it again does nothing. A {@link DomainEventFeed} makes this call on the feed it registers once
-     * its own {@link DomainEventFeed#liveFeedReady()} has been called.
+     * events. Calling it again does nothing, until a {@link #catchUp()} has been let through to read the store. From
+     * then on every call throws an {@link IllegalStateException}, because an event stored after that read and fed only
+     * by the feeder making the call would reach neither the catch-up nor this feed. So every feeder makes its call
+     * before the catch-up starts. A feed that a {@link DomainEventFeed} registers shares that
+     * {@link DomainEventFeed}'s readiness, so a {@link DomainEventFeed#liveFeedReady()} call counts for it.
      * <p>
      * {@link #catchUp()} doesn't read the store until this call, so an event published before a broker queue was bound
      * is still in the history the replay reads. {@link #goLive()} doesn't wait for it.
@@ -354,7 +375,7 @@ public final class CatchupProjectionFeed<E> {
     }
 
     /**
-     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
      */
     public boolean isLiveFeedReady() {
         return liveFeedFence.isOpen();
@@ -541,15 +562,15 @@ public final class CatchupProjectionFeed<E> {
     // from the view's own code as one replay, through the replay() of the call that reached it last, which can be
     // older than another call in it, so the handover is asked rather than this call. A call waiting for a later turn
     // isn't in this replay, and waits at the fence in a replay of its own. A stop made while the thread is parked is seen once
-    // the fence opens, since awaitOpen asks once more then.
+    // the fence opens, since awaitPass asks once more then.
     private boolean awaitLiveFeedReady(boolean refusedWhenAsked) {
         try {
-            return liveFeedFence.awaitOpen(() -> handover.runningReplayKeepsReplaying() && (refusedWhenAsked || !handover.refusesPermanently()),
+            return liveFeedFence.awaitPass(() -> handover.runningReplayKeepsReplaying() && (refusedWhenAsked || !handover.refusesPermanently()),
                     LiveFeedFence.WARNING_INTERVAL,
                     () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
                             + "nothing until it is called. The RabbitMQ and Kafka sources call it on the "
                             + "DomainEventFeed when they are built. A feeder written by hand calls it once whatever "
-                            + "feeds this feed is in place.", id));
+                            + "feeds this feed is in place. {}", id, LiveFeedFence.RETRY_CALLBACK_WARNING));
         } catch (InterruptedException e) {
             // Thrown rather than returned, so a caller that records a returned catch-up as live, or retries only a
             // thrown one, never takes this for a replay that ran. The handover records no failure on an interrupted

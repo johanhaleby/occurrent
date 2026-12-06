@@ -348,8 +348,6 @@ class RabbitMqCloudEventLevelBrokerExampleTest extends AbstractBrokerExampleTest
         PositionOrderedReader parkedReader = new ParkedUntilReleasedPositionOrderedReader(eventStore, replayStarted, releaseReplay);
 
         PushSubscriptionModel pushModel = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        pushModel.liveFeedReady();
         CheckpointStorage pushCatchupMarker = new NativeMongoCheckpointStorage(mongoClient.getDatabase(databaseName), "push-catchup-checkpoints");
         Map<String, OrderStatusProjection.OrderStatusView> store = new ConcurrentHashMap<>();
         ViewStateRepository<OrderStatusProjection.OrderStatusView, String> repository = ViewStateRepository.create(store::get, store::put);
@@ -365,6 +363,20 @@ class RabbitMqCloudEventLevelBrokerExampleTest extends AbstractBrokerExampleTest
         RabbitMqCloudEventSource source = null;
         RabbitMqCloudEventSink sink = null;
         try {
+            // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after
+            // the catch-up read the store is refused. The wrapper only exists once the context has refreshed, so until
+            // then the source answers not ready, exactly as it does while the replay is parked.
+            AtomicReference<CatchupThenPushSubscriptionModel> catchupThenPushRef = new AtomicReference<>();
+            sink = RabbitMqCloudEventSink.builder(rabbitConnection, resolver).build();
+            source = RabbitMqCloudEventSource.builder(rabbitConnection, pushModel, queue)
+                    .resolver(resolver)
+                    .pollInterval(Duration.ofMillis(50))
+                    .readinessSource(id -> {
+                        CatchupThenPushSubscriptionModel wrapper = catchupThenPushRef.get();
+                        return wrapper != null && wrapper.isReadyForLiveDelivery(id);
+                    })
+                    .build();
+
             // Returns immediately. startupMode = BACKGROUND on the projection below is what keeps this from
             // blocking on the replay parkedReader is about to hold open.
             context.refresh();
@@ -375,14 +387,8 @@ class RabbitMqCloudEventLevelBrokerExampleTest extends AbstractBrokerExampleTest
 
             CatchupThenPushSubscriptionModel catchupThenPush = context.getBean(
                     "catchupThenPushSubscriptionModel-" + projectionId, CatchupThenPushSubscriptionModel.class);
+            catchupThenPushRef.set(catchupThenPush);
             assertThat(catchupThenPush.isReadyForLiveDelivery(projectionId)).isFalse();
-
-            sink = RabbitMqCloudEventSink.builder(rabbitConnection, resolver).build();
-            source = RabbitMqCloudEventSource.builder(rabbitConnection, pushModel, queue)
-                    .resolver(resolver)
-                    .pollInterval(Duration.ofMillis(50))
-                    .readinessSource(catchupThenPush::isReadyForLiveDelivery)
-                    .build();
 
             // Never written to eventStore at all, the same shape as an event only another service's store holds.
             // Nothing here could replay it back if the source lost it. streamid and streamversion are stamped by

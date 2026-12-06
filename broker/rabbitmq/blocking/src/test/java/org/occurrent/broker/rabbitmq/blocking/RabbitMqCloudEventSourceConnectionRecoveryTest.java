@@ -102,8 +102,6 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         adminChannel.queueBind(queue, exchange, OrderPlaced.class.getName());
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -111,19 +109,21 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            folded.add(ce.getId());
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(Duration.ofSeconds(2))
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                folded.add(ce.getId());
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
 
             // Long enough for the source to have fetched the message and be holding it unacked (DEFERRED, the
@@ -146,6 +146,8 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
             // The held message must still reach the projection once catch-up finishes and the source's own
             // held-tag release runs.
             await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(folded).contains("id-1"));
+        } finally {
+            releaseReplay.countDown();
         }
     }
 
@@ -156,8 +158,6 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         adminChannel.queueBind(queue, exchange, OrderPlaced.class.getName());
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -165,14 +165,6 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            folded.add(ce.getId());
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
         // Registered on the connection before the source is built, and recovery listeners run in registration
         // order, so this one holds every later listener back for two seconds after the recovered consumer has
@@ -192,10 +184,21 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
             }
         });
 
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The message is published once the replay is parked in its fold.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(Duration.ofSeconds(2))
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                folded.add(ce.getId());
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publish(OrderPlaced.class.getName(), "id-1");
             sleep(Duration.ofMillis(500));
 
@@ -210,6 +213,8 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
             releaseReplay.countDown();
 
             await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(folded).contains("id-1"));
+        } finally {
+            releaseReplay.countDown();
         }
     }
 

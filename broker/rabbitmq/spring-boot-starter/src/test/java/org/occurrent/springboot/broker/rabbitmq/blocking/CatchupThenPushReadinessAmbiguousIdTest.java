@@ -113,14 +113,12 @@ class CatchupThenPushReadinessAmbiguousIdTest {
                 .hasMessageContaining("simulated permanent catch-up failure");
         assertThat(failingWrapper.isReadyForLiveDelivery("orders")).isFalse();
 
-        // The healthy model has nothing to replay and reaches live immediately.
+        // The healthy model has nothing to replay and reaches live immediately once it subscribes, which it does after
+        // its source is built, since the source's build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused.
         BlockingQueue<CloudEvent> healthyReceived = new LinkedBlockingQueue<>();
         PushSubscriptionModel healthyLiveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        healthyLiveFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel healthyWrapper = new CatchupThenPushSubscriptionModel(new InMemoryEventStore(), healthyLiveFeed, null);
-        healthyWrapper.subscribe("orders", null, StartAt.subscriptionModelDefault(), healthyReceived::add)
-                .waitUntilStarted(Duration.ofSeconds(5));
-        assertThat(healthyWrapper.isReadyForLiveDelivery("orders")).isTrue();
 
         String healthyQueue = "test-queue-healthy-" + UUID.randomUUID();
         new ApplicationContextRunner()
@@ -150,6 +148,10 @@ class CatchupThenPushReadinessAmbiguousIdTest {
                     // the wrapper" shape, the same as every other source test in this module.
                     RabbitMqCloudEventSource healthySource = sourceFactory.forQueue(healthyQueue, healthyLiveFeed).build();
                     try {
+                        healthyWrapper.subscribe("orders", null, StartAt.subscriptionModelDefault(), healthyReceived::add)
+                                .waitUntilStarted(Duration.ofSeconds(5));
+                        assertThat(healthyWrapper.isReadyForLiveDelivery("orders")).isTrue();
+
                         CloudEvent event = CloudEventBuilder.v1()
                                 .withId(UUID.randomUUID().toString())
                                 .withSource(URI.create("urn:occurrent:test"))

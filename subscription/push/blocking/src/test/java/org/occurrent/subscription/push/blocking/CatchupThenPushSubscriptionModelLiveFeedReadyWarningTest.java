@@ -75,7 +75,7 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyWarningTest {
 
         // Then
         await().atMost(LiveFeedFence.WARNING_INTERVAL.plusSeconds(20)).untilAsserted(() -> assertThat(warnings()).as("warnings logged while the catch-up waits").isNotEmpty());
-        assertThat(warnings()).first().asString().contains("subscription projection-waiting", "liveFeedReady()");
+        assertThat(warnings()).first().asString().contains("subscription projection-waiting", "liveFeedReady()", LiveFeedFence.RETRY_CALLBACK_WARNING);
     }
 
     // The appender appends while holding its own monitor, so the copy is taken under it

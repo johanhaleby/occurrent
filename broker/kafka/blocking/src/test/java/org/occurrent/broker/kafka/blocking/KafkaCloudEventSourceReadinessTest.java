@@ -183,8 +183,6 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
     void a_record_that_arrives_during_a_catch_up_replay_is_never_committed_and_is_delivered_once_live_with_no_readiness_source_configured() throws Exception {
         String groupId = "group-" + UUID.randomUUID();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
@@ -192,19 +190,21 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            folded.add(ce.getId());
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).as("the replay reached its one historical event").isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The record is published once the replay is parked in its fold.
         try (KafkaCloudEventSource source = KafkaCloudEventSource.builder(consumerConfig(groupId), liveFeed)
                 .bindings(Set.of(KafkaDestination.of(topic)))
                 .pollTimeout(POLL_TIMEOUT)
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                folded.add(ce.getId());
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).as("the replay reached its one historical event").isTrue();
+
             publishCloudEvent(topic, "stream-1", orderPlaced("id-1"));
 
             // Long enough for many seek-back-and-retry round trips against DEFERRED, so this is a genuine
@@ -219,6 +219,8 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).contains("id-1"));
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(committedOffset(groupId, new TopicPartition(topic, 0))).isEqualTo(1L));
+        } finally {
+            releaseReplay.countDown();
         }
     }
 
@@ -233,28 +235,28 @@ class KafkaCloudEventSourceReadinessTest extends KafkaTestSupport {
         String groupId = "group-" + UUID.randomUUID();
         String parkingTopic = createTopic(1);
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The replay is parked before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(orderPlacedWithId("historical")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
         CountDownLatch replayEntered = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            if (ce.getId().equals("historical")) {
-                replayEntered.countDown();
-                awaitLatch(releaseReplay);
-            }
-        });
-        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. The record is published once the replay is parked in its fold.
         try (KafkaCloudEventSource source = KafkaCloudEventSource.builder(consumerConfig(groupId), liveFeed)
                 .bindings(Set.of(KafkaDestination.of(topic)))
                 .pollTimeout(POLL_TIMEOUT)
                 .onDeliveryFailure(DeliveryFailurePolicy.PARK)
                 .parkingDestination(KafkaDestination.of(parkingTopic))
                 .build()) {
+            model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                if (ce.getId().equals("historical")) {
+                    replayEntered.countDown();
+                    awaitLatch(releaseReplay);
+                }
+            });
+            assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
             publishCloudEvent(topic, "stream-1", orderPlaced("id-1"));
 
             Thread.sleep(500);

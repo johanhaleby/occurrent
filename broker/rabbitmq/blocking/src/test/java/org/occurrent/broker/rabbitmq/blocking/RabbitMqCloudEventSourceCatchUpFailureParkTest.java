@@ -61,30 +61,30 @@ class RabbitMqCloudEventSourceCatchUpFailureParkTest extends RabbitMqTestSupport
         adminChannel.queueBind(parkingQueue, parkingExchange, "#");
 
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-        // The catch-up runs before the source is built, so the feed is declared ready up front
-        liveFeed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore();
         store.write("s1", List.of(cloudEvent("historical", OrderPlaced.class.getName())));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
 
-        // The replay fold throws for the one historical event, which BlockingHandover.catchUp(..) records as a
-        // permanent catch-up failure (catchUpFailure), then rethrows.
-        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
-            throw new RuntimeException("simulated catch-up fold failure for " + ce.getId());
-        });
-
-        // Confirms the failure actually happened and propagated, rather than assuming it from timing.
-        assertThatThrownBy(() -> subscription.waitUntilStarted(Duration.ofSeconds(5)))
-                .as("the catch-up replay must have failed and propagated the failure")
-                .hasMessageContaining("simulated catch-up fold failure");
-        assertThat(model.isReadyForLiveDelivery("proj")).as("a failed catch-up is never ready for live delivery").isFalse();
-
+        // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made after the
+        // catch-up read the store is refused. Nothing is published until the catch-up has failed.
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), liveFeed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .onDeliveryFailure(DeliveryFailurePolicy.PARK)
                 .parkingDestination(RabbitMqDestination.of(parkingExchange, "parked"))
                 .build()) {
+            // The replay fold throws for the one historical event, which BlockingHandover.catchUp(..) records as a
+            // permanent catch-up failure (catchUpFailure), then rethrows.
+            Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> {
+                throw new RuntimeException("simulated catch-up fold failure for " + ce.getId());
+            });
+
+            // Confirms the failure actually happened and propagated, rather than assuming it from timing.
+            assertThatThrownBy(() -> subscription.waitUntilStarted(Duration.ofSeconds(5)))
+                    .as("the catch-up replay must have failed and propagated the failure")
+                    .hasMessageContaining("simulated catch-up fold failure");
+            assertThat(model.isReadyForLiveDelivery("proj")).as("a failed catch-up is never ready for live delivery").isFalse();
+
             publish(OrderPlaced.class.getName(), "id-1");
             publish(OrderPlaced.class.getName(), "id-2");
 

@@ -188,16 +188,11 @@ public final class DomainEventFeed<E> {
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
-        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options);
+        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
         if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
-        }
-        // Read after the slot is claimed, and liveFeedReady() reads the slot after it opens the fence, so a call that
-        // runs at the same moment as this registration reaches the registered feed from one side or the other
-        if (liveFeedFence.isOpen()) {
-            registering.liveFeedReady();
         }
     }
 
@@ -206,23 +201,22 @@ public final class DomainEventFeed<E> {
      * {@code RabbitMqDomainEventSource} calls it once it has declared and bound its queue, and
      * {@code KafkaDomainEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an HTTP
      * endpoint, calls it once, as soon as it is ready to receive events. It can come before or after
-     * {@link #register}. Calling it again does nothing.
+     * {@link #register}. Calling it again does nothing, until a catch-up has been let through to read the store.
      * <p>
      * {@link #catchUpAll()} and {@link #catchUp(String)} don't read the store until this call, so a source built after
-     * the catch-up was asked for still gets every event the replay doesn't read. A {@code KafkaDomainEventSource}
+     * the catch-up was asked for, while it is still waiting, still gets every event the replay doesn't read. A call
+     * after a catch-up was let through throws an {@link IllegalStateException}, as
+     * {@link CatchupProjectionFeed#liveFeedReady()} describes, so build every source before the catch-up starts. A
+     * {@code KafkaDomainEventSource}
      * whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records published
      * before its first poll, as its builder's javadoc says. {@link #goLive(String)} doesn't wait for it.
      */
     public void liveFeedReady() {
         liveFeedFence.open();
-        Registered<E> registered = feed.get();
-        if (registered != null) {
-            registered.catchupFeed().liveFeedReady();
-        }
     }
 
     /**
-     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
      */
     public boolean isLiveFeedReady() {
         return liveFeedFence.isOpen();

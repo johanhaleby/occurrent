@@ -128,7 +128,14 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * {@code RabbitMqCloudEventSource} calls it once it has declared and bound its queue, and
      * {@code KafkaCloudEventSource} once it has subscribed to its topics. A feeder you write yourself, such as an
      * HTTP endpoint or an {@code InMemoryEventStore} listener, calls it once, as soon as it is ready to receive events.
-     * Calling it again does nothing.
+     * Calling it again does nothing, until a catch-up in front of this model has been let through to read the event
+     * store.
+     * <p>
+     * From then on every call throws an {@link IllegalStateException}, because an event stored after that read and
+     * routed only to the feeder making the call would reach neither the catch-up nor the feeder. So every feeder of
+     * this model, every source built on it included, makes its call before the catch-up starts. The shipped sources
+     * make it as the last step of their {@code build()}, which then throws with the source's name in front of the
+     * message. The exception's message says how to recover.
      * <p>
      * A {@link CatchupThenPushSubscriptionModel} in front of this model doesn't read the event store until this call
      * has been made, so an event that its replay doesn't read is one the feeder receives. A
@@ -139,19 +146,20 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      * {@code maxBufferedEvents} that catch-up was built with, 100,000 by default, the next event fails the catch-up for
      * good, and {@link #accept(CloudEvent)} throws for that event and every later one the subscription would receive.
      */
-    public void liveFeedReady() {
+    public final void liveFeedReady() {
         liveFeedFence.open();
     }
 
     /**
-     * @return {@code true} once {@link #liveFeedReady()} has been called.
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
      */
-    public boolean isLiveFeedReady() {
+    public final boolean isLiveFeedReady() {
         return liveFeedFence.isOpen();
     }
 
-    // Package-private, so CatchupThenPushSubscriptionModel can wait for liveFeedReady() before it replays
-    LiveFeedFence liveFeedFence() {
+    // Package-private, so CatchupThenPushSubscriptionModel can wait for liveFeedReady() before it replays. Final, so
+    // the fence a replay passes is the one liveFeedReady() opens
+    final LiveFeedFence liveFeedFence() {
         return liveFeedFence;
     }
 

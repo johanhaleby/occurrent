@@ -88,7 +88,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         MaterializedView<Counted> view = event -> folded.add(event.eventId());
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, null);
         Called catchUp = callOnAnotherThread("waiting-catch-up", feed::catchUp);
-        awaitIn(catchUp, "awaitOpen");
+        awaitIn(catchUp, "awaitPass");
 
         try {
             // When
@@ -113,7 +113,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             assertThat(catchUp.failure()).as("what catchUp() threw").isNull();
             assertThat(folded).as("events folded once the live feed is ready").containsExactly("1");
         } finally {
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
         }
     }
 
@@ -147,7 +149,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
                     .succeedsWithin(Duration.ofSeconds(5)).isEqualTo(RoutingOutcome.DELIVERED);
             assertThat(folded).as("events folded while the live feed is not ready").containsExactly("2");
         } finally {
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
         }
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(folded).as("events folded once the live feed is ready").containsExactly("2", "1"));
     }
@@ -169,7 +173,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
 
             // Then
             await().atMost(LiveFeedFence.WARNING_INTERVAL.plusSeconds(20)).untilAsserted(() -> assertThat(warnings(appender)).as("warnings logged while the catch-up waits").isNotEmpty());
-            assertThat(warnings(appender)).first().asString().contains("projection feed " + FEED_ID, "liveFeedReady()");
+            assertThat(warnings(appender)).first().asString().contains("projection feed " + FEED_ID, "liveFeedReady()", LiveFeedFence.RETRY_CALLBACK_WARNING);
         } finally {
             feedLog.detachAppender(appender);
             appender.stop();
@@ -187,7 +191,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         CheckpointStorage marker = new InMemoryCheckpointStorage();
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
         Called waiting = callOnAnotherThread("waiting-catch-up", feed::catchUp);
-        awaitIn(waiting, "awaitOpen");
+        awaitIn(waiting, "awaitPass");
 
         try {
             // When
@@ -195,7 +199,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             Called queued = callOnAnotherThread("queued-catch-up", feed::catchUp);
             // Queued for the turn, or waiting at the fence for its own replay once the stopped one gave the turn up
             await().atMost(10, SECONDS).untilAsserted(() -> assertThat(Arrays.stream(queued.thread().getStackTrace()).map(StackTraceElement::getMethodName))
-                    .as("methods the queued-catch-up thread is in").containsAnyOf("awaitLiveDeliveriesUnderLock", "awaitOpen"));
+                    .as("methods the queued-catch-up thread is in").containsAnyOf("awaitLiveDeliveriesUnderLock", "awaitPass"));
             queued.thread().interrupt();
             queued.thread().join(Duration.ofSeconds(10));
             waiting.thread().join(Duration.ofSeconds(10));
@@ -218,7 +222,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         };
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, ignoringView, Filter.all(), store, converter, Counted::eventId, null);
         Called running = callOnAnotherThread("running-catch-up", feed::catchUp);
-        awaitIn(running, "awaitOpen");
+        awaitIn(running, "awaitPass");
         AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
         Called queued = callOnAnotherThread("queued-catch-up", () -> {
             try {
@@ -373,7 +377,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             });
         } finally {
             firstFoldMayEnd.countDown();
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
             feed.stopCatchUp();
         }
     }
@@ -451,7 +457,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             });
         } finally {
             firstFoldMayEnd.countDown();
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
             feed.stopCatchUp();
         }
     }
@@ -522,7 +530,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
                 assertThat(marker.exists(FEED_ID)).as("marker written once the live feed is ready").isTrue();
             });
         } finally {
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
             feed.stopCatchUp();
         }
     }
@@ -602,7 +612,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             });
         } finally {
             firstFoldMayEnd.countDown();
-            feed.liveFeedReady();
+            if (!feed.isLiveFeedReady()) {
+                feed.liveFeedReady();
+            }
             feed.stopCatchUp();
         }
     }

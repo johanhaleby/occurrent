@@ -62,7 +62,9 @@ import java.util.stream.Stream;
  * <p>
  * A replay doesn't start until the feeder of the {@link PushSubscriptionModel} has called
  * {@link PushSubscriptionModel#liveFeedReady()}. The shipped RabbitMQ and Kafka sources make that call when they are
- * built, so a source built after this model's {@code subscribe} still gets every event the replay doesn't read. A
+ * built, so a source built after this model's {@code subscribe}, while the replay is still waiting, still gets every
+ * event the replay doesn't read. A source whose call comes after the replay was let through fails its build, as
+ * {@link PushSubscriptionModel#liveFeedReady()} describes, so build every source before the catch-up starts. A
  * Kafka source whose {@code auto.offset.reset} is set to {@code latest} is the exception, since it skips the records
  * published before its first poll, as the {@code KafkaCloudEventSource} builder's javadoc says. While
  * it waits, this model logs a warning every 10 seconds that names the call, and
@@ -405,7 +407,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      *
      * @return {@code true} once {@link PushSubscriptionModel#liveFeedReady()} has been called.
      */
-    public boolean isLiveFeedReady() {
+    public final boolean isLiveFeedReady() {
         return liveFeed.isLiveFeedReady();
     }
 
@@ -635,12 +637,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // within LiveFeedFence.CHECK_INTERVAL_MILLIS.
     private boolean awaitLiveFeedReady(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover,
                                        @Nullable Future<Boolean> replay) throws InterruptedException {
-        return liveFeed.liveFeedFence().awaitOpen(
+        return liveFeed.liveFeedFence().awaitPass(
                 () -> shouldKeepReplaying(subscriptionId, replay) && !handover.refusesPermanently(), LiveFeedFence.WARNING_INTERVAL,
                 () -> log.warn("The catch-up of subscription {} is still waiting for liveFeedReady() on the "
                         + "PushSubscriptionModel it wraps, and replays nothing until it is called. The RabbitMQ and "
                         + "Kafka sources call it when they are built. A feeder written by hand calls it once whatever "
-                        + "feeds the model is in place.", subscriptionId));
+                        + "feeds the model is in place. {}", subscriptionId, LiveFeedFence.RETRY_CALLBACK_WARNING));
     }
 
     // Stopped rather than failed, so the handover is intact, nothing is marked, and the registration is kept. The

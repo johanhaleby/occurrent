@@ -295,8 +295,6 @@ class RabbitMqBrokerAutoConfigurationIntegrationTest {
 
                     BlockingQueue<CloudEvent> received = new LinkedBlockingQueue<>();
                     PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing());
-                    // The replay is parked before the source is built, so the feed is declared ready up front
-                    liveFeed.liveFeedReady();
                     InMemoryEventStore store = new InMemoryEventStore();
                     store.write("s1", List.of(CloudEventBuilder.v1()
                             .withId("historical")
@@ -307,23 +305,25 @@ class RabbitMqBrokerAutoConfigurationIntegrationTest {
                     ((org.springframework.context.support.GenericApplicationContext) context.getSourceApplicationContext())
                             .getBeanFactory().registerSingleton("occurrentCatchupThenPushSubscriptionModelsByLiveFeed",
                                     java.util.Map.of(liveFeed, wrapper));
-                    wrapper.subscribe("test-subscription", null, StartAt.subscriptionModelDefault(), ce -> {
-                        if (ce.getId().equals("historical")) {
-                            replayEntered.countDown();
-                            try {
-                                assertThat(releaseReplay.await(5, TimeUnit.SECONDS)).isTrue();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new RuntimeException(e);
-                            }
-                        } else {
-                            received.add(ce);
-                        }
-                    });
-                    assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
-
+                    // Built before the catch-up starts, since its build() makes the liveFeedReady() call and a call made
+                    // after the catch-up read the store is refused.
                     RabbitMqCloudEventSource source = sourceFactory.forQueue(queue, liveFeed).build();
                     try {
+                        wrapper.subscribe("test-subscription", null, StartAt.subscriptionModelDefault(), ce -> {
+                            if (ce.getId().equals("historical")) {
+                                replayEntered.countDown();
+                                try {
+                                    assertThat(releaseReplay.await(5, TimeUnit.SECONDS)).isTrue();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException(e);
+                                }
+                            } else {
+                                received.add(ce);
+                            }
+                        });
+                        assertThat(replayEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
                         CloudEvent event = CloudEventBuilder.v1()
                                 .withId(UUID.randomUUID().toString())
                                 .withSource(URI.create("urn:occurrent:test"))
@@ -351,6 +351,7 @@ class RabbitMqBrokerAutoConfigurationIntegrationTest {
                         assertThat(delivered).isNotNull();
                         assertThat(delivered.getId()).isEqualTo(event.getId());
                     } finally {
+                        releaseReplay.countDown();
                         source.close();
                         liveFeed.shutdown();
                     }

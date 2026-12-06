@@ -42,6 +42,7 @@ import java.util.stream.Stream;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
@@ -103,6 +104,24 @@ class CatchupThenPushSubscriptionModelLiveFeedReadyTest {
         liveFeed.liveFeedReady();
 
         // Then
+        assertNothingReplayedFor(HOLDS_FOR);
+    }
+
+    @Test
+    void two_live_feed_ready_calls_after_a_stop_ended_the_wait_both_return_since_no_catch_up_read_the_store() {
+        // Given
+        store.write("stream", List.of(event("E")));
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+        model.stop();
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(model.isCatchingUp(SUBSCRIPTION_ID)).as("catching up after the stop").isFalse());
+
+        // When
+        Throwable first = catchThrowable(liveFeed::liveFeedReady);
+        Throwable second = catchThrowable(liveFeed::liveFeedReady);
+
+        // Then
+        assertThat(first).as("first liveFeedReady() after the stopped wait").isNull();
+        assertThat(second).as("second liveFeedReady() after the stopped wait").isNull();
         assertNothingReplayedFor(HOLDS_FOR);
     }
 

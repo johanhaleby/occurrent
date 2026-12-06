@@ -93,7 +93,7 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
 
                     polling("the background catch-up thread to start").until(() -> catchUpThread.get() != null);
                     Thread thread = catchUpThread.get();
-                    polling("the catch-up to wait for liveFeedReady()").until(() -> isIn(thread, "awaitOpen"));
+                    polling("the catch-up to wait for liveFeedReady()").until(() -> isIn(thread, "awaitPass"));
                     assertThat(status.of(ID)).as("status while the catch-up waits").isInstanceOf(PushCatchupStatus.CatchingUp.class);
 
                     // When it is interrupted, the registrar waits to retry and the retry waits for the live feed again.
@@ -101,7 +101,7 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
                     // ended instead is a catch-up that was not retried, which the folded count below then fails on.
                     thread.interrupt();
                     polling("the registrar to wait before its retry, or the thread to end").until(() -> !thread.isAlive() || isIn(thread, "sleep"));
-                    polling("the retried catch-up to wait for liveFeedReady(), or the thread to end").until(() -> !thread.isAlive() || isIn(thread, "awaitOpen"));
+                    polling("the retried catch-up to wait for liveFeedReady(), or the thread to end").until(() -> !thread.isAlive() || isIn(thread, "awaitPass"));
                     assertThat(reader.reads.get()).as("reads of the event store before liveFeedReady()").isZero();
 
                     // When
