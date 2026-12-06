@@ -16,6 +16,10 @@
 
 package org.occurrent.dsl.snapshot.reactor;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -43,6 +47,7 @@ import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 
 import java.net.URI;
@@ -77,7 +82,16 @@ class ReactiveSnapshotDcbDeciderCriteriaTest {
         var service = serviceWithSeededBoundary();
         var withSnapshots = ReactiveSnapshotDcbDecider.from(decider, store, SnapshotOptions.of(1, SnapshotPolicy.always()));
 
-        service.execute(false, withSnapshots).block(TIMEOUT);
+        var log = (Logger) LoggerFactory.getLogger(ReactiveSnapshotDcbDeciderApplicationService.class);
+        var logAppender = new ListAppender<ILoggingEvent>();
+        logAppender.start();
+        log.addAppender(logAppender);
+        try {
+            service.execute(false, withSnapshots).block(TIMEOUT);
+        } finally {
+            log.detachAppender(logAppender);
+            logAppender.stop();
+        }
         Optional<Snapshot<String>> firstSnapshot = store.findLatest(key).blockOptional(TIMEOUT);
         service.execute(true, withSnapshots).block(TIMEOUT);
 
@@ -88,7 +102,10 @@ class ReactiveSnapshotDcbDeciderCriteriaTest {
 
         assertAll(
                 () -> assertThat(startingStates.get(1)).as("second decision's starting state").isEqualTo(startingStates.get(3)),
-                () -> assertThat(firstSnapshot).as("snapshot after the first decision").isEmpty()
+                () -> assertThat(firstSnapshot).as("snapshot after the first decision").isEmpty(),
+                () -> assertThat(logAppender.list).filteredOn(event -> event.getLevel() == Level.WARN)
+                        .extracting(ILoggingEvent::getFormattedMessage).singleElement().asString()
+                        .contains(key, "the appended events could not be verified to match the read criteria")
         );
     }
 

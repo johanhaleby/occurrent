@@ -40,7 +40,11 @@ public final class SkippedSaves {
         /**
          * The append wasn't confirmed as durably committed.
          */
-        UNCONFIRMED("the append isn't confirmed as committed. That happens, for example, when the append isn't majority-committed yet, when the store's check of it fails, and on a store that doesn't implement DcbAppendConfirmation");
+        UNCONFIRMED("the append isn't confirmed as committed. That happens, for example, when the append isn't majority-committed yet, when the store's check of it fails, and on a store that doesn't implement DcbAppendConfirmation"),
+        /**
+         * The appended events didn't match the read criteria, or the match couldn't be verified.
+         */
+        CRITERIA_MATCH_NOT_VERIFIED("the appended events could not be verified to match the read criteria");
 
         private final String description;
 

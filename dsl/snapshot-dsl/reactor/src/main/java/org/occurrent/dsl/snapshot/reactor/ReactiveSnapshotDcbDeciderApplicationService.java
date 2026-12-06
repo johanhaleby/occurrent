@@ -232,6 +232,7 @@ public final class ReactiveSnapshotDcbDeciderApplicationService<E> {
                                                     return Mono.empty();
                                                 }
                                                 if (!appendedEventsMatch(key, criteria, result, executed)) {
+                                                    skippedSaves.skip(key, SkippedSaves.Reason.CRITERIA_MATCH_NOT_VERIFIED);
                                                     return Mono.empty();
                                                 }
                                                 return Mono.just(Snapshot.atMarkerVersions(snapshotDecision.newState(), result.markerVersions().get(), result.lastSequencePosition(), options.schemaVersion()));
@@ -292,7 +293,7 @@ public final class ReactiveSnapshotDcbDeciderApplicationService<E> {
         List<TaggedEvent<E>> taggedEvents = executed.taggedEvents();
         List<E> decidedEvents = executed.decision().events();
         if (result.eventCount() != taggedEvents.size() || taggedEvents.size() != decidedEvents.size()) {
-            log.warn("Didn't save snapshot '{}' since the appended events could not be verified against the read criteria.", key);
+            log.debug("Didn't save snapshot '{}' since the appended events could not be verified against the read criteria.", key);
             return false;
         }
         boolean needsType = switch (criteria) {
@@ -303,19 +304,19 @@ public final class ReactiveSnapshotDcbDeciderApplicationService<E> {
         for (int i = 0; i < taggedEvents.size(); i++) {
             TaggedEvent<E> tagged = taggedEvents.get(i);
             if (tagged.event() != decidedEvents.get(i)) {
-                log.warn("Didn't save snapshot '{}' since the appended events differ from the decided events.", key);
+                log.debug("Didn't save snapshot '{}' since the appended events differ from the decided events.", key);
                 return false;
             }
             String type = needsType ? cloudEventType(tagged.event()).orElse(null) : tagged.event().getClass().getName();
             if (type == null) {
-                log.warn("Didn't save snapshot '{}' since the CloudEvent type for '{}' is unavailable.", key, tagged.event().getClass().getName());
+                log.debug("Didn't save snapshot '{}' since the CloudEvent type for '{}' is unavailable.", key, tagged.event().getClass().getName());
                 return false;
             }
             // The append result carries no CloudEvents. The matcher needs only their type and tags.
             var event = CloudEventBuilder.v1().withId("snapshot-check").withSource(URI.create("urn:occurrent:snapshot")).withType(type).build();
             if (!DcbCloudEvents.matches(DcbCloudEvents.withTags(event, tagged.tags()), criteria)) {
                 String eventType = needsType ? type : cloudEventType(tagged.event()).orElse(type);
-                log.warn("Didn't save snapshot '{}' since appended event type '{}' doesn't match the read criteria.", key, eventType);
+                log.debug("Didn't save snapshot '{}' since appended event type '{}' doesn't match the read criteria.", key, eventType);
                 return false;
             }
         }

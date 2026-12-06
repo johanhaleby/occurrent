@@ -156,7 +156,8 @@ class SnapshotDcbDeciderApplicationServiceTest {
         var withSnapshots = SnapshotDcbDecider.from(decider, store, SnapshotOptions.of(1, SnapshotPolicy.always()));
 
         service.execute(new Change("outside"), withSnapshots);
-        Optional<Snapshot<String>> firstSnapshot = store.findLatest(DcbSnapshotKeys.canonicalKey(nameDefinedCriteria()));
+        String criteriaKey = DcbSnapshotKeys.canonicalKey(nameDefinedCriteria());
+        Optional<Snapshot<String>> firstSnapshot = store.findLatest(criteriaKey);
         service.execute(new Define("next"), withSnapshots);
 
         var replayEventStore = new InMemoryEventStore();
@@ -170,7 +171,9 @@ class SnapshotDcbDeciderApplicationServiceTest {
 
         assertAll(
                 () -> assertThat(startingStates.get(1)).as("second decision's starting state").isEqualTo(startingStates.get(3)),
-                () -> assertThat(firstSnapshot).as("snapshot after the first decision").isEmpty()
+                () -> assertThat(firstSnapshot).as("snapshot after the first decision").isEmpty(),
+                () -> assertThat(logged(Level.WARN)).singleElement().asString()
+                        .contains(criteriaKey, "the appended events could not be verified to match the read criteria")
         );
     }
 
