@@ -29,10 +29,12 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
  * builder has declared the queue and its bindings, and they wait on the calling thread until then. A
  * {@code @Projection} on the feed that would wait for its catch-up and finds {@code build()} hasn't run yet catches
  * up in the background instead and logs a warning that names it. Build the source before {@code goLive} is called on
- * the feed. With
+ * the feed. Build every source on one feed in a {@code @Bean} method that isn't {@code @Lazy}, so that each is built
+ * before a catch-up on the feed starts. A source built after a catch-up on its feed started reading the event store,
+ * in an {@code ApplicationRunner} for example, fails its {@code build()} with an {@code IllegalStateException}. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates the
- * queue and its bindings before the source is built. The Topology paragraph of {@code RabbitMqCloudEventSource} says
- * what is lost otherwise.
+ * queue and its bindings before the source is built, and {@code build()} fails when the queue is missing. The Topology
+ * paragraph of {@code RabbitMqCloudEventSource} says what is lost otherwise.
  * <p>
  * <strong>The returned builder's {@link RabbitMqDomainEventSource#close()} is the caller's to call once the
  * consumer is done with it.</strong> The source this builds is not a Spring bean, so nothing in the application

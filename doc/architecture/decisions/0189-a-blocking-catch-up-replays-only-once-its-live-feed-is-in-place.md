@@ -7,7 +7,9 @@ Date: 2026-12-03
 Accepted. Decides [#1282](https://github.com/johanhaleby/occurrent/issues/1282), for 0.35.0. Amends decision 1 of
 [ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md), which added no method to
 `PushSubscriptionModel` or `DomainEventFeed` and left the order of a source's build and a catch-up's
-subscribe to the application.
+subscribe to the application. Amended by
+[ADR 191](0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md), which refuses a `liveFeedReady()` that comes
+after a catch-up read the event store.
 
 **Scope.** The blocking `CatchupThenPushSubscriptionModel`, and the blocking `DomainEventFeed` with the
 `CatchupProjectionFeed` under it. The reactor stack, `DomainEventFeed.goLive`, a subscription on a
@@ -44,15 +46,17 @@ otherwise, and the topic keeps the records whether a consumer group exists or no
 
 **A blocking catch-up doesn't read the event store until its live feed says it is in place.** `PushSubscriptionModel`,
 `DomainEventFeed` and `CatchupProjectionFeed` get `liveFeedReady()`, which a feeder calls once whatever feeds them is
-in place. It opens a fence that stays open. A second call does nothing. So the fence covers the first topology only,
-and a catch-up doesn't wait for a source built later on another queue, as in 0.34.0. `DomainEventFeed` passes the
-call on to the feed registered on it, whether the projection registers before or after the call.
+in place. It opens a fence that stays open. A second call does nothing until a catch-up has been let through to read
+the event store, and from then on every call throws, as
+[ADR 191](0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md) decides. `DomainEventFeed` shares its fence with
+the feed registered on it, whether the projection registers before or after the call.
 
 **Every shipped source makes the call.** `RabbitMqCloudEventSource` and `RabbitMqDomainEventSource` make it last in
 `start`, once the queue is declared and bound, so after a declare or a bind that throws, the fence stays closed. With
-`declareTopology(false)` the source declares nothing and makes the call once it is started, so the platform that owns
-the topology creates the queue and its bindings before the source is built. `KafkaCloudEventSource` and
-`KafkaDomainEventSource` make it at the end of `build()`.
+`declareTopology(false)` the source declares nothing, checks with a passive declare that the queue exists and makes
+the call once it is started, so the platform that owns the topology creates the queue and its bindings before the
+source is built. `KafkaCloudEventSource` and `KafkaDomainEventSource` make it at the end of `build()`. ADR 191 has
+what a source does before and after its call is accepted.
 
 **The model waits in front of `BlockingHandover`, and the feed waits in the replay the handover runs.**
 `CatchupThenPushSubscriptionModel` waits on the replay's own thread, before `handover.catchUp(..)`, so the store head
@@ -137,9 +141,10 @@ so a wait there would hold the startup for good. `liveFeedReady()` can't be undo
 startup waits for the source at all because the fence is before the replay's first read. Moving the fence after the
 history was considered and left for a later change.
 
-With the fence, every order of the bind and the subscribe reads like the order in which the source is built first. A
-replay that starts after the bind reads every event stored before it, and every event stored later was published
-after the bind, so the queue holds it.
+With the fence, every order of the first source's bind and the subscribe reads like the order in which the source is
+built first. A replay that starts after the bind reads every event stored before it, and every event stored later was
+published after the bind, so the queue holds it. A source whose call comes after the replay started reading fails its
+build, as ADR 191 decides.
 
 ### Options not taken
 
@@ -147,7 +152,8 @@ after the bind, so the queue holds it.
   costs as much code as the default and closes the hole only for those who find the option.
 * **Refuse a late build in the source.** `build()` would throw once the model has a subscription. It comes after the
   marker in the order above, so the event is still lost. It also misses a build that runs at the same time as a
-  subscribe, and refuses a late build on a restart whose queue already exists, which 0.34.0 allows.
+  subscribe, and refuses a late build on a restart whose queue already exists, which 0.34.0 allows. ADR 191 refuses a
+  late call at the fence instead, which sees the catch-up's read.
 * **Let a Spring Boot startup wait like any other catch-up.** The application never starts, and the only sign of why
   is a warning every 10 seconds.
 * **Fail the startup instead of waiting.** It refuses a source built after the refresh, which works once it is built.
@@ -163,9 +169,11 @@ after the bind, so the queue holds it.
 
 ## Consequences
 
-* A source built after its catch-up's `subscribe`, `catchUp` or `catchUpAll` no longer loses events. A slow broker
-  stops being a hazard, since the catch-up waits while `build()` retries. A Kafka source whose `auto.offset.reset` is
-  `latest` is the exception, since it skips the records published before its first poll.
+* A source built after its catch-up's `subscribe`, `catchUp` or `catchUpAll`, while the catch-up waits for its call,
+  no longer loses events. A source whose call comes after the catch-up started reading fails its build, see ADR 191.
+  A slow broker stops being a hazard, since the catch-up waits while `build()` retries. A Kafka source whose
+  `auto.offset.reset` is `latest` or `by_duration:<duration>` is the exception, since it skips the records published
+  before its first poll, or more than that duration before it, as its builder's javadoc says.
 * It's a breaking change for code that feeds a `PushSubscriptionModel` or a `DomainEventFeed` by hand behind a
   catch-up, such as an HTTP endpoint or an event store listener. That code calls `liveFeedReady()` once, or its
   catch-up waits and logs, and on a `PushSubscriptionModel` the events `accept(..)` buffers meanwhile fail the catch-up
