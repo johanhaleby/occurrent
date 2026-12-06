@@ -84,7 +84,9 @@ public interface DcbApplicationService<E> {
      * <p>
      * {@link GenericDcbApplicationService} answers with its converter. Unless an implementation overrides it, this
      * throws an {@link UnsupportedOperationException}, so a class that wraps another {@code DcbApplicationService}
-     * should forward it to the wrapped service. A boundary built from a {@code DcbCriteria} never calls it.
+     * should forward it to the wrapped service. Resolving a boundary built from a {@code DcbCriteria} never calls it.
+     * A snapshot service never saves a snapshot under criteria that restrict event types when this method throws, because
+     * it can't check the appended events against those criteria without their CloudEvent types.
      *
      * @param type the event class
      * @return the CloudEvent type of {@code type}
