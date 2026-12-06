@@ -17,7 +17,9 @@
 package org.occurrent.example.domain.courseenrollment.features.studentmanagement.model
 
 import org.occurrent.dsl.dcb.DcbDecider
-import org.occurrent.dsl.dcb.dcbDecider
+import org.occurrent.dsl.dcb.DecisionBoundary
+import org.occurrent.dsl.dcb.dcbDeciderWithBoundary
+import org.occurrent.dsl.dcb.decisionBoundary
 import org.occurrent.eventstore.api.dcb.DcbCriteria
 import org.occurrent.eventstore.api.dcb.Tag
 import org.occurrent.example.domain.courseenrollment.common.DomainCommand
@@ -25,27 +27,28 @@ import org.occurrent.example.domain.courseenrollment.common.StudentId
 import java.time.Instant
 import java.util.*
 
-/** The boundary for registering or deregistering a student (the student's own events). Also used by the student read side. */
+/** Every event tagged with the student. Used by the student read side, the decider itself reads only the student's own event classes (see [boundary]). */
 internal fun studentCriteria(studentId: StudentId): DcbCriteria = DcbCriteria.tags(StudentTags.student(studentId))
 
 /**
  * Decider for the student's own lifecycle, wired to its DCB boundary and event tags. The boundary is the student
- * itself (see [studentCriteria]).
+ * itself (see [boundary]).
  */
-val studentDcbDecider: DcbDecider<StudentCommand, StudentRegistry, StudentEvent> = dcbDecider(
+val studentDcbDecider: DcbDecider<StudentCommand, StudentRegistry, StudentEvent> = dcbDeciderWithBoundary(
     initialState = StudentRegistry(),
     decide = ::decide,
     evolve = ::evolve,
-    criteria = ::criteria,
+    boundary = ::boundary,
     tags = ::tags
 )
 
-private fun criteria(command: StudentCommand): DcbCriteria {
+/** The student's own events, the classes [evolve] handles. Enrollment events tagged with the student stay out of the read and the conflict check. */
+private fun boundary(command: StudentCommand): DecisionBoundary<StudentEvent> {
     val studentId = when (command) {
         is StudentCommand.RegisterStudent -> command.studentId
         is StudentCommand.DeregisterStudent -> command.studentId
     }
-    return studentCriteria(studentId)
+    return decisionBoundary { events<StudentEvent> { taggedWith(StudentTags.student(studentId)) } }
 }
 
 private fun tags(event: StudentEvent): Set<Tag> = when (event) {
