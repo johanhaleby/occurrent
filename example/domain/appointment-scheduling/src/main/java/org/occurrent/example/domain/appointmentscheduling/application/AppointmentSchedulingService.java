@@ -39,9 +39,9 @@ public class AppointmentSchedulingService {
     // decider.
     private static final TagGenerator<DomainEvent> TAGS = new AnnotationTagGenerator<>();
 
-    private static final DcbDecider<RegisterClinician, ?, DomainEvent> CLINICIAN = DcbDecider.from(Clinician.DECIDER, Clinician::criteria, TAGS);
-    private static final DcbDecider<RegisterPatient, ?, DomainEvent> PATIENT = DcbDecider.from(Patient.DECIDER, Patient::criteria, TAGS);
-    private static final DcbDecider<DefineSlot, ?, DomainEvent> SLOT = DcbDecider.from(Slot.DECIDER, Slot::criteria, TAGS);
+    private static final DcbDecider<RegisterClinician, ?, DomainEvent> CLINICIAN = DcbDecider.fromBoundary(Clinician.DECIDER, Clinician::boundary, TAGS);
+    private static final DcbDecider<RegisterPatient, ?, DomainEvent> PATIENT = DcbDecider.fromBoundary(Patient.DECIDER, Patient::boundary, TAGS);
+    private static final DcbDecider<DefineSlot, ?, DomainEvent> SLOT = DcbDecider.fromBoundary(Slot.DECIDER, Slot::boundary, TAGS);
     private static final DcbDecider<AppointmentCommand, ?, DomainEvent> APPOINTMENT = DcbDecider.from(Appointment.DECIDER, Appointment::criteria, TAGS);
 
     private final DcbDeciderApplicationService<DomainEvent> applicationService;

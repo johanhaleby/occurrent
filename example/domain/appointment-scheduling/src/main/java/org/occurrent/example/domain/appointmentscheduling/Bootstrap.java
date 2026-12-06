@@ -75,11 +75,7 @@ public final class Bootstrap {
                 .build();
         MongoEventStore eventStore = new MongoEventStore(mongoClient, DATABASE_NAME, EVENTS_COLLECTION_NAME, config);
 
-        CloudEventConverter<DomainEvent> converter = new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), SOURCE)
-                .typeMapper(ReflectionCloudEventTypeMapper.simple(DomainEvent.class))
-                .idMapper(event -> event.eventId().toString())
-                .timeMapper(DomainEvent::occurredAt)
-                .build();
+        CloudEventConverter<DomainEvent> converter = cloudEventConverter();
         TagGenerator<DomainEvent> tagGenerator = new AnnotationTagGenerator<>();
         DcbApplicationService<DomainEvent> applicationService = new GenericDcbApplicationService<>(eventStore, converter, tagGenerator);
 
@@ -90,6 +86,18 @@ public final class Bootstrap {
         Javalin javalin = Javalin.create(cfg -> cfg.showJavalinBanner = false).start(port);
         WebApi.configureRoutes(javalin, service, queries);
         return new Bootstrap(javalin, mongoClient);
+    }
+
+    /**
+     * The converter the application service writes and reads events with. It also turns the event classes of a
+     * {@code DecisionBoundary} into the type strings the store filters on.
+     */
+    public static CloudEventConverter<DomainEvent> cloudEventConverter() {
+        return new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), SOURCE)
+                .typeMapper(ReflectionCloudEventTypeMapper.simple(DomainEvent.class))
+                .idMapper(event -> event.eventId().toString())
+                .timeMapper(DomainEvent::occurredAt)
+                .build();
     }
 
     public void shutdown() {
