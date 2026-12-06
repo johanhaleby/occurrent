@@ -98,10 +98,12 @@ class RabbitMqCloudEventSourceStatusTest extends RabbitMqTestSupport {
         assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
     }
 
-    private RabbitMqCloudEventSource.Builder builderOn(Connection connection) {
+    private RabbitMqCloudEventSource.Builder builderOn(Connection connection) throws Exception {
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> { });
         String queue = "test-queue-" + UUID.randomUUID();
+        // declareTopology(false) checks that the queue exists, so it is declared here first
+        adminChannel.queueDeclare(queue, false, false, false, null);
         return RabbitMqCloudEventSource.builder(connection, model, queue).declareTopology(false).pollInterval(Duration.ofMillis(50));
     }
 }

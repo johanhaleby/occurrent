@@ -99,8 +99,14 @@ final class RabbitMqConfirmPublisher implements AutoCloseable {
     RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
         this.connection = connection;
         this.acknowledgementTimeout = acknowledgementTimeout;
-        this.channel = openConfirmChannel(connection);
-        installReturnListener(channel);
+        Channel opened = openConfirmChannel(connection);
+        try {
+            installReturnListener(opened);
+        } catch (Throwable e) {
+            closeAddingSuppressed(opened, e);
+            throw e;
+        }
+        this.channel = opened;
     }
 
     private void installReturnListener(Channel channel) {
@@ -135,6 +141,20 @@ final class RabbitMqConfirmPublisher implements AutoCloseable {
             // closed, in which case channel is still null here and closeQuietly is a no-op.
             closeQuietly(channel);
             throw new RabbitMqPublishException("Failed to create a confirm-mode RabbitMQ channel because the connection is shut down", e);
+        } catch (Throwable e) {
+            // An Error from confirmSelect() say, which would otherwise leave the channel open
+            if (channel != null) {
+                closeAddingSuppressed(channel, e);
+            }
+            throw e;
+        }
+    }
+
+    private static void closeAddingSuppressed(Channel channel, Throwable failure) {
+        try {
+            channel.close();
+        } catch (Throwable closeFailure) {
+            RabbitMqTeardown.attachSuppressed(failure, closeFailure);
         }
     }
 

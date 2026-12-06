@@ -21,6 +21,7 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -69,6 +70,19 @@ public abstract class RabbitMqTestSupport {
      */
     protected static String amqpUrl() {
         return rabbitMQContainer.getAmqpUrl();
+    }
+
+    /**
+     * Runs {@code command} inside the broker's container, for a test that sets a policy with {@code rabbitmqctl}.
+     * Fails the test when the command exits with anything but zero.
+     */
+    protected static String execInBroker(String... command) throws Exception {
+        ExecResult result = rabbitMQContainer.execInContainer(command);
+        if (result.getExitCode() != 0) {
+            throw new AssertionError("The command " + String.join(" ", command) + " exited with " + result.getExitCode()
+                    + ", stdout: " + result.getStdout() + ", stderr: " + result.getStderr());
+        }
+        return result.getStdout();
     }
 
     /**
