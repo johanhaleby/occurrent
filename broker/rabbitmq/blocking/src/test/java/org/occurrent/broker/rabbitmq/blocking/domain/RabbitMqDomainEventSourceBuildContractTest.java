@@ -18,15 +18,19 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.AbstractRabbitMqSourceBuildContract;
 import org.occurrent.broker.rabbitmq.blocking.FirstReadLatchReader;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqInstrumentedConnection;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
+import org.occurrent.retry.RetryStrategy;
+import org.occurrent.subscription.api.blocking.CheckpointStorage;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -36,6 +40,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * The build contract of {@link RabbitMqDomainEventSource} on a {@link DomainEventFeed} that catches up from an
@@ -44,9 +50,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class RabbitMqDomainEventSourceBuildContractTest extends AbstractRabbitMqSourceBuildContract {
 
+    private CheckpointStorage catchUpMarker;
+
     @Override
     protected Owner newOwner() {
-        return new FeedOwner();
+        return new FeedOwner(catchUpMarker);
+    }
+
+    @Test
+    public void T25_a_success_listener_that_runs_the_catch_up_of_a_feed_whose_marker_is_written_reads_nothing_and_the_build_returns() {
+        // Given
+        catchUpMarker = mock(CheckpointStorage.class);
+        when(catchUpMarker.exists("proj")).thenReturn(true);
+        Owner owner = owner();
+        owner.build(spec());
+        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
+            if (info.wasSuccessfulRetryAttempt()) {
+                owner.catchUpAndWait();
+            }
+        });
+
+        // When
+        Built second = owner.build(spec().connection(wrapped.connection()).retryStrategy(retry));
+
+        // Then
+        assertThat(second.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+        assertThat(owner.reader().hasRead()).as("the catch-up read the event store although the marker is written").isFalse();
     }
 
     @Override
@@ -85,12 +115,16 @@ class RabbitMqDomainEventSourceBuildContractTest extends AbstractRabbitMqSourceB
 
         private final InMemoryEventStore store = new InMemoryEventStore();
         private final FirstReadLatchReader reader = new FirstReadLatchReader(store);
-        private final DomainEventFeed<Placed> feed = new DomainEventFeed<>(reader, new PlacedConverter(), Placed::id);
+        private final DomainEventFeed<Placed> feed;
         private final List<String> handled = new CopyOnWriteArrayList<>();
         private final AtomicReference<Throwable> catchUpFailure = new AtomicReference<>();
         private volatile Consumer<String> onHandle = id -> {
         };
         private Thread catchUp;
+
+        private FeedOwner(CheckpointStorage catchUpMarker) {
+            this.feed = new DomainEventFeed<>(reader, new PlacedConverter(), Placed::id, catchUpMarker);
+        }
 
         @Override
         public synchronized void startCatchUp() {

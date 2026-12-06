@@ -17,10 +17,12 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filtermatching.DataFieldReader;
+import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
@@ -28,6 +30,7 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,6 +50,34 @@ class RabbitMqCloudEventSourceBuildContractTest extends AbstractRabbitMqSourceBu
     @Override
     protected boolean stoppingTheSubscriptionStopsTheLiveConsumer() {
         return true;
+    }
+
+    @Test
+    public void T52_a_source_whose_subscription_the_success_listener_paused_is_handed_out_again_and_handles_an_event_once_the_subscription_is_resumed() {
+        // Given
+        Owner owner = owner();
+        String queue = newQueue();
+        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        AtomicInteger runs = new AtomicInteger();
+        RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
+            if (info.wasSuccessfulRetryAttempt() && runs.incrementAndGet() == 1) {
+                owner.catchUpAndWait();
+                awaitConsumerCount(queue, 1);
+                owner.stopTheSubscription();
+                awaitConsumerCount(queue, 0);
+                throw new IllegalStateException("expected, the success listener pauses the subscription and fails once");
+            }
+        });
+
+        // When
+        Built built = owner.build(spec(queue).connection(wrapped.connection()).retryStrategy(retry));
+        ((ModelOwner) owner).resumeTheSubscription();
+        publishQuietly(TYPE, "after-resume");
+
+        // Then
+        assertThat(built.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+        assertThat(wrapped.openChannelCalls()).as("calls of openChannel()").isEqualTo(2);
+        awaitHandled(owner, "after-resume");
     }
 
     private final class ModelOwner implements Owner {
@@ -79,6 +110,10 @@ class RabbitMqCloudEventSourceBuildContractTest extends AbstractRabbitMqSourceBu
         @Override
         public void stopTheSubscription() {
             model.pauseSubscription("proj");
+        }
+
+        void resumeTheSubscription() {
+            model.resumeSubscription("proj");
         }
 
         @Override
