@@ -83,7 +83,7 @@ import java.util.stream.Collectors;
 @EnabledIfSystemProperty(named = "occurrent.premiseProbes", matches = "true")
 class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
 
-    private static final long WAIT_MS = 10_000;
+    static final long WAIT_MS = 10_000;
     private static final long QUIET_MS = 300;
     private static final String PREFIX = "PROBE-RESULT ";
     private static final Path OUTPUT_DIR = Path.of("target", "premise-probes");
@@ -99,6 +99,20 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         return thread;
     });
     private final List<Conn> conns = new ArrayList<>();
+
+    /**
+     * The arguments the probe queue named {@code queue} is declared with, null for a classic queue. Called once per iteration, before the declare.
+     */
+    protected Map<String, Object> queueArguments(String queue) throws IOException {
+        return null;
+    }
+
+    /**
+     * Prepended to every result file name, so a subclass on another queue type does not overwrite the classic results.
+     */
+    protected String resultPrefix() {
+        return "";
+    }
 
     @BeforeEach
     void writeVersionsOnce() throws Exception {
@@ -237,7 +251,9 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                 gate.open();
             }
             run.get(publisher, "publisher thread");
-            run.tryAwait(() -> run.firstWith("A", "d2") != null && run.returnOf("A", d1) != null, WAIT_MS);
+            if (!run.tryAwait(() -> run.firstWith("A", "d2") != null && run.returnOf("A", d1) != null, WAIT_MS)) {
+                s.count("setup", "d2 and the return of d1 did not both arrive within 10 s", run);
+            }
             run.quiet();
             analyzeReturn(s, run, "A", d1, nr);
             analyzeRace(s, run, "A", d1, nr, "d2", delay);
@@ -315,7 +331,9 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                 NackResult nr = run.get(nacker, "nack thread");
                 gate.open();
                 run.get(closer, "close thread");
-                run.tryAwait(() -> run.firstWith("Y", "d2") != null && run.returnOf("Y", d1) != null, WAIT_MS);
+                if (!run.tryAwait(() -> run.firstWith("Y", "d2") != null && run.returnOf("Y", d1) != null, WAIT_MS)) {
+                    h2.count("setup", "d2 and the return of d1 did not both arrive within 10 s", run);
+                }
                 run.quiet();
                 analyzeReturn(h2, run, "Y", d1, nr);
                 analyzeRace(h2, run, "Y", d1, nr, "d2", delay);
@@ -361,7 +379,10 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                 Handle h = holdThree(run, a, pub);
                 Channel bChannel = run.openChannel(b, 0);
                 run.consumeOn(b, bChannel);
-                run.tryAwait(() -> run.count("B") >= 1, WAIT_MS);
+                if (!run.tryAwait(() -> run.count("B") >= 1, WAIT_MS)) {
+                    control.count("setup", "B received nothing within 10 s of registering", run);
+                    return;
+                }
                 Event closeOk = run.closeAndAwaitCloseOk(a, h.channel());
                 collectOrder(control, run, closeOk, false);
             });
@@ -477,7 +498,8 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                 Event nackFrame = run.findEvent(Kind.OUT_NACK, "A", e -> true);
                 Event closeFrame = run.findEvent(Kind.OUT_CLOSE, "A", e -> true);
                 iv.count("nack frame against close frame", nackFrame == null ? "nack frame not written"
-                        : closeFrame != null && nackFrame.seq() < closeFrame.seq() ? "nack frame written before the close frame" : "nack frame written after the close frame", run);
+                        : closeFrame == null ? "close frame not written"
+                        : nackFrame.seq() < closeFrame.seq() ? "nack frame written before the close frame" : "nack frame written after the close frame", run);
                 Event returned = run.findEvent(Kind.IN_DELIVER, "A", e -> "d1".equals(e.id()) && e.tag() != d1.tag());
                 iv.count("d1 return on A before close-ok", returned != null && returned.seq() < closeOk.seq()
                         ? "yes tag=" + returned.tag() : "no", run);
@@ -610,7 +632,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
     /**
      * Publishes d1 to d4, consumes on A with prefetch 3 and waits until d1 to d3 are outstanding and d4 is ready.
      */
-    private Handle holdThree(Run run, Conn a, Conn pub) throws Exception {
+    Handle holdThree(Run run, Conn a, Conn pub) throws Exception {
         run.publish(pub, "d1", "d2", "d3", "d4");
         Handle h = run.consume(a, 3);
         run.await("d1, d2 and d3 outstanding on A", () -> run.count("A") >= 3);
@@ -672,6 +694,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         }
         if (returned != null) {
             s.count("redelivered flag of the return", String.valueOf(returned.redelivered()), run);
+            s.count("x-delivery-count of the original and of the return", orig.deliveryCount() + " and " + returned.deliveryCount(), run);
             s.count("identity of the return", identity(orig, returned), run);
         }
     }
@@ -790,8 +813,8 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         return acks;
     }
 
-    private static String describe(DeliveryRec r) {
-        return r.id() + "(tag=" + r.tag() + ",redelivered=" + r.redelivered() + ")";
+    static String describe(DeliveryRec r) {
+        return r.id() + "(tag=" + r.tag() + ",redelivered=" + r.redelivered() + ",x-delivery-count=" + r.deliveryCount() + ")";
     }
 
     private static String describeAll(List<DeliveryRec> records) {
@@ -802,11 +825,11 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
     // Harness
     // ---------------------------------------------------------------------------------------------------------
 
-    private interface Body {
+    interface Body {
         void run(Run run) throws Exception;
     }
 
-    private void iterate(Scenario s, int n, Conn[] attach, Body body) {
+    void iterate(Scenario s, int n, Conn[] attach, Body body) {
         for (int i = 1; i <= n; i++) {
             Run run = null;
             try {
@@ -827,17 +850,17 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         }
     }
 
-    private Conn open(String label) throws Exception {
+    Conn open(String label) throws Exception {
         Conn conn = new Conn(label);
         conns.add(conn);
         return conn;
     }
 
-    private static int iterations() {
+    static int iterations() {
         return Math.max(1, Integer.getInteger("premise.probe.iterations", 100));
     }
 
-    private static int controlIterations() {
+    static int controlIterations() {
         return Math.max(1, iterations() / 2);
     }
 
@@ -846,16 +869,24 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         return "rabbitmq:" + (version == null || version.isBlank() ? "4.1" : version.trim());
     }
 
-    private enum Kind {DELIVERY, MARK, IN_DELIVER, IN_CLOSE_OK, IN_CANCEL_OK, OUT_NACK, OUT_CANCEL, OUT_CLOSE}
+    enum Kind {DELIVERY, MARK, IN_DELIVER, IN_CLOSE_OK, IN_CANCEL_OK, OUT_NACK, OUT_CANCEL, OUT_CLOSE}
 
-    private record Event(long seq, long nanos, Kind kind, String where, long tag, String id, boolean redelivered, String text) {
+    record Event(long seq, long nanos, Kind kind, String where, long tag, String id, boolean redelivered, String text) {
     }
 
-    private record DeliveryRec(long seq, long nanos, String label, int channelNumber, long tag, boolean redelivered, String id,
-                               AMQP.BasicProperties props, byte[] body) {
+    record DeliveryRec(long seq, long nanos, String label, int channelNumber, long tag, boolean redelivered, String id,
+                       AMQP.BasicProperties props, byte[] body) {
+
+        /**
+         * The {@code x-delivery-count} header as the broker sent it, "absent" when the header is not there.
+         */
+        String deliveryCount() {
+            Object header = props.getHeaders() == null ? null : props.getHeaders().get("x-delivery-count");
+            return header == null ? "absent" : String.valueOf(header);
+        }
     }
 
-    private record Handle(Conn conn, Channel channel, String label, String tag) {
+    record Handle(Conn conn, Channel channel, String label, String tag) {
     }
 
     private record Gate(Predicate<DeliveryRec> matches, CountDownLatch latch) {
@@ -864,7 +895,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         }
     }
 
-    private static final class NackResult {
+    static final class NackResult {
         long sent;
         long returned;
     }
@@ -872,7 +903,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
     /**
      * A probe connection with a traffic listener that feeds the run currently attached to it.
      */
-    private final class Conn {
+    final class Conn {
         final String label;
         final AtomicInteger closeOks = new AtomicInteger();
         volatile Run run;
@@ -920,8 +951,11 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
             if (method instanceof AMQP.Basic.Deliver deliver) {
                 if (current != null) {
                     String id = command.getContentHeader() instanceof AMQP.BasicProperties props ? props.getMessageId() : null;
+                    Object count = command.getContentHeader() instanceof AMQP.BasicProperties props && props.getHeaders() != null
+                            ? props.getHeaders().get("x-delivery-count") : null;
                     current.wire(Kind.IN_DELIVER, label, deliver.getDeliveryTag(), id, deliver.getRedelivered(),
-                            "wire in Deliver " + label + " " + id + " tag=" + deliver.getDeliveryTag() + " redelivered=" + deliver.getRedelivered());
+                            "wire in Deliver " + label + " " + id + " tag=" + deliver.getDeliveryTag() + " redelivered=" + deliver.getRedelivered()
+                                    + " x-delivery-count=" + (count == null ? "absent" : count));
                 }
             } else if (method instanceof AMQP.Channel.CloseOk) {
                 if (current != null) {
@@ -955,7 +989,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
     /**
      * One iteration of a scenario: a fresh queue, the deliveries and wire events seen, the gates and the channels opened.
      */
-    private final class Run implements AutoCloseable {
+    final class Run implements AutoCloseable {
         final Scenario scenario;
         final int iteration;
         final String queue = "probe-" + UUID.randomUUID();
@@ -975,7 +1009,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                 conn.ensureOpen();
                 conn.run = this;
             }
-            adminChannel.queueDeclare(queue, true, false, false, null);
+            adminChannel.queueDeclare(queue, true, false, false, queueArguments(queue));
         }
 
         long mark(String text) {
@@ -1000,7 +1034,8 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
                     delivery.getEnvelope().isRedeliver(), props.getMessageId(), props, delivery.getBody());
             deliveries.add(rec);
             events.add(new Event(s, now, Kind.DELIVERY, label, rec.tag(), rec.id(), rec.redelivered(),
-                    "callback " + label + " ch#" + rec.channelNumber() + " " + rec.id() + " tag=" + rec.tag() + " redelivered=" + rec.redelivered()));
+                    "callback " + label + " ch#" + rec.channelNumber() + " " + rec.id() + " tag=" + rec.tag() + " redelivered=" + rec.redelivered()
+                            + " x-delivery-count=" + rec.deliveryCount()));
             for (Gate gate : gates) {
                 if (gate.matches().test(rec)) {
                     try {
@@ -1315,7 +1350,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
     // Reporting
     // ---------------------------------------------------------------------------------------------------------
 
-    private static final class Scenario {
+    static final class Scenario {
         final String name;
         int iterations;
         private final Map<String, Map<String, Integer>> counts = new LinkedHashMap<>();
@@ -1348,7 +1383,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
         }
     }
 
-    private static final class ProbeReport {
+    final class ProbeReport {
         private final String probe;
         private final List<String> notes = new ArrayList<>();
         private final List<Scenario> scenarios = new ArrayList<>();
@@ -1393,7 +1428,7 @@ class RabbitMqPremiseProbeTest extends RabbitMqTestSupport {
             String text = lines.stream().map(l -> PREFIX + l).collect(Collectors.joining("\n")) + "\n";
             System.out.print(text);
             Files.createDirectories(OUTPUT_DIR);
-            Files.writeString(OUTPUT_DIR.resolve(probe + ".txt"), text);
+            Files.writeString(OUTPUT_DIR.resolve(resultPrefix() + probe + ".txt"), text);
         }
     }
 }
