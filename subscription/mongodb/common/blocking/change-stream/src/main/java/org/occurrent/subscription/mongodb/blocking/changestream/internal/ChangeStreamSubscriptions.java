@@ -1796,8 +1796,10 @@ public final class ChangeStreamSubscriptions {
         final int number;
         private final CountDownLatch stoppedRestartingLatch = new CountDownLatch(1);
         final AtomicReference<StartAt> currentStartAt;
-        // Shared by every run of the subscription. Where a resume token MongoDB refused moved the subscription to, so a
-        // loss of history before the next document names the checkpoint it opened at
+        // Shared by every run of the subscription, so a resume keeps it. Where a resume token MongoDB refused moved the
+        // subscription to, so a loss of history before the next document names the checkpoint it opened at. Dropped
+        // once a document or a quiet position moves the position, or a restart does, and by an opening at another
+        // position
         final AtomicReference<@Nullable FellBack> fellBack;
         // Shared by every run of the subscription
         final PresentAtSubscribe presentAtSubscribe;
@@ -1961,6 +1963,10 @@ public final class ChangeStreamSubscriptions {
                 }
                 this.cursor = cursor;
                 MongoCommons.recordWhereItOpened(openedAt, currentStartAt::compareAndSet);
+                FellBack fellBackTo = fellBack.get();
+                if (fellBackTo != null && !MongoCommons.openedWhereItFellBack(fellBackTo, openedAt)) {
+                    fellBack.set(null);
+                }
                 return true;
             } finally {
                 lock.unlock();
@@ -2022,6 +2028,7 @@ public final class ChangeStreamSubscriptions {
             try {
                 if (!replaced) {
                     currentStartAt.set(position);
+                    fellBack.set(null);
                 }
             } finally {
                 lock.unlock();
@@ -2036,6 +2043,7 @@ public final class ChangeStreamSubscriptions {
                     return false;
                 }
                 currentStartAt.set(position);
+                fellBack.set(null);
                 return true;
             } finally {
                 lock.unlock();

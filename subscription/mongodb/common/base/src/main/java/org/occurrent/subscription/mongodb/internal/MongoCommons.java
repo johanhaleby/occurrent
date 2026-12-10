@@ -1211,15 +1211,25 @@ public class MongoCommons {
      * when neither is a checkpoint. A dynamic {@code current} is never evaluated again here, since its supplier can be
      * the caller's code.
      * <p>
-     * While {@code current} is still the time a resume token MongoDB refused moved it to, as {@code fellBack} records,
-     * it is the checkpoint the subscription opened at before that, so a caller that compares it with the position it
-     * subscribed at, as a catch-up does, finds that position. Every document read moves {@code current} on.
+     * When that position is the time a resume token MongoDB refused moved the subscription to, as {@code fellBack}
+     * records, it is the checkpoint the subscription opened at before that, so a caller that compares it with the
+     * position it subscribed at, as a catch-up does, finds that position. It is the same for the opening of a resume, at
+     * a fixed or a dynamic position, that opens at that time. A model drops {@code fellBack} once the subscription reads a
+     * document, reaches a position no document matched, restarts at the present, or opens at another position, see
+     * {@link #openedWhereItFellBack(FellBack, OpenedAt)}.
      */
     public static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt, @Nullable FellBack fellBack) {
-        if (fellBack != null && current == fellBack.to()) {
-            return fellBack.from();
-        }
-        return lostFrom(current, openedAt);
+        Checkpoint lostFrom = lostFrom(current, openedAt);
+        return fellBack != null && fellBack.isAt(lostFrom) ? fellBack.from() : lostFrom;
+    }
+
+    /**
+     * Whether the change stream that opened as {@code openedAt} records opened at the time a resume token MongoDB refused
+     * moved the subscription to, as {@code fellBack} records. A model drops {@code fellBack} when it did not, since a
+     * loss of history from then on is the loss of the position the stream opened at.
+     */
+    public static boolean openedWhereItFellBack(FellBack fellBack, OpenedAt openedAt) {
+        return openedAt.openingPosition() instanceof StartAtCheckpoint position && fellBack.isAt(position.checkpoint);
     }
 
     /**
@@ -1237,6 +1247,10 @@ public class MongoCommons {
      * {@code from} it opened at, see {@link #lostFrom(StartAt, OpenedAt, FellBack)}.
      */
     public record FellBack(StartAt to, Checkpoint from) {
+        // By value, since a resume opens at a position of its own, and a dynamic one at an object it answered
+        private boolean isAt(@Nullable Checkpoint position) {
+            return to instanceof StartAtCheckpoint fellBackTo && fellBackTo.checkpoint.equals(position);
+        }
     }
 
     private static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt) {

@@ -276,6 +276,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             return changeStream(null, filter, currentStartAt, presentAt, new AtomicReference<>(), fellBack, Runnable::run, currentStartAt::compareAndSet, openedAt::set, readPosition -> {
                 opened.set(true);
                 currentStartAt.set(readPosition);
+                fellBack.set(null);
             }, () -> {
             }).retryWhen(unboundedBackoff().filter(throwable -> !isChangeStreamHistoryLost(throwable) && shouldRestart(null, throwable, () -> {
             }))).onErrorMap(ReactorMongoSubscriptionModel::isChangeStreamHistoryLost, throwable -> {
@@ -370,7 +371,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             MongoCommons.refuseCatchupPosition(startAt);
             AtomicBoolean opened = new AtomicBoolean();
             StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(startAt, subscriptionId, opened::get);
-            InternalSubscription internalSubscription = new InternalSubscription(subscriptionId, filter, new AtomicReference<>(subscribedAt), new AtomicReference<>(presentNow()), opened, action);
+            InternalSubscription internalSubscription = new InternalSubscription(subscriptionId, filter, new AtomicReference<>(subscribedAt), new AtomicReference<>(presentNow()), opened, new AtomicReference<>(), action);
             if (!running) {
                 // Model stopped: don't start it, so waitUntilStarted() doesn't complete for a subscription that won't
                 // deliver anything until start(true) or resumeSubscription actually starts it.
@@ -434,13 +435,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     private Flux<Void> reads(InternalSubscription internalSubscription, Run run) {
-        AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         return Flux.defer(() -> readsQuietPositions.get() ? readsWithQuietPositions(internalSubscription, run) : readsAhead(internalSubscription, run))
                 // A run a listener took over is closed by then, so the retry the filter asks for never reads again
                 .retryWhen(unboundedBackoff().filter(throwable -> takenOverAfterHistoryLoss(internalSubscription, run, throwable) || shouldRestart(internalSubscription.subscriptionId, throwable, () -> {
                     // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                     internalSubscription.presentAt.set(presentNow());
-                    run.move(currentStartAt, StartAt.now());
+                    internalSubscription.moved(run, StartAt.now());
                 }))).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
     }
 
@@ -511,7 +511,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             return Mono.empty();
         }
         Checkpoint quietPosition = new MongoResumeTokenCheckpoint(token);
-        run.move(internalSubscription.currentStartAt, StartAt.checkpoint(quietPosition));
+        internalSubscription.moved(run, StartAt.checkpoint(quietPosition));
         return Flux.fromIterable(quietPositionHandlers)
                 .concatMap(quietPositionHandler -> quietPositionHandler.apply(quietPosition))
                 .then();
@@ -528,7 +528,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     MongoResumeTokenCheckpoint checkpoint = new MongoResumeTokenCheckpoint(requireNonNull(document.getResumeToken()));
                     Optional<CloudEvent> cloudEvent = MongoCloudEventsToJsonDeserializer.deserializeToCloudEvent(document, timeRepresentation);
                     if (cloudEvent.isEmpty()) {
-                        run.move(internalSubscription.currentStartAt, StartAt.checkpoint(checkpoint));
+                        internalSubscription.moved(run, StartAt.checkpoint(checkpoint));
                         return Mono.empty();
                     }
                     return deliver(internalSubscription, run, new CheckpointAwareCloudEvent(cloudEvent.get(), checkpoint));
@@ -546,7 +546,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return Mono.defer(() -> internalSubscription.action.apply(cloudEvent))
                 .retryWhen(unboundedBackoff()
                         .doBeforeRetry(retrySignal -> log.warn("Action for subscription {} failed, will retry (attempt {})", subscriptionId, retrySignal.totalRetries() + 1, retrySignal.failure())))
-                .then(Mono.fromRunnable(() -> run.move(internalSubscription.currentStartAt, afterEvent)));
+                .then(Mono.fromRunnable(() -> internalSubscription.moved(run, afterEvent)));
     }
 
     // Built the way ReactiveMongoOperations.changeStream builds it
@@ -1125,7 +1125,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             } else {
                 // A position of its own, since a step of the paused run that is still under way can move the old one
                 AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
-                runStart = startRun(new InternalSubscription(subscriptionId, paused.filter, new AtomicReference<>(repositioned(subscriptionId, startAt, paused, presentAt)), presentAt, paused.opened, paused.action));
+                runStart = startRun(new InternalSubscription(subscriptionId, paused.filter, new AtomicReference<>(repositioned(subscriptionId, startAt, paused, presentAt)), presentAt, paused.opened, new AtomicReference<>(paused.fellBack.get()), paused.action));
             }
         }
         return launch(runStart);
@@ -1302,20 +1302,33 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // Where a run on Spring's changeStream recorded the dynamic position it opened at, until a document is read
         final AtomicReference<@Nullable OpenedAt> recordedUntilRead = new AtomicReference<>();
         // Where a resume token MongoDB refused moved the subscription to, so a loss of history before the next document
-        // names the checkpoint it opened at
-        final AtomicReference<@Nullable FellBack> fellBack = new AtomicReference<>();
+        // names the checkpoint it opened at. A resume at a position of its own starts with the paused subscription's,
+        // since it can open at that time too, and a copy, so a step of the paused run doesn't drop the resumed one's. Dropped once a document or a quiet position moves the position, or a
+        // restart at the present does, and by an opening at another position
+        final AtomicReference<@Nullable FellBack> fellBack;
         final Function<CloudEvent, Mono<Void>> action;
         // The run that reads for the subscription while it's running. Written only while holding the model's monitor.
         // A run that ends compares itself to it without the monitor.
         volatile @Nullable Run run;
 
-        private InternalSubscription(String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, AtomicBoolean opened, Function<CloudEvent, Mono<Void>> action) {
+        private InternalSubscription(String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, AtomicBoolean opened,
+                                     AtomicReference<@Nullable FellBack> fellBack, Function<CloudEvent, Mono<Void>> action) {
             this.subscriptionId = subscriptionId;
             this.presentAt = presentAt;
             this.filter = filter;
             this.currentStartAt = currentStartAt;
             this.opened = opened;
+            this.fellBack = fellBack;
             this.action = action;
+        }
+
+        // Drops only the fallback recorded before the move, since a step of a paused run can move the position after the
+        // resumed run has fallen back
+        void moved(Run run, StartAt next) {
+            FellBack before = fellBack.get();
+            if (run.move(currentStartAt, next) && before != null) {
+                fellBack.compareAndSet(before, null);
+            }
         }
 
         // Not for a run a pause has closed, whose reads go on until the subscribe that started it has returned. Records
@@ -1328,6 +1341,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     OpenedAt openedAt = run.openedAt();
                     if (openedAt != null) {
                         MongoCommons.recordWhereItOpened(openedAt, (expected, next) -> run.compareAndMove(currentStartAt, expected, next));
+                        FellBack fellBackTo = fellBack.get();
+                        if (fellBackTo != null && !MongoCommons.openedWhereItFellBack(fellBackTo, openedAt)) {
+                            fellBack.set(null);
+                        }
                     }
                     opened.set(true);
                 }
@@ -1476,11 +1493,14 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             });
         }
 
-        void move(AtomicReference<StartAt> position, StartAt next) {
+        // False when the run may no longer move the position, and it is then left as it is
+        boolean move(AtomicReference<StartAt> position, StartAt next) {
             synchronized (this) {
                 if (open || stepsUnderWay > 0) {
                     position.set(next);
+                    return true;
                 }
+                return false;
             }
         }
 

@@ -51,6 +51,11 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    `HistoryLostException` of `subscribeFailingOnHistoryLoss` names it, and so does the refusal of a blocking subscription
    with no listener. A catch-up subscription compares the lost position with the live start it handed over as a string,
    so a lost position named by the time never matched the token and the catch-up failed where it should replay again.
+   A model names the token after a pause too, when the resume, at a fixed or a dynamic position, opens the change
+   stream at that time again, as a resume at a catch-up's position does. The model compares the position it would
+   report with the time by value, since a resume opens at a `StartAt` of its own. It drops the record once a document
+   or a position no document matched moves the subscription on, once a restart after a loss of history moves it to the
+   present, and once the change stream opens at any other position.
 
 ## Consequences
 

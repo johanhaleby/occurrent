@@ -17,6 +17,7 @@
 package org.occurrent.subscription.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -36,6 +37,7 @@ import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.UnsupportedStartAtException;
@@ -77,11 +79,14 @@ class SpringMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
 
     private static final String SUBSCRIPTION_ID = "refused-then-lost";
     private static final int CHANGE_STREAM_HISTORY_LOST = 286;
+    private static final int CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND = 280;
+    private static final int TRANSIENT_ERROR = 2;
 
     @Container
     private static final MongoDBContainer mongoDBContainer = FailPoint.container();
 
     private MongoClient mongoClient;
+    private CommandLog commands;
     private MongoDatabase database;
     private String eventCollection;
     private SpringMongoSubscriptionModel subscriptionModel;
@@ -90,7 +95,8 @@ class SpringMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
     @BeforeEach
     void create_the_subscription_model_and_the_event_store() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("resumetokenrefusedhistorylost"));
-        mongoClient = MongoClients.create(connectionString);
+        commands = new CommandLog();
+        mongoClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(commands).build());
         database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
         eventCollection = "events-" + UUID.randomUUID();
         subscriptionModel = new SpringMongoSubscriptionModel(new MongoTemplate(mongoClient, database.getName()), SpringMongoSubscriptionModelConfig.withConfig(eventCollection, TimeRepresentation.RFC_3339_STRING)
@@ -147,6 +153,30 @@ class SpringMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
                 () -> assertThat(refused.startAt()).as("the position refused").isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class,
                         position -> assertThat(position.checkpoint.asString()).isEqualTo(ofAnotherCollection.asString())),
                 () -> assertThat(refused).as("the refusal").hasMessageContaining("from " + ofAnotherCollection.asString())));
+    }
+
+    @Test
+    void a_history_loss_listener_is_asked_with_the_resume_token_the_subscription_opened_at_when_the_history_is_lost_after_a_pause_and_a_resume_at_a_dynamic_position_before_it_read_a_document_after_the_server_could_not_find_the_token() {
+        // Given a listener that takes a subscription over, and a started subscription at a token of another collection
+        List<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener(takingOver(asked));
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, TRANSIENT_ERROR);
+
+        // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
+        eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        // The history is lost at the next reopen, which is the one of the resume
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
+
+        // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(asked).containsExactly(SUBSCRIPTION_ID + "@" + ofAnotherCollection.asString()));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.isPaused(SUBSCRIPTION_ID)).isTrue());
     }
 
     private static HistoryLossListener takingOver(List<String> asked) {

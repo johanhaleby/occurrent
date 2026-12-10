@@ -686,6 +686,37 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
+    void a_named_subscription_asks_its_history_loss_listener_with_its_resume_token_when_the_history_is_lost_after_a_pause_and_a_resume_at_a_dynamic_position_before_it_read_a_document_after_the_server_could_not_find_the_token() {
+        // Given a listener that takes a subscription over, and a started subscription at a token of another collection
+        String subscriptionId = "history-lost-after-the-fall-back-and-a-pause";
+        CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener((id, lostFrom) -> {
+            asked.add(id + "@" + lostFrom.asString());
+            return HistoryLossHandling.takeOver(() -> {
+            });
+        });
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
+        // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
+
+        // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
+        write(nameDefined());
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(commands.failed("aggregate")).as("reopens at the time inside the token the server failed").isNotEmpty()
+                .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
+        subscriptionModel.pauseSubscription(subscriptionId);
+        // The history is lost at the next reopen, which is the one of the resume
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        subscriptionModel.resumeSubscription(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
+
+        // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
+    }
+
+    @Test
     void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_open_at_the_time_inside_it() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
         // another collection, and a dynamic position that answers that token first and a position after the event when asked again
