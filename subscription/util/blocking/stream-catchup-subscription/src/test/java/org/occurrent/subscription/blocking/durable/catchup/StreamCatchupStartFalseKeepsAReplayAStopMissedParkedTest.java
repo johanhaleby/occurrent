@@ -144,7 +144,7 @@ class StreamCatchupStartFalseKeepsAReplayAStopMissedParkedTest {
         int deliveredBeforeStart = idsDeliveredToX.size();
 
         // When start(true) comes after the park, and then the replay checks whether to run again
-        CompletableFuture<Void> start = aStartTrueWaitingForTheHandoverLockOfX();
+        CompletableFuture<Void> start = aStartTrueWhoseResumeOfXWaitsForTheHandoverLockOfX();
         releaseTheCheck.countDown();
         assertThat(start).as("start(true) once the replay of x gave its handover lock back").succeedsWithin(10, TimeUnit.SECONDS);
 
@@ -183,7 +183,7 @@ class StreamCatchupStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(stop.get(30, TimeUnit.SECONDS)).as("what the stop threw").isNull();
 
         // When start(true) comes after the park, and then the replay checks whether to run again
-        CompletableFuture<Void> start = aStartTrueWaitingForTheHandoverLockOfX();
+        CompletableFuture<Void> start = aStartTrueWhoseResumeOfXWaitsForTheHandoverLockOfX();
         releaseTheCheck.countDown();
         assertThat(start).as("start(true) once the replay of x gave its handover lock back").succeedsWithin(10, TimeUnit.SECONDS);
 
@@ -244,15 +244,12 @@ class StreamCatchupStartFalseKeepsAReplayAStopMissedParkedTest {
         return stop;
     }
 
-    // start(true) finds x parked and waits for the handover lock the held replay has, so it runs on its own thread and
-    // the replay is released once it waits there
-    private CompletableFuture<Void> aStartTrueWaitingForTheHandoverLockOfX() {
-        CompletableFuture<Thread> startingThread = new CompletableFuture<>();
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-            startingThread.complete(Thread.currentThread());
-            model.start(true);
-        }, daemonExecutor("start-of-the-model"));
-        eventually(5, () -> assertThat(waitsForTheHandoverLock(startingThread.getNow(null))).as("whether start(true) waits for the handover lock of x").isTrue());
+    // start(true) finds x parked and owes it a resume after its turn, whose thread waits for the handover lock the held
+    // replay has, so the replay is released once it waits there
+    private CompletableFuture<Void> aStartTrueWhoseResumeOfXWaitsForTheHandoverLockOfX() {
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+        eventually(5, () -> assertThat(Thread.getAllStackTraces().keySet().stream().anyMatch(thread -> thread.getName().startsWith("occurrent-catchup-start-resume") && waitsForTheHandoverLock(thread)))
+                .as("whether the resume start(true) owes x waits for the handover lock of x").isTrue());
         return start;
     }
 

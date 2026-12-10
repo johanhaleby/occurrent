@@ -282,9 +282,9 @@ the `start(true)` waited for them, and neither would return. So the resumes wait
 thread that holds the lock has let go of it, and the `start(true)` returns without waiting for them. Each of them then
 runs as a resume after the turn of a `start(true)` made on any other thread does. A `pauseSubscription(id)` made before
 such a resume gets there, also from the wrapped model's `start(..)` before the lock is free, takes the resume off, and
-the subscription stays paused. A `start(..)` or `stop()` from a `StartAt.dynamic(..)` function that such a resume asks
-throws `IllegalStateException` and changes nothing, as one from a function that a resume of one subscription asks
-does.
+the subscription stays paused. A `stop()` from a `StartAt.dynamic(..)` function that such a resume asks throws
+`IllegalStateException` and changes nothing, and a `start(..)` from it runs on a thread of its own, as one from a
+function that a resume of one subscription asks does.
 
 A pause made once the wrapped model holds the subscription paused for a takeover counts as one made while the takeover waits, also before the wrapped model has told the catch-up it
 paused it. So does a pause made once the catch-up has answered the wrapped model that it takes the subscription over,
@@ -335,9 +335,16 @@ The three cases that still hold the model lock across I/O or code the caller sup
    change stream cursor, and closing one can wait for the server. So the turn can wait under the lock until that close
    returns. A `shutdown()` made meanwhile shuts the MongoDB model down without the lock, and the MongoDB model's
    `shutdown()` waits for the same monitor, so it returns once the close has.
-3. A `StartAt.dynamic(..)` function that a resume's turn asks, also the turn of a resume a `start(true)` left until
-   after its own turn, and a `CatchupListener` that a resume relaunching a parked replay tells. Both run under the
-   lock, bounded as follows.
+3. A `StartAt.dynamic(..)` function that a resume asks while it decides, made on a thread that already held the lock,
+   such as from the wrapped model's `start(..)`. It runs under the lock, bounded as follows. A resume that took the
+   lock for its own turn, also one a `start(true)` left until after its own turn, gives the lock back once it has
+   decided to open the subscription and holds its claim. The `StartAt.dynamic(..)` function it then asks, the
+   `CatchupListener` of a parked replay it runs again, and the wrapped model's resume all run under that claim alone,
+   so they hold up no other subscription. A `stop()` can then stop the wrapped model before the wrapped model's resume
+   opens the subscription. So the resume lists the subscription before it gives the lock back, and a `stop()` marks
+   it there before it stops the wrapped model. Once the wrapped model has opened the subscription, the resume pauses
+   it under the claim when a `stop()` marked it. Neither call waits for the other, and the two read as the resume
+   followed by the stop. A `start(true)` after that `stop()` resumes the subscription once the claim is free.
 
 For a `start(..)`, `stop()` or resume made on a thread that runs no action, the one bound on the wait for the lock
 comes from code the caller supplied. A call handed over from an action waits for the lock with no deadline. A
@@ -389,9 +396,9 @@ removed. A wrapped model that asks the function while it holds a monitor its `sh
 `ChangeStreamSubscriptions` takes `synchronized (monitor)` in its `shutdown()`, `stop()` and `start(..)`, would also
 hold a shutdown without the lock there for as long as the function runs. Running the code the caller supplied outside
 the model lock would let these calls go on without waiting for it. This release does that for a subscribe handed over
-from an action, as described above, but not for a function a start's or a resume's turn asks, or for a listener a
-relaunch tells. Such a function or listener that waits for a lifecycle call made on another thread makes that call
-throw after 10 seconds.
+from an action, as described above, and for what a resume runs once it has given the lock back, but not for a
+function that a resume asks on a thread that already held the lock, such as from the wrapped model's `start(..)`. Such
+a function that waits for a lifecycle call made on another thread makes that call throw after 10 seconds.
 
 The replay thread also tells a `CatchupListener` while it holds the subscription's handover lock, with no model lock
 held. It does so when the replay runs again from its origin because the live start left the history, and when a replay
@@ -412,9 +419,11 @@ thread skips it, so the calls that do run keep their order. The cost is that cod
 than 10 seconds for other reasons makes these calls throw where they would have waited. A per-id call already has the
 same 10 second bound on its claim.
 
-A `start(..)`, `stop()`, `stopReplay()` or `resumeReplay()` called on a replay thread outside the subscriber's action,
-such as in a `CatchupListener`, or from a thread that holds a claim, throws at once, because it would wait for a per-id
-call that can only finish on that thread.
+A `stop()`, `stopReplay()` or `resumeReplay()` called on a replay thread outside the subscriber's action, such as in a
+`CatchupListener`, or from a thread that holds a claim, throws at once, because it would wait for a per-id call that
+can only finish on that thread. A `start(..)` called there returns at once and runs on a thread of its own, once the
+calling thread holds no model lock, since a start can't stop a replay or wait for a claim the way a stop does, and the
+turn the caller is in doesn't have to finish before it.
 
 The same call made from the action of a live call or a replay never waits for the model lock, because the call holding
 it can be waiting for that action to return, in the wrapped model's `stop()` or for the replay a `stop()` parks. It
@@ -475,8 +484,10 @@ A resume from a replay's thread outside the action, such as in a `CatchupListene
 call for a subscription, neither takes the model lock nor waits. A handed `stop()` parks the replays under their claims
 and handover locks, and such a thread can hold one of them, as a replay run again after a failure does while it tells
 its listener. Such a resume takes effect before the handed calls, and a `stop()` from another thread can complete while
-it runs. When the model is stopped by then and X is paused, the resume would start the model, so it throws
-`IllegalStateException` and changes nothing, as `start(..)` does on such a thread.
+it runs. When the model is stopped by then and X is paused, the resume would start the model, which waits for the call
+it is made from, so it throws `IllegalStateException` and changes nothing. A resume of X made from inside the resume
+that opens X, such as from the `CatchupListener` of the replay it runs again, opens nothing and returns the handle of
+that replay, also while a `start(true)` still owes the resume.
 
 A `resumeSubscription(X)` from the action of a live call or a replay goes to the lifecycle thread whole, whatever state
 the model is in, and the lifecycle thread runs it as above once the action has returned. Run on the action's thread,

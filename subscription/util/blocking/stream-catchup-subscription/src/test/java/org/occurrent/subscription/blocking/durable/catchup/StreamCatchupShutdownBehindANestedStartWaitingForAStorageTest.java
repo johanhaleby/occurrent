@@ -89,10 +89,12 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
 
     @Test
     @Timeout(60)
-    void a_shutdown_while_a_resume_reads_a_checkpoint_that_does_not_return_returns_at_once_after_a_start_at_function_whose_stop_and_start_threw() throws Exception {
+    void a_shutdown_while_a_resume_reads_a_checkpoint_that_does_not_return_returns_at_once_after_a_start_at_function_whose_stop_threw_and_whose_start_ran_on_a_thread_of_its_own() throws Exception {
         // Given two paused subscriptions in a stopped model, the first of which has a function that stops the model and starts it
         AtomicReference<@Nullable Throwable> stopThrew = new AtomicReference<>();
         AtomicReference<@Nullable Throwable> nestedStartThrew = new AtomicReference<>();
+        AtomicReference<@Nullable String> nestedStartRanOn = new AtomicReference<>();
+        CountDownLatch nestedStartReachedTheWrappedStart = new CountDownLatch(1);
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
             if (acted.compareAndSet(false, true)) {
                 try {
@@ -100,6 +102,10 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
                 } catch (Throwable e) {
                     stopThrew.set(e);
                 }
+                wrapped.beforeStart = () -> {
+                    nestedStartRanOn.set(Thread.currentThread().getName());
+                    nestedStartReachedTheWrappedStart.countDown();
+                };
                 try {
                     model.start(true);
                 } catch (Throwable e) {
@@ -112,16 +118,18 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
         startOffTheTestThread();
         assertThat(storage.readEntered.await(15, TimeUnit.SECONDS)).as("whether a resume waits for the checkpoint of " + NOT_ANSWERED_FOR).isTrue();
         assertThat(functionReturned.await(15, TimeUnit.SECONDS)).as("whether the function's stop and start returned").isTrue();
+        assertThat(nestedStartReachedTheWrappedStart.await(15, TimeUnit.SECONDS)).as("whether the start from the function reached the wrapped start").isTrue();
 
         // When
         shutDownOffTheTestThread();
 
-        // Then the function's calls threw, since the resume asks it under the subscription's claim
+        // Then the function's stop threw, since the resume asks it under the subscription's claim, and its start returned
+        // at once and ran on a thread of its own
         assertThat(acted).as("whether the start asked the function").isTrue();
         assertThat(stopThrew.get()).as("what the stop from the function threw").isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("in the middle of a call for one of its subscriptions");
-        assertThat(nestedStartThrew.get()).as("what the start from the function threw").isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("in the middle of a call for one of its subscriptions");
+        assertThat(nestedStartThrew.get()).as("what the start from the function threw").isNull();
+        assertThat(nestedStartRanOn.get()).as("the thread the start from the function ran on").isEqualTo("occurrent-catchup-start-from-a-subscription-call");
         assertTheShutdownReturnedAtOnceShutTheLiveDelegateDownAndTheReadChangesNothingOnceItAnswers();
     }
 

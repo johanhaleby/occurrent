@@ -152,6 +152,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private final AtomicReference<LifecycleCall> lastLifecycleCall;
     private final AtomicLong stopsBegun;
     private final ConcurrentMap<String, OwedResume> owedResumes;
+    private final ConcurrentMap<String, OpeningUnderTheClaim> openingsUnderTheClaimAlone;
     private final ConcurrentMap<String, Long> positionMoves;
     private final AtomicLong positionMoveCount;
     private final AtomicLong perIdWaitUnderTheLockSince;
@@ -174,6 +175,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Replays subscribed while this model was stopped, and replays a stop() cut short. The live delegate knows none of
     // them until start(true) or a resume runs the replay again.
     private final ConcurrentMap<String, ParkedReplay> parkedReplays = new ConcurrentHashMap<>();
+    // The parked replay of each subscription that a thread runs again while it registers it, see openingOnThisThread
+    private final ConcurrentMap<String, Relaunch> relaunching = new ConcurrentHashMap<>();
     // Replays whose CatchupListener registerOrPark tells that they start, which are neither parked nor registered yet,
     // so a cancel made from the listener on that thread finds them. Changed under the handover lock of the id
     private final ConcurrentMap<String, List<ParkedReplay>> launchingReplays = new ConcurrentHashMap<>();
@@ -200,6 +203,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private static final ThreadLocal<@Nullable HandedPerIdCall> HANDED_PER_ID_CALL = new ThreadLocal<>();
     // The lifecycle thread of the models whose handed call runs on this thread, see runOnTheLifecycleThreadAndWait
     private static final ThreadLocal<@Nullable Executor> RUNS_ON_THE_LIFECYCLE_THREAD = new ThreadLocal<>();
+    // The model lock whose turn on this thread is a resume's own, which that resume may give back, see
+    // openUnderTheClaimAlone
+    private static final ThreadLocal<@Nullable ReentrantLock> RESUME_TURN = new ThreadLocal<>();
+    // The model lock a resume on this thread gave back before its turn ended, which the end of that turn doesn't release
+    private static final ThreadLocal<@Nullable ReentrantLock> MODEL_LOCK_GIVEN_BACK = new ThreadLocal<>();
     // The threads that run the resumes a start(true) left until after its turn, one for each subscription, so one whose
     // checkpoint storage doesn't answer holds up no other. Platform threads, as HANDED_PER_ID_CALL_THREADS are, since the
     // live delegate can wait inside synchronized
@@ -395,6 +403,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.lastLifecycleCall = sharedState.lastLifecycleCall;
         this.stopsBegun = sharedState.stopsBegun;
         this.owedResumes = sharedState.owedResumes;
+        this.openingsUnderTheClaimAlone = sharedState.openingsUnderTheClaimAlone;
         this.positionMoves = sharedState.positionMoves;
         this.positionMoveCount = sharedState.positionMoveCount;
         this.perIdWaitUnderTheLockSince = sharedState.perIdWaitUnderTheLockSince;
@@ -465,6 +474,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // or a cancel of the id takes it off under the id's claim, and the resume runs only while it is still here, see
         // OwedResume
         private final ConcurrentMap<String, OwedResume> owedResumes = new ConcurrentHashMap<>();
+        // Per id, the resume that gave the model lock back and opens the subscription under its claim alone, put before
+        // the lock is given back and taken off once the subscription is open, see openUnderTheClaimAlone
+        private final ConcurrentMap<String, OpeningUnderTheClaim> openingsUnderTheClaimAlone = new ConcurrentHashMap<>();
         // Per id, the number from positionMoveCount of the last call that wrote or deleted the position stored for it,
         // through the checkpoint storage or the live delegate, once that call has returned or thrown. A resume that read
         // what is stored outside the model lock uses it only while this is what it was when the read began
@@ -1111,10 +1123,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * model's own resume, which goes on from the checkpoint it stored. An event after that checkpoint can be delivered
      * again, where the delegate's own {@code start(true)} went on from the position it had read to.
      * <p>
-     * A parked replay whose subscription another call still runs for after {@link #LIFECYCLE_WAIT} isn't run again, and
-     * the {@link IllegalStateException} that {@link #claim} throws for it is thrown once every other parked replay has
-     * run and every other subscription is resumed. This model is started all the same.
-     * <p>
      * When starting the live delegate throws, a model that was stopped before the call stops again and parks a replay
      * that ran in the meantime, as {@link #stop()} does. Unlike {@link #stop()}, it doesn't wait for a call to the
      * subscriber's action that such a replay let through, though it tells that call its event is no longer wanted, so
@@ -1129,26 +1137,32 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * it as suppressed unless it is that same exception. A gate start that throws on a gate that already ran, or whose
      * state can't be read before or after the call, resumes nothing new.
      * <p>
-     * The subscriptions to resume are listed in the start's turn, each with the record it has then, and so is each one
-     * a cancel is under way for while they are listed, which is resumed once that cancel has returned. Each one is
-     * resumed after the turn, without the lock, each on a thread of its own, and this start returns once all of them
-     * have. One that replays does so from the stored position first, one whose cancelled replay hasn't returned waits
-     * for it as {@link #resumeSubscription(String)} does, and the live delegate resumes each of the others as its own
-     * {@code resumeSubscription(String)} does, without this waiting for it to open. One whose cancelled replay doesn't
-     * return holds up its own resume for up to ten seconds, which then throws {@link IllegalStateException}. One that
-     * runs by the time it is resumed counts as resumed, and one cancelled by then is skipped. The first resume that
-     * throws is thrown once all of them are resumed, and one that gives up saying nothing was changed is thrown saying
-     * that this start took effect all the same.
+     * The start lists in its turn each subscription whose replay is parked, each one the live delegate holds paused,
+     * and each one a cancel is under way for while they are listed, which is resumed once that cancel has returned. Each
+     * is listed with the record it has then. Each one is resumed after the turn, each on a thread of its
+     * own, and this start returns once all of them have. One that replays does so from the stored position first, one
+     * whose cancelled replay hasn't returned waits for it as {@link #resumeSubscription(String)} does, and the live
+     * delegate resumes each of the others as its own {@code resumeSubscription(String)} does, without this waiting for
+     * it to open. One whose cancelled replay doesn't return holds up its own resume for up to ten seconds, which then
+     * throws {@link IllegalStateException}, and so does one whose subscription another call still holds after
+     * {@link #LIFECYCLE_WAIT}. One that runs by the time it is resumed counts as resumed, and one cancelled by then is
+     * skipped. The first resume that throws is thrown once all of them are resumed, and one that gives up saying nothing
+     * was changed is thrown saying that this start took effect all the same.
      * <p>
-     * Each resume reads its stored position on its own thread, so a checkpoint storage that doesn't answer for one
-     * subscription holds up that subscription's resume alone. It doesn't resume one that a pause, a cancel or a new
-     * subscribe of it made after the turn took off, nor any once a {@link #stop()} came after the turn, as
-     * {@link StartResumes} describes, and a {@link #resumeSubscription(String)} of one it is still to resume throws, as
-     * that method describes. A {@code StartAt.dynamic} function a resume asks runs on that resume's thread, where a
-     * {@code start(..)} or {@link #stop()} it makes throws {@link IllegalStateException} and changes nothing. The live
-     * delegate's gate start runs under the lock. A start made on a thread that already holds the lock, such as from the
-     * live delegate's {@code start(..)}, resumes those subscriptions on threads of their own once the lock is free, and
-     * returns without waiting for them.
+     * Each resume holds the model lock only to decide, and opens its subscription holding that subscription's claim
+     * alone. So a checkpoint storage that doesn't answer for one subscription, a {@link CatchupListener} of its replay
+     * that doesn't return, or a live delegate slow to resume it, holds up that subscription's resume alone. It doesn't
+     * resume one that a pause, a cancel or a new subscribe of it made after the turn took off, nor any once a
+     * {@link #stop()} came after the turn, as {@link StartResumes} describes, and a {@link #resumeSubscription(String)} of
+     * one it is still to resume throws, as that method describes, unless it is made from inside that resume, such as
+     * from the listener of the replay it runs again, which gets the handle of that replay. A {@code StartAt.dynamic}
+     * function or a {@link CatchupListener} a resume runs runs on that resume's thread, where a {@link #stop()} it makes
+     * throws {@link IllegalStateException} and changes nothing. The live delegate's gate start runs under the lock. A
+     * start made on a thread that already holds the lock, such as from the live delegate's {@code start(..)}, resumes
+     * those subscriptions on threads of their own once the lock is free, and returns without waiting for them. A start
+     * made on a thread that holds the claim of a subscription or runs a replay, such as from a {@code StartAt.dynamic}
+     * function or a {@link CatchupListener}, runs on a thread of its own once the lock is free, and returns at once, see
+     * {@link #startsOnAThreadOfItsOwn}.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #stop()},
      * {@code shutdown()} or {@link #resumeSubscription(String)} under way, unless code a caller supplied holds it up as
@@ -1186,17 +1200,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link #resumeReplay()} made there after a stop made there lets replays run again, and this
      * start then stops only the live delegate again.
      *
-     * @throws IllegalStateException when called on a thread that runs a replay of this model outside the subscriber's
-     *                               action, such as in a {@link CatchupListener}, or from a thread on which the model
-     *                               is in the middle of a call for one of its subscriptions, or when code a caller
-     *                               supplied holds up its wait as {@link #runInTurn} describes. Nothing was changed
-     *                               then.
+     * @throws IllegalStateException when code a caller supplied holds up its wait as {@link #runInTurn} describes.
+     *                               Nothing was changed then.
      * @throws UnsupportedOperationException when the live delegate has no {@link GateOnlyStartSubscriptions}, such as a
      *                                       {@code CompetingConsumerSubscriptionModel}. Nothing was changed then. A
      *                                       {@link #resumeSubscription(String)} that would start the model throws it too.
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        if (startsOnAThreadOfItsOwn(this, () -> start(resumeSubscriptionsAutomatically))) {
+            return;
+        }
         StartResumes startResumes = new StartResumes(this, List.of(this), this::resumeAlone);
         runInTurn(this, "start(..)", startResumes::beginsBeforeTheTurn, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegun(this), false), startResumes::resumeAfterTheTurn);
     }
@@ -1239,9 +1253,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             GateStart outcome = gateStart;
             try {
                 if (resumeSubscriptionsAutomatically) {
-                    // Owed first, so a relaunch that throws leaves every live resume owed still
+                    // A parked replay runs again from its own resume after the turn too, so its CatchupListener holds
+                    // up no other subscription
+                    beginRelaunches();
+                    // Before those held paused, see subscriptionsOpeningUnderTheClaimAlone
+                    startResumes.oweAfterTheTurn(subscriptionsOpeningUnderTheClaimAlone());
                     startResumes.oweAfterTheTurn(subscriptionsHeldPausedBeneath());
-                    relaunchParkedReplays();
+                    startResumes.oweAfterTheTurn(parkedReplayIds());
                 }
             } catch (Throwable e) {
                 outcome = gateStart.withLaterFailure(e);
@@ -1396,7 +1414,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * The resumes a {@code start(true)} makes one at a time, of {@code models}, all of them children of {@code model}
      * when {@code model} is a dispatcher. In its turn it only starts the live delegate's gate, which resumes nothing,
-     * and lists each subscription one of {@code models} made whose live delegate holds it paused. It resumes each of
+     * and lists each subscription one of {@code models} made whose replay is parked or whose live delegate holds it
+     * paused. It resumes each of
      * those once its turn is over with {@code alone}, also when the turn threw after the gate started, as
      * {@link #resumeReadingFirst} does, reading from storage then, unless a {@link #stop()} or a shutdown came since the
      * turn, or a pause, a cancel or a new subscribe of that subscription came since the turn, as {@link OwedResume}
@@ -1559,6 +1578,34 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             began.set(true);
             body.run();
         }), () -> afterTheTurn.accept(false));
+    }
+
+    /**
+     * Runs {@code start}, a {@code start(..)} of {@code model}, on a thread of its own when the calling thread holds
+     * the {@link #claim} of one of these subscriptions or runs a catch-up replay of these models outside the
+     * subscriber's action, such as a {@link CatchupListener} or a {@code StartAt.dynamic} function a resume asks, and
+     * answers {@code true} then. Such a start would wait for the call it is made from, since a {@link #stop()} that holds
+     * the model lock can wait for that claim. So it returns at once, as a start made under the model lock returns
+     * without waiting for its resumes, and runs once the model lock is free. What it throws is logged at {@code ERROR}.
+     */
+    boolean startsOnAThreadOfItsOwn(Object model, Runnable start) {
+        if (outermostActionOnTheCallingThread() != null || !replaysOrClaimsOnTheCallingThread()) {
+            return false;
+        }
+        Runnable onAThreadOfItsOwn = () -> Thread.ofVirtual().name("occurrent-catchup-start-from-a-subscription-call").start(() -> {
+            try {
+                start.run();
+            } catch (Throwable e) {
+                // Every Throwable, since one thrown out of here reaches nobody
+                logHandedCallThrew(model, "start(..)", e);
+            }
+        });
+        if (modelLock.isHeldByCurrentThread()) {
+            leftUntilTheModelLockIsFree.add(onAThreadOfItsOwn);
+        } else {
+            onAThreadOfItsOwn.run();
+        }
+        return true;
     }
 
     private static void runThenAfterTheTurnOnceBegun(AtomicBoolean began, Runnable turn, Runnable afterTheTurn) {
@@ -1807,8 +1854,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * On a thread that runs a replay of this model outside the action, such as in a {@link CatchupListener}, or that is
      * in the middle of a call for one of its subscriptions, it neither waits nor runs alone, so it takes effect before
      * the calls actions handed over, and a {@link #stop()} from another thread can take effect while it runs. When the
-     * model was stopped by then and the subscription is paused, it throws {@link IllegalStateException} there as
-     * {@link #start(boolean)} does, and changes nothing.
+     * model was stopped by then and the subscription is paused, it throws {@link IllegalStateException} there, since
+     * starting the model there would wait for the call it is made from, and changes nothing. Made from inside the resume
+     * that opens the subscription, such as from the {@link CatchupListener} of the replay that resume runs again, it
+     * opens nothing and returns the handle of that replay, also while a {@code start(true)} still owes the resume.
      * <p>
      * Called from inside the action of a live call or a replay of this model, it returns at once and changes nothing
      * yet, also when the model runs. Once the action has returned, the lifecycle thread resumes the subscription as
@@ -1838,6 +1887,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Run in turn with the lifecycle calls, see resumeInTurn, so no start, stop or shutdown completes between the reads
     // of stopped below and the start or the live delegate's resume they decide. Reads no storage, see ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, ResumeRead read) {
+        // Made from inside the resume that opens it, also the one a start owes, so it gets the handle of that opening
+        Subscription opening = openingOnThisThread(subscriptionId);
+        if (opening != null) {
+            return opening;
+        }
         refuseWhileAStartOwesTheResume(subscriptionId);
         return resumeAlone(subscriptionId, read, true, null);
     }
@@ -1915,37 +1969,58 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         continue;
                     }
                 }
-                // A pause asked during a replay is taken off in replayToResume, and by the relaunch of a parked replay
-                if (hasParkedReplay(subscriptionId)) {
-                    if (parks) {
-                        return null;
-                    }
-                    Subscription relaunched = relaunchParkedReplay(subscriptionId, owed, since);
-                    if (relaunched != null) {
-                        return relaunched;
-                    }
+                // Opened under the claim alone from here, so a replay, a listener or a live delegate slow to open this
+                // subscription holds up no other
+                OpeningUnderTheClaim opening = openUnderTheClaimAlone(subscriptionId);
+                try {
+                    return openUnderTheClaim(subscriptionId, read, whatChanged, parks, owed, since, shutdownsBegunBefore, opening);
+                } finally {
+                    openedUnderTheClaimAlone(opening, subscriptionId);
                 }
-                Subscription replaying = replayToResume(subscriptionId, whatChanged, read, parks, owed, since);
-                if (replaying != null) {
-                    return replaying;
-                }
-                awaitTheCancelledReplay(subscriptionId, whatChanged);
-                // Asked again after the StartAt.dynamic(..) function replayToResume asks, which can pause or cancel the
-                // subscription on this thread, since the claim is reentrant. And whether a shutdown() began while this
-                // waited for a cancelled replay, or for the handover lock of a parked replay, since a shutdown() can
-                // shut the live delegate down meanwhile
-                if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
-                    return null;
-                }
-                Subscription resumed = resumeTheLiveDelegateAsRead(read);
-                // And once the live delegate has resumed it, since a shutdown() can shut the live delegate down meanwhile
-                if (shutDownSince(since)) {
-                    return null;
-                }
-                liveDelegateResumed();
-                return resumed;
             }
         }
+    }
+
+    // The rest of resumeAlone once it holds the claim and has decided, with the model lock given back when opening isn't
+    // null
+    private @Nullable Subscription openUnderTheClaim(String subscriptionId, ResumeRead read, String whatChanged, boolean parks, @Nullable OwedResume owed,
+                                                     ShutdownSnapshot since, long shutdownsBegunBefore, @Nullable OpeningUnderTheClaim opening) {
+        // A reentrant resume from the code that opens it, such as the CatchupListener of its relaunched replay,
+        // gets the handle of that opening
+        Subscription reentrant = openingOnThisThread(subscriptionId);
+        if (reentrant != null) {
+            return reentrant;
+        }
+        // A pause asked during a replay is taken off in replayToResume, and by the relaunch of a parked replay
+        if (hasParkedReplay(subscriptionId)) {
+            if (parks) {
+                return null;
+            }
+            Subscription relaunched = relaunchParkedReplay(subscriptionId, owed, since);
+            if (relaunched != null) {
+                return relaunched;
+            }
+        }
+        Subscription replaying = replayToResume(subscriptionId, whatChanged, read, parks, owed, since);
+        if (replaying != null) {
+            return replaying;
+        }
+        awaitTheCancelledReplay(subscriptionId, whatChanged);
+        // Asked again after the StartAt.dynamic(..) function replayToResume asks, which can pause or cancel the
+        // subscription on this thread, since the claim is reentrant. And whether a shutdown() began while this
+        // waited for a cancelled replay, or for the handover lock of a parked replay, since a shutdown() can
+        // shut the live delegate down meanwhile
+        if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
+            return null;
+        }
+        Subscription resumed = resumeTheLiveDelegateAsRead(read);
+        // And once the live delegate has resumed it, since a shutdown() can shut the live delegate down meanwhile
+        if (shutDownSince(since)) {
+            return null;
+        }
+        liveDelegateResumed();
+        pauseIfAStopCameWhileOpening(opening, subscriptionId);
+        return resumed;
     }
 
     // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
@@ -4246,6 +4321,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     boolean hasParkedReplay(String subscriptionId) {
         return parkedReplays.containsKey(subscriptionId);
     }
+
+    // The subscriptions whose replay this model has parked, which a start(true) runs again after its turn
+    Set<String> parkedReplayIds() {
+        return Set.copyOf(parkedReplays.keySet());
+    }
     /**
      * Runs every replay this model has parked again, or parks it once more if this model is stopped by then. Each one
      * under its {@link #claim}, and a failure to claim one is thrown once the others have run. A replay held after a
@@ -4256,14 +4336,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * once that code returns, as a replay this runs again does, instead of parking.
      */
     public void relaunchParkedReplays() {
-        // Before the list is taken, so a replay that owed a park and parks after it finds the park no longer owed and
-        // runs again itself. Not on a stopped model, which parks the replays again, so a start(false) after this leaves
-        // a replay that owes a park parked
-        synchronized (lifecycleLock) {
-            if (!stopped) {
-                relaunchesBegun++;
-            }
-        }
+        beginRelaunches();
         runEach(List.copyOf(parkedReplays.keySet()), subscriptionId -> {
             try (Claim ignored = claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
                 Subscribed made = subscribed.get(subscriptionId);
@@ -4274,6 +4347,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 relaunchParkedReplay(subscriptionId);
             }
         });
+    }
+
+    // Before the parked replays are listed, so a replay that owed a park and parks after it finds the park no longer
+    // owed and runs again itself. Not on a stopped model, which parks the replays again, so a start(false) after this
+    // leaves a replay that owes a park parked
+    void beginRelaunches() {
+        synchronized (lifecycleLock) {
+            if (!stopped) {
+                relaunchesBegun++;
+            }
+        }
     }
 
     /**
@@ -4347,7 +4431,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (resuming) {
                 pauseRequestedDuringCatchup.remove(subscriptionId);
             }
-            attempt = registerOrPark(subscriptionId, parked.replay(), parked.earlierAttemptsDone(), false, owed, since);
+            // Marked while registerOrPark tells the CatchupListener, so a resume the listener makes gets this replay
+            relaunching.put(subscriptionId, new Relaunch(Thread.currentThread(), parked.replay()));
+            try {
+                attempt = registerOrPark(subscriptionId, parked.replay(), parked.earlierAttemptsDone(), false, owed, since);
+            } finally {
+                relaunching.remove(subscriptionId);
+            }
         }
         if (attempt != null) {
             runOnItsOwnThread(subscriptionId, attempt);
@@ -4356,6 +4446,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private record RunAgain(ReplayState replay, boolean runs) {
+    }
+
+    // A parked replay that thread runs again, which holds the subscription's claim and handover lock meanwhile
+    private record Relaunch(Thread thread, ReplayState replay) {
+    }
+
+    /**
+     * The handle of the replay of {@code subscriptionId} that the calling thread runs again and hasn't let go yet, or
+     * {@code null}. Asked by a resume under the subscription's {@link #claim}, which only the thread that runs the
+     * replay again holds then, so only a resume made from inside that call, such as from the replay's
+     * {@link CatchupListener}, gets it. That resume opens nothing itself, and its handle starts once the replay has.
+     */
+    @Nullable Subscription openingOnThisThread(String subscriptionId) {
+        Relaunch relaunch = relaunching.get(subscriptionId);
+        return relaunch != null && relaunch.thread() == Thread.currentThread() ? new CatchupSubscription(subscriptionId, relaunch.replay().result) : null;
     }
 
     // The position the live delegate lost the history from for a subscription of this model, where a resume would skip
@@ -6034,10 +6139,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     Subscription resumeInTurn(String subscriptionId, long handedShutdownsReturnedWhenMade, Supplier<Subscription> resume) {
         if (replaysOrClaimsOnTheCallingThread()) {
-            return resume.get();
+            return withTurnOnThisThread(null, resume);
         }
         AtomicReference<@Nullable Subscription> resumed = new AtomicReference<>();
-        runAfterTheHandedCalls("resumeSubscription(" + subscriptionId + ")", subscriptionId, handedShutdownsReturnedWhenMade, () -> resumed.set(resume.get()));
+        runAfterTheHandedCalls("resumeSubscription(" + subscriptionId + ")", subscriptionId, handedShutdownsReturnedWhenMade,
+                () -> resumed.set(withTurnOnThisThread(modelLock.getHoldCount() == 1 ? modelLock : null, resume)));
         Subscription subscription = resumed.get();
         return subscription != null ? subscription : keptFromRunning(subscriptionId);
     }
@@ -6445,8 +6551,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Every release of the model lock goes through here. Once the calling thread no longer holds it, what a call made
-    // under it left until then starts, each on a thread of its own, see onceTheModelLockIsFree
+    // under it left until then starts, each on a thread of its own, see onceTheModelLockIsFree. The end of a turn whose
+    // resume gave the lock back already releases nothing
     private void unlockTheModel() {
+        if (!modelLock.isHeldByCurrentThread() && MODEL_LOCK_GIVEN_BACK.get() == modelLock) {
+            MODEL_LOCK_GIVEN_BACK.remove();
+            return;
+        }
         List<Runnable> left = List.of();
         if (modelLock.getHoldCount() == 1 && !leftUntilTheModelLockIsFree.isEmpty()) {
             left = List.copyOf(leftUntilTheModelLockIsFree);
@@ -6454,6 +6565,108 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         modelLock.unlock();
         left.forEach(Runnable::run);
+    }
+
+    /**
+     * Gives the model lock back for the rest of a resume's own turn, once the resume holds the subscription's
+     * {@link #claim} and has decided whether to start the model, so what opening the subscription waits for, such as a
+     * live delegate slow to resume it, a {@link CatchupListener}, a {@code StartAt.dynamic} function or the checkpoint
+     * storage of its replay, holds up no call for another subscription. The claim alone decides who opens the
+     * subscription from then on. The lock isn't taken again before the turn ends, since a {@link #stop()} that holds it
+     * can wait for this claim. A resume made from code another call runs under the lock keeps it, since that call's turn
+     * isn't over, and so does a resume that runs at once without a turn of its own.
+     * <p>
+     * A {@link #stop()} can then come before the subscription is open, and stop the live delegate before the live
+     * delegate's resume opens it. So the resume is listed as opening the subscription before the lock is given back, a
+     * stop marks it, and {@link #pauseIfAStopCameWhileOpening} pauses the subscription again under the claim once the
+     * live delegate has opened it. Neither the stop nor the resume waits for the other, and the two read as the resume
+     * followed by the stop. A {@code start(true)} after that stop lists the subscription as one to resume after its turn,
+     * see {@link #subscriptionsOpeningUnderTheClaimAlone}, and that resume waits for the claim, so the subscription runs
+     * again once the start has resumed it.
+     *
+     * @return what a stop marks while the subscription opens, which the caller hands to
+     *         {@link #pauseIfAStopCameWhileOpening} and {@link #openedUnderTheClaimAlone}, or {@code null} when the lock
+     *         wasn't given back, so no stop can come before the subscription is open
+     */
+    @Nullable OpeningUnderTheClaim openUnderTheClaimAlone(String subscriptionId) {
+        if (RESUME_TURN.get() == modelLock && modelLock.getHoldCount() == 1) {
+            // Listed while the lock is held, so every stop after this marks it
+            OpeningUnderTheClaim opening = new OpeningUnderTheClaim();
+            openingsUnderTheClaimAlone.put(subscriptionId, opening);
+            RESUME_TURN.remove();
+            unlockTheModel();
+            MODEL_LOCK_GIVEN_BACK.set(modelLock);
+            return opening;
+        }
+        return null;
+    }
+
+    /**
+     * Pauses {@code subscriptionId} in the live delegate when a {@link #stop()} marked {@code opening} while the live
+     * delegate's resume opened it, under the claim the resume holds and without the model lock. Asked before the
+     * subscription is taken off {@link #openingsUnderTheClaimAlone}, so a stop that doesn't mark it stops the live
+     * delegate after it opened, which pauses it there, and a {@code start(true)} whose turn no longer lists it as opening
+     * finds it held paused. A subscription the live delegate doesn't run, such as one it was shut down with,
+     * is left as it is.
+     */
+    void pauseIfAStopCameWhileOpening(@Nullable OpeningUnderTheClaim opening, String subscriptionId) {
+        if (opening == null) {
+            return;
+        }
+        if (opening.stopCame) {
+            SubscriptionModel live = getWrappedSubscriptionModel();
+            if (!shuttingDown && live.isRunning(subscriptionId)) {
+                live.pauseSubscription(subscriptionId);
+            }
+        }
+        openedUnderTheClaimAlone(opening, subscriptionId);
+    }
+
+    // Takes the resume off openingsUnderTheClaimAlone on every way out of it, so a later stop doesn't mark a
+    // subscription that is already open. A replay it started parks for a stop as every replay does, see parkReplaysInFlight
+    void openedUnderTheClaimAlone(@Nullable OpeningUnderTheClaim opening, String subscriptionId) {
+        if (opening != null) {
+            openingsUnderTheClaimAlone.remove(subscriptionId, opening);
+        }
+    }
+
+    /**
+     * The subscriptions made through this model that a resume opens under its claim alone and that a {@link #stop()}
+     * marked meanwhile, see {@link #openUnderTheClaimAlone}, which that resume pauses once they are open. A
+     * {@code start(true)} lists them in its turn, before it lists those the live delegate holds paused, so one that
+     * {@link #pauseIfAStopCameWhileOpening} pauses is in one list or the other. No stop marks one during that turn,
+     * since a stop marks under the model lock, and one that no stop marked runs once its resume has opened it.
+     */
+    Set<String> subscriptionsOpeningUnderTheClaimAlone() {
+        Set<String> opening = new LinkedHashSet<>();
+        openingsUnderTheClaimAlone.forEach((id, mark) -> {
+            Subscribed made = subscribed.get(id);
+            if (mark.stopCame && made != null && made.owner() == this) {
+                opening.add(id);
+            }
+        });
+        return opening;
+    }
+
+    // What a stop() marks while a resume opens its subscription under its claim alone, see openUnderTheClaimAlone
+    static final class OpeningUnderTheClaim {
+        private volatile boolean stopCame;
+
+        private void stopCame() {
+            stopCame = true;
+        }
+    }
+
+    // Runs body with turn as the resume turn of this thread, see openUnderTheClaimAlone, and puts back
+    // the one before once it is over
+    private static <T> T withTurnOnThisThread(@Nullable ReentrantLock turn, Supplier<T> body) {
+        ReentrantLock outer = RESUME_TURN.get();
+        RESUME_TURN.set(turn);
+        try {
+            return body.get();
+        } finally {
+            RESUME_TURN.set(outer);
+        }
     }
 
     // Takes the model lock unless code a caller supplied holds it up as heldUpByCallersCode describes, and answers
@@ -6588,6 +6801,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     void stopBegins() {
         stopsBegun.incrementAndGet();
+        // Before the live delegate stops, so a resume that opens its subscription after that either finds the mark or
+        // took its entry off before this, and its open then came before the live delegate's stop
+        openingsUnderTheClaimAlone.values().forEach(OpeningUnderTheClaim::stopCame);
         lastLifecycleCall.updateAndGet(last -> last.next(true, true));
     }
 

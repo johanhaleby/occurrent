@@ -16,6 +16,7 @@
 
 package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
 
+import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -270,9 +271,11 @@ class CatchupStartThroughTheGateTest {
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
         assertThat(inTheListener.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the replay of x run again reached its listener").isTrue();
 
-        // Then y runs and gets a live event while x is held
+        // Then y runs and gets a live event while x is held, which is written to the history first, so the replay of x reads it
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(live.isRunning(Y)).as("whether y runs while the listener of x is held").isTrue());
-        live.publish(cloudEvent("3"));
+        CloudEvent three = cloudEvent("3");
+        history.append(three);
+        live.publish(three);
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(receivedBy(Y)).as("the events y got while the listener of x is held").containsExactly("1", "2", "3"));
 
         // And once released, x catches up

@@ -68,30 +68,31 @@ class CatchupLifecycleResumeOvertakenByAWriteOfThePositionTest {
     private final ReadSignallingStorage storage = new ReadSignallingStorage();
     private final DurableSubscriptionModel durable = new DurableSubscriptionModel(live, storage);
     private final CatchupSubscriptionModel model = new CatchupSubscriptionModel(durable, new GatedHistory(cloudEvent("1")), new CatchupSubscriptionModelConfig(100));
-    private final AtomicBoolean holdTheNextPlainResume = new AtomicBoolean();
-    private final CountDownLatch resumeOfWHoldsTheLock = new CountDownLatch(1);
-    private final CountDownLatch resumeOfWMayGoOn = new CountDownLatch(1);
+    private final AtomicBoolean holdTheNextPauseOfW = new AtomicBoolean();
+    private final CountDownLatch pauseOfWHoldsTheLock = new CountDownLatch(1);
+    private final CountDownLatch pauseOfWMayGoOn = new CountDownLatch(1);
 
     @AfterEach
     void release_everything_and_shut_down() throws Exception {
-        resumeOfWMayGoOn.countDown();
+        pauseOfWMayGoOn.countDown();
         CompletableFuture.runAsync(model::shutdown, daemonExecutor("shutdown-of-the-model")).get(30, TimeUnit.SECONDS);
     }
 
     @Test
     void a_resume_whose_read_is_overtaken_by_a_write_of_the_position_reads_again_and_resumes_from_the_written_position() throws Exception {
-        // Given x and w paused, and a resume of w whose live resume holds the model lock until the test lets it go on
+        // Given x paused, w running, and a pause of w whose live pause holds the model lock until the test lets it go on
         subscribeAndPause(X);
-        subscribeAndPause(W);
-        controllable.beforeResume = () -> {
-            if (holdTheNextPlainResume.compareAndSet(true, false)) {
-                resumeOfWHoldsTheLock.countDown();
-                awaitLatch(resumeOfWMayGoOn);
+        model.subscribe(W, null, StartAt.now(), event -> {
+        });
+        controllable.beforePause = id -> {
+            if (W.equals(id) && holdTheNextPauseOfW.compareAndSet(true, false)) {
+                pauseOfWHoldsTheLock.countDown();
+                awaitLatch(pauseOfWMayGoOn);
             }
         };
-        holdTheNextPlainResume.set(true);
-        CompletableFuture<Subscription> resumeOfW = CompletableFuture.supplyAsync(() -> model.resumeSubscription(W), daemonExecutor("resume-of-w"));
-        assertThat(resumeOfWHoldsTheLock.await(10, TimeUnit.SECONDS)).as("whether the live resume of w holds the model lock").isTrue();
+        holdTheNextPauseOfW.set(true);
+        CompletableFuture<Void> pauseOfW = CompletableFuture.runAsync(() -> model.pauseSubscription(W), daemonExecutor("pause-of-w"));
+        assertThat(pauseOfWHoldsTheLock.await(10, TimeUnit.SECONDS)).as("whether the live pause of w holds the model lock").isTrue();
 
         // When a resume of x has read its position and waits for its turn, and the live delegate then writes the position of x
         CompletableFuture<Subscription> resumeOfX = CompletableFuture.supplyAsync(() -> model.resumeSubscription(X), daemonExecutor(RESUME_OF_X));
@@ -99,10 +100,10 @@ class CatchupLifecycleResumeOvertakenByAWriteOfThePositionTest {
         durable.resumeSubscription(X, StartAt.checkpoint(WRITTEN));
         durable.pauseSubscription(X);
         assertThat(storage.read(X)).as("the position stored for x once the live delegate wrote it").isEqualTo(WRITTEN);
-        resumeOfWMayGoOn.countDown();
+        pauseOfWMayGoOn.countDown();
 
         // Then the resume of x reads again and resumes x from the written position
-        assertThat(resumeOfW).as("the resume of w").succeedsWithin(BOUND);
+        assertThat(pauseOfW).as("the pause of w").succeedsWithin(BOUND);
         assertThat(resumeOfX).as("the resume of x whose read was overtaken by the write of its position").succeedsWithin(BOUND);
         assertThat(model.isRunning(X)).as("whether x runs once the resume returned").isTrue();
         assertThat(live.repositionedOn(RESUME_OF_X)).as("what the live delegate was resumed from by the resume of x").containsExactly(WRITTEN);

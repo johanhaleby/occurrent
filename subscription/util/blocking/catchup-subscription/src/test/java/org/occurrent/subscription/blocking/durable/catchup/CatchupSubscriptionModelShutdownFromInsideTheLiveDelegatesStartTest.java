@@ -41,17 +41,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A {@code shutdown()} made on the thread of a {@code start(..)}, with no action or claim held, either from a
- * {@code StartAt.dynamic} function the start asks before the wrapped model's start, or from inside the wrapped model's
- * own {@code start(..)}. A shutdown that returned, or whose start returned, must leave the wrapped model shut down. So
- * the wrapped start must not be called after a shutdown that came before it, the wrapped start that goes on after a
- * shutdown made inside it must not leave the model running, and a later shutdown must still shut it down. The wrapped
+ * A {@code shutdown()} made from inside the wrapped model's own {@code start(..)}, on the thread of a {@code start(..)}
+ * with no action or claim held, or from a {@code StartAt.dynamic} function the start asks in a subscription's resume
+ * after its turn, once the wrapped start went on. A shutdown that returned, or whose start returned, must leave the
+ * wrapped model shut down. So the wrapped start that goes on after a shutdown made inside it must not leave the model
+ * running, nothing may follow the function's shutdown, and a later shutdown must still shut it down. The wrapped
  * model here is observed by the order of the calls it got, since the in-memory model it wraps reports itself running
  * after any start, whatever shut it down before.
  */
@@ -115,7 +116,7 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
 
     @Test
     @Timeout(40)
-    void a_shutdown_called_from_a_start_at_function_the_start_asks_before_the_wrapped_start_keeps_the_wrapped_start_from_being_called() throws Exception {
+    void a_shutdown_called_from_a_start_at_function_the_start_asks_after_the_wrapped_start_leaves_the_wrapped_models_last_call_a_shutdown_once_the_start_returns() throws Exception {
         // Given
         AtomicBoolean armed = new AtomicBoolean();
         AtomicBoolean calledShutdown = new AtomicBoolean();
@@ -142,17 +143,19 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
         Future<?> start = executor.submit(() -> model.start(true));
         start.get(5, TimeUnit.SECONDS);
 
-        // Then
+        // Then the resume after the start's turn asks the function once the wrapped start went on, and the function's
+        // shutdown is the last call the wrapped model got
         assertThat(calledShutdown).as("whether the start asked the function, which called the catch-up model's shutdown").isTrue();
         assertThat(shutdownThrew.get()).as("what the shutdown called from the function threw").isNull();
-        assertThat(wrapped.calls).as("the calls the wrapped model got, none of which may be a start once the function's shutdown came").doesNotContain("start-proceeded");
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned").isFalse();
+        assertThat(wrapped.calls).as("the calls the wrapped model got, the wrapped start going on before the function's shutdown and nothing after it").containsExactly("start-proceeded", "shutdown");
+        assertThat(wrapped.starts.get()).as("the starts the wrapped model got, none of which may follow the function's shutdown").isOne();
     }
 
-    // Runs its hook on the first start(..) only, before its own start, and logs the calls a test looks at
+    // Runs its hook on the first start(..) only, before its own start, counts every start, and logs the calls a test looks at
     private static final class ShutsDownInsideItsStartSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final List<String> calls = new CopyOnWriteArrayList<>();
+        final AtomicInteger starts = new AtomicInteger();
         final AtomicBoolean calledShutdown = new AtomicBoolean();
         final AtomicReference<@Nullable Throwable> shutdownThrew = new AtomicReference<>();
         volatile Runnable beforeStart = () -> {
@@ -179,6 +182,7 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+            starts.incrementAndGet();
             if (calledShutdown.compareAndSet(false, true)) {
                 beforeStart.run();
             }
@@ -187,6 +191,7 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
 
         @Override
         public void startGateOnly() {
+            starts.incrementAndGet();
             if (calledShutdown.compareAndSet(false, true)) {
                 beforeStart.run();
             }

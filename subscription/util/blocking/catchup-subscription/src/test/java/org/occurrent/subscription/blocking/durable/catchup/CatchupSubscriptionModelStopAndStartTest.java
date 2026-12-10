@@ -588,7 +588,8 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         live.isRunningThrows = false;
         assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessage("start failed before taking effect");
-        assertThat(thrown.getSuppressed()).singleElement().isInstanceOf(IllegalArgumentException.class);
+        // The start asks the live model whether it runs before its gate and again after the gate failed, and both asks fail
+        assertThat(thrown.getSuppressed()).as("the failures of the two isRunning() asks the start made").hasSize(2).allSatisfy(s -> assertThat(s).isInstanceOf(IllegalArgumentException.class).hasMessage("isRunning() failed"));
         // A replay that runs waits in the history read, so a reads as not paused until it is parked
         history.gate = new CountDownLatch(1);
         model.subscribe("a", StartAtTime.beginningOfTime(), e -> {});

@@ -61,8 +61,8 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * {@code start(..)}, {@code stop()} and {@code shutdown()} of one {@link StreamCatchupSubscriptionModel} run one at a
- * time, each across the wrapped model's own call, and a call from a replay thread or a claim holder of the model is
- * refused instead of waiting for itself.
+ * time, each across the wrapped model's own call. A stop from a replay thread or a claim holder of the model is refused
+ * instead of waiting for itself, and a start from a claim holder returns at once and runs on a thread of its own.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StreamCatchupStartStopOrderTest {
@@ -292,17 +292,26 @@ class StreamCatchupStartStopOrderTest {
 
     @Test
     @Timeout(30)
-    void a_start_from_a_thread_that_holds_a_claim_of_the_model_is_refused_and_the_model_stays_stopped() {
+    void a_start_from_a_thread_that_holds_a_claim_of_the_model_returns_at_once_and_starts_the_model_on_a_thread_of_its_own() throws InterruptedException {
         model.stop();
+        Gate startGate = holdStarts();
         Throwable thrown;
         try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim("someId")) {
             thrown = catchThrowable(() -> model.start(true));
         }
 
-        assertThat(thrown).as("what a start from a thread that holds a claim of the model threw").isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(CALL_FROM_ANOTHER_THREAD).hasMessageContaining(NOTHING_WAS_CHANGED);
-        assertThat(model.isRunning()).as("whether the model runs after the refused start").isFalse();
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs after the refused start").isFalse();
+        try {
+            assertThat(thrown).as("what a start from a thread that holds a claim of the model threw").isNull();
+            assertThat(startGate.entered.await(10, TimeUnit.SECONDS)).as("whether the start reached the wrapped model's start").isTrue();
+            assertThat(startGate.passedBy).as("the thread that started the wrapped model").isNotNull()
+                    .extracting(Thread::getName).isEqualTo("occurrent-catchup-start-from-a-subscription-call");
+        } finally {
+            startGate.release();
+        }
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs once the start went on").isTrue();
+            assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start went on").isTrue();
+        });
     }
 
     @Test
@@ -518,8 +527,10 @@ class StreamCatchupStartStopOrderTest {
     private static final class Gate {
         final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
+        volatile @Nullable Thread passedBy;
 
         void pass() {
+            passedBy = Thread.currentThread();
             entered.countDown();
             awaitLatch(released);
         }

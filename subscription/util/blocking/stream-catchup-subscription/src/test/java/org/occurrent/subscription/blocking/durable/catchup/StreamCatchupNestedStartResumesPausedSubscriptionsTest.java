@@ -49,8 +49,8 @@ import static org.awaitility.Awaitility.await;
 /**
  * A {@code start(true)} nested inside the live delegate's own {@code start(..)} runs on a thread that holds the model
  * lock, so it leaves its resumes until that lock is free and returns. A {@code StartAt.dynamic} function the outer start
- * asks runs in that subscription's resume, under its claim, so a {@code stop()} and a {@code start(true)} made there throw
- * and change nothing. Either way the nested start must return, then the outer one, and each subscription must run and
+ * asks runs in that subscription's resume, under its claim, so a {@code stop()} made there throws and changes nothing,
+ * and a {@code start(true)} made there returns at once and runs on a thread of its own. Either way the nested start must return, then the outer one, and each subscription must run and
  * get the events written afterwards.
  * <p>
  * Each test asserts with a bounded wait on a start run off the test thread, so a start that never returns fails on its
@@ -107,9 +107,11 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
 
     @Test
     @Timeout(60)
-    void a_stop_and_a_start_from_a_start_at_function_the_outer_start_asks_throw_change_nothing_and_the_outer_start_resumes_each_subscription() throws Exception {
+    void a_stop_from_a_start_at_function_the_outer_start_asks_throws_and_changes_nothing_a_start_from_it_runs_on_a_thread_of_its_own_and_the_outer_start_resumes_each_subscription() throws Exception {
         // Given two paused subscriptions in a stopped model, the first of which has a function that stops the model and starts it
         AtomicReference<@Nullable Throwable> stopThrew = new AtomicReference<>();
+        AtomicReference<@Nullable String> nestedStartRanOn = new AtomicReference<>();
+        CountDownLatch nestedStartReachedTheWrappedStart = new CountDownLatch(1);
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
             if (acted.compareAndSet(false, true)) {
                 try {
@@ -117,6 +119,10 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
                 } catch (Throwable e) {
                     stopThrew.set(e);
                 }
+                wrapped.beforeStart = () -> {
+                    nestedStartRanOn.set(Thread.currentThread().getName());
+                    nestedStartReachedTheWrappedStart.countDown();
+                };
                 nestedStart();
             }
         });
@@ -124,14 +130,16 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
         // When the model is started
         startOffTheTestThread();
 
-        // Then the function's stop and start throw, since the resume asks it under the subscription's claim, and the outer
-        // start returns with each subscription running and getting what is written afterwards
+        // Then the function's stop throws, since the resume asks it under the subscription's claim, its start returns at
+        // once and runs on a thread of its own, and the outer start returns with each subscription running and getting
+        // what is written afterwards
         assertThat(nestedStartReturned.await(15, TimeUnit.SECONDS)).as("whether the nested start returned").isTrue();
         assertThat(outerStartReturned.await(15, TimeUnit.SECONDS)).as("whether the outer start returned").isTrue();
         assertThat(stopThrew.get()).as("what the stop from the function threw").isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("in the middle of a call for one of its subscriptions");
-        assertThat(nestedStartThrew.get()).as("what the nested start from the function threw").isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("in the middle of a call for one of its subscriptions");
+        assertThat(nestedStartThrew.get()).as("what the nested start from the function threw").isNull();
+        assertThat(nestedStartReachedTheWrappedStart.await(15, TimeUnit.SECONDS)).as("whether the nested start from the function reached the wrapped start").isTrue();
+        assertThat(nestedStartRanOn.get()).as("the thread the nested start from the function ran on").isEqualTo("occurrent-catchup-start-from-a-subscription-call");
         assertThat(model.isRunning()).as("whether the model runs once the starts returned, which the function's stop must not have changed").isTrue();
         assertThatEachSubscriptionResumed();
     }

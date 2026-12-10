@@ -5038,9 +5038,11 @@ starter wraps the catch-up in the competing consumer, which keeps working.
   as when the start returns, and then throws what the live model threw. In 0.34.0 it threw at once and left the parked
   replays parked ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)). When the live model ran already,
   or the catch-up can't read whether it runs, a start that throws resumes nothing.
-- A `StartAt.dynamic(..)` function that a resume asks runs on that resume's thread, and a `start(..)` or `stop()` made
-  from it throws `IllegalStateException` and changes nothing. A `start(true)` made from the live model's own
-  `start(..)` returns without waiting for its resumes, which run once the outer start has let go of the model.
+- A `StartAt.dynamic(..)` function that a resume asks, and a `CatchupListener` of a replay that a resume runs again,
+  run on that resume's thread. A `stop()` made from either throws `IllegalStateException` and changes nothing. A
+  `start(..)` made from either returns at once and runs on a thread of its own, so it hasn't taken effect when it
+  returns. A `start(true)` made from the live model's own `start(..)` returns without waiting for its resumes, which
+  run once the outer start has let go of the model.
 
 ### Who is affected
 
@@ -5048,7 +5050,7 @@ starter wraps the catch-up in the competing consumer, which keeps working.
 - An application that subscribes on the live model directly and relies on the catch-up's `start(true)` to resume those
   subscriptions.
 - A handler behind a `DurableSubscriptionModel` that can't take an event twice.
-- A `StartAt.dynamic(..)` function that starts or stops the model.
+- A `StartAt.dynamic(..)` function or a `CatchupListener` that starts or stops the model.
 
 ### What to do
 
@@ -5060,7 +5062,9 @@ its own on start can't implement it. Wrap the catch-up in it instead, as the Mon
 competing consumer.
 
 Call `resumeSubscription(id)` on the live model for each subscription you made on it directly, after the catch-up's
-`start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `start(..)` or `stop()` out of a `StartAt.dynamic(..)` function.
+`start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `stop()` out of a
+`StartAt.dynamic(..)` function or a `CatchupListener`, and don't count on a `start(..)` made from one having taken
+effect when it returns.
 
 The code compiles unchanged, and there is no OpenRewrite recipe. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).

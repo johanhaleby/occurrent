@@ -50,12 +50,9 @@ import static org.awaitility.Awaitility.await;
 /**
  * A {@code StartAt.dynamic} function that a subscribe handed over by an action asks runs on a thread of the handed
  * call, without the model lock. {@code stop()}, {@code start(..)} and {@code shutdown()} made on another thread complete
- * without waiting for it. A {@link CatchupListener} still runs under the model lock, and a lifecycle call that waits for
- * it gives up after {@code LIFECYCLE_WAIT} and throws {@link IllegalStateException}, changing nothing, and a later
- * lifecycle call completes. A {@code shutdown()} that threw leaves the wrapped model running, since it has ended the
- * catch-up replays and marked the model as shutting down before it waited, and hands the lifecycle thread one shutdown
- * of the wrapped model that runs once the code has returned, with no further call needed. The wrapped model is shut
- * down once, whichever other {@code shutdown()} is made before or after that one.
+ * without waiting for it. A {@link CatchupListener} that a resume tells runs without the model lock too, so a
+ * {@code stop()} or {@code shutdown()} it waits for on another thread completes without waiting for it and takes its
+ * effect. The wrapped model is shut down once, whichever other {@code shutdown()} is made before or after the first.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(90)
@@ -74,7 +71,7 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
     private volatile CountDownLatch functionMayReturn = new CountDownLatch(0);
     private final CountDownLatch wrappedShutdownEntered = new CountDownLatch(1);
     private final CountDownLatch wrappedShutdownMayReturn = new CountDownLatch(1);
-    private final CountDownLatch listenerHoldsTheLock = new CountDownLatch(1);
+    private final CountDownLatch listenerOfZRuns = new CountDownLatch(1);
     private final CountDownLatch actionHandedACallOver = new CountDownLatch(1);
     private final AtomicBoolean actionSawTheWrappedShutdown = new AtomicBoolean();
     // Holds the thread of the one call under test between the handed calls and the model lock, see givenACallIsHeldBeforeTheModelLock
@@ -257,7 +254,7 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
     }
 
     @Test
-    void a_stop_from_another_thread_throws_when_a_catchup_listener_that_runs_under_the_lock_without_a_handed_call_waits_for_it_and_a_later_stop_completes() throws Exception {
+    void a_stop_from_another_thread_completes_without_waiting_for_a_catchup_listener_of_a_resume_that_waits_for_it_and_stops_the_model() throws Exception {
         // Given z held paused with a parked replay, and a listener for z that waits for a stop from another thread
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         model.listenForCatchup(Z, new CatchupListener() {
@@ -275,123 +272,98 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
         model.subscribePaused(Z, null, StartAtTime.beginningOfTime(), event -> {
         });
 
-        // When a plain thread resumes z, which relaunches the parked replay and tells the listener under the model lock, with no call handed over
+        // When a plain thread resumes z, which relaunches the parked replay and tells the listener without the model lock, with no call handed over
         Call resume = new Call("resume-of-z", () -> handleOfZ.set(model.resumeSubscription(Z)));
         awaitTheFunction();
         assertThat(resume.endedWithin(BOUND)).as("whether the resume of z returned within " + BOUND).isTrue();
 
-        // Then the stop throws after the wait, and the resume went on
-        assertTheCallThrewBecauseOfCallersCode("stop()");
+        // Then the stop completed without waiting for the listener and stopped the model, and the resume went on
+        assertTheCallCompletedWithoutWaitingForTheFunction("stop()");
         assertThat(resume.thrown()).as("what the resume of z threw").isNull();
-        assertThat(model.isRunning()).as("whether the model still runs after the stop that gave up").isTrue();
-        assertThat(live.stops.get()).as("the stops the wrapped model got from the stop that gave up").isZero();
+        assertThat(model.isRunning()).as("whether the model runs after the stop that completed").isFalse();
+        assertThat(live.stops.get()).as("the stops the wrapped model got from the stop that completed").isEqualTo(1);
         assertThat(handleOfZ.get()).as("the handle the resume of z returned").isNotNull();
         assertThat(CompletableFuture.runAsync(model::stop, daemonExecutor("later-stop"))).as("a later stop").succeedsWithin(BOUND);
         assertThat(model.isRunning()).as("whether the model runs after the later stop").isFalse();
     }
 
     @Test
-    void a_stop_handed_over_from_a_live_action_does_not_keep_a_held_up_shutdown_from_shutting_the_wrapped_model_down_when_the_listener_returns() throws Exception {
-        // Given a listener that holds the model lock and waits for a shutdown, and a live action that hands a stop over and then waits for the wrapped model to be shut down
-        givenAListenerHoldsTheLockWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(model::stop);
+    void a_stop_handed_over_from_a_live_action_does_not_keep_a_shutdown_a_listener_waits_for_from_shutting_the_wrapped_model_down_while_the_listener_runs() throws Exception {
+        // Given a listener that waits for a shutdown, and a live action that hands a stop over and then waits for the wrapped model to be shut down
+        givenAListenerWaitsForAShutdownWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(model::stop);
 
-        // When the shutdown has thrown after the wait, and then the listener returns
-        // Then the wrapped model is shut down once, with no further call, and the action returns
-        assertTheWrappedModelIsShutDownOnceTheListenerReturnsAlthoughTheActionWaitsForIt();
+        // When the listener has made the shutdown
+        // Then the shutdown completes without waiting for the listener, the wrapped model is shut down once, and the action returns
+        assertTheWrappedModelIsShutDownOnceWhileTheListenerRunsAlthoughTheActionWaitsForIt();
     }
 
     // Picks the resume of a subscription, not a pause or a cancel, since x can be held paused and resumed from the action
     @Test
-    void a_resume_handed_over_from_a_live_action_does_not_keep_a_held_up_shutdown_from_shutting_the_wrapped_model_down_when_the_listener_returns() throws Exception {
-        // Given x held paused, a listener that holds the model lock and waits for a shutdown, and a live action that hands a resume of x over and then waits for the wrapped model to be shut down
+    void a_resume_handed_over_from_a_live_action_does_not_keep_a_shutdown_a_listener_waits_for_from_shutting_the_wrapped_model_down_while_the_listener_runs() throws Exception {
+        // Given x held paused, a listener that waits for a shutdown, and a live action that hands a resume of x over and then waits for the wrapped model to be shut down
         givenXPaused();
-        givenAListenerHoldsTheLockWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(() -> handleOfX.set(model.resumeSubscription(X)));
+        givenAListenerWaitsForAShutdownWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(() -> handleOfX.set(model.resumeSubscription(X)));
 
-        // When the shutdown has thrown after the wait, and then the listener returns
-        // Then the wrapped model is shut down once, with no further call, the action returns, and the resume it handed over left x held
-        assertTheWrappedModelIsShutDownOnceTheListenerReturnsAlthoughTheActionWaitsForIt();
+        // When the listener has made the shutdown
+        // Then the shutdown completes without waiting for the listener, the wrapped model is shut down once, the action returns, and the resume it handed over left x held
+        assertTheWrappedModelIsShutDownOnceWhileTheListenerRunsAlthoughTheActionWaitsForIt();
         assertThat(model.isRunning(X)).as("whether x runs, which it does not as the resume the action handed over ran after a shutdown had begun").isFalse();
     }
 
     @Test
-    void a_shutdown_handed_over_from_a_live_action_does_not_keep_a_held_up_shutdown_from_shutting_the_wrapped_model_down_when_the_listener_returns() throws Exception {
-        // Given a listener that holds the model lock and waits for a shutdown, and a live action that hands a shutdown over and then waits for the wrapped model to be shut down
-        givenAListenerHoldsTheLockWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(model::shutdown);
+    void a_shutdown_handed_over_from_a_live_action_does_not_keep_a_shutdown_a_listener_waits_for_from_shutting_the_wrapped_model_down_while_the_listener_runs() throws Exception {
+        // Given a listener that waits for a shutdown, and a live action that hands a shutdown over and then waits for the wrapped model to be shut down
+        givenAListenerWaitsForAShutdownWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(model::shutdown);
 
-        // When the shutdown has thrown after the wait, and then the listener returns
-        // Then the wrapped model is shut down once, with no further call, and the action returns
-        assertTheWrappedModelIsShutDownOnceTheListenerReturnsAlthoughTheActionWaitsForIt();
+        // When the listener has made the shutdown
+        // Then the shutdown completes without waiting for the listener, the wrapped model is shut down once, and the action returns
+        assertTheWrappedModelIsShutDownOnceWhileTheListenerRunsAlthoughTheActionWaitsForIt();
     }
 
     @Test
-    void a_stop_made_from_another_thread_while_the_handed_shutdown_is_in_the_wrapped_model_does_not_stop_the_wrapped_model() throws Exception {
-        // Given a wrapped model whose shutdown waits to be let go, and a shutdown that threw because a listener under the model lock waited for it
+    void a_stop_made_from_another_thread_while_a_shutdown_a_listener_waits_for_is_in_the_wrapped_model_stops_the_wrapped_model_only_once_the_shutdown_has_returned() throws Exception {
+        // Given a wrapped model whose shutdown waits to be let go, and a shutdown a listener of z waits for, which reached the wrapped model while the listener still ran
         live.beforeShutdown = () -> {
             wrappedShutdownEntered.countDown();
             HookedSubscriptionModel.awaitLatch(wrappedShutdownMayReturn);
         };
         functionMayReturn = new CountDownLatch(1);
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
-        aListenerOfZHoldsTheLockAndWaitsForAShutdown(() -> {
+        aListenerOfZWaitsForAShutdown(() -> {
         });
-        awaitTheFunction();
-        assertTheShutdownThrewAfterTheWait(callOfTheFunction.get());
+        assertThat(wrappedShutdownEntered.await(20, TimeUnit.SECONDS)).as("whether the shutdown reached the wrapped model while the listener waited for it").isTrue();
+        assertThat(functionReturned.getCount()).as("whether the listener still waits for the shutdown").isEqualTo(1);
 
-        // When the listener returns and, with the handed shutdown inside the wrapped model under the model lock, a stop is made from another thread
-        functionMayReturn.countDown();
-        assertThat(wrappedShutdownEntered.await(20, TimeUnit.SECONDS)).as("whether the handed shutdown reached the wrapped model once the listener returned").isTrue();
-        Call stop = new Call("stop-during-the-handed-shutdown", model::stop);
-        await().atMost(BOUND).untilAsserted(() -> assertThat(stop.state()).as("the state of the thread of the stop, which waits for the handed shutdown").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
+        // When, with that shutdown inside the wrapped model under the model lock, a stop is made from another thread
+        Call stop = new Call("stop-during-the-shutdown", model::stop);
+        await().atMost(BOUND).untilAsserted(() -> assertThat(stop.state()).as("the state of the thread of the stop, which waits for the shutdown").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
+        assertThat(live.stops.get()).as("the stops the wrapped model got while its shutdown was in it").isZero();
         wrappedShutdownMayReturn.countDown();
 
-        // Then the stop returns without error once the handed shutdown has returned, and the wrapped model got no stop
-        assertThat(stop.endedWithin(BOUND)).as("whether the stop returned once the handed shutdown had shut the wrapped model down").isTrue();
+        // Then the stop returns without error once the shutdown has returned, and stops the wrapped model once after
+        // the shutdown, as a stop made after a shutdown does, since the listener holds no lock the shutdown waits for
+        assertThat(stop.endedWithin(BOUND)).as("whether the stop returned once the shutdown had shut the wrapped model down").isTrue();
         assertThat(stop.thrown()).as("what the stop threw").isNull();
-        assertThat(live.stops.get()).as("the stops the wrapped model got from the stop made while the handed shutdown was in it").isZero();
-    }
-
-    @Test
-    void a_start_that_found_no_handed_call_pending_before_a_held_up_shutdown_handed_its_shutdown_over_starts_nothing_once_that_shutdown_has_run() throws Exception {
-        // Given a start made from another thread that read no handed call pending and is held before the model lock, and a shutdown that then threw because a listener under the lock waited for it
-        givenACallIsHeldBeforeTheModelLock(() -> model.start(false));
-
-        // When the listener returns, the handed shutdown has shut the wrapped model down, and the start takes the lock
-        theShutdownThrewAndTheHandedOneHasReturnedAndThenTheHeldCallTakesTheLock();
-
-        // Then the start returns without error, the wrapped model got no start from it, and was shut down once
-        assertThat(heldCall.get().thrown()).as("what the start threw").isNull();
-        assertThat(live.starts.get()).as("the starts the wrapped model got from the start made before the handed shutdown returned").isZero();
+        assertThat(live.stops.get()).as("the stops the wrapped model got from the stop once the shutdown had returned").isEqualTo(1);
         assertTheWrappedModelIsShutDownOnce();
+        awaitTheFunction();
+        assertTheCallCompletedWithoutWaitingForTheFunction("shutdown()");
     }
 
     @Test
-    void a_stop_that_found_no_handed_call_pending_before_a_held_up_shutdown_handed_its_shutdown_over_stops_nothing_once_that_shutdown_has_run() throws Exception {
-        // Given a stop made from another thread that read no handed call pending and is held before the model lock, and a shutdown that then threw because a listener under the lock waited for it
-        givenACallIsHeldBeforeTheModelLock(model::stop);
-
-        // When the listener returns, the handed shutdown has shut the wrapped model down, and the stop takes the lock
-        theShutdownThrewAndTheHandedOneHasReturnedAndThenTheHeldCallTakesTheLock();
-
-        // Then the stop returns without error, the wrapped model got no stop from it, and was shut down once
-        assertThat(heldCall.get().thrown()).as("what the stop threw").isNull();
-        assertThat(live.stops.get()).as("the stops the wrapped model got from the stop made before the handed shutdown returned").isZero();
-        assertTheWrappedModelIsShutDownOnce();
-    }
-
-    @Test
-    void a_resume_of_a_paused_subscription_that_found_no_handed_call_pending_before_a_held_up_shutdown_handed_its_shutdown_over_leaves_it_held_once_that_shutdown_has_run() throws Exception {
-        // Given x held paused, a resume of x made from another thread that read no handed call pending and is held before the model lock, and a shutdown that then threw because a listener under the lock waited for it
+    void a_resume_of_a_paused_subscription_held_before_the_model_lock_while_a_shutdown_from_another_thread_returns_leaves_it_held_once_the_shutdown_has_run() throws Exception {
+        // Given x held paused, a resume of x made from another thread that is held before the model lock, and a shutdown from another thread that completes while it is held
         givenXPaused();
         givenACallIsHeldBeforeTheModelLock(() -> handleOfX.set(model.resumeSubscription(X)));
 
-        // When the listener returns, the handed shutdown has shut the wrapped model down, and the resume takes the lock
-        theShutdownThrewAndTheHandedOneHasReturnedAndThenTheHeldCallTakesTheLock();
+        // When the shutdown has shut the wrapped model down and returned, and the resume takes the lock
+        aShutdownHasReturnedAndThenTheHeldCallTakesTheLock();
 
         // Then the resume returns without error, its handle never reports x started, and x does not run
         assertThat(heldCall.get().thrown()).as("what the resume of x threw").isNull();
         assertThat(handleOfX.get()).as("the handle the resume of x returned").isNotNull();
-        assertThat(handleOfX.get().waitUntilStarted(Duration.ofSeconds(1))).as("whether the handle of the resume made before the handed shutdown returned completes started").isFalse();
-        assertThat(model.isRunning(X)).as("whether x runs after the resume made before the handed shutdown returned").isFalse();
+        assertThat(handleOfX.get().waitUntilStarted(Duration.ofSeconds(1))).as("whether the handle of the resume made before the shutdown returned completes started").isFalse();
+        assertThat(model.isRunning(X)).as("whether x runs after the resume made before the shutdown returned").isFalse();
         assertTheWrappedModelIsShutDownOnce();
     }
 
@@ -410,30 +382,28 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
     }
 
     @Test
-    void a_start_made_after_the_handed_shutdown_has_returned_with_no_handed_call_left_starts_the_wrapped_model_again() throws Exception {
-        // Given a shutdown that threw because a listener under the model lock waited for it, whose handed shutdown has shut the wrapped model down and returned
+    void a_start_made_after_a_shutdown_a_listener_waited_for_has_returned_starts_the_wrapped_model_again() throws Exception {
+        // Given a shutdown from another thread that a listener of z waited for, which returned within the wait and shut the wrapped model down while the listener still ran
         functionMayReturn = new CountDownLatch(1);
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
-        aListenerOfZHoldsTheLockAndWaitsForAShutdown(() -> {
+        aListenerOfZWaitsForAShutdown(() -> {
         });
         awaitTheFunction();
-        assertTheShutdownThrewAfterTheWait(callOfTheFunction.get());
-        functionMayReturn.countDown();
+        assertTheCallCompletedWithoutWaitingForTheFunction("shutdown()");
         assertTheWrappedModelIsShutDownOnce();
+        functionMayReturn.countDown();
         awaitTheHandedShutdownThreadHasEnded();
-        assertThat(live.starts.get()).as("the starts the wrapped model got before the start made after the handed shutdown returned").isZero();
+        assertThat(live.starts.get()).as("the starts the wrapped model got before the start made after the shutdown returned").isZero();
 
         // When a start is made from another thread
-        assertThat(CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("later-start"))).as("a start made after the handed shutdown returned").succeedsWithin(BOUND);
+        assertThat(CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("later-start"))).as("a start made after the shutdown returned").succeedsWithin(BOUND);
 
         // Then the wrapped model is started once
-        assertThat(live.starts.get()).as("the starts the wrapped model got from the start made after the handed shutdown returned").isEqualTo(1);
+        assertThat(live.starts.get()).as("the starts the wrapped model got from the start made after the shutdown returned").isEqualTo(1);
     }
 
-    // A listener of z holds the model lock and waits for a shutdown, which throws once it has handed its wrapped model's
-    // shutdown over. Before it asks that shutdown, the listener has call made from another thread, which reads that no handed
-    // call is pending, and the hook given to runBetweenTheHandedCallsAndTheLock holds it before it waits for the model lock.
-    // So the call is held ahead of the handover
+    // The call made from another thread reads that no handed call is pending, and the hook given to
+    // runBetweenTheHandedCallsAndTheLock holds it before it waits for the model lock. So the call is held ahead of a shutdown
     private void givenACallIsHeldBeforeTheModelLock(Runnable call) throws InterruptedException {
         model.runBetweenTheHandedCallsAndTheLock(() -> {
             if (holdTheNextCallBeforeTheLock.compareAndSet(true, false)) {
@@ -441,23 +411,16 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
                 HookedSubscriptionModel.awaitLatch(callMayTakeTheLock);
             }
         });
-        functionMayReturn = new CountDownLatch(1);
-        eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
-        aListenerOfZHoldsTheLockAndWaitsForAShutdown(() -> {
-            holdTheNextCallBeforeTheLock.set(true);
-            heldCall.set(new Call("call-held-before-the-lock", call));
-            HookedSubscriptionModel.awaitLatch(callIsHeldBeforeTheLock);
-        });
+        holdTheNextCallBeforeTheLock.set(true);
+        heldCall.set(new Call("call-held-before-the-lock", call));
         assertThat(callIsHeldBeforeTheLock.await(20, TimeUnit.SECONDS)).as("whether the call under test is held before the model lock").isTrue();
     }
 
-    private void theShutdownThrewAndTheHandedOneHasReturnedAndThenTheHeldCallTakesTheLock() throws Exception {
-        awaitTheFunction();
-        assertTheShutdownThrewAfterTheWait(callOfTheFunction.get());
-        assertThat(live.shutdowns.get()).as("the shutdowns the wrapped model got while the listener held the lock").isZero();
-        functionMayReturn.countDown();
+    private void aShutdownHasReturnedAndThenTheHeldCallTakesTheLock() {
+        Call shutdown = new Call("shutdown-made-while-the-call-is-held", model::shutdown);
+        assertThat(shutdown.endedWithin(BOUND)).as("whether the shutdown made while the call was held returned within " + BOUND).isTrue();
+        assertThat(shutdown.thrown()).as("what the shutdown threw").isNull();
         assertTheWrappedModelIsShutDownOnce();
-        awaitTheHandedShutdownThreadHasEnded();
         callMayTakeTheLock.countDown();
         assertThat(heldCall.get().endedWithin(BOUND)).as("whether the held call returned once it could take the model lock").isTrue();
     }
@@ -486,15 +449,14 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
         assertTheCallCompletedWithoutWaitingForTheFunction("shutdown()");
     }
 
-    // A listener of z holds the model lock on the thread that resumes z, and asks a shutdown from another thread, which
-    // throws after LIFECYCLE_WAIT, once beforeTheShutdown has run. Returns once the listener holds the lock. z has history
-    // by then
-    private void aListenerOfZHoldsTheLockAndWaitsForAShutdown(Runnable beforeTheShutdown) throws InterruptedException {
+    // A listener of z, on the thread that resumes z, asks a shutdown from another thread once beforeTheShutdown has run,
+    // and waits for it. Returns once the listener runs. z has history by then
+    private void aListenerOfZWaitsForAShutdown(Runnable beforeTheShutdown) throws InterruptedException {
         model.listenForCatchup(Z, new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
                 if (functionAsked.compareAndSet(false, true)) {
-                    listenerHoldsTheLock.countDown();
+                    listenerOfZRuns.countDown();
                     beforeTheShutdown.run();
                     waitForTheCall(model::shutdown);
                 }
@@ -507,16 +469,16 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
         model.subscribePaused(Z, null, StartAtTime.beginningOfTime(), event -> {
         });
         new Call("resume-of-z", () -> handleOfZ.set(model.resumeSubscription(Z)));
-        assertThat(listenerHoldsTheLock.await(20, TimeUnit.SECONDS)).as("whether the listener of z holds the model lock").isTrue();
+        assertThat(listenerOfZRuns.await(20, TimeUnit.SECONDS)).as("whether the listener of z runs").isTrue();
     }
 
-    // The action of y, a live action, runs once the listener holds the lock. It hands handOver over, which a thread that
-    // runs no action of the model can't have queued ahead of the shutdown the listener waits for, and then waits for the
-    // wrapped model's shutdown. Only that shutdown can end the wait, as what the action handed over waits for the action
-    private void givenAListenerHoldsTheLockWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(Runnable handOver) throws Exception {
+    // The action of y, a live action, runs once the listener runs. It hands handOver over, which a thread that runs no
+    // action of the model can't have queued ahead of the shutdown the listener waits for, and then waits for the wrapped
+    // model's shutdown. Only that shutdown can end the wait, as what the action handed over waits for the action
+    private void givenAListenerWaitsForAShutdownWhileALiveActionHandsACallOverAndWaitsForTheWrappedShutdown(Runnable handOver) throws Exception {
         live.beforeShutdown = wrappedShutdownEntered::countDown;
         functionMayReturn = new CountDownLatch(1);
-        // The history of z, written before y subscribes, so no live call of y runs before the listener holds the lock
+        // The history of z, written before y subscribes, so no live call of y runs before the listener runs
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         model.subscribe(Y, null, StartAt.now(), event -> {
             try {
@@ -529,23 +491,21 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
                 actionReturned.countDown();
             }
         });
-        aListenerOfZHoldsTheLockAndWaitsForAShutdown(() -> HookedSubscriptionModel.awaitLatch(actionHandedACallOver));
+        aListenerOfZWaitsForAShutdown(() -> HookedSubscriptionModel.awaitLatch(actionHandedACallOver));
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
     }
 
-    // The action still waits when the shutdown that threw hands the wrapped model's shutdown over, which waits only for the lock
-    private void assertTheWrappedModelIsShutDownOnceTheListenerReturnsAlthoughTheActionWaitsForIt() throws Exception {
+    // The shutdown waits neither for the listener nor for the call the action handed over, which waits for the action
+    private void assertTheWrappedModelIsShutDownOnceWhileTheListenerRunsAlthoughTheActionWaitsForIt() throws Exception {
         awaitTheFunction();
-        assertTheShutdownThrewAfterTheWait(callOfTheFunction.get());
-        assertThat(live.shutdowns.get()).as("the shutdowns the wrapped model got while the listener held the lock").isZero();
-        assertThat(actionReturned.getCount()).as("whether the action of y still waits for the wrapped model's shutdown").isEqualTo(1);
-
-        functionMayReturn.countDown();
-        await().atMost(Duration.ofSeconds(8)).untilAsserted(() -> assertThat(live.shutdowns.get()).as("the shutdowns the wrapped model got once the listener returned, while the action still waited for it").isEqualTo(1));
-        assertTheWrappedModelIsShutDownOnce();
-        assertThat(actionReturned.await(10, TimeUnit.SECONDS)).as("whether the action of y returned once the wrapped model was shut down").isTrue();
+        assertTheCallCompletedWithoutWaitingForTheFunction("shutdown()");
+        assertThat(live.shutdowns.get()).as("the shutdowns the wrapped model got while the listener still ran").isEqualTo(1);
+        assertThat(actionReturned.await(10, TimeUnit.SECONDS)).as("whether the action of y returned once the wrapped model was shut down, while the listener still ran").isTrue();
         assertThat(actionSawTheWrappedShutdown.get()).as("whether the action of y saw the wrapped model shut down before it gave up waiting").isTrue();
         assertThat(thrownByTheAction.get()).as("what the action of y threw").isNull();
+
+        functionMayReturn.countDown();
+        assertTheWrappedModelIsShutDownOnce();
     }
 
     // The action of y, a live action, hands the resume of x over and then subscribes z paused behind it, so z subscribes on
@@ -587,16 +547,6 @@ class StreamCatchupCallerCodeHoldsUpTheLockTest {
 
     private void awaitTheFunction() throws InterruptedException {
         assertThat(functionReturned.await(BOUND.plusSeconds(15).toSeconds(), TimeUnit.SECONDS)).as("whether the caller's code that waited for the call returned").isTrue();
-    }
-
-    // A listener the relaunch of a replay tells, and a function asked in a start's or resume's turn, still run under the model lock, as the callers of this helper do
-    private void assertTheCallThrewBecauseOfCallersCode(String call) {
-        assertThat(callEndedWhileTheFunctionWaited.get()).as("whether the call ended within " + BOUND + " while the caller's code waited for it").isTrue();
-        assertThat(callOfTheFunction.get().thrown()).as("what " + call + " threw")
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageStartingWith("Cannot run " + call)
-                .hasMessageContaining("because code the caller supplied")
-                .hasMessageEndingWith("Nothing was changed.");
     }
 
     // Another call for the id waits for the claim the handed subscribe holds while the function runs, and gives up after the wait
