@@ -43,6 +43,7 @@ import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -384,23 +385,68 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
-    void refuses_a_conditional_append_and_a_read_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created_and_reserves_no_position() {
+    void a_conditional_append_and_a_read_run_in_the_callers_transaction_and_roll_back_with_it_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created() {
         MongoTemplate template = new MongoTemplate(databaseFactory);
         SpringMongoEventStore storeOnNeverTemplate = new SpringMongoEventStore(template, config("events", new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
-        DcbConsistencyToken token = store.read(BOUNDARY_A).consistencyToken();
         template.setSessionSynchronization(SessionSynchronization.NEVER);
-        long eventsBefore = store.count(DcbCriteria.all());
-        long counterBefore = counter();
+        AtomicReference<List<String>> readInTheTransaction = new AtomicReference<>();
 
-        Throwable append = catchThrowable(() -> storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)));
-        Throwable read = catchThrowable(() -> storeOnNeverTemplate.read(BOUNDARY_A));
+        aborting(() -> {
+            DcbConsistencyToken token = storeOnNeverTemplate.read(BOUNDARY_A).consistencyToken();
+            storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token));
+            readInTheTransaction.set(idsOf(storeOnNeverTemplate.read(BOUNDARY_A).events()));
+        });
 
-        assertThat(append).as("The template ignores the bound session on NEVER, so the append would write outside the transaction its read used")
-                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
-        assertThat(read).as("The read is refused on the same grounds")
-                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
-        assertThat(store.count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
-        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        assertThat(readInTheTransaction.get()).as("The read ran in the transaction, so it sees the event the append wrote in it").containsExactly("never");
+        assertThat(store.count(DcbCriteria.all())).as("The append ran in the caller's transaction too, so the rollback removed its event").isZero();
+    }
+
+    @Test
+    void a_conditional_append_rolls_back_with_the_callers_transaction_and_leaves_the_markers_when_the_template_is_a_class_proxy_set_to_session_synchronization_never_after_the_store_is_created() {
+        MongoTemplate target = new MongoTemplate(databaseFactory);
+        ProxyFactory proxyFactory = new ProxyFactory(target);
+        proxyFactory.setProxyTargetClass(true);
+        MongoTemplate proxy = (MongoTemplate) proxyFactory.getProxy();
+        SpringMongoEventStore storeOnProxy = new SpringMongoEventStore(proxy, config("events", new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        target.setSessionSynchronization(SessionSynchronization.NEVER);
+        Map<String, ?> markersBefore = store.read(BOUNDARY_A).consistencyToken().markers();
+
+        aborting(() -> {
+            DcbConsistencyToken token = storeOnProxy.read(BOUNDARY_A).consistencyToken();
+            storeOnProxy.append(List.of(taggedEventWithId("proxied", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token));
+        });
+
+        assertThat(store.count(DcbCriteria.all())).as("The append ran in the caller's transaction whatever the proxy says, so the rollback removed its event").isZero();
+        assertThat(store.read(BOUNDARY_A).consistencyToken().markers()).as("The marker increments rolled back too").isEqualTo(markersBefore);
+    }
+
+    @Test
+    void refuses_a_token_that_a_read_through_another_client_over_the_same_database_and_collection_returned_and_reserves_no_position_and_writes_nothing() {
+        try (MongoClient otherClient = MongoClients.create(new ConnectionString(mongoDBContainer.getReplicaSetUrl()))) {
+            SimpleMongoClientDatabaseFactory otherFactory = new SimpleMongoClientDatabaseFactory(otherClient, databaseFactory.getMongoDatabase().getName());
+            SpringMongoEventStore storeOnOtherClient = new SpringMongoEventStore(new MongoTemplate(otherFactory), config("events", new MongoTransactionManager(otherFactory, SNAPSHOT_AND_MAJORITY)));
+            DcbConsistencyToken tokenOfOtherClient = storeOnOtherClient.read(BOUNDARY_A).consistencyToken();
+            long counterBefore = counter();
+
+            assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("refused", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(tokenOfOtherClient)))
+                    .as("A client object stands in for the deployment, so a token read through another one isn't the store's")
+                    .isExactlyInstanceOf(IllegalArgumentException.class).hasMessageContaining("wasn't returned by a read on this event store");
+
+            assertThat(store.count(DcbCriteria.all())).as("A refused append writes nothing").isZero();
+            assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        }
+    }
+
+    @Test
+    void accepts_a_token_that_a_read_on_another_store_instance_through_the_same_database_factory_returned() {
+        SpringMongoEventStore otherInstance = new SpringMongoEventStore(new MongoTemplate(databaseFactory), config("events", new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        DcbConsistencyToken tokenOfOtherInstance = otherInstance.read(BOUNDARY_A).consistencyToken();
+
+        assertThatCode(() -> store.append(List.of(taggedEventWithId("accepted", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(tokenOfOtherInstance)))
+                .as("The same database factory and the same collection is the same client")
+                .doesNotThrowAnyException();
+
+        assertThat(idsOf(store.read(DcbCriteria.all()).events())).containsExactly("accepted");
     }
 
     private void committing(Runnable body) {

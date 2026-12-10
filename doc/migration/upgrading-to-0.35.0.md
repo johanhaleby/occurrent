@@ -2507,8 +2507,22 @@ A MongoDB store throws `IllegalArgumentException` for a token built that way.
 
 ### Where a token works on MongoDB
 
-A MongoDB store accepts only a token that one of its own reads returned. It throws `IllegalArgumentException` for a
-token made with `DcbConsistencyToken.of(..)` and for a token read from a store on another database or event collection.
+A MongoDB store accepts only a token that a read on the same database and event collection returned, through the same
+client. The client is the `MongoClient` on `MongoEventStore`, and the template's database factory on
+`SpringMongoEventStore` and `ReactorMongoEventStore`, compared as the same object.
+
+The store throws `IllegalArgumentException` for these tokens:
+
+- a token made with `DcbConsistencyToken.of(..)`
+- a token read from a store on another database or event collection
+- a token read outside a transaction of yours through another client, such as a store over a restored copy with the
+  same database and collection names
+
+A second store over the same client accepts the token.
+
+The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
+between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
+such a switch.
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
 committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
@@ -2518,17 +2532,25 @@ these cases throws `IllegalStateException` before it reserves a position, and ap
 - in another transaction, also one on the same session
 
 The store checks this before it reserves a position and again before it writes, also when the token holds no markers.
-A token read outside any transaction of yours works in any transaction on the same store, as before.
+A token read outside any transaction of yours works in any transaction on a store over the same client.
 
 This affects code that reads in one transaction and appends in a later one, for example a read in one
 `TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
 any transaction of yours.
 
 `SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
-`SessionSynchronization.ALWAYS` when they're created. If you set it back to `SessionSynchronization.NEVER` afterwards,
-a DCB `read`, `append`, `exists` and `count` throw `IllegalStateException` before they reserve a position. On `NEVER`
-the template ignores the transaction the store checked, so an append would write outside the transaction its read and
-its token check run in. Give the store a template of its own.
+`SessionSynchronization.ALWAYS` when they're created. A DCB append, and a DCB `read`, `exists` and `count` in a
+transaction of yours, run their commands in the session of the transaction the store checked, also when you set the
+template back to `SessionSynchronization.NEVER` afterwards. `ReactorMongoEventStore` finds that transaction when the
+append runs, not when you build the `Mono`.
+
+Those commands run through the template that your template's `withSession` returns. A subclass of `MongoTemplate` or
+`ReactiveMongoTemplate` that overrides a method such as `insert` doesn't see them unless its `withSession` returns a
+template with the same override.
+
+An append throws `IllegalStateException` after it reserved its positions when it finds no transaction to run in on the
+store's database. `ReactorMongoEventStore` also throws it there when the template's `withSession` returns something
+other than a `ReactiveMongoTemplate`.
 
 In a transaction of yours, a DCB `read`, `exists` and `count` also return the events the transaction appended. Those
 events have positions above the position counter the read saw, so they're above the head the stream reports, and a

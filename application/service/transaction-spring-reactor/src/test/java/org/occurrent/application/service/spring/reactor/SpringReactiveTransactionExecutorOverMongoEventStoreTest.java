@@ -510,11 +510,14 @@ class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
     }
 
     @Test
-    void a_command_with_synchronous_subscriptions_is_refused_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
+    void a_failing_synchronous_handler_rolls_the_append_back_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
         AtomicInteger handlerRuns = new AtomicInteger();
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
-                .synchronousSubscriptions(new Reacts(() -> Mono.fromRunnable(handlerRuns::incrementAndGet)))
+                .synchronousSubscriptions(new Reacts(() -> Mono.fromRunnable(() -> {
+                    handlerRuns.incrementAndGet();
+                    throw new IllegalArgumentException("handler failed");
+                })))
                 .transactionExecutor(new SpringReactiveTransactionExecutor(transactionManager))
                 .build();
         mongoTemplate.setSessionSynchronization(SessionSynchronization.NEVER);
@@ -526,9 +529,8 @@ class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
             mongoTemplate.setSessionSynchronization(SessionSynchronization.ALWAYS);
         }
 
-        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
-        assertThat(decisions.get()).as("[domain function runs]").isZero();
-        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(thrown).as("[exception reaching the caller]").hasStackTraceContaining("handler failed");
+        assertThat(handlerRuns.get()).as("[handler runs]").isEqualTo(1);
         assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
     }
 

@@ -45,7 +45,6 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
-import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster.Hold;
@@ -198,7 +197,7 @@ class SpringMongoEventStoreDcbTwoShardClusterTest {
         Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
         tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
         DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
-                .withProvenance(new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database, "events")));
+                .withProvenance(after.provenance());
 
         Throwable thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(torn)));
 

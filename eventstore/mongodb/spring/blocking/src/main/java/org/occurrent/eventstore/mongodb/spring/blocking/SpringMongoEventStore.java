@@ -97,6 +97,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -159,7 +160,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private final MongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
-    private final String namespace;
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
+    private final DcbTokenProvenance.Owned readOutsideATransaction;
     private final String dcbPositionCollectionName;
     private final String dcbCheckpointCollectionName;
     private final TimeRepresentation timeRepresentation;
@@ -187,7 +189,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.namespace = DcbTokenProvenance.namespace(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getName(), eventStoreCollectionName);
+        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getName(), eventStoreCollectionName), mongoTemplate.getMongoDatabaseFactory());
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
         this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionTemplate = config.transactionTemplate;
@@ -318,7 +320,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // With no transaction bound before the read, one the template bound for its first command is the one it read in.
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
         ClientSession after = callerTransactionSession();
-        return DcbTokenProvenance.stamped(stream, namespace, generation, after == null ? null : readableTransaction(after));
+        return DcbTokenProvenance.stamped(stream, readOutsideATransaction, generation, after == null ? null : readableTransaction(after));
     }
 
     // The session of the transaction bound for this store's database factory, which the template's commands run in, or
@@ -335,6 +337,26 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private DcbTokenProvenance.Generation readableTransaction(ClientSession session) {
         DcbTokenProvenance.requireReadableTransaction(session.getTransactionOptions(), deployment);
         return DcbTokenProvenance.Generation.of(session);
+    }
+
+    // Runs every command in session, whatever session synchronization the store's template is set to
+    private MongoTemplate boundTo(ClientSession session) {
+        MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
+        sessionTemplate.setSessionSynchronization(NEVER);
+        return sessionTemplate;
+    }
+
+    // Bound to the session of the transaction in force on this store's database, the one the token check reads. A
+    // transaction on another resource gets a session bound the way the template binds one on
+    // SessionSynchronization.ALWAYS, whatever the template is set to.
+    private MongoTemplate templateInTransaction() {
+        MongoDatabaseUtils.getDatabase(mongoTemplate.getMongoDatabaseFactory(), ALWAYS);
+        ClientSession session = callerTransactionSession();
+        if (session == null) {
+            throw new IllegalStateException("No transaction is in force on the event store's database, so a DCB operation that needs one can't run its commands in it. "
+                    + "Give the store a TransactionTemplate whose manager opens or joins a transaction with transaction synchronization on.");
+        }
+        return boundTo(session);
     }
 
     // Also the full read a read with versions falls back to
@@ -389,8 +411,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // the template's session synchronization would send them. The explicit bounds alone select, so the transaction reads
     // back its own events, whose positions are above the counter it read.
     private DcbEventStream readInCallerTransaction(ClientSession session, DcbCriteria criteria, DcbReadOptions options) {
-        MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
-        sessionTemplate.setSessionSynchronization(NEVER);
+        MongoTemplate sessionTemplate = boundTo(session);
         return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, sessionTemplate), () -> positionOf(sessionTemplate), sessionTemplate, queryOptions, true);
     }
 
@@ -453,7 +474,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 return markerVersionsUnavailable(criteria, options, "The read runs inside a transaction the caller owns, whose writes may still abort", null);
             }
             // Off a replica set nothing has run in the caller's transaction yet, so a snapshot of the store's own misses none of its writes
-            return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(mongoTemplate, criteria, options) : readInOwnTransaction(criteria, options);
+            return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(templateInTransaction(), criteria, options) : readInOwnTransaction(criteria, options);
         }
         Object boundSession = TransactionSynchronizationManager.isSynchronizationActive() ? TransactionSynchronizationManager.getResource(mongoTemplate.getMongoDatabaseFactory()) : null;
         if (boundSession != null && BOUND_SESSIONS_WRITTEN_IN.contains(boundSession)) {
@@ -611,8 +632,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        requireReadableCallerTransaction();
-        return withTemplateBindingNothing(template -> template.exists(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template))), eventStoreCollectionName));
+        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> template.exists(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template, inCallerTransaction))), eventStoreCollectionName));
     }
 
     @Override
@@ -620,29 +640,26 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        requireReadableCallerTransaction();
-        return withTemplateBindingNothing(template -> template.count(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template))), eventStoreCollectionName));
+        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> template.count(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template, inCallerTransaction))), eventStoreCollectionName));
     }
 
-    private <T> T withTemplateBindingNothing(Function<MongoTemplate, T> commands) {
-        return templateWouldBindASession() ? bindingNothing(commands) : commands.apply(mongoTemplate);
-    }
-
-    // A count or an existence check in a caller's transaction reads in it, so it takes the same transaction a read does
-    private void requireReadableCallerTransaction() {
+    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
+    private <T> T inCallerTransactionOrBindingNothing(BiFunction<MongoTemplate, Boolean, T> commands) {
         ClientSession caller = callerTransactionSession();
         if (caller != null) {
             readableTransaction(caller);
+            return commands.apply(boundTo(caller), true);
         }
+        return templateWouldBindASession() ? bindingNothing(template -> commands.apply(template, false)) : commands.apply(mongoTemplate, false);
     }
 
     private long lowerBound(DcbReadOptions options) {
         return options.afterPosition().orElse(0);
     }
 
-    private long upperBound(DcbReadOptions options, MongoTemplate template) {
+    private long upperBound(DcbReadOptions options, MongoTemplate template, boolean inCallerTransaction) {
         requirePosition();
-        long readUpTo = readUpTo(positionOf(template), template);
+        long readUpTo = inCallerTransaction ? Long.MAX_VALUE : readUpTo(positionOf(template), template);
         return Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
     }
 
@@ -840,7 +857,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority, false), new DcbTokenProvenance.Owned(namespace));
+            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority, false), readOutsideATransaction);
         }
 
         @Override
@@ -922,31 +939,32 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (condition != null) {
             condition.consistencyToken().ifPresent(token -> {
                 ClientSession session = callerTransactionSession();
-                DcbTokenProvenance.requireUsable(token, namespace, session == null ? null : DcbTokenProvenance.Generation.of(session));
+                DcbTokenProvenance.requireUsable(token, readOutsideATransaction, session == null ? null : DcbTokenProvenance.Generation.of(session));
             });
         }
     }
 
     private DcbAppendResult appendDcbInTransaction(String streamId, List<CloudEvent> eventsToAppend, @Nullable DcbAppendCondition condition, long firstPosition, long lastPosition, AppendId appendId) {
         return requireNonNull(transactionTemplate.execute(transactionStatus -> {
+            MongoTemplate template = templateInTransaction();
             requireUsableToken(condition);
-            long currentStreamVersion = currentStreamVersion(streamId);
+            long currentStreamVersion = currentStreamVersion(streamId, template);
             // The same stripe for every event and every attempt of this append, since the append id is created once
             int stripe = DcbMarkerModel.stripeOf(appendId, spreadTypeMarkerWrites);
             final Map<String, Document> markers;
             if (condition != null) {
-                markers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe);
+                markers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe, template);
             } else {
                 // An unconditional append still increments its events' markers, so a concurrent conditional append whose
                 // criteria match one of these events, other than DcbCriteria.all() (ADR 0030), shares a marker with it,
                 // serializes against it, and its check observes it. Without this, nothing forces a write-write conflict
                 // and a concurrent conditional append's snapshot could miss this append (write skew). See ADR 0021.
-                markers = incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe), lastPosition);
+                markers = incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe), lastPosition, template);
             }
 
             List<Document> documents = convertDcbCloudEventsToDocuments(streamId, eventsToAppend, currentStreamVersion, firstPosition, appendId);
             DcbMarkerVersionsDocuments.stampMarkerVersions(documents, eventsToAppend, markers, stripe);
-            insertAllDcb(streamId, currentStreamVersion, documents);
+            insertAllDcb(streamId, currentStreamVersion, documents, template);
             Optional<DcbMarkerVersions> markerVersions = resumeFromMarkerVersions ? DcbMarkerVersionsDocuments.appendedVersions(condition, markers) : Optional.empty();
             return new DcbAppendResult(firstPosition, lastPosition, eventsToAppend.size(), Optional.of(appendId), markerVersions);
         }));
@@ -1064,7 +1082,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return true;
     }
 
-    private Map<String, Document> enforceAppendCondition(DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe) {
+    private Map<String, Document> enforceAppendCondition(DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe, MongoTemplate template) {
         Optional<DcbConsistencyToken> expectedToken = condition.consistencyToken();
         final boolean conflict;
         if (expectedToken.isPresent()) {
@@ -1073,7 +1091,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             // saw of it, and then queries the events above those versions for an item that needs it (ADR 0149). This is
             // immune to read-watermark overshoot, unlike a position-based check, because marker versions bump inside the
             // append transaction at commit, not when positions are reserved.
-            Map<String, Document> markers = queryMarkers(condition.criteria(), mongoTemplate);
+            Map<String, Document> markers = queryMarkers(condition.criteria(), template);
             Map<String, DcbConsistencyToken.MarkerObservation> current = DcbMarkerVersionsDocuments.observe(DcbMarkerModel.queryMarkerKeys(condition.criteria()), markers);
             Scope scope = Scope.of(deployment);
             conflict = switch (DcbAppendConditionCheck.check(expectedToken.get(), condition.criteria(), current, scope)) {
@@ -1083,7 +1101,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                             .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                             .toList()));
-                    yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : mongoTemplate.exists(matchingEvent, eventStoreCollectionName);
+                    yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : template.exists(matchingEvent, eventStoreCollectionName);
                 }
             };
         } else {
@@ -1091,7 +1109,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             // marker versions, so it means "currently exists" (surviving deletes and marker pruning) rather than
             // "ever appended". The marker increments below still serialize concurrent unconditional guards on the
             // same boundary, so two of them cannot both pass.
-            conflict = mongoTemplate.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
+            conflict = template.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
         }
         if (conflict) {
             throw new DcbAppendConditionNotFulfilledException(condition, currentPosition());
@@ -1105,7 +1123,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // append shares a marker with an append of any of those types, whichever stripe that one writes.
         TreeSet<String> markerKeys = new TreeSet<>(DcbMarkerModel.queryMarkerKeys(condition.criteria()));
         markerKeys.addAll(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe));
-        return incrementConflictMarkers(markerKeys, lastPosition);
+        return incrementConflictMarkers(markerKeys, lastPosition, template);
     }
 
     // Increment a conflict marker per key. An event that matches a condition has at least one of the condition's
@@ -1121,14 +1139,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // (ADR 149), and a later append recreates any it still needs.
     // Returns the incremented markers as this transaction left them, keyed by marker key, so the append stamps its
     // events with the versions it gave them (ADR 148).
-    private Map<String, Document> incrementConflictMarkers(Set<String> markerKeys, long lastPosition) {
+    private Map<String, Document> incrementConflictMarkers(Set<String> markerKeys, long lastPosition, MongoTemplate template) {
         if (markerKeys.isEmpty()) {
             return Map.of();
         }
         // One unordered bulk write rather than one round trip per key, so a boundary with several tags and types costs
         // one round trip inside the transaction instead of K serial ones. Each marker gets its upsert and an update
         // that gives a marker an older writer created an epoch. In either order the two leave it with one epoch.
-        BulkOperations bulkOperations = mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, dcbCheckpointCollectionName);
+        BulkOperations bulkOperations = template.bulkOps(BulkOperations.BulkMode.UNORDERED, dcbCheckpointCollectionName);
         for (String key : markerKeys) {
             Query query = new Query(where(ID).is(DcbMarkerModel.markerId(key)));
             Update update = new Update()
@@ -1141,7 +1159,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             bulkOperations.updateOne(withoutEpoch, new Update().set(DcbMarkerModel.CHECKPOINT_EPOCH, new ObjectId()));
         }
         bulkOperations.execute();
-        return DcbMarkerVersionsDocuments.markersByKey(mongoTemplate.find(markersQuery(markerKeys), Document.class, dcbCheckpointCollectionName));
+        return DcbMarkerVersionsDocuments.markersByKey(template.find(markersQuery(markerKeys), Document.class, dcbCheckpointCollectionName));
     }
 
     // The optimistic-concurrency token for a query: what the read saw of each of its conflict markers. Because versions
@@ -1322,9 +1340,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
     }
 
-    private void insertAllDcb(String streamId, long streamVersion, List<Document> documents) {
+    private void insertAllDcb(String streamId, long streamVersion, List<Document> documents, MongoTemplate template) {
         try {
-            mongoTemplate.insert(documents, eventStoreCollectionName);
+            template.insert(documents, eventStoreCollectionName);
         } catch (DataAccessException e) {
             final Throwable rootCause = e.getRootCause();
             if (rootCause instanceof MongoException mongoException) {
@@ -1426,9 +1444,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     private long currentStreamVersion(String streamId) {
+        return currentStreamVersion(streamId, mongoTemplate);
+    }
+
+    private long currentStreamVersion(String streamId, MongoTemplate template) {
         Query query = readOptions.apply(streamIdEqualTo(streamId));
         query.fields().include(STREAM_VERSION);
-        Document documentWithLatestStreamVersion = mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName);
+        Document documentWithLatestStreamVersion = template.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName);
         final long currentStreamVersion;
         if (documentWithLatestStreamVersion == null) {
             currentStreamVersion = 0;
@@ -1671,11 +1693,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireCapability(DCB);
     }
 
-    // A DCB read, append, exists, count and dispatch check run their commands in the session they verify, which the
-    // template joins only off SessionSynchronization.NEVER
     private void requireDcbOperation() {
         requireDcbCapability();
-        DcbTokenProvenance.requireTemplateInBoundSessions(mongoTemplate);
     }
 
     private void requireCapability(EventStoreCapability capability) {

@@ -46,7 +46,6 @@ import org.occurrent.eventstore.api.dcb.DcbConsistencyToken.MarkerObservation;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
-import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster.Hold;
@@ -195,7 +194,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
         tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
         DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
-                .withProvenance(new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database, "events")));
+                .withProvenance(after.provenance());
 
         Throwable thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(torn)).block());
 
@@ -245,7 +244,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
 
     @Test
     void returns_a_matching_event_whose_commit_was_in_flight_on_the_events_shard_when_the_read_began() throws Exception {
-        DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(eventStore);
+        DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(eventStore, eventStore);
 
         assertThat(read.events()).as("The read returns the matching event once its commit on the events shard is visible").extracting(CloudEvent::getId).containsExactly("matching");
         assertThat(read.consistencyToken().markers().get(COURSE_C1_KEY).version()).as("The marker of tag course:c1 in the token is at the version the matching event created").isEqualTo(1);
@@ -268,7 +267,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         };
         ReactorMongoEventStore store = new ReactorMongoEventStore(hidingItsSessionTemplate, configuration().transactionConfig(transactionManager).build());
 
-        DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(store);
+        DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(eventStore, store);
 
         assertThat(read.events()).as("The read returns the matching event, so it ran in the causally consistent session the store opened and not through the template").extracting(CloudEvent::getId).containsExactly("matching");
     }
@@ -674,12 +673,12 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
                 .eventStoreCapabilities(STREAM, DCB);
     }
 
-    private DcbEventStream readMatchingEventWhoseCommitIsHeldOnTheEventsShard(ReactorMongoEventStore store) throws Exception {
+    private DcbEventStream readMatchingEventWhoseCommitIsHeldOnTheEventsShard(ReactorMongoEventStore appending, ReactorMongoEventStore store) throws Exception {
         CompletableFuture<?> matching = null;
         DcbEventStream read;
         try {
             try (Hold hold = cluster.holdCommitsOnSecondShard()) {
-                matching = store.append(List.of(taggedEventWithId("matching", ENROLLED, COURSE_C1))).toFuture();
+                matching = appending.append(List.of(taggedEventWithId("matching", ENROLLED, COURSE_C1))).toFuture();
                 awaitMarkerOnTheFirstShard(COURSE_C1_KEY);
                 CompletableFuture<DcbEventStream> reading = CompletableFuture.supplyAsync(() -> store.read(ENROLLMENTS_IN_C1).block(Duration.ofSeconds(10)));
                 // Gives the read a fair chance to return or to block on the held commit

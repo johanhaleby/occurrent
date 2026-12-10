@@ -254,8 +254,8 @@ class SpringMongoEventStoreDcbTokenCheckTest {
     }
 
     // Where a read on this store says it ran, so a token is refused for its markers and not for the store it came from
-    private static DcbTokenProvenance.Owned readByThisStore() {
-        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(connectionString().getDatabase(), "events"));
+    private DcbTokenProvenance.Owned readByThisStore() {
+        return (DcbTokenProvenance.Owned) eventStore.read(DcbCriteria.all()).consistencyToken().provenance();
     }
 
     private static ConnectionString connectionString() {

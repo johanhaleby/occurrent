@@ -104,6 +104,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
@@ -199,7 +200,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private final ReactiveMongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
-    private final String namespace;
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
+    private final DcbTokenProvenance.Owned readOutsideATransaction;
     private final String dcbPositionCollectionName;
     private final String dcbCheckpointCollectionName;
     private final TimeRepresentation timeRepresentation;
@@ -229,7 +231,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.namespace = DcbTokenProvenance.namespace(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().map(com.mongodb.reactivestreams.client.MongoDatabase::getName).block(), "The database name cannot be null"), eventStoreCollectionName);
+        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().map(com.mongodb.reactivestreams.client.MongoDatabase::getName).block(), "The database name cannot be null"), eventStoreCollectionName), mongoTemplate.getMongoDatabaseFactory());
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
         this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionalOperator = config.transactionalOperator;
@@ -354,7 +356,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
         Mono<Optional<DcbTokenProvenance.Generation>> callerTransaction = callerTransactionSession().map(this::readableTransaction).map(Optional::of).defaultIfEmpty(Optional.empty());
         return callerTransaction.flatMap(before -> (options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options))
-                .flatMap(stream -> callerTransaction.map(after -> DcbTokenProvenance.stamped(stream, namespace, before.orElse(null), after.orElse(null)))));
+                .flatMap(stream -> callerTransaction.map(after -> DcbTokenProvenance.stamped(stream, readOutsideATransaction, before.orElse(null), after.orElse(null)))));
     }
 
     // The session of the transaction bound for this store's database factory in the subscriber's context, which the
@@ -374,6 +376,27 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return DcbTokenProvenance.Generation.of(session);
     }
 
+    // Runs every command in session, whatever session synchronization the store's template is set to
+    private ReactiveMongoTemplate boundTo(ClientSession session) {
+        if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
+            throw new IllegalStateException("The session-bound template is not a ReactiveMongoTemplate, so a DCB operation can't keep its commands in the session it checked.");
+        }
+        sessionTemplate.setSessionSynchronization(NEVER);
+        return sessionTemplate;
+    }
+
+    // Bound to the session of the transaction in force on this store's database in the subscriber's context, the one the
+    // token check reads. A transaction on another resource gets a session bound the way the template binds one on
+    // SessionSynchronization.ALWAYS, whatever the template is set to. Runs on subscription, so a publisher built earlier
+    // binds the transaction in force when it runs.
+    private Mono<ReactiveMongoTemplate> templateInTransaction() {
+        return ReactiveMongoDatabaseUtils.getDatabase(mongoTemplate.getMongoDatabaseFactory(), ALWAYS)
+                .then(callerTransactionSession())
+                .switchIfEmpty(Mono.error(() -> new IllegalStateException("No transaction is in force on the event store's database, so a DCB operation that needs one can't run its commands in it. "
+                        + "Give the store a TransactionalOperator whose manager opens or joins a transaction on it.")))
+                .map(this::boundTo);
+    }
+
     // Also the full read a read with versions falls back to
     private Mono<DcbEventStream> readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options) {
         return callerTransactionSession().flatMap(session -> readInCallerTransaction(session, criteria, options))
@@ -384,11 +407,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // the template's session synchronization would send them. The explicit bounds alone select, so the transaction reads
     // back its own events, whose positions are above the counter it read.
     private Mono<DcbEventStream> readInCallerTransaction(ClientSession session, DcbCriteria criteria, DcbReadOptions options) {
-        ReactiveMongoOperations template = mongoTemplate.withSession(session);
-        if (template instanceof ReactiveMongoTemplate sessionTemplate) {
-            sessionTemplate.setSessionSynchronization(NEVER);
-        }
-        return readWithoutMarkerVersionsInSession(criteria, options, template, true);
+        return Mono.defer(() -> readWithoutMarkerVersionsInSession(criteria, options, boundTo(session), true));
     }
 
     // With synchronization active and no session bound, the template would bind a session transaction at the default
@@ -418,18 +437,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .then();
     }
 
-    // A DCB read, append, exists, count and dispatch check run their commands in the session they verify, which the
-    // template joins only off SessionSynchronization.NEVER
     private @Nullable RuntimeException dcbOperationRefusal() {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return capabilityError(DCB);
-        }
-        try {
-            DcbTokenProvenance.requireTemplateInBoundSessions(mongoTemplate);
-            return null;
-        } catch (IllegalStateException e) {
-            return e;
-        }
+        return eventStoreCapabilities.contains(DCB) ? null : capabilityError(DCB);
     }
 
     private Mono<DcbEventStream> readThroughTemplate(DcbCriteria criteria, DcbReadOptions options) {
@@ -501,7 +510,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                     return markerVersionsUnavailable(criteria, options, "The read runs inside a transaction the caller owns, whose writes may still abort", null);
                 }
                 // Off a replica set nothing has run in the caller's transaction yet, so a snapshot of the store's own misses none of its writes
-                return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(mongoTemplate, criteria, options) : readInOwnTransaction(criteria, options);
+                return deployment == MongoDeployment.REPLICA_SET ? templateInTransaction().flatMap(template -> readMarkerVersionsWith(template, criteria, options)) : readInOwnTransaction(criteria, options);
             }
             return synchronization().flatMap(synchronization -> switch (synchronization) {
                 // Through the template the read joins the bound session and sees the store's writes in it
@@ -545,7 +554,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             return Mono.empty();
         }
         return callerTransactionSession().map(DcbTokenProvenance.Generation::of).map(Optional::of).defaultIfEmpty(Optional.empty())
-                .doOnNext(current -> DcbTokenProvenance.requireUsable(token.get(), namespace, current.orElse(null)))
+                .doOnNext(current -> DcbTokenProvenance.requireUsable(token.get(), readOutsideATransaction, current.orElse(null)))
                 .then();
     }
 
@@ -749,15 +758,21 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return requireReadableCallerTransaction().then(withTemplateBindingNothing(template -> readUpTo(currentPosition(template), template).flatMap(highWatermark -> {
+        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> readUpTo(currentPosition(template), template, inCallerTransaction).flatMap(highWatermark -> {
             long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
             return template.exists(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName);
-        })));
+        }));
     }
 
-    // A count or an existence check in a caller's transaction reads in it, so it takes the same transaction a read does
-    private Mono<Void> requireReadableCallerTransaction() {
-        return callerTransactionSession().doOnNext(this::readableTransaction).then();
+    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
+    private <T> Mono<T> inCallerTransactionOrBindingNothing(BiFunction<ReactiveMongoOperations, Boolean, Mono<T>> commands) {
+        return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty()).flatMap(caller -> {
+            if (caller.isEmpty()) {
+                return withTemplateBindingNothing(template -> commands.apply(template, false));
+            }
+            readableTransaction(caller.get());
+            return commands.apply(boundTo(caller.get()), true);
+        });
     }
 
     @Override
@@ -768,10 +783,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return requireReadableCallerTransaction().then(withTemplateBindingNothing(template -> readUpTo(currentPosition(template), template).flatMap(highWatermark -> {
+        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> readUpTo(currentPosition(template), template, inCallerTransaction).flatMap(highWatermark -> {
             long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
             return template.count(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName);
-        })));
+        }));
     }
 
     @Override
@@ -824,24 +839,24 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // writes in, before it writes. A token read in a caller's transaction can only be used in that transaction.
             return requireUsableToken(condition).then(reservePositions(eventCount)).flatMap(firstPosition -> {
                 long lastPosition = firstPosition + eventCount - 1;
-                Mono<DcbAppendResult> append = requireUsableToken(condition).then(currentStreamVersion(streamId)).flatMap(currentStreamVersion -> {
+                Mono<DcbAppendResult> append = templateInTransaction().flatMap(template -> requireUsableToken(condition).then(currentStreamVersion(streamId, template)).flatMap(currentStreamVersion -> {
                             final Mono<Map<String, Document>> conditionAndMarkers;
                             if (condition != null) {
-                                conditionAndMarkers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe);
+                                conditionAndMarkers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe, template);
                             } else {
                                 // An unconditional append still increments its events' markers, so a concurrent conditional append whose
                                 // criteria match one of these events, other than DcbCriteria.all() (ADR 0030), shares a marker with it,
                                 // serializes against it, and its check observes it. Without this, nothing forces a write-write conflict
                                 // and a concurrent conditional append's snapshot could miss this append (write skew). See ADR 0021.
-                                conditionAndMarkers = incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe), lastPosition);
+                                conditionAndMarkers = incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe), lastPosition, template);
                             }
                             return conditionAndMarkers.flatMap(markers -> {
                                 List<Document> documents = convertDcbCloudEventsToDocuments(streamId, eventsToAppend, currentStreamVersion, firstPosition, appendId);
                                 DcbMarkerVersionsDocuments.stampMarkerVersions(documents, eventsToAppend, markers, stripe);
                                 Optional<DcbMarkerVersions> markerVersions = resumeFromMarkerVersions ? DcbMarkerVersionsDocuments.appendedVersions(condition, markers) : Optional.empty();
-                                return insertAllDcb(streamId, currentStreamVersion, documents).thenReturn(new DcbAppendResult(firstPosition, lastPosition, eventCount, Optional.of(appendId), markerVersions));
+                                return insertAllDcb(streamId, currentStreamVersion, documents, template).thenReturn(new DcbAppendResult(firstPosition, lastPosition, eventCount, Optional.of(appendId), markerVersions));
                             });
-                        });
+                        }));
                 Mono<DcbAppendResult> transaction = transactionalOperator.transactional(append);
                 // The driver does not auto-retry a transient transaction conflict reactively, so retry it here, plus a
                 // DuplicateKeyException from two transactions first-creating the same conflict marker at once. A
@@ -890,7 +905,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return true;
     }
 
-    private Mono<Map<String, Document>> enforceAppendCondition(DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe) {
+    private Mono<Map<String, Document>> enforceAppendCondition(DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe, ReactiveMongoOperations template) {
         Optional<DcbConsistencyToken> expectedToken = condition.consistencyToken();
         final Mono<Boolean> conflictMono;
         if (expectedToken.isPresent()) {
@@ -899,7 +914,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // versions for an item that needs it (ADR 0149). Immune to read-watermark overshoot because marker versions
             // bump inside the append transaction.
             Scope scope = Scope.of(deployment);
-            conflictMono = queryMarkers(condition.criteria(), mongoTemplate).flatMap(markers -> {
+            conflictMono = queryMarkers(condition.criteria(), template).flatMap(markers -> {
                 Map<String, DcbConsistencyToken.MarkerObservation> current = DcbMarkerVersionsDocuments.observe(DcbMarkerModel.queryMarkerKeys(condition.criteria()), markers);
                 return switch (DcbAppendConditionCheck.check(expectedToken.get(), condition.criteria(), current, scope)) {
                     case DcbAppendConditionCheck.Pass ignored -> Mono.just(false);
@@ -908,14 +923,14 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                                 .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                                 .toList()));
-                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : mongoTemplate.exists(matchingEvent, eventStoreCollectionName);
+                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : template.exists(matchingEvent, eventStoreCollectionName);
                     }
                 };
             });
         } else {
             // No token: an absolute "fail if any matching event exists" guard. The marker increments below still
             // serialize concurrent unconditional guards on the same boundary so two of them cannot both pass.
-            conflictMono = mongoTemplate.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
+            conflictMono = template.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
         }
         return conflictMono.flatMap(conflict -> {
             if (conflict) {
@@ -929,13 +944,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // whichever stripe that one writes.
             TreeSet<String> markerKeys = new TreeSet<>(DcbMarkerModel.queryMarkerKeys(condition.criteria()));
             markerKeys.addAll(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe));
-            return incrementConflictMarkers(markerKeys, lastPosition);
+            return incrementConflictMarkers(markerKeys, lastPosition, template);
         });
     }
 
     // Emits the incremented markers as this transaction left them, keyed by marker key, so the append stamps its
     // events with the versions it gave them (ADR 148).
-    private Mono<Map<String, Document>> incrementConflictMarkers(Set<String> markerKeys, long lastPosition) {
+    private Mono<Map<String, Document>> incrementConflictMarkers(Set<String> markerKeys, long lastPosition, ReactiveMongoOperations template) {
         if (markerKeys.isEmpty()) {
             return Mono.just(Map.of());
         }
@@ -943,7 +958,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // boundary with several tags and types costs one round trip inside the transaction instead of K serial ones.
         // Each marker gets its upsert and an update that gives a marker an older writer created an epoch. In either
         // order the two leave it with one epoch.
-        ReactiveBulkOperations bulkOperations = mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, dcbCheckpointCollectionName);
+        ReactiveBulkOperations bulkOperations = template.bulkOps(BulkOperations.BulkMode.UNORDERED, dcbCheckpointCollectionName);
         for (String key : markerKeys) {
             Query query = new Query(where(ID).is(DcbMarkerModel.markerId(key)));
             Update update = new Update()
@@ -956,7 +971,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             bulkOperations.updateOne(withoutEpoch, new Update().set(DcbMarkerModel.CHECKPOINT_EPOCH, new ObjectId()));
         }
         return bulkOperations.execute()
-                .then(mongoTemplate.find(markersQuery(markerKeys), Document.class, dcbCheckpointCollectionName).collectList())
+                .then(template.find(markersQuery(markerKeys), Document.class, dcbCheckpointCollectionName).collectList())
                 .map(DcbMarkerVersionsDocuments::markersByKey);
     }
 
@@ -1040,6 +1055,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return highWatermark.zipWith(readsUnbounded(template), (head, unbounded) -> unbounded ? Long.MAX_VALUE : head);
     }
 
+    private Mono<Long> readUpTo(Mono<Long> highWatermark, ReactiveMongoOperations template, boolean inCallerTransaction) {
+        return inCallerTransaction ? highWatermark.map(__ -> Long.MAX_VALUE) : readUpTo(highWatermark, template);
+    }
+
     // Any transaction in the subscriber context, whichever database factory it was opened on, like the blocking store's
     // TransactionSynchronizationManager.isActualTransactionActive(). ReactiveMongoDatabaseUtils.isTransactionActive looks
     // only on this template's factory, so it misses a transaction opened on another until a write through this template
@@ -1080,8 +1099,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return documents;
     }
 
-    private Mono<Void> insertAllDcb(String streamId, long streamVersion, List<Document> documents) {
-        return mongoTemplate.insert(documents, eventStoreCollectionName)
+    private Mono<Void> insertAllDcb(String streamId, long streamVersion, List<Document> documents, ReactiveMongoOperations template) {
+        return template.insert(documents, eventStoreCollectionName)
                 .onErrorResume(throwable -> {
                     // A transient transaction conflict is retried by the append retry rather than mapped to the
                     // stream-path WriteConditionNotFulfilledException, which DCB does not use.
@@ -1264,7 +1283,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             requireNonNull(criteria, "Criteria cannot be null");
             return Mono.defer(() -> {
                 org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope.requirePositionRange(options);
-                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority, false).map(stream -> DcbTokenProvenance.stamped(stream, new DcbTokenProvenance.Owned(namespace)));
+                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority, false).map(stream -> DcbTokenProvenance.stamped(stream, readOutsideATransaction));
             });
         }
 
@@ -1383,9 +1402,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Mono<Long> currentStreamVersion(String streamId) {
+        return currentStreamVersion(streamId, mongoTemplate);
+    }
+
+    private Mono<Long> currentStreamVersion(String streamId, ReactiveMongoOperations template) {
         Query query = readOptions.apply(streamIdEqualTo(streamId));
         query.fields().include(STREAM_VERSION);
-        return mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName)
+        return template.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName)
                 .map(documentWithLatestStreamVersion -> documentWithLatestStreamVersion.getLong(STREAM_VERSION))
                 .switchIfEmpty(Mono.just(0L));
     }

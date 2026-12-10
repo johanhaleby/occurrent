@@ -44,8 +44,10 @@ import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
+import org.springframework.data.mongodb.core.ReactiveMongoOperations;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
@@ -56,6 +58,8 @@ import org.testcontainers.mongodb.MongoDBContainer;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -383,23 +387,109 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
-    void refuses_a_conditional_append_and_a_read_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created_and_reserves_no_position() {
+    void a_conditional_append_and_a_read_run_in_the_callers_transaction_and_roll_back_with_it_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created() {
         ReactiveMongoTemplate template = new ReactiveMongoTemplate(databaseFactory);
         ReactorMongoEventStore storeOnNeverTemplate = new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
-        DcbConsistencyToken token = read(BOUNDARY_A).consistencyToken();
         template.setSessionSynchronization(SessionSynchronization.NEVER);
-        long eventsBefore = count(DcbCriteria.all());
-        long counterBefore = counter();
+        AtomicReference<List<String>> readInTheTransaction = new AtomicReference<>();
 
-        Throwable append = catchThrowable(() -> storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)).block(TIMEOUT));
-        Throwable read = catchThrowable(() -> storeOnNeverTemplate.read(BOUNDARY_A).block(TIMEOUT));
+        aborting(() -> storeOnNeverTemplate.read(BOUNDARY_A)
+                .flatMap(stream -> storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken())))
+                .then(Mono.defer(() -> storeOnNeverTemplate.read(BOUNDARY_A)))
+                .doOnNext(stream -> readInTheTransaction.set(idsOf(stream.events()))));
 
-        assertThat(append).as("The template ignores the bound session on NEVER, so the append would write outside the transaction its read used")
-                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
-        assertThat(read).as("The read is refused on the same grounds")
-                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
-        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
-        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        assertThat(readInTheTransaction.get()).as("The read ran in the transaction, so it sees the event the append wrote in it").containsExactly("never");
+        assertThat(count(DcbCriteria.all())).as("The append ran in the caller's transaction too, so the rollback removed its event").isZero();
+    }
+
+    @Test
+    void a_conditional_and_an_unconditional_append_built_on_always_and_subscribed_on_never_run_in_the_callers_transaction_and_roll_back_with_it() {
+        ReactiveMongoTemplate template = new ReactiveMongoTemplate(databaseFactory);
+        ReactorMongoEventStore storeOnSwitchedTemplate = new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        DcbConsistencyToken token = read(BOUNDARY_A).consistencyToken();
+        Mono<?> conditional = storeOnSwitchedTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token));
+        Mono<?> unconditional = storeOnSwitchedTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_B)));
+
+        template.setSessionSynchronization(SessionSynchronization.NEVER);
+        try {
+            aborting(() -> conditional.then(unconditional));
+        } finally {
+            template.setSessionSynchronization(SessionSynchronization.ALWAYS);
+        }
+
+        assertThat(count(DcbCriteria.all())).as("Both appends ran in the caller's transaction whatever the template was set to when they were built, so the rollback removed their events").isZero();
+    }
+
+    @Test
+    void a_conditional_append_rolls_back_with_the_callers_transaction_and_leaves_the_markers_when_the_template_is_a_class_proxy_set_to_session_synchronization_never_after_the_store_is_created() {
+        ReactiveMongoTemplate target = new ReactiveMongoTemplate(databaseFactory);
+        ProxyFactory proxyFactory = new ProxyFactory(target);
+        proxyFactory.setProxyTargetClass(true);
+        ReactiveMongoTemplate proxy = (ReactiveMongoTemplate) proxyFactory.getProxy();
+        ReactorMongoEventStore storeOnProxy = new ReactorMongoEventStore(proxy, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        target.setSessionSynchronization(SessionSynchronization.NEVER);
+        Map<String, ?> markersBefore = read(BOUNDARY_A).consistencyToken().markers();
+
+        aborting(() -> storeOnProxy.read(BOUNDARY_A)
+                .flatMap(stream -> storeOnProxy.append(List.of(taggedEventWithId("proxied", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken()))));
+
+        assertThat(count(DcbCriteria.all())).as("The append ran in the caller's transaction whatever the proxy says, so the rollback removed its event").isZero();
+        assertThat(read(BOUNDARY_A).consistencyToken().markers()).as("The marker increments rolled back too").isEqualTo(markersBefore);
+    }
+
+    @Test
+    void refuses_a_token_that_a_read_through_another_client_over_the_same_database_and_collection_returned_and_reserves_no_position_and_writes_nothing() {
+        MongoClient otherClient = MongoClients.create(new ConnectionString(mongoDBContainer.getReplicaSetUrl()));
+        try {
+            SimpleReactiveMongoDatabaseFactory otherFactory = new SimpleReactiveMongoDatabaseFactory(otherClient, databaseFactory.getMongoDatabase().block(TIMEOUT).getName());
+            ReactorMongoEventStore storeOnOtherClient = new ReactorMongoEventStore(new ReactiveMongoTemplate(otherFactory), config("events", new ReactiveMongoTransactionManager(otherFactory, SNAPSHOT_AND_MAJORITY)));
+            DcbConsistencyToken tokenOfOtherClient = storeOnOtherClient.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+            long counterBefore = counter();
+
+            assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("refused", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(tokenOfOtherClient)).block(TIMEOUT))
+                    .as("A client object stands in for the deployment, so a token read through another one isn't the store's")
+                    .isExactlyInstanceOf(IllegalArgumentException.class).hasMessageContaining("wasn't returned by a read on this event store");
+
+            assertThat(count(DcbCriteria.all())).as("A refused append writes nothing").isZero();
+            assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        } finally {
+            otherClient.close();
+        }
+    }
+
+    @Test
+    void accepts_a_token_that_a_read_on_another_store_instance_through_the_same_database_factory_returned() {
+        ReactorMongoEventStore otherInstance = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        DcbConsistencyToken tokenOfOtherInstance = otherInstance.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+
+        Throwable failure = catchThrowable(() -> store.append(List.of(taggedEventWithId("accepted", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(tokenOfOtherInstance)).block(TIMEOUT));
+
+        assertThat(failure).as("The same database factory and the same collection is the same client").isNull();
+        assertThat(idsOf(read(DcbCriteria.all()).events())).containsExactly("accepted");
+    }
+
+    @Test
+    void refuses_an_append_on_subscription_when_the_templates_session_bound_template_is_not_a_reactive_mongo_template_and_writes_no_event() {
+        ReactiveMongoTemplate hidingItsSessionTemplate = new ReactiveMongoTemplate(databaseFactory) {
+            @Override
+            public ReactiveMongoOperations withSession(ClientSession session) {
+                ReactiveMongoOperations sessionTemplate = super.withSession(session);
+                return (ReactiveMongoOperations) Proxy.newProxyInstance(ReactiveMongoOperations.class.getClassLoader(), new Class<?>[]{ReactiveMongoOperations.class}, (proxy, method, args) -> {
+                    try {
+                        return method.invoke(sessionTemplate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+            }
+        };
+        ReactorMongoEventStore storeOnHidingTemplate = new ReactorMongoEventStore(hidingItsSessionTemplate, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+
+        assertThatThrownBy(() -> storeOnHidingTemplate.append(List.of(taggedEventWithId("hidden", DEPOSITED, ACCOUNT_A))).block(TIMEOUT))
+                .as("The commands can't be kept in the session the store checked through a template that isn't a ReactiveMongoTemplate")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("not a ReactiveMongoTemplate");
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isZero();
     }
 
     private void committing(Supplier<Mono<?>> body) {

@@ -134,7 +134,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TransactionOptions markerVersionsTransactionOptions;
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
-    private final String namespace;
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
+    private final DcbTokenProvenance.Owned readOutsideATransaction;
 
     /**
      * Create a new instance of {@code MongoEventStore}
@@ -167,7 +168,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         this.database = database;
         this.eventCollection = eventCollection;
         String eventCollectionName = eventCollection.getNamespace().getCollectionName();
-        this.namespace = DcbTokenProvenance.namespace(eventCollection.getNamespace().getDatabaseName(), eventCollectionName);
+        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(eventCollection.getNamespace().getDatabaseName(), eventCollectionName), mongoClient);
         this.dcbPositionCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventCollectionName));
         this.dcbCheckpointCollection = database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollectionName));
         transactionOptions = config.transactionOptions;
@@ -410,7 +411,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         requireNonNull(options, "Read options cannot be null");
         ClientSession bound = ClientSessionHolder.get();
         if (bound == null) {
-            return DcbTokenProvenance.stamped(options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options), new DcbTokenProvenance.Owned(namespace));
+            return DcbTokenProvenance.stamped(options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options), readOutsideATransaction);
         }
         // The markers, the counter and the events are read in the bound session's transaction, so the token holds what that
         // transaction saw and can only be used in it
@@ -419,7 +420,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (!generation.equals(readableTransaction(bound))) {
             throw new IllegalStateException("The transaction of the bound session ended or changed during the DCB read, so the read didn't come from one transaction");
         }
-        return DcbTokenProvenance.stamped(stream, new DcbTokenProvenance.InTransaction(namespace, generation));
+        return DcbTokenProvenance.stamped(stream, new DcbTokenProvenance.InTransaction(readOutsideATransaction.namespace(), generation));
     }
 
     // The bound session's transaction, which a DCB read in it reads everything in. A session with no transaction in force
@@ -750,7 +751,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // positions and again in the session it writes in, before it writes
     private void requireUsableToken(@Nullable DcbAppendCondition condition, @Nullable ClientSession joined) {
         if (condition != null) {
-            condition.consistencyToken().ifPresent(token -> DcbTokenProvenance.requireUsable(token, namespace, joined != null && joined.hasActiveTransaction() ? DcbTokenProvenance.Generation.of(joined) : null));
+            condition.consistencyToken().ifPresent(token -> DcbTokenProvenance.requireUsable(token, readOutsideATransaction, joined != null && joined.hasActiveTransaction() ? DcbTokenProvenance.Generation.of(joined) : null));
         }
     }
 
@@ -1199,7 +1200,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), this::currentPosition, this::findEvents, true), new DcbTokenProvenance.Owned(namespace));
+            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), this::currentPosition, this::findEvents, true), readOutsideATransaction);
         }
 
         private FindIterable<Document> findEvents(Bson query) {

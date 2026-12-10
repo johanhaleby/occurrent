@@ -44,8 +44,12 @@ import static java.util.Objects.requireNonNull;
  * and don't assume the token holds nothing else. A token value saved under Occurrent 0.34 isn't valid on 0.35, so read again
  * instead.
  * <p>
- * A MongoDB store refuses a token that a read on it didn't return, including one made with {@code of(...)}, with
- * {@link IllegalArgumentException}. A token from a read inside a caller's MongoDB transaction holds what that
+ * A MongoDB store refuses a token with {@link IllegalArgumentException} unless a read on the same database and event
+ * collection returned it, through the same {@code MongoClient} on the native store and the same database factory on a
+ * Spring store, compared as the same object. That refuses one made with {@code of(...)}, and one read outside a
+ * transaction through another client, such as a store over a restored copy with the same names. A client pointed at
+ * another deployment between the read and the append keeps its identity, so the store still accepts the token then.
+ * A token from a read inside a caller's MongoDB transaction holds what that
  * transaction saw, including its own uncommitted writes, so the store accepts it only in that same transaction and
  * throws {@link IllegalStateException} for it anywhere else, before the append reserves a position.
  * <p>
@@ -69,8 +73,9 @@ public final class DcbConsistencyToken {
 
     /**
      * Where a store's read ran, which the store that created the token checks before it lets an append use the token.
-     * A MongoDB store records the store and, for a read in a caller's transaction, that exact transaction, and refuses
-     * the token in any other. Only the store that created the token knows what its provenance means.
+     * A MongoDB store records its database and event collection, and either the caller's transaction the read ran in or,
+     * for a read outside one, the client object it reads through. It refuses the token anywhere else. Only the store that
+     * created the token knows what its provenance means.
      */
     public interface Provenance {
     }
@@ -128,8 +133,8 @@ public final class DcbConsistencyToken {
 
     /**
      * This token with the {@link Provenance provenance} of the read that returned it. A store calls it with where its
-     * read ran, and a MongoDB store refuses a token without one of its own, so a token made with {@code of(...)} can't be
-     * used with it.
+     * read ran. A MongoDB store refuses a token without one it would record itself, so a token made with {@code of(...)},
+     * or read through another client, can't be used with it.
      *
      * @param provenance where the read ran
      */

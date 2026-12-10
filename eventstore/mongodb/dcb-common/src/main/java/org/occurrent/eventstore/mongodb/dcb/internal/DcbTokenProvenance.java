@@ -38,8 +38,14 @@ import java.util.Objects;
  * what that transaction saw at the point in time it reads at, including the transaction's own writes, and nothing else.
  * It's only safe in that transaction. After the transaction ends, an append in another one could pass with markers read
  * before a matching event was committed outside the transaction. Such a token is bound to the session object, its server
- * session id and its transaction number. A read outside any caller's transaction returns a token bound only to the
- * store's namespace.
+ * session id and its transaction number. A read outside any caller's transaction returns a token bound to the store's
+ * namespace and to the client object it reads through, the {@code MongoClient} on the native store and the database
+ * factory on a Spring store.
+ * <p>
+ * The client object stands in for the deployment, and it can't tell two deployments apart on its own. A client
+ * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
+ * identity, so the append accepts the token. A token built by hand through this class holds whatever namespace and
+ * client it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {
@@ -58,13 +64,33 @@ public final class DcbTokenProvenance {
     }
 
     /**
-     * A read the store ran outside any caller's transaction.
+     * A read the store ran outside any caller's transaction. Two are equal only for the same namespace and the same
+     * client object, so a store over another deployment with the same database and collection names, or another client
+     * over the same one, refuses the token.
      *
      * @param namespace the database and event collection of the store
+     * @param client    what the store reads through, its {@code MongoClient} on the native store and its database factory
+     *                  on a Spring store, compared by identity
      */
-    public record Owned(String namespace) implements Mongo {
+    public record Owned(String namespace, Object client) implements Mongo {
         public Owned {
             Objects.requireNonNull(namespace, "namespace cannot be null");
+            Objects.requireNonNull(client, "client cannot be null");
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+            return o instanceof Owned other && client == other.client && namespace.equals(other.namespace);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * namespace.hashCode() + System.identityHashCode(client);
+        }
+
+        @Override
+        public String toString() {
+            return "Owned[namespace=" + namespace + ", client=" + client.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(client)) + "]";
         }
     }
 
@@ -154,42 +180,6 @@ public final class DcbTokenProvenance {
     }
 
     /**
-     * Throws if a Spring Data MongoDB template runs its commands in no session bound for its database, which it does on
-     * {@code SessionSynchronization.NEVER}. A Spring store sets its template to {@code ALWAYS} when it's created, so this
-     * catches a template set back to {@code NEVER} afterwards. On it the store's DCB append would run outside the
-     * transaction it opens, and outside a caller's transaction that its read and its token check use. Spring Data has no
-     * public way to read the setting, so it's read from the template's {@code sessionSynchronization} field.
-     *
-     * @param template a {@code MongoTemplate} or a {@code ReactiveMongoTemplate}
-     * @throws IllegalStateException if the template is on {@code NEVER}, or the setting can't be read
-     */
-    public static void requireTemplateInBoundSessions(Object template) {
-        final Object sessionSynchronization;
-        try {
-            sessionSynchronization = sessionSynchronizationField(template.getClass()).get(template);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            throw new IllegalStateException("Cannot tell which session synchronization the " + template.getClass().getName() + " of the event store has, so a DCB operation can't verify that its commands run in the session it checks", e);
-        }
-        if (sessionSynchronization instanceof Enum<?> setting && "NEVER".equals(setting.name())) {
-            throw new IllegalStateException("The event store's " + template.getClass().getSimpleName() + " is on SessionSynchronization.NEVER, so a DCB append would write outside the transaction it runs in and outside the one its read and its token check use. "
-                    + "The store sets its template to SessionSynchronization.ALWAYS when it's created. Don't set it to NEVER afterwards, or give the store a template of its own.");
-        }
-    }
-
-    private static java.lang.reflect.Field sessionSynchronizationField(Class<?> templateClass) throws NoSuchFieldException {
-        for (Class<?> type = templateClass; type != null; type = type.getSuperclass()) {
-            try {
-                java.lang.reflect.Field field = type.getDeclaredField("sessionSynchronization");
-                field.setAccessible(true);
-                return field;
-            } catch (NoSuchFieldException e) {
-                // Declared on a superclass
-            }
-        }
-        throw new NoSuchFieldException("sessionSynchronization");
-    }
-
-    /**
      * {@code stream} with {@code provenance} on its consistency token.
      */
     public static DcbEventStream stamped(DcbEventStream stream, Mongo provenance) {
@@ -203,14 +193,14 @@ public final class DcbTokenProvenance {
      *
      * @throws IllegalStateException if the read found a transaction before and another one, or none, after
      */
-    public static DcbEventStream stamped(DcbEventStream stream, String namespace, @Nullable Generation before, @Nullable Generation after) {
+    public static DcbEventStream stamped(DcbEventStream stream, Owned store, @Nullable Generation before, @Nullable Generation after) {
         if (before == null && after == null) {
-            return stamped(stream, new Owned(namespace));
+            return stamped(stream, store);
         }
         if (after == null || (before != null && !before.equals(after))) {
             throw new IllegalStateException("The caller's transaction ended or changed during the DCB read, so the read didn't come from one transaction");
         }
-        return stamped(stream, new InTransaction(namespace, after));
+        return stamped(stream, new InTransaction(store.namespace(), after));
     }
 
     private static final String OPTIONS_TO_SET = "Start the transaction with TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()";
@@ -286,20 +276,22 @@ public final class DcbTokenProvenance {
             + "or a SpringReactiveTransactionExecutor on a transaction manager with those options called outside any transaction, or a NativeMongoTransactionExecutor called with no ClientSession bound.";
 
     /**
-     * Throws unless a conditional append on the store with {@code namespace}, running in the transaction {@code current},
-     * may use {@code token}. A token read outside any caller's transaction may be used on the same namespace in any
-     * transaction. A token read in a caller's transaction may be used only in that same transaction. A store calls it
-     * before it reserves positions and again before it writes, also when the token holds no markers.
+     * Throws unless a conditional append on the store that records {@code store} on the tokens it reads outside a
+     * transaction, running in the transaction {@code current}, may use {@code token}. A token read outside any caller's
+     * transaction may be used in any transaction, by a store with the same namespace that reads through the same client
+     * object. A token read in a caller's transaction may be used only in that same transaction, by a store with the same
+     * namespace. A store calls it before it reserves positions and again before it writes, also when the token holds no
+     * markers.
      *
-     * @param token     the token of the append's condition
-     * @param namespace the namespace of the store that appends
-     * @param current   the caller's transaction the append runs in, {@code null} when it runs in one of the store's own
-     * @throws IllegalArgumentException if this store's read didn't return the token
+     * @param token   the token of the append's condition
+     * @param store   the provenance the store that appends records on a read outside a transaction
+     * @param current the caller's transaction the append runs in, {@code null} when it runs in one of the store's own
+     * @throws IllegalArgumentException if no read with this store's namespace and client returned the token
      * @throws IllegalStateException    if the token was read in a caller's transaction other than {@code current}
      */
-    public static void requireUsable(DcbConsistencyToken token, String namespace, @Nullable Generation current) {
-        if (!(token.provenance() instanceof Mongo provenance) || !provenance.namespace().equals(namespace)) {
-            throw new IllegalArgumentException("The consistency token wasn't returned by a read on this event store (" + namespace + "), so it can't be checked. Use the token a read on this store returned.");
+    public static void requireUsable(DcbConsistencyToken token, Owned store, @Nullable Generation current) {
+        if (!(token.provenance() instanceof Mongo provenance) || !provenance.namespace().equals(store.namespace()) || (provenance instanceof Owned owned && !owned.equals(store))) {
+            throw new IllegalArgumentException("The consistency token wasn't returned by a read on this event store (" + store.namespace() + ") through the same client, so it can't be checked. Use the token a read on this store returned.");
         }
         if (provenance instanceof InTransaction inTransaction && !inTransaction.generation().equals(current)) {
             throw new IllegalStateException("The consistency token was read in a caller's transaction (" + inTransaction.generation() + ") and this append runs " + (current == null ? "outside it" : "in another (" + current + ")")

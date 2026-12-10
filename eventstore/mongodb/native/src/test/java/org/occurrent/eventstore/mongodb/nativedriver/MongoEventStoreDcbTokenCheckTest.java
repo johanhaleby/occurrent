@@ -246,9 +246,40 @@ class MongoEventStoreDcbTokenCheckTest {
                 .doesNotThrowAnyException();
     }
 
+    @Test
+    void refuses_a_token_that_a_read_through_another_client_over_the_same_database_and_collection_returned_and_reserves_no_position_and_writes_nothing() {
+        try (MongoClient otherClient = MongoClients.create(connectionString())) {
+            MongoEventStore storeOnOtherClient = new MongoEventStore(otherClient, connectionString().getDatabase(), "events", dcbConfig().build());
+            DcbConsistencyToken tokenOfOtherClient = storeOnOtherClient.read(BOUNDARY_A).consistencyToken();
+            long counterBefore = eventStore.read(DcbCriteria.all()).lastSequencePosition();
+
+            assertThatThrownBy(() -> eventStore.append(List.of(taggedEvent("Deposited", ACCOUNT_A)), failIfEventsMatch(tokenOfOtherClient)))
+                    .as("A client object stands in for the deployment, so a token read through another one isn't the store's")
+                    .isExactlyInstanceOf(IllegalArgumentException.class).hasMessageContaining("wasn't returned by a read on this event store");
+
+            assertThat(eventStore.read(DcbCriteria.all()).events()).as("A refused append writes nothing").isEmpty();
+            assertThat(eventStore.read(DcbCriteria.all()).lastSequencePosition()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        }
+    }
+
+    @Test
+    void accepts_a_token_that_a_read_on_another_store_instance_through_the_same_client_returned() {
+        try (MongoClient client = MongoClients.create(connectionString())) {
+            MongoEventStore reader = new MongoEventStore(client, connectionString().getDatabase(), "events", dcbConfig().build());
+            MongoEventStore appender = new MongoEventStore(client, connectionString().getDatabase(), "events", dcbConfig().build());
+            DcbConsistencyToken tokenOfReader = reader.read(BOUNDARY_A).consistencyToken();
+
+            assertThatCode(() -> appender.append(List.of(taggedEvent("Deposited", ACCOUNT_A)), failIfEventsMatch(tokenOfReader)))
+                    .as("The same client and the same collection is the same deployment")
+                    .doesNotThrowAnyException();
+
+            assertThat(appender.read(DcbCriteria.all()).events()).hasSize(1);
+        }
+    }
+
     // Where a read on this store says it ran, so a token is refused for its markers and not for the store it came from
-    private static DcbTokenProvenance.Owned readByThisStore() {
-        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(connectionString().getDatabase(), "events"));
+    private DcbTokenProvenance.Owned readByThisStore() {
+        return (DcbTokenProvenance.Owned) eventStore.read(DcbCriteria.all()).consistencyToken().provenance();
     }
 
     private static ConnectionString connectionString() {

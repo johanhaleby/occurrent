@@ -78,10 +78,20 @@ the caller's opens no transaction, so the service doesn't set `firstOperationOfT
 session's default options. That transaction has no read concern `snapshot`, so a DCB read can't run in it, and it stays
 bound until the synchronization ends.
 
-The stores check the bound session, and their template joins it only off `SessionSynchronization.NEVER`. A template
-set back to `NEVER` after the store set `ALWAYS` would run the append outside the transaction its read and its token
-check use, so a DCB `read`, `append`, `exists` and `count`, and the check for a synchronous dispatch, throw
-`IllegalStateException` on it before they reserve a position.
+The stores check the bound session, and they run every command of an append, and of a `read`, `exists` and `count` in
+the caller's transaction, through a copy of the template that `withSession` bound to that session, set to `NEVER`. The
+template's own setting doesn't decide where those commands run, so a template set back to `NEVER` after the store set
+`ALWAYS` still runs them in the transaction the store checked. The reactive store binds when the append runs, so a
+`Mono` built on `ALWAYS` and subscribed on `NEVER` runs in the transaction in force at subscription. When the
+transaction is on another resource and no session is bound for the store's database yet, the append binds one the way
+the template does on `ALWAYS`.
+
+A subclass of the template that overrides a command method such as `insert` doesn't see those commands unless its
+`withSession` returns a template with the same override.
+
+An earlier version of this decision refused a template on `NEVER` by reading its private `sessionSynchronization`
+field. A Spring class proxy of the template has that field `null` while its target is on `NEVER`, so the refusal let
+such a template through and its writes ran outside the transaction.
 
 An earlier version of this decision had the Spring stores bind that session transaction on purpose, for a read with
 `confirmsAppendBeforeSaving`, so the decider's append joined it and a failing handler undid the append. That was the
@@ -217,12 +227,15 @@ transaction the executor joined.
   function didn't run and that the boundary is empty. In a caller's scope without a transaction, an executor that opens the
   transaction decides again after a concurrent append and stores both events once.
 - An executor whose transaction manager is on a second database factory, called in a transaction of the store's manager
-  that the caller opened, is refused on both Spring stacks, and so is a command on a template set back to
-  `SessionSynchronization.NEVER`. `FailureAfterWriteOverNativeMongoEventStoreTest` refuses an executor that reports a
-  transaction it opened on another resource while the caller's session is bound. In these three the handler throws if it
-  runs, but neither it nor the domain function runs, the caller catches the refusal and commits, and the boundary stays
-  empty. `SpringMongoEventStoreDcbTransactionIdentityTest` and its
-  reactive twin refuse a read and a conditional append on a `NEVER` template and reserve no position.
+  that the caller opened, is refused on both Spring stacks. `FailureAfterWriteOverNativeMongoEventStoreTest` refuses an
+  executor that reports a transaction it opened on another resource while the caller's session is bound. In these the
+  handler throws if it runs, but neither it nor the domain function runs, the caller catches the refusal and commits,
+  and the boundary stays empty. On a template set back to `SessionSynchronization.NEVER`, a handler that throws runs
+  once on both Spring stacks and the append rolls back with it.
+- `SpringMongoEventStoreDcbTransactionIdentityTest` and its reactive twin run a read and a conditional append on a
+  `NEVER` template in a caller's transaction that rolls back, and on a class proxy of the template whose target is on
+  `NEVER`. The read sees the transaction's own event and nothing survives the rollback. The reactive test also builds
+  both append overloads on `ALWAYS` and subscribes them on `NEVER`.
 - `SnapshotDcbDeciderApplicationServiceTest` and `ReactiveSnapshotDcbDeciderCriteriaTest` each have a control over
   `InMemoryEventStore`, where a synchronous subscription gets the event with no transaction.
 - One test per gap over a Spring MongoDB store, for a snapshot decider. On the blocking stack a write of the domain
