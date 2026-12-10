@@ -442,7 +442,13 @@ class AppliedAppendRecordingTest {
         assertThat(store.hasApplied(PROJECTION_ID, first)).isFalse();
 
         clearShouldFail.set(false);
-        recording.recordIfReady(metadataWithAppendId(AppendId.mint()));
+        AppendId third = AppendId.mint();
+        recording.recordIfReady(metadataWithAppendId(third));
+
+        assertThat(store.hasApplied(PROJECTION_ID, third)).as("whether the delivery's own append is written").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, first)).as("whether the first, kept append is written by the delivery").isFalse();
+
+        recording.pollForClear();
 
         assertThat(store.hasApplied(PROJECTION_ID, first)).isTrue();
         assertThat(store.hasApplied(PROJECTION_ID, second)).isTrue();
@@ -451,7 +457,7 @@ class AppliedAppendRecordingTest {
     // retryPendingClear runs the clear and deliberately writes nothing, since it is not told which catch-up the
     // projection is in. The next delivery is what has to notice the buffer is now writable.
     @Test
-    void appends_waiting_for_a_clear_are_written_by_the_next_delivery_when_retryPendingClear_made_that_clear_succeed() {
+    void appends_waiting_for_a_clear_are_written_by_the_poll_after_the_next_delivery_when_retryPendingClear_made_that_clear_succeed() {
         AtomicBoolean clearShouldFail = new AtomicBoolean(true);
         AppliedAppendStore store = clearCountingStore(new ArrayList<>(), clearShouldFail);
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
@@ -467,7 +473,13 @@ class AppliedAppendRecordingTest {
         recording.retryPendingClear();
         assertThat(store.hasApplied(PROJECTION_ID, waiting)).isFalse();
 
-        recording.recordIfReady(metadataWithAppendId(AppendId.mint()));
+        AppendId delivered = AppendId.mint();
+        recording.recordIfReady(metadataWithAppendId(delivered));
+
+        assertThat(store.hasApplied(PROJECTION_ID, delivered)).as("whether the delivery's own append is written").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, waiting)).as("whether the waiting append is written by the delivery").isFalse();
+
+        recording.pollForClear();
 
         assertThat(store.hasApplied(PROJECTION_ID, waiting)).isTrue();
     }
@@ -807,7 +819,8 @@ class AppliedAppendRecordingTest {
     }
 
     // A clear that failed while an append was applied leaves that append kept. The delivery after the clear recovers
-    // must write it too, or the one that follows it would be recorded with the earlier one missing until a poll ran.
+    // must have its own append in the store when it returns, and it writes only that one, so the older kept append
+    // waits for the poll.
     @Test
     void a_delivery_writes_its_own_append_when_a_clear_that_failed_while_an_earlier_append_was_applied_succeeds() {
         ScriptedStore store = new ScriptedStore();
@@ -825,9 +838,66 @@ class AppliedAppendRecordingTest {
         applyAfterHistory(recording, appendB);
 
         assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
-        assertThat(store.written).as("what the store holds once the delivery returned, in the order written").containsExactly(appendA, appendB);
-        assertThat(store.hasApplied(PROJECTION_ID, appendA)).as("whether append A is recorded").isTrue();
-        assertThat(store.hasApplied(PROJECTION_ID, appendB)).as("whether append B is recorded").isTrue();
+        assertThat(store.written).as("what the store holds once the delivery returned, in the order written").containsExactly(appendB);
+        assertThat(store.hasApplied(PROJECTION_ID, appendB)).as("whether the delivery's own append B is recorded").isTrue();
+
+        recording.pollForClear();
+
+        assertThat(store.written).as("what the store holds once the poll ran, in the order written").containsExactly(appendB, appendA);
+        assertThat(store.hasApplied(PROJECTION_ID, appendA)).as("whether append A is recorded after the poll").isTrue();
+    }
+
+    @Test
+    void a_delivery_makes_one_store_call_and_has_its_own_append_in_the_store_however_many_older_appends_are_kept() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        List<AppendId> kept = keepAppendsWhileAClearFails(recording, store, 3_000);
+        AppendId own = AppendId.mint();
+        store.failClear.set(false);
+        int attemptsBeforeTheDelivery = store.attempts.size();
+
+        applyAfterHistory(recording, own);
+
+        assertThat(store.attempts.size() - attemptsBeforeTheDelivery).as("store calls the delivery made with " + kept.size() + " older appends kept").isEqualTo(1);
+        assertThat(store.hasApplied(PROJECTION_ID, own)).as("whether the delivery's own append is in the store when it returned").isTrue();
+    }
+
+    @Test
+    void the_poll_after_such_a_delivery_writes_every_older_kept_append_oldest_first_and_not_the_delivery_s_own_again() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        List<AppendId> kept = keepAppendsWhileAClearFails(recording, store, 3_000);
+        AppendId own = AppendId.mint();
+        store.failClear.set(false);
+        applyAfterHistory(recording, own);
+        int attemptsBeforeThePoll = store.attempts.size();
+
+        boolean owedAfterPoll = recording.pollForClear();
+
+        List<AppendId> attemptedByThePoll = store.attempts.subList(attemptsBeforeThePoll, store.attempts.size());
+        assertThat(owedAfterPoll).as("whether the poll says some are still not written").isFalse();
+        assertThat(attemptedByThePoll).as("what the poll wrote, oldest first and without the delivery's own append").containsExactlyElementsOf(kept);
+        assertThat(store.written).as("every write, the delivery's own first").containsExactlyElementsOf(concat(List.of(own), kept));
+    }
+
+    private static List<AppendId> keepAppendsWhileAClearFails(AppliedAppendRecording recording, ScriptedStore store, int count) {
+        Object episode = new Object();
+        store.failClear.set(true);
+        recording.catchupStarted(episode);
+        recording.historyRead(episode);
+        List<AppendId> kept = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            AppendId appendId = AppendId.mint();
+            kept.add(appendId);
+            applyAfterHistory(recording, appendId);
+        }
+        return kept;
+    }
+
+    private static List<AppendId> concat(List<AppendId> first, List<AppendId> second) {
+        List<AppendId> all = new ArrayList<>(first);
+        all.addAll(second);
+        return all;
     }
 
     // A poll that held the lock until it had written every kept append would stall a live delivery for as many store calls
@@ -908,13 +978,14 @@ class AppliedAppendRecordingTest {
 
         assertThat(deliveryFinished).as("whether the live delivery finished while the poll was still writing").isTrue();
         assertThat(pollWritesAtTheDeliverysFirstStoreCall.get()).as("store calls the poll had made when the live delivery made its first store call, where more than two means the poll held the delivery for more than one store call").isBetween(1, 2);
-        List<AppendId> expected = new ArrayList<>(backlog);
-        expected.add(live);
-        assertThat(written).as("every append, in the order it was applied").containsExactlyElementsOf(expected);
+        List<AppendId> writtenBacklog = new ArrayList<>(written);
+        writtenBacklog.remove(live);
+        assertThat(written).as("every append, each once").containsExactlyInAnyOrderElementsOf(concat(backlog, List.of(live)));
+        assertThat(writtenBacklog).as("the backlog, in the order it was applied").containsExactlyElementsOf(backlog);
     }
 
     @Test
-    void appends_kept_during_the_history_are_written_before_the_one_a_delivery_after_the_history_records() {
+    void a_delivery_after_the_history_writes_its_own_append_and_the_poll_then_writes_the_ones_kept_during_the_history() {
         ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
@@ -929,7 +1000,11 @@ class AppliedAppendRecordingTest {
 
         applyAfterHistory(recording, delivered);
 
-        assertThat(store.written).as("what was written, in order").containsExactly(keptByTheHistory, delivered);
+        assertThat(store.written).as("what the delivery wrote").containsExactly(delivered);
+
+        recording.pollForClear();
+
+        assertThat(store.written).as("what was written once the poll ran, in order").containsExactly(delivered, keptByTheHistory);
     }
 
     @Test
@@ -978,7 +1053,7 @@ class AppliedAppendRecordingTest {
     // No record exists for this projection until the clear has succeeded, since a record written before it would be
     // deleted by it.
     @Test
-    void appends_applied_during_the_history_are_not_written_while_the_clear_fails_and_are_written_once_a_delivery_clears() {
+    void appends_applied_during_the_history_are_not_written_while_the_clear_fails_and_once_a_delivery_clears_it_writes_its_own_and_the_poll_the_rest() {
         ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
@@ -996,7 +1071,11 @@ class AppliedAppendRecordingTest {
         applyDuringHistory(recording, third);
 
         assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
-        assertThat(store.written).as("what was written once the clear succeeded, in order").containsExactly(first, second, third);
+        assertThat(store.written).as("what the delivery that cleared wrote").containsExactly(third);
+
+        recording.pollForClear();
+
+        assertThat(store.written).as("what was written once the poll ran, in order").containsExactly(third, first, second);
         assertThat(store.order.indexOf("record " + first)).as("position of the first write").isGreaterThan(store.order.lastIndexOf("clear failed"));
     }
 

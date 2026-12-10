@@ -87,17 +87,24 @@ These rules cover every append a recording projection applies, live or replayed,
 
 - An append applied while a clear is owed, or after a write failed, is kept in memory. The recorder keeps one set of
   them, in the order they were applied.
-- No delivery throws for a failed write, whether it's a live delivery, the delivery that writes the kept appends once
+- No delivery throws for a failed write, whether it's a live delivery, the delivery that writes its own append once
   the clear succeeded, or a replay. The recorder keeps that append and every append applied after it. The first
   failure logs a warning, and the ones after it log at debug until every kept append is written.
 - After a failed write, a delivery makes no store call for the kept appends, so a store that is down costs no call per
   event. The recording poll (`AppliedAppendRecorder.pollForClear()`) writes them, in the order they were applied, once
   no clear is owed.
-- A delivery writes the kept appends in the order they were applied, up to and including its own, one write at a time
-  and releasing the recorder's lock between two, so an append applied after a failed clear is in the store when the
-  delivery that follows the recovery returns. The poll writes the rest one append at a time and releases the lock the
-  same way, so a delivery waits for at most one store call the poll makes and the poll for at most one of the delivery's. After a write that succeeded the poll makes the next one at once, and after one that failed it stops and waits
-  for its next tick.
+- A delivery writes its own append in one store call and returns, however many older appends are kept. Once the clear
+  has succeeded and no write has failed, that append is in the store when the delivery returns. The delivery writes no
+  older kept append, so a backlog of 10,000 after a failed clear never holds a delivery for more than that one call.
+  The poll writes the kept appends afterwards, oldest first, one store call at a time with the recorder's lock released
+  between two, so a delivery waits for at most one store call the poll makes. After a write that succeeded the poll
+  makes the next one at once, and after one that failed it stops and waits for its next tick.
+- A record can therefore be written ahead of older ones. No library code reads the store, and the application
+  only asks `hasApplied` or `waitUntilApplied` about one append at a time, where a missing record answers `false` or
+  times out. The Mongo stores set `recordedAt` when they write, so a late write moves that one record's expiry later
+  by the time the poll took to get to it. The in-memory store can't fail a write or a clear, so no backlog forms behind
+  it. A custom store that evicts by insertion order can evict a delivery's own record early when the poll then writes
+  many older ones after it.
 - A new catch-up forgets which append the recorder wrote last. The store still holds that record until the clear
   succeeds, and the clear can fail, so an append applied meanwhile is kept even when it is that one, because the clear
   deletes the record afterwards.
