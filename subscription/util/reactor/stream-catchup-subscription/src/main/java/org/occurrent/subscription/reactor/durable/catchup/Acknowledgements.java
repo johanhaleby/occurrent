@@ -20,6 +20,7 @@ import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.internal.AcknowledgedEvents;
 import org.occurrent.subscription.internal.AcknowledgedEvidence;
 
 import static java.util.Objects.requireNonNull;
@@ -30,20 +31,18 @@ import static java.util.Objects.requireNonNull;
  * action, and the checkpoint save a durable subscription runs in it, have completed. A failed action, an event read ahead
  * but not handled, and an event of the history windows add nothing.
  * <p>
+ * Live copies are suppressed for as many events as the handover cache holds. A checkpoint stores the newest of them
+ * that fit in {@link AcknowledgedEvidence#MAX_ENCODED_LENGTH} characters.
+ * <p>
  * A new line of delivery, a replay from a live start other than the one the evidence goes with, starts with none.
  */
 @NullMarked
 final class Acknowledgements {
-    private final int maxCount;
-    private AcknowledgedEvidence evidence;
+    private final AcknowledgedEvents events;
     private @Nullable String liveStart;
 
     Acknowledgements(AcknowledgedEvidence evidence, @Nullable Checkpoint liveStart, int maxCount) {
-        if (maxCount <= 0) {
-            throw new IllegalArgumentException("maxCount must be greater than zero");
-        }
-        this.maxCount = maxCount;
-        this.evidence = requireNonNull(evidence, "evidence cannot be null").bounded(maxCount);
+        this.events = new AcknowledgedEvents(requireNonNull(evidence, "evidence cannot be null"), maxCount);
         this.liveStart = liveStart == null ? null : liveStart.asString();
     }
 
@@ -54,30 +53,41 @@ final class Acknowledgements {
     synchronized void startsFrom(Checkpoint liveFrom) {
         String next = liveFrom.asString();
         if (liveStart != null && !liveStart.equals(next)) {
-            evidence = AcknowledgedEvidence.none(evidence.scope());
+            events.clear();
         }
         liveStart = next;
     }
 
-    synchronized AcknowledgedEvidence current() {
-        return evidence;
+    /**
+     * What a checkpoint stores of the events acknowledged so far.
+     */
+    AcknowledgedEvidence current() {
+        return events.evidence();
     }
 
     /**
-     * The evidence with {@code cloudEvent} added, which is what is stored with its checkpoint once its action completes.
+     * What a checkpoint stores of the events acknowledged so far with {@code cloudEvent} added, which is what is stored
+     * with its checkpoint once its action completes.
      */
-    synchronized AcknowledgedEvidence with(CloudEvent cloudEvent) {
-        return evidence.with(AcknowledgedEvidence.Key.of(cloudEvent), maxCount);
+    AcknowledgedEvidence with(CloudEvent cloudEvent) {
+        return events.evidenceWith(AcknowledgedEvidence.Key.of(cloudEvent));
+    }
+
+    /**
+     * Every event acknowledged so far, for the live start this catch-up hands over within the run.
+     */
+    AcknowledgedEvidence handedOver() {
+        return events.all();
     }
 
     /**
      * Records that the action for {@code cloudEvent} completed.
      */
-    synchronized void acknowledge(CloudEvent cloudEvent) {
-        evidence = evidence.with(AcknowledgedEvidence.Key.of(cloudEvent), maxCount);
+    void acknowledge(CloudEvent cloudEvent) {
+        events.add(AcknowledgedEvidence.Key.of(cloudEvent));
     }
 
-    synchronized boolean contains(CloudEvent cloudEvent) {
-        return evidence.contains(AcknowledgedEvidence.Key.of(cloudEvent));
+    boolean contains(CloudEvent cloudEvent) {
+        return events.contains(AcknowledgedEvidence.Key.of(cloudEvent));
     }
 }

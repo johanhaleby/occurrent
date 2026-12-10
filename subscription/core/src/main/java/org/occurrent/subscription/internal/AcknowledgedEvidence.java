@@ -26,12 +26,14 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.SequencedCollection;
 import java.util.SequencedSet;
 
 import static java.util.Objects.requireNonNull;
@@ -45,8 +47,8 @@ import static java.util.Objects.requireNonNull;
  * differ only in case or in some other way a {@link java.net.URI} compares as equal are two events.
  * <p>
  * The evidence is bound to the subscription id, the catch-up route, the live feed and the selection on that feed it
- * was recorded for. It holds at most {@link #MAX_ENCODED_LENGTH} characters once encoded, and the oldest identities go
- * first when it would hold more, or more identities than a caller allows.
+ * was recorded for. It holds at most as many identities as a caller allows, dropping the oldest first. Its encoded form
+ * holds the newest identities that fit in {@link #MAX_ENCODED_LENGTH} characters.
  */
 @NullMarked
 public final class AcknowledgedEvidence {
@@ -96,54 +98,61 @@ public final class AcknowledgedEvidence {
     }
 
     /**
-     * This evidence with {@code key} added as the newest identity, bounded to {@code maxCount} identities and to
-     * {@link #MAX_ENCODED_LENGTH} encoded characters. The oldest identities are dropped first, and {@code key} is left
-     * out when it doesn't fit on its own.
+     * Evidence for {@code scope} holding {@code keys}, oldest first.
+     */
+    public static AcknowledgedEvidence of(Scope scope, Collection<Key> keys) {
+        return new AcknowledgedEvidence(scope, new LinkedHashSet<>(keys));
+    }
+
+    /**
+     * This evidence with {@code key} added as the newest identity, and with at most {@code maxCount} identities, dropping
+     * the oldest first.
      */
     public AcknowledgedEvidence with(Key key, int maxCount) {
-        LinkedHashSet<Key> added = new LinkedHashSet<>(keys);
-        added.remove(key);
-        added.add(key);
-        return new AcknowledgedEvidence(scope, added).bounded(maxCount);
-    }
-
-    /**
-     * This evidence without {@code key}.
-     */
-    public AcknowledgedEvidence without(Key key) {
-        if (!keys.contains(key)) {
-            return this;
-        }
-        LinkedHashSet<Key> removed = new LinkedHashSet<>(keys);
-        removed.remove(key);
-        return new AcknowledgedEvidence(scope, removed);
-    }
-
-    /**
-     * This evidence with at most {@code maxCount} identities and at most {@link #MAX_ENCODED_LENGTH} encoded
-     * characters, dropping the oldest first.
-     */
-    public AcknowledgedEvidence bounded(int maxCount) {
         if (maxCount <= 0) {
             throw new IllegalArgumentException("maxCount must be greater than zero");
         }
-        LinkedHashSet<Key> bounded = new LinkedHashSet<>(keys);
-        while (bounded.size() > maxCount) {
-            bounded.removeFirst();
+        LinkedHashSet<Key> added = new LinkedHashSet<>(keys);
+        added.remove(key);
+        added.add(key);
+        while (added.size() > maxCount) {
+            added.removeFirst();
         }
-        int length = encodedLength(scope, bounded);
-        while (length > MAX_ENCODED_LENGTH && !bounded.isEmpty()) {
-            Key oldest = bounded.removeFirst();
-            length -= encodedLength(oldest);
-        }
-        return bounded.size() == keys.size() ? this : new AcknowledgedEvidence(scope, bounded);
+        return new AcknowledgedEvidence(scope, added);
     }
 
     /**
-     * The evidence as lowercase hex, which holds neither of the field names a resume token or an operation time is
-     * stored under.
+     * The newest identities of this evidence that fit in {@link #MAX_ENCODED_LENGTH} encoded characters, which is what
+     * {@link #encode()} writes. It reads only the identities that fit, newest first.
+     */
+    public AcknowledgedEvidence fitted() {
+        AcknowledgedEvidence fitted = fitted(scope, keys);
+        return fitted.keys.size() == keys.size() ? this : fitted;
+    }
+
+    /**
+     * Evidence for {@code scope} holding the newest of {@code keys}, given oldest first, that fit in
+     * {@link #MAX_ENCODED_LENGTH} encoded characters. It reads only the keys that fit, newest first.
+     */
+    public static AcknowledgedEvidence fitted(Scope scope, SequencedCollection<Key> keys) {
+        int length = (1 + stringBytes(scope.subscriptionId()) + stringBytes(scope.route()) + stringBytes(scope.feed()) + stringBytes(scope.selection()) + 4) * 2;
+        ArrayList<Key> newestFirst = new ArrayList<>();
+        for (Key key : keys.reversed()) {
+            length += encodedLength(key);
+            if (length > MAX_ENCODED_LENGTH) {
+                break;
+            }
+            newestFirst.add(key);
+        }
+        return new AcknowledgedEvidence(scope, new LinkedHashSet<>(newestFirst.reversed()));
+    }
+
+    /**
+     * The {@link #fitted()} evidence as lowercase hex, which holds neither of the field names a resume token or an
+     * operation time is stored under.
      */
     public String encode() {
+        SequencedSet<Key> fitting = fitted().keys;
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeByte(VERSION);
@@ -151,8 +160,8 @@ public final class AcknowledgedEvidence {
             writeString(out, scope.route());
             writeString(out, scope.feed());
             writeString(out, scope.selection());
-            out.writeInt(keys.size());
-            for (Key key : keys) {
+            out.writeInt(fitting.size());
+            for (Key key : fitting) {
                 writeString(out, key.id());
                 writeString(out, key.source());
             }
@@ -207,16 +216,7 @@ public final class AcknowledgedEvidence {
         return new String(in.readNBytes(length), StandardCharsets.UTF_8);
     }
 
-    // Hex doubles every byte. The version byte, four length-prefixed scope strings and the count come first.
-    private static int encodedLength(Scope scope, SequencedSet<Key> keys) {
-        int bytes = 1 + stringBytes(scope.subscriptionId()) + stringBytes(scope.route()) + stringBytes(scope.feed()) + stringBytes(scope.selection()) + 4;
-        int length = bytes * 2;
-        for (Key key : keys) {
-            length += encodedLength(key);
-        }
-        return length;
-    }
-
+    // Hex doubles every byte. The version byte, four length-prefixed scope strings and the count come before the keys.
     private static int encodedLength(Key key) {
         return (stringBytes(key.id()) + stringBytes(key.source())) * 2;
     }

@@ -51,13 +51,18 @@ change stream position they are copies after.
    subscription id, the route (stream or DCB), the event collection and the change stream filter. A different id or
    route starts without them and logs a warning. A different collection or filter refuses the subscribe with
    `IllegalArgumentException`, since the stored position may not mean the same thing there. A `StartAt` the application
-   passes in, and an unnamed `Flux`, start from the position and ignore the stored events.
+   passes in, and an unnamed `Flux`, start from the position and ignore the stored events. The filter is compared by a
+   SHA-256 digest of the change stream pipeline it makes. Inside a `$match` stage the digest ignores the order of the
+   values of `$in`, `$nin` and `$all` and of the alternatives of `$and`, `$or` and `$nor`, since a filter built from a
+   `Set` writes them into the pipeline in the set's iteration order, which can change from one JVM to the next.
 4. **What the change stream does with it.** `ReactorMongoSubscriptionModel` decides inside the step that delivers an
    event. A copy of a stored event is not delivered, the position moves past it, and the event is removed from the set.
    Any other event is stored with the set as it was before its action ran, and so is a quiet position. Once the set is
    empty, a plain resume token is stored again.
-5. **Limits.** At most `handoverCacheSize` events and 64 KiB of encoded data per checkpoint, dropping the oldest first.
-   Evidence that can't be read is ignored with a warning, and the subscription resumes from the position.
+5. **Limits.** The catch-up keeps at most `handoverCacheSize` events, dropping the oldest first, and the change stream
+   skips the copies of all of them within the run. A checkpoint stores the newest of them that fit in 64 KiB of encoded
+   data, so an event the size limit drops can be delivered again only after a restart. Evidence that can't be read
+   is ignored with a warning, and the subscription resumes from the position.
 6. **Lost history.** A replay from position 0 whose live start left the change stream history replays again with a new
    live start and no stored events, since everything is replayed. A replay above 0 is refused as before, see ADR 155.
 7. **Writes of an earlier run.** `ReactorDurableSubscriptionModel` starts a checkpoint write only once the writes an

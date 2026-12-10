@@ -61,7 +61,9 @@ public final class AcknowledgedCheckpoint implements Checkpoint {
     }
 
     /**
-     * {@code cursor} with {@code evidence}, or {@code cursor} itself when {@code evidence} is empty.
+     * {@code cursor} with {@code evidence}, or {@code cursor} itself when {@code evidence} is empty. {@link #evidence()}
+     * gives all of {@code evidence}, and the checkpoint stores what {@link AcknowledgedEvidence#encode()} writes, the
+     * newest identities that fit.
      */
     public static Checkpoint of(Checkpoint cursor, AcknowledgedEvidence evidence) {
         Checkpoint native_ = cursorOf(cursor);

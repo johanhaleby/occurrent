@@ -309,11 +309,7 @@ final class NamedCatchupSupport {
             throw new IllegalArgumentException("Catch-up subscription " + subscriptionId + " cannot start from its stored checkpoint, since the checkpoint was stored for the change stream of "
                     + restored.scope().feed() + " with another filter than it has now. Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
         }
-        AcknowledgedEvidence acknowledged = AcknowledgedEvidence.none(scope);
-        for (AcknowledgedEvidence.Key key : restored.keys()) {
-            acknowledged = acknowledged.with(key, Integer.MAX_VALUE);
-        }
-        return acknowledged;
+        return AcknowledgedEvidence.of(scope, restored.keys());
     }
 
     Subscription subscribeWithCatchup(String subscriptionId, @Nullable SubscriptionFilter liveSubscriptionFilter, Predicate<CloudEvent> livePredicate,
@@ -882,9 +878,10 @@ final class NamedCatchupSupport {
     private void handOver(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
         String subscriptionId = replay.subscriptionId();
         SubscriptionModel delegate = replay.delegate();
-        // A wrapped model that acknowledges gets the events this line of delivery acknowledged with the live start, as
-        // handed over within it, and suppresses their live copies, see ADR 192
-        AcknowledgedEvidence acknowledged = replay.acknowledgements().current();
+        // A wrapped model that acknowledges gets every event this line of delivery acknowledged with the live start, as
+        // handed over within it, and suppresses their live copies, see ADR 192. The checkpoint size limits only what it
+        // stores of them.
+        AcknowledgedEvidence acknowledged = replay.acknowledgements().handedOver();
         StartAt liveStartAt = acknowledging == null || acknowledged.isEmpty() ? StartAt.checkpoint(replayStart.liveFrom())
                 : GoverningCheckpoint.governing(StartAt.checkpoint(AcknowledgedCheckpoint.of(replayStart.liveFrom(), acknowledged)), subscriptionId);
         Subscription delegated;

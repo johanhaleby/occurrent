@@ -25,6 +25,7 @@ import org.occurrent.subscription.internal.AcknowledgedEvidence.Key;
 import org.occurrent.subscription.internal.AcknowledgedEvidence.Scope;
 
 import java.net.URI;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.occurrent.subscription.internal.AcknowledgedEvidence.MAX_ENCODED_LENGTH;
@@ -78,31 +79,65 @@ class AcknowledgedEvidenceTest {
     class Size_bound {
 
         @Test
-        void drops_the_oldest_identity_until_the_encoded_form_fits() {
+        void does_not_limit_the_identities_held_in_memory() {
             AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE);
             for (String name : new String[]{"a", "b", "c", "d"}) {
-                evidence = evidence.with(new Key(name + "x".repeat(10_000), "urn:test"), 1000);
+                evidence = evidence.with(largeKey(name), 1000);
             }
 
-            assertThat(evidence.keys()).extracting(key -> key.id().substring(0, 1)).containsExactly("b", "c", "d");
-            assertThat(evidence.encode().length()).isLessThanOrEqualTo(MAX_ENCODED_LENGTH);
+            assertThat(evidence.keys()).containsExactly(largeKey("a"), largeKey("b"), largeKey("c"), largeKey("d"));
         }
 
         @Test
-        void evidence_bounded_by_size_is_read_back_whole() {
+        void fitted_holds_the_newest_identities_that_fit_in_the_encoded_length() {
             AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE);
-            for (int i = 0; i < 200; i++) {
+            for (String name : new String[]{"a", "b", "c", "d"}) {
+                evidence = evidence.with(largeKey(name), 1000);
+            }
+
+            assertThat(evidence.fitted().keys()).containsExactly(largeKey("b"), largeKey("c"), largeKey("d"));
+            assertThat(evidence.fitted().encode().length()).isLessThanOrEqualTo(MAX_ENCODED_LENGTH);
+        }
+
+        @Test
+        void fitted_is_the_evidence_itself_when_every_identity_fits() {
+            AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE).with(key("a"), 10).with(key("b"), 10);
+
+            assertThat(evidence.fitted()).isSameAs(evidence);
+        }
+
+        @Test
+        void encodes_the_newest_identities_that_fit_in_the_encoded_length() {
+            AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE);
+            for (String name : new String[]{"a", "b", "c", "d"}) {
+                evidence = evidence.with(largeKey(name), 1000);
+            }
+
+            String encoded = evidence.encode();
+
+            assertThat(encoded.length()).isLessThanOrEqualTo(MAX_ENCODED_LENGTH);
+            assertThat(AcknowledgedEvidence.decode(encoded).map(AcknowledgedEvidence::keys)).contains(List.of(largeKey("b"), largeKey("c"), largeKey("d")));
+        }
+
+        @Test
+        void many_small_identities_are_read_back_as_the_fitted_evidence() {
+            AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE);
+            for (int i = 0; i < 800; i++) {
                 evidence = evidence.with(new Key(i + "x".repeat(200), "urn:test"), 1000);
             }
 
-            assertThat(AcknowledgedEvidence.decode(evidence.encode())).contains(evidence);
+            assertThat(evidence.keys()).hasSize(800);
+            assertThat(evidence.fitted().keys()).hasSizeLessThan(800).isNotEmpty();
+            assertThat(AcknowledgedEvidence.decode(evidence.encode())).contains(evidence.fitted());
         }
 
         @Test
-        void leaves_out_an_identity_that_does_not_fit_on_its_own() {
+        void leaves_an_identity_that_does_not_fit_on_its_own_out_of_the_encoding() {
             AcknowledgedEvidence evidence = AcknowledgedEvidence.none(SCOPE).with(new Key("x".repeat(MAX_ENCODED_LENGTH), "urn:test"), 10);
 
-            assertThat(evidence.isEmpty()).isTrue();
+            assertThat(evidence.isEmpty()).isFalse();
+            assertThat(evidence.fitted().isEmpty()).isTrue();
+            assertThat(AcknowledgedEvidence.decode(evidence.encode()).map(AcknowledgedEvidence::isEmpty)).contains(true);
         }
     }
 
@@ -136,5 +171,10 @@ class AcknowledgedEvidenceTest {
 
     private static Key key(String id) {
         return new Key(id, "urn:test");
+    }
+
+    // Four of them are more than the encoded length allows, and three fit
+    private static Key largeKey(String name) {
+        return new Key(name + "x".repeat(10_000), "urn:test");
     }
 }
