@@ -2045,6 +2045,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return null;
         }
         Subscription resumed = resumeTheLiveDelegateUnlessAStopCame(opening, read);
+        if (resumed == null && !shutDownSince(since)) {
+            failAsTheMarkedResumeWould(read);
+        }
         // And once the live delegate has resumed it, since a shutdown() can shut the live delegate down meanwhile
         if (resumed == null || shutDownSince(since)) {
             return null;
@@ -6685,6 +6688,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     @Nullable Subscription resumeTheLiveDelegateUnlessAStopCame(@Nullable OpeningUnderTheClaim opening, ResumeRead read) {
         return opening == null ? resumeTheLiveDelegateAsRead(read) : opening.resumeUnlessAStopCame(() -> resumeTheLiveDelegateAsRead(read));
+    }
+
+    // A resume a stop marked throws what the live delegate's resume would have thrown before that stop, for a failed
+    // preparation or a subscription the live delegate doesn't know, since the live delegate holds a known one paused
+    void failAsTheMarkedResumeWould(ResumeRead read) {
+        if (read.preparationFailed != null) {
+            throw thrownAsItIs(read.preparationFailed);
+        }
+        SubscriptionModel live = read.liveDelegate;
+        String subscriptionId = read.subscriptionId;
+        if (!whileWaitingForOneSubscription(() -> live.isPaused(subscriptionId) || live.isRunning(subscriptionId))) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
     }
 
     // Takes the resume off openingsUnderTheClaimAlone on every way out of it, so a later stop doesn't mark a
