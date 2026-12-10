@@ -68,6 +68,7 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -97,6 +98,10 @@ import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -109,6 +114,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.filter.Filter.type;
 import static org.occurrent.functional.CheckedFunction.unchecked;
 import static org.occurrent.time.TimeConversion.toLocalDateTime;
@@ -604,6 +610,82 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
+    void the_flux_failing_on_history_loss_names_its_resume_token_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find() {
+        // Given a change stream that answers 280 for the resume token it opens at and then 286 at the time inside the
+        // token, before a document is read
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        subscriptionModel.shutdown();
+        subscriptionModel = modelOver(templateWithoutBatchCursors(nextChangeStream), configuration());
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        Flux<ChangeStreamEvent<Document>> historyLost = Flux.error(mongoCommandException(286, "history lost"));
+        nextChangeStream.set(Flux.defer(() -> {
+            nextChangeStream.set(historyLost);
+            return Flux.error(mongoCommandException(280, "cannot find the resume token"));
+        }));
+
+        // When it subscribes to a flux that fails on history loss
+        Throwable failure = catchThrowable(() -> subscriptionModel.subscribeFailingOnHistoryLoss(null, StartAt.checkpoint(ofAnotherCollection)).blockLast(Duration.ofSeconds(10)));
+
+        // Then it fails with the resume token it was subscribed at, which a catch-up compares with the live start it handed over
+        assertThat(nextChangeStream).as("the change stream reopened at the time inside the token, and lost its history").hasNullValue();
+        assertThat(failure).as("the error of the flux")
+                .isInstanceOfSatisfying(HistoryLostException.class, lost -> assertThat(lost.lostFrom()).as("where the history was lost from").isEqualTo(ofAnotherCollection));
+    }
+
+    @Test
+    void a_named_subscription_reading_through_springs_change_stream_asks_its_history_loss_listener_with_its_resume_token_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find() {
+        // Given a model that has fallen back to the change stream of Spring, a listener that takes a subscription over,
+        // and a change stream that answers 280 for the resume token it opens at and then 286 at the time inside the token
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        useTheChangeStreamOfSpring(nextChangeStream);
+        CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener((subscriptionId, lostFrom) -> {
+            asked.add(subscriptionId + "@" + lostFrom.asString());
+            return HistoryLossHandling.takeOver(() -> {
+            });
+        });
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        Flux<ChangeStreamEvent<Document>> historyLost = Flux.error(mongoCommandException(286, "history lost"));
+        nextChangeStream.set(Flux.defer(() -> {
+            nextChangeStream.set(historyLost);
+            return Flux.error(mongoCommandException(280, "cannot find the resume token"));
+        }));
+
+        // When it subscribes at the resume token
+        subscriptionModel.subscribe("history-lost-at-the-time-of-a-refused-token", StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty());
+
+        // Then the listener is asked with the resume token, and takes the subscription over
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly("history-lost-at-the-time-of-a-refused-token@" + ofAnotherCollection.asString()));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused("history-lost-at-the-time-of-a-refused-token")).isTrue());
+    }
+
+    @Test
+    void a_named_subscription_reading_through_the_driver_cursor_asks_its_history_loss_listener_with_its_resume_token_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find() {
+        // Given a listener that takes a subscription over, and a subscription at a token of another collection, which
+        // the server accepts as the stream opens and can't find once it reads an event
+        CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener((subscriptionId, lostFrom) -> {
+            asked.add(subscriptionId + "@" + lostFrom.asString());
+            return HistoryLossHandling.takeOver(() -> {
+            });
+        });
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        waitUntilStarted(subscriptionModel.subscribe("history-lost-at-the-time-of-a-refused-token", StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
+        // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+
+        // When an event is written, so the server refuses the token, and the history is lost at the time inside it
+        write(nameDefined());
+
+        // Then the listener is asked with the resume token, and takes the subscription over
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly("history-lost-at-the-time-of-a-refused-token@" + ofAnotherCollection.asString()));
+        assertThat(commands.failed("aggregate")).as("the reopen at the time inside the token the server answered with 286").singleElement()
+                .satisfies(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).as("the time the reopen asked for").isNotNull());
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused("history-lost-at-the-time-of-a-refused-token")).isTrue());
+    }
+
+    @Test
     void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_open_at_the_time_inside_it() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
         // another collection, and a dynamic position that answers that token first and a position after the event when asked again
@@ -761,6 +843,175 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined matched = nameDefined();
         write(matched);
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(delivered).containsExactly(matched.eventId()));
+    }
+
+    @Test
+    void a_pause_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_the_driver_cursor() throws Exception {
+        // Given a subscription at a checkpoint of the caller's whose token, of another collection, the server accepts as
+        // the stream opens and can't find once it reads an event, and whose token read for that refusal waits on a lock
+        TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
+        waitUntilStarted(subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty()));
+        ExecutorService application = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> pausing = checkpoint.lockedWhile(application, () -> subscriptionModel.pauseSubscription("under-an-application-lock"));
+
+            // When an event is written, so the server can't find the token, and the thread holding the lock pauses the
+            // subscription while the token read waits on it
+            write(nameDefined());
+
+            // Then both the pause and the token read finish
+            checkpoint.assertTheCallAndTheReadFinish(pausing, "the pause");
+        } finally {
+            checkpoint.letGoUnless(application);
+        }
+    }
+
+    @Test
+    void a_cancel_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_the_driver_cursor() throws Exception {
+        // Given a subscription at a checkpoint of the caller's whose token, of another collection, the server accepts as
+        // the stream opens and can't find once it reads an event, and whose token read for that refusal waits on a lock
+        TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
+        waitUntilStarted(subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty()));
+        ExecutorService application = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> cancelling = checkpoint.lockedWhile(application, () -> subscriptionModel.cancelSubscription("under-an-application-lock").block(Duration.ofSeconds(10)));
+
+            // When an event is written, so the server can't find the token, and the thread holding the lock cancels the
+            // subscription while the token read waits on it
+            write(nameDefined());
+
+            // Then both the cancel and the token read finish
+            checkpoint.assertTheCallAndTheReadFinish(cancelling, "the cancel");
+        } finally {
+            checkpoint.letGoUnless(application);
+        }
+    }
+
+    @Test
+    void a_pause_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_springs_change_stream() throws Exception {
+        // Given a model that has fallen back to the change stream of Spring, whose next change stream answers 280 for its
+        // resume token, and a checkpoint of the caller's whose token read for that refusal waits on a lock
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        useTheChangeStreamOfSpring(nextChangeStream);
+        TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
+        nextChangeStream.set(refusedOnAnotherThread());
+        ExecutorService application = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> pausing = checkpoint.lockedWhile(application, () -> subscriptionModel.pauseSubscription("under-an-application-lock"));
+
+            // When it subscribes at the checkpoint, and the thread holding the lock pauses the subscription while the
+            // token read waits on it
+            subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
+
+            // Then both the pause and the token read finish
+            checkpoint.assertTheCallAndTheReadFinish(pausing, "the pause");
+        } finally {
+            checkpoint.letGoUnless(application);
+        }
+    }
+
+    @Test
+    void a_cancel_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_springs_change_stream() throws Exception {
+        // Given a model that has fallen back to the change stream of Spring, whose next change stream answers 280 for its
+        // resume token, and a checkpoint of the caller's whose token read for that refusal waits on a lock
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        useTheChangeStreamOfSpring(nextChangeStream);
+        TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
+        nextChangeStream.set(refusedOnAnotherThread());
+        ExecutorService application = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> cancelling = checkpoint.lockedWhile(application, () -> subscriptionModel.cancelSubscription("under-an-application-lock").block(Duration.ofSeconds(10)));
+
+            // When it subscribes at the checkpoint, and the thread holding the lock cancels the subscription while the
+            // token read waits on it
+            subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
+
+            // Then both the cancel and the token read finish
+            checkpoint.assertTheCallAndTheReadFinish(cancelling, "the cancel");
+        } finally {
+            checkpoint.letGoUnless(application);
+        }
+    }
+
+    // A 280 that arrives on a thread of its own, so the token read that waits on the lock never blocks the subscribing test thread
+    private static Flux<ChangeStreamEvent<Document>> refusedOnAnotherThread() {
+        return Mono.delay(Duration.ofMillis(20)).thenMany(Flux.error(mongoCommandException(280, "cannot find the resume token")));
+    }
+
+    /**
+     * A checkpoint of the caller's, not one of the model's own, holding a resume token. Reading its token while the
+     * model handles a 280 for it waits on an application lock, which another thread may hold while it pauses or
+     * cancels the subscription. Every other read returns at once.
+     */
+    private static final class TokenReadUnderAnApplicationLock implements Checkpoint {
+        private final String asString;
+        private final Semaphore applicationLock = new Semaphore(1);
+        private final CountDownLatch readWaits = new CountDownLatch(1);
+        private final CountDownLatch readFinished = new CountDownLatch(1);
+        private final AtomicReference<Future<?>> call = new AtomicReference<>();
+
+        TokenReadUnderAnApplicationLock(Checkpoint token) {
+            this.asString = token.asString();
+        }
+
+        @Override
+        public String asString() {
+            if (readForARefusedToken()) {
+                readWaits.countDown();
+                try {
+                    // Bounded, so a deadlocked run frees itself before the test times out
+                    if (applicationLock.tryAcquire(30, SECONDS)) {
+                        applicationLock.release();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                readFinished.countDown();
+            }
+            return asString;
+        }
+
+        private static boolean readForARefusedToken() {
+            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(MongoCommons.class.getName()) && frame.getMethodName().equals("resumeTokenItOpenedAt")));
+        }
+
+        // The application thread takes the lock, runs lifecycleCall once the token read waits on it, and lets the lock go after lifecycleCall returns
+        Future<?> lockedWhile(ExecutorService application, Runnable lifecycleCall) throws InterruptedException {
+            CountDownLatch taken = new CountDownLatch(1);
+            Future<?> submitted = application.submit(() -> {
+                applicationLock.acquireUninterruptibly();
+                taken.countDown();
+                try {
+                    if (!readWaits.await(15, SECONDS)) {
+                        throw new AssertionError("The token was never read for a resume token the server cannot find");
+                    }
+                    lifecycleCall.run();
+                } finally {
+                    applicationLock.release();
+                }
+                return null;
+            });
+            call.set(submitted);
+            assertThat(taken.await(10, SECONDS)).as("the application thread took the lock").isTrue();
+            return submitted;
+        }
+
+        void assertTheCallAndTheReadFinish(Future<?> lifecycleCall, String description) throws InterruptedException {
+            Throwable callFailure = catchThrowable(() -> lifecycleCall.get(5, SECONDS));
+            boolean read = readFinished.await(5, SECONDS);
+            assertAll(
+                    () -> assertThat(callFailure).as(description + " from the thread holding the lock, which a model holding its own lock while it reads the token never lets return").isNull(),
+                    () -> assertThat(read).as("the token read that waited on the lock").isTrue());
+        }
+
+        // Lets a token read still waiting go, so a failing run does not leave a thread blocked
+        void letGoUnless(ExecutorService application) {
+            Future<?> submitted = call.get();
+            if (submitted == null || !submitted.isDone()) {
+                applicationLock.release();
+            }
+            application.shutdownNow();
+        }
     }
 
     private List<ILoggingEvent> tokenReadWarnings() {

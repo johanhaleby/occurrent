@@ -1,0 +1,185 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.mongodb.nativedriver.blocking;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.client.MongoChangeStreamCursor;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.Document;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.mongodb.nativedriver.EventStoreConfig;
+import org.occurrent.eventstore.mongodb.nativedriver.MongoEventStore;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.retry.RetryStrategy;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.HistoryLossHandling;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions.HistoryLossListener;
+import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
+
+/**
+ * A subscription at a resume token MongoDB accepts as the stream opens and refuses with 280 once it reads an event,
+ * since the token belongs to another collection, reopens at the time inside the token. When the history is lost at
+ * that time before a document is read, which a fail point does to the {@code aggregate} of the reopen, the loss is
+ * reported from the resume token the subscription opened at, since that is the position its owner handed it.
+ */
+@Timeout(60)
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Testcontainers
+class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
+
+    private static final String SUBSCRIPTION_ID = "refused-then-lost";
+    private static final int CHANGE_STREAM_HISTORY_LOST = 286;
+
+    @Container
+    private static final MongoDBContainer mongoDBContainer = FailPoint.container();
+
+    private MongoClient mongoClient;
+    private MongoDatabase database;
+    private ExecutorService executor;
+    private String eventCollection;
+    private NativeMongoSubscriptionModel subscriptionModel;
+    private MongoEventStore eventStore;
+
+    @BeforeEach
+    void create_the_subscription_model_and_the_event_store() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("resumetokenrefusedhistorylost"));
+        mongoClient = MongoClients.create(connectionString);
+        database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
+        executor = Executors.newCachedThreadPool();
+        eventCollection = "events-" + UUID.randomUUID();
+        subscriptionModel = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
+                NativeMongoSubscriptionModelConfig.withConfig().restartSubscriptionsOnChangeStreamHistoryLost(false).retryStrategy(RetryStrategy.fixed(Duration.ofMillis(50))));
+        eventStore = new MongoEventStore(mongoClient, database, database.getCollection(eventCollection), new EventStoreConfig(TimeRepresentation.RFC_3339_STRING));
+    }
+
+    @AfterEach
+    void shut_down() {
+        FailPoint.off(mongoClient);
+        subscriptionModel.shutdown();
+        executor.shutdownNow();
+        mongoClient.close();
+    }
+
+    @Test
+    void a_history_loss_listener_is_asked_with_the_resume_token_the_subscription_opened_at_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find() {
+        // Given a listener that takes a subscription over, and a started subscription at a token of another collection
+        List<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener(takingOver(asked));
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
+
+        // When an event is written, so the server refuses the token, and the history is lost at the time inside it
+        eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
+
+        // Then the listener is asked with the resume token, and takes the subscription over
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(asked).containsExactly(SUBSCRIPTION_ID + "@" + ofAnotherCollection.asString()));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.isPaused(SUBSCRIPTION_ID)).isTrue());
+    }
+
+    @Test
+    void the_refusal_names_the_resume_token_the_subscription_opened_at_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find_and_restarts_are_off() {
+        // Given a started subscription at a token of another collection, with no history loss listener
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
+        });
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
+
+        // When an event is written, so the server refuses the token, and the history is lost at the time inside it
+        eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
+
+        // Then the subscription is refused from the resume token
+        AtomicReference<Throwable> refusal = new AtomicReference<>();
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            refusal.set(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofMillis(200))));
+            return refusal.get() != null;
+        });
+        assertThat(refusal.get()).isInstanceOfSatisfying(UnsupportedStartAtException.class, refused -> assertAll(
+                () -> assertThat(refused.startAt()).as("the position refused").isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class,
+                        position -> assertThat(position.checkpoint.asString()).isEqualTo(ofAnotherCollection.asString())),
+                () -> assertThat(refused).as("the refusal").hasMessageContaining("from " + ofAnotherCollection.asString())));
+    }
+
+    private static HistoryLossListener takingOver(List<String> asked) {
+        return new HistoryLossListener() {
+            @Override
+            public HistoryLossHandling handleHistoryLoss(String subscriptionId, Checkpoint lostFrom) {
+                asked.add(subscriptionId + "@" + lostFrom.asString());
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }
+
+            @Override
+            public void restartingAfterHistoryLoss(String subscriptionId, Checkpoint restartedFrom, BooleanSupplier stillCurrent) {
+            }
+        };
+    }
+
+    // A token of a document inserted into another collection, read before any fail point is set
+    private Checkpoint tokenOfAnotherCollection() {
+        String other = "other-" + UUID.randomUUID();
+        try (MongoChangeStreamCursor<ChangeStreamDocument<Document>> raw = database.getCollection(other).watch().cursor()) {
+            database.getCollection(other).insertOne(new Document("marker", 1));
+            AtomicReference<ChangeStreamDocument<Document>> inserted = new AtomicReference<>();
+            await().atMost(Duration.ofSeconds(20)).until(() -> {
+                inserted.compareAndSet(null, raw.tryNext());
+                return inserted.get() != null;
+            });
+            return new MongoResumeTokenCheckpoint(requireNonNull(inserted.get().getResumeToken()));
+        }
+    }
+
+    private static CloudEvent event(String id) {
+        return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("Something")
+                .withDataContentType("application/json").withData("{}".getBytes(StandardCharsets.UTF_8)).build();
+    }
+}

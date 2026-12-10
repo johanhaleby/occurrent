@@ -3487,6 +3487,10 @@ subscription, the token and the time it falls back to. It then reopens at the cl
 event the filter matches at or after that time is delivered, and the events written at exactly that time are read
 again, so an action can see them twice.
 
+When MongoDB has dropped the history at that time too, and answers 286 before the subscription has read an event, the
+model reports the history as lost from the token it opened at and not from the time. A `HistoryLossListener` is asked
+with that token, and a catch-up subscription that handed over the token as its live start replays again and goes live.
+
 A token the model can't read, because it isn't the hex string MongoDB writes or holds no cluster time, doesn't get a
 guess. The subscription stops with an error that names the subscription, the token, error 280 and the remedy, which is
 to subscribe under a new subscription id so the history is replayed. A blocking model throws an

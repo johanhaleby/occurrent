@@ -38,12 +38,19 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    model replaces it with the fixed time under the run's lock, in the same step that gives the position back after error
    9 or 286 before the first document. A pause therefore never finds the function's position back in place, and a
    start function that answers the same token every time, as a durable subscription's does, is asked once and doesn't
-   loop.
+   loop. The model reads the token before it takes the lock, because reading it calls `asString()` on the caller's
+   checkpoint. Under the lock it only checks that the position and the opening are still the ones it read, so a pause
+   or a cancel from a thread that holds a lock the caller's `asString()` waits for still returns.
 6. `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, and still throws when it can't read one.
 7. `subscribeFailingIfStartLost` treats a lost history as a lost start until its `Flux` has read a document, and no
    longer by whether the position is still the one it subscribed at. The fallback moves the position to the time before
    any document is read, so a 286 at that time still fails with a `HistoryLostException` naming the checkpoint the
    caller subscribed at.
+8. Every model records the token it fell back from. Until the subscription reads a document after the fallback, a 286
+   at the time is reported as history lost from that token. The `HistoryLossListener` is asked with the token, the
+   `HistoryLostException` of `subscribeFailingOnHistoryLoss` names it, and so does the refusal of a blocking subscription
+   with no listener. A catch-up subscription compares the lost position with the live start it handed over as a string,
+   so a lost position named by the time never matched the token and the catch-up failed where it should replay again.
 
 ## Consequences
 

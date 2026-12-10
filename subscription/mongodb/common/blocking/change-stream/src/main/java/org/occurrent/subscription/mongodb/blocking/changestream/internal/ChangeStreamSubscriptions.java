@@ -53,6 +53,7 @@ import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCloudEventsToJsonDeserializer;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
+import org.occurrent.subscription.mongodb.internal.MongoCommons.FellBack;
 import org.occurrent.subscription.mongodb.internal.MongoCommons.OpenedAt;
 import org.slf4j.Logger;
 
@@ -261,7 +262,7 @@ public final class ChangeStreamSubscriptions {
         StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
         AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
         PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled));
-        InternalSubscription internalSubscription = new InternalSubscription(log, currentStartAt, action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
+        InternalSubscription internalSubscription = new InternalSubscription(log, currentStartAt, new AtomicReference<>(), action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
         // Known from here on rather than once its change stream opens, so a pause or a cancel reaches it while MongoDB
         // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. On a
         // running model a run that opens at the present asks for it first.
@@ -583,7 +584,8 @@ public final class ChangeStreamSubscriptions {
             }
         } catch (RuntimeException e) {
             // Only the position the stream opened at, so a token read since is reopened as it is
-            BsonDocument refusedResumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(e) ? MongoCommons.resumeTokenItOpenedAt(currentStartAt.get(), openedAt) : null;
+            StartAt heldAtFailure = currentStartAt.get();
+            BsonDocument refusedResumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(e) ? MongoCommons.resumeTokenItOpenedAt(heldAtFailure, openedAt) : null;
             if (internalSubscription.isIntentionallyClosed()) {
                 log.debug("Caught {} (message={}) for subscription {}, this might happen when a subscription is paused or cancelled.", e.getClass().getName(), e.getMessage(), subscriptionId, e);
             } else if (e instanceof CheckpointWriteConditionNotFulfilledException) {
@@ -619,7 +621,7 @@ public final class ChangeStreamSubscriptions {
                     }
                     throw e;
                 } else {
-                    refuseStart(subscriptionId, internalSubscription, historyLostRefusalOf(subscriptionId, internalSubscription.currentStartAt.get(), openedAt, e));
+                    refuseStart(subscriptionId, internalSubscription, historyLostRefusalOf(subscriptionId, internalSubscription.currentStartAt.get(), openedAt, internalSubscription.fellBack.get(), e));
                 }
             } else if (shutdown) {
                 log.debug("Subscription {} is shutting down, ignoring {}.", subscriptionId, e.getClass().getName(), e);
@@ -634,7 +636,7 @@ public final class ChangeStreamSubscriptions {
                     refuseStart(subscriptionId, internalSubscription, refusal);
                 } else {
                     log.warn(MongoCommons.resumeTokenRefusedFallbackMessage(subscriptionId, refusedResumeToken, fallBackTo), e);
-                    internalSubscription.movedUnlessReplacedTo(StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo)));
+                    internalSubscription.fellBackUnlessReplaced(MongoCommons.fellBack(heldAtFailure, requireNonNull(openedAt), StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo))));
                     throw e;
                 }
             } else {
@@ -780,7 +782,7 @@ public final class ChangeStreamSubscriptions {
     // listener that throws fails this attempt, so the retry asks again. True when a listener took the subscription
     // over, whether or not the run was still current to pause
     private boolean takenOverAfterHistoryLoss(String subscriptionId, InternalSubscription internalSubscription, @Nullable OpenedAt openedAt, RuntimeException historyLost) {
-        Checkpoint lostFrom = MongoCommons.lostFrom(internalSubscription.currentStartAt.get(), openedAt);
+        Checkpoint lostFrom = MongoCommons.lostFrom(internalSubscription.currentStartAt.get(), openedAt, internalSubscription.fellBack.get());
         if (lostFrom == null || historyLossListeners.isEmpty()) {
             return false;
         }
@@ -987,8 +989,8 @@ public final class ChangeStreamSubscriptions {
 
     // For a loss of history while restarts after one are off. The position is the one whose history is gone, and the
     // current one when there is no checkpoint to name, such as for a start at the present
-    private static UnsupportedStartAtException historyLostRefusalOf(String subscriptionId, StartAt currentStartAt, @Nullable OpenedAt openedAt, RuntimeException historyLost) {
-        Checkpoint lostFrom = MongoCommons.lostFrom(currentStartAt, openedAt);
+    private static UnsupportedStartAtException historyLostRefusalOf(String subscriptionId, StartAt currentStartAt, @Nullable OpenedAt openedAt, @Nullable FellBack fellBack, RuntimeException historyLost) {
+        Checkpoint lostFrom = MongoCommons.lostFrom(currentStartAt, openedAt, fellBack);
         UnsupportedStartAtException refusal = new UnsupportedStartAtException(lostFrom == null ? currentStartAt : StartAt.checkpoint(lostFrom),
                 "There was not enough oplog to resume subscription \"" + subscriptionId + "\"" + (lostFrom == null ? "" : " from " + lostFrom.asString())
                         + ", and restartSubscriptionsOnChangeStreamHistoryLost is off, so it is not restarted. Use a catch-up subscription to get up to speed, "
@@ -1794,6 +1796,9 @@ public final class ChangeStreamSubscriptions {
         final int number;
         private final CountDownLatch stoppedRestartingLatch = new CountDownLatch(1);
         final AtomicReference<StartAt> currentStartAt;
+        // Shared by every run of the subscription. Where a resume token MongoDB refused moved the subscription to, so a
+        // loss of history before the next document names the checkpoint it opened at
+        final AtomicReference<@Nullable FellBack> fellBack;
         // Shared by every run of the subscription
         final PresentAtSubscribe presentAtSubscribe;
         final Consumer<CloudEvent> action;
@@ -1818,12 +1823,14 @@ public final class ChangeStreamSubscriptions {
         // taken by the run's first open, so a retry that opens later doesn't count that answer as still in the oplog
         private final AtomicBoolean answerItWaitedFor = new AtomicBoolean();
 
-        private InternalSubscription(Logger log, AtomicReference<StartAt> currentStartAt, Consumer<CloudEvent> action, List<Bson> pipeline, PresentAtSubscribe presentAtSubscribe, FirstStart firstStart, int number) {
+        private InternalSubscription(Logger log, AtomicReference<StartAt> currentStartAt, AtomicReference<@Nullable FellBack> fellBack, Consumer<CloudEvent> action, List<Bson> pipeline,
+                                     PresentAtSubscribe presentAtSubscribe, FirstStart firstStart, int number) {
             this.number = number;
             this.log = log;
             this.readOfThePresent = new ReadOfThePresent(log);
             this.pipeline = pipeline;
             this.currentStartAt = currentStartAt;
+            this.fellBack = fellBack;
             this.presentAtSubscribe = presentAtSubscribe;
             this.action = action;
             this.firstStart = firstStart;
@@ -1847,7 +1854,7 @@ public final class ChangeStreamSubscriptions {
                     // In one step, since the operation time asked for at subscribe can be recorded meanwhile
                     currentStartAt.updateAndGet(reposition);
                 }
-                InternalSubscription next = new InternalSubscription(log, currentStartAt, action, pipeline, presentAtSubscribe, firstStart, number + 1);
+                InternalSubscription next = new InternalSubscription(log, currentStartAt, fellBack, action, pipeline, presentAtSubscribe, firstStart, number + 1);
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;
@@ -1991,6 +1998,19 @@ public final class ChangeStreamSubscriptions {
             lock.lock();
             try {
                 return !replaced && !cancelled;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        // A resume that replaced this run keeps the position it set
+        void fellBackUnlessReplaced(FellBack fellBack) {
+            lock.lock();
+            try {
+                if (!replaced) {
+                    currentStartAt.set(fellBack.to());
+                    this.fellBack.set(fellBack);
+                }
             } finally {
                 lock.unlock();
             }

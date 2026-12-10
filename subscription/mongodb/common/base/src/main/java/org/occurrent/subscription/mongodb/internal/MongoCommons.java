@@ -314,7 +314,7 @@ public class MongoCommons {
      * The resume token the change stream that failed opened at, when it opened at one and the subscription still holds
      * that position. {@code null} once the subscription has moved on to a position it read, since the stream then
      * reopens at that one rather than at the token that failed, and when the stream opened at anything but a resume
-     * token. A dynamic {@code current} is never evaluated here, as for {@link #lostFrom(StartAt, OpenedAt)}.
+     * token. A dynamic {@code current} is never evaluated here, as for {@link #lostFrom(StartAt, OpenedAt, FellBack)}.
      */
     public static @Nullable BsonDocument resumeTokenItOpenedAt(StartAt current, @Nullable OpenedAt openedAt) {
         if (openedAt == null) {
@@ -1210,8 +1210,36 @@ public class MongoCommons {
      * at, taken from {@code openedAt}. Once the subscription has moved, it is the fixed position it moved to. Null
      * when neither is a checkpoint. A dynamic {@code current} is never evaluated again here, since its supplier can be
      * the caller's code.
+     * <p>
+     * While {@code current} is still the time a resume token MongoDB refused moved it to, as {@code fellBack} records,
+     * it is the checkpoint the subscription opened at before that, so a caller that compares it with the position it
+     * subscribed at, as a catch-up does, finds that position. Every document read moves {@code current} on.
      */
-    public static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt) {
+    public static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt, @Nullable FellBack fellBack) {
+        if (fellBack != null && current == fellBack.to()) {
+            return fellBack.from();
+        }
+        return lostFrom(current, openedAt);
+    }
+
+    /**
+     * Records that MongoDB refused the resume token a change stream opened at, with
+     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE}, and that the subscription moved from {@code current} to {@code to}, the
+     * time inside the token. {@code openedAt} is where that change stream opened, and {@code current} still holds the
+     * token, see {@link #resumeTokenItOpenedAt(StartAt, OpenedAt)}.
+     */
+    public static FellBack fellBack(StartAt current, OpenedAt openedAt, StartAt to) {
+        return new FellBack(to, requireNonNull(lostFrom(current, openedAt), "A position that holds a resume token is a checkpoint"));
+    }
+
+    /**
+     * The time {@code to} a subscription moved to after MongoDB refused the resume token it opened at, and the checkpoint
+     * {@code from} it opened at, see {@link #lostFrom(StartAt, OpenedAt, FellBack)}.
+     */
+    public record FellBack(StartAt to, Checkpoint from) {
+    }
+
+    private static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt) {
         if (openedAt != null && current == openedAt.tracked()) {
             return openedAt.openingPosition() instanceof StartAtCheckpoint position ? position.checkpoint : null;
         }
