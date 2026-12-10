@@ -46,6 +46,7 @@ import org.occurrent.eventstore.api.dcb.DcbConsistencyToken.MarkerObservation;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster.Hold;
@@ -193,7 +194,8 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         DcbConsistencyToken after = read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
         Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
         tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
-        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers);
+        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
+                .withProvenance(new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database, "events")));
 
         Throwable thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(torn)).block());
 
@@ -482,7 +484,8 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
 
     @Test
     void returns_its_own_uncommitted_event_to_a_plain_read_in_a_callers_transaction() {
-        List<String> readInTheTransaction = TransactionalOperator.create(transactionManager).execute(status -> {
+        TransactionOptions snapshotAndMajority = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
+        List<String> readInTheTransaction = TransactionalOperator.create(new ReactiveMongoTransactionManager(databaseFactory, snapshotAndMajority)).execute(status -> {
             status.setRollbackOnly();
             return eventStore.append(List.of(taggedEventWithId("uncommitted", TICKET_SOLD, CONCERT_K1)))
                     .then(Mono.defer(() -> eventStore.read(TICKETS_OF_K1)))

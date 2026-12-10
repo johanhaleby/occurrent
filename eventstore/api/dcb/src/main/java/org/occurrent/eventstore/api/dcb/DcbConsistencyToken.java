@@ -20,6 +20,7 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
+import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 
@@ -43,6 +44,11 @@ import static java.util.Objects.requireNonNull;
  * and don't assume the token holds nothing else. A token value saved under Occurrent 0.34 isn't valid on 0.35, so read again
  * instead.
  * <p>
+ * A MongoDB store refuses a token that a read on it didn't return, including one made with {@code of(...)}, with
+ * {@link IllegalArgumentException}. A token from a read inside a caller's MongoDB transaction holds what that
+ * transaction saw, including its own uncommitted writes, so the store accepts it only in that same transaction and
+ * throws {@link IllegalStateException} for it anywhere else, before the append reserves a position.
+ * <p>
  * It's a separate type from the {@link DcbEventStream#lastSequencePosition() sequence position} so the two can't be
  * mixed up. The position is a value of the store's position counter, which doesn't protect an append on its own.
  */
@@ -52,11 +58,21 @@ public final class DcbConsistencyToken {
     private final DcbCriteria criteria;
     private final long version;
     private final Map<String, MarkerObservation> markers;
+    private final @Nullable Provenance provenance;
 
-    private DcbConsistencyToken(DcbCriteria criteria, long version, Map<String, MarkerObservation> markers) {
+    private DcbConsistencyToken(DcbCriteria criteria, long version, Map<String, MarkerObservation> markers, @Nullable Provenance provenance) {
         this.criteria = criteria;
         this.version = version;
         this.markers = markers;
+        this.provenance = provenance;
+    }
+
+    /**
+     * Where a store's read ran, which the store that created the token checks before it lets an append use the token.
+     * A MongoDB store records the store and, for a read in a caller's transaction, that exact transaction, and refuses
+     * the token in any other. Only the store that created the token knows what its provenance means.
+     */
+    public interface Provenance {
     }
 
     /**
@@ -107,7 +123,19 @@ public final class DcbConsistencyToken {
         if (version < 0) {
             throw new IllegalArgumentException("Consistency token version cannot be negative");
         }
-        return new DcbConsistencyToken(criteria, version, Map.copyOf(markers));
+        return new DcbConsistencyToken(criteria, version, Map.copyOf(markers), null);
+    }
+
+    /**
+     * This token with the {@link Provenance provenance} of the read that returned it. A store calls it with where its
+     * read ran, and a MongoDB store refuses a token without one of its own, so a token made with {@code of(...)} can't be
+     * used with it.
+     *
+     * @param provenance where the read ran
+     */
+    public DcbConsistencyToken withProvenance(Provenance provenance) {
+        requireNonNull(provenance, "Provenance cannot be null");
+        return new DcbConsistencyToken(criteria, version, markers, provenance);
     }
 
     /**
@@ -136,7 +164,15 @@ public final class DcbConsistencyToken {
     }
 
     /**
-     * Tokens whose criteria aren't the same, or whose versions or markers differ, aren't equal. Two criteria are the same when they
+     * Where the read that returned this token ran, {@code null} for a token made with {@code of(...)} and not given one
+     * with {@link #withProvenance(Provenance)}. Only the store that created the token knows what it means.
+     */
+    public @Nullable Provenance provenance() {
+        return provenance;
+    }
+
+    /**
+     * Tokens whose criteria aren't the same, or whose versions, markers or provenance differ, aren't equal. Two criteria are the same when they
      * hold the same set of alternatives, as {@link DcbAppendCondition} describes.
      */
     @Override
@@ -147,16 +183,16 @@ public final class DcbConsistencyToken {
         if (!(o instanceof DcbConsistencyToken other)) {
             return false;
         }
-        return version == other.version && markers.equals(other.markers) && DcbCriteriaIdentity.same(criteria, other.criteria);
+        return version == other.version && markers.equals(other.markers) && Objects.equals(provenance, other.provenance) && DcbCriteriaIdentity.same(criteria, other.criteria);
     }
 
     @Override
     public int hashCode() {
-        return 31 * (31 * DcbCriteriaIdentity.hash(criteria) + Long.hashCode(version)) + markers.hashCode();
+        return 31 * (31 * (31 * DcbCriteriaIdentity.hash(criteria) + Long.hashCode(version)) + markers.hashCode()) + Objects.hashCode(provenance);
     }
 
     @Override
     public String toString() {
-        return "DcbConsistencyToken[criteria=" + criteria + ", version=" + version + ", markers=" + markers + "]";
+        return "DcbConsistencyToken[criteria=" + criteria + ", version=" + version + ", markers=" + markers + ", provenance=" + provenance + "]";
     }
 }

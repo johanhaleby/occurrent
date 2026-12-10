@@ -31,6 +31,13 @@ import java.util.Objects;
  * the event write and any synchronous subscription handlers commit atomically within the single transaction the
  * executor controls.
  * <p>
+ * A DCB {@code read}, {@code exists} or {@code count} with a session bound reads the markers, the position counter and
+ * the events in the session's transaction, so the session must have an active transaction, read from the primary and,
+ * through a mongos, use {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}. Otherwise it throws
+ * {@link IllegalStateException} before it reads anything. The consistency token such a read returns can only be used
+ * by a conditional append in that same transaction. An append after the transaction ended, in another transaction of
+ * the same session, or with no session bound throws {@link IllegalStateException} before it reserves a position.
+ * <p>
  * The holder lives in the native event-store module (not in the executor module) so that the store can consult it
  * without depending on the executor, avoiding a module dependency cycle. When no session is bound, the store behaves
  * exactly as before, managing its own session per write/append.

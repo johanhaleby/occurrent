@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -77,6 +80,7 @@ class MongoEventStoreDcbShardedClusterTest {
     private static final String ENROLLED = "StudentEnrolledInCourse";
     private static final String CONCERT_K1 = "concert:k1";
     private static final DcbCriteria TICKETS_OF_K1 = DcbCriteria.type(TICKET_SOLD).tags(tag(CONCERT_K1));
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     @Container
     private static final MongoDBContainer mongos =
@@ -209,9 +213,8 @@ class MongoEventStoreDcbShardedClusterTest {
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
-                .as("the snapshot transaction of the read runs in a session of its own")
-                .isNotEmpty()
-                .doesNotContain(sessionOfTheTransaction);
+                .as("the snapshot transaction of the read runs in a session of its own, beside the caller's transaction that runs at snapshot too")
+                .anySatisfy(lsid -> assertThat(lsid).isNotEqualTo(sessionOfTheTransaction));
     }
 
     @Test
@@ -228,9 +231,32 @@ class MongoEventStoreDcbShardedClusterTest {
         assertThat(read.get().markerVersions()).isPresent();
     }
 
+    @Test
+    void refuses_a_read_in_a_callers_transaction_with_the_default_transaction_options_through_a_mongos_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        inTransactionThatRollsBack(TransactionOptions.builder().build(), () -> {
+            read.set(catchThrowable(() -> transactionalStore.read(TICKETS_OF_K1)));
+            exists.set(catchThrowable(() -> transactionalStore.exists(TICKETS_OF_K1)));
+            count.set(catchThrowable(() -> transactionalStore.count(TICKETS_OF_K1)));
+        });
+
+        assertThat(read.get()).as("A read through a mongos in a transaction without read concern snapshot reads each shard at its own point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(transactionalStore.read(DcbCriteria.all()).events()).as("The refused reads stored nothing").isEmpty();
+    }
+
     private void inTransactionThatRollsBack(Runnable body) {
+        inTransactionThatRollsBack(SNAPSHOT_AND_MAJORITY, body);
+    }
+
+    private void inTransactionThatRollsBack(TransactionOptions options, Runnable body) {
         try (ClientSession session = transactionalClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(options);
             ClientSessionHolder.set(session);
             try {
                 body.run();

@@ -41,6 +41,7 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.tck.eventstore.reactor.BlockingEventStoreOverReactive;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
@@ -121,7 +122,7 @@ class ReactorMongoEventStoreDcbTokenCheckTest {
         DcbConsistencyToken read = eventStore.read(BOUNDARY_A).consistencyToken();
         Map<String, MarkerObservation> markers = new HashMap<>(read.markers());
         markers.put("tag:account:other", MarkerObservation.absent());
-        DcbConsistencyToken withExtraKey = DcbConsistencyToken.of(BOUNDARY_A, read.version(), markers);
+        DcbConsistencyToken withExtraKey = DcbConsistencyToken.of(BOUNDARY_A, read.version(), markers).withProvenance(readByThisStore());
         CloudEvent event = taggedEvent("Deposited", ACCOUNT_A);
 
         assertThatThrownBy(() -> eventStore.append(List.of(event), failIfEventsMatch(withExtraKey)))
@@ -137,7 +138,7 @@ class ReactorMongoEventStoreDcbTokenCheckTest {
 
     @Test
     void refuses_a_token_made_with_a_version_only_for_criteria_with_marker_keys_although_no_marker_exists_and_appends_nothing() {
-        DcbConsistencyToken versionOnly = DcbConsistencyToken.of(BOUNDARY_A, 0);
+        DcbConsistencyToken versionOnly = DcbConsistencyToken.of(BOUNDARY_A, 0).withProvenance(readByThisStore());
         CloudEvent event = taggedEvent("Deposited", ACCOUNT_A);
 
         assertThatThrownBy(() -> eventStore.append(List.of(event), failIfEventsMatch(versionOnly)))
@@ -249,6 +250,11 @@ class ReactorMongoEventStoreDcbTokenCheckTest {
                         + "and another element at version 100 for k2. The key, the epoch and the version have to be one element "
                         + "of mv, or the 100 of k2 would count as a version of k1 above the token's")
                 .doesNotThrowAnyException();
+    }
+
+    // Where a read on this store says it ran, so a token is refused for its markers and not for the store it came from
+    private static DcbTokenProvenance.Owned readByThisStore() {
+        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(connectionString().getDatabase(), "events"));
     }
 
     private static ConnectionString connectionString() {

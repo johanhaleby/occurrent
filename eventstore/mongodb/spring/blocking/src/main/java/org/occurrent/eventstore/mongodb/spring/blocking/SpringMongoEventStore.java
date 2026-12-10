@@ -65,6 +65,7 @@ import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerVersionsDocuments;
 import org.occurrent.eventstore.mongodb.dcb.internal.MarkerVersionsReadFailures;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTagsIndexCheck;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.eventstore.mongodb.dcb.internal.PositionDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage;
 import org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.WriteContext;
@@ -158,6 +159,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private final MongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
+    private final String namespace;
     private final String dcbPositionCollectionName;
     private final String dcbCheckpointCollectionName;
     private final TimeRepresentation timeRepresentation;
@@ -185,6 +187,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
         this.eventStoreCollectionName = config.eventStoreCollectionName;
+        this.namespace = DcbTokenProvenance.namespace(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getName(), eventStoreCollectionName);
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
         this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionTemplate = config.transactionTemplate;
@@ -309,15 +312,51 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
+        ClientSession before = callerTransactionSession();
+        DcbTokenProvenance.Generation generation = before == null ? null : readableTransaction(before);
+        DcbEventStream stream = options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
+        // With no transaction bound before the read, one the template bound for its first command is the one it read in.
+        // The token holds what the caller's transaction saw, so it can only be used in that transaction.
+        ClientSession after = callerTransactionSession();
+        return DcbTokenProvenance.stamped(stream, namespace, generation, after == null ? null : readableTransaction(after));
     }
 
+    // The session of the transaction bound for this store's database factory, which the template's commands run in, or
+    // null when none with a transaction in force is bound. It binds nothing.
+    private @Nullable ClientSession callerTransactionSession() {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            return null;
+        }
+        Object holder = TransactionSynchronizationManager.getResource(mongoTemplate.getMongoDatabaseFactory());
+        Object session = holder == null ? null : DcbTokenProvenance.sessionOfSpringResourceHolder(holder);
+        return session instanceof ClientSession clientSession && clientSession.hasActiveTransaction() ? clientSession : null;
+    }
+
+    private DcbTokenProvenance.Generation readableTransaction(ClientSession session) {
+        DcbTokenProvenance.requireReadableTransaction(session.getTransactionOptions(), deployment);
+        return DcbTokenProvenance.Generation.of(session);
+    }
+
+    // Also the full read a read with versions falls back to
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options) {
+        ClientSession caller = callerTransactionSession();
+        if (caller != null) {
+            return readInCallerTransaction(caller, criteria, options);
+        }
         // With synchronization active the template reads in the session bound to it, or binds one, so only a read without synchronization needs a session of its own
         if (deployment == MongoDeployment.MONGOS && !TransactionSynchronizationManager.isSynchronizationActive()) {
             return readInOwnSession(criteria, options);
         }
-        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, mongoTemplate), this::currentPosition, mongoTemplate, queryOptions);
+        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, mongoTemplate), this::currentPosition, mongoTemplate, queryOptions, false);
+    }
+
+    // The markers, the counter and the events are read in the session of the caller's transaction itself, not wherever
+    // the template's session synchronization would send them. The explicit bounds alone select, so the transaction reads
+    // back its own events, whose positions are above the counter it read.
+    private DcbEventStream readInCallerTransaction(ClientSession session, DcbCriteria criteria, DcbReadOptions options) {
+        MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
+        sessionTemplate.setSessionSynchronization(NEVER);
+        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, sessionTemplate), () -> positionOf(sessionTemplate), sessionTemplate, queryOptions, true);
     }
 
     private DcbEventStream readInOwnSession(DcbCriteria criteria, DcbReadOptions options) {
@@ -329,19 +368,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             if (mongoTemplate.hasReadPreference()) {
                 sessionTemplate.setReadPreference(mongoTemplate.getReadPreference());
             }
-            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, sessionTemplate), () -> positionOf(sessionTemplate), sessionTemplate, queryOptions);
+            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, sessionTemplate), () -> positionOf(sessionTemplate), sessionTemplate, queryOptions, false);
         }
     }
 
     // The token, the head, the template and the query options are passed in so a catch-up read scope, or a read in a session
     // the store opened, can read all of them through that session
-    private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken, LongSupplier currentPosition, MongoTemplate template, Function<Query, Query> readQueryOptions) {
+    private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken, LongSupplier currentPosition, MongoTemplate template, Function<Query, Query> readQueryOptions, boolean inCallerTransaction) {
         // Snapshot the consistency token BEFORE reading the events. If an append commits between these two reads, the
         // events may include it while the token does not, which only makes a later conditional append over-cautious (a
         // false conflict that retries) rather than miss the conflict.
         DcbConsistencyToken readToken = consistencyToken.get();
         long highWatermark = currentPosition.getAsLong();
-        long readUpTo = readUpTo(highWatermark, template);
+        long readUpTo = inCallerTransaction ? Long.MAX_VALUE : readUpTo(highWatermark, template);
         long upperBound = Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
         Query mongoQuery = toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound);
         boolean backward = options.direction() == DcbReadOptions.Direction.BACKWARD;
@@ -576,6 +615,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
+        requireReadableCallerTransaction();
         return mongoTemplate.exists(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options))), eventStoreCollectionName);
     }
 
@@ -584,7 +624,16 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
+        requireReadableCallerTransaction();
         return mongoTemplate.count(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options))), eventStoreCollectionName);
+    }
+
+    // A count or an existence check in a caller's transaction reads in it, so it takes the same transaction a read does
+    private void requireReadableCallerTransaction() {
+        ClientSession caller = callerTransactionSession();
+        if (caller != null) {
+            readableTransaction(caller);
+        }
     }
 
     private long lowerBound(DcbReadOptions options) {
@@ -790,7 +839,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority);
+            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority, false), new DcbTokenProvenance.Owned(namespace));
         }
 
         @Override
@@ -824,6 +873,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         Set<Tag> placementTags = conditionTags.isEmpty() ? DcbMarkerModel.tagsOf(eventsToAppend) : conditionTags;
         String streamId = requireNonNull(dcbStreamIdGenerator.generateStreamId(placementTags), "DcbStreamIdGenerator returned a null stream id");
 
+        // Before the reservation, so a token this append can't use costs no positions
+        requireUsableToken(condition);
         // Reserve the position block once, before the transaction body, outside the append's transaction and any
         // caller's. MongoDB serializes the counter findAndModify as one atomic document update without a transaction
         // conflict, and the block is reused across transient-transaction-error retries. A doomed or condition-failed
@@ -864,8 +915,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return joinsATransaction ? action.get() : retry.execute(action);
     }
 
+    // A token read in a caller's transaction can only be used in that transaction, which the append checks before it reserves
+    // positions and again in the transaction it writes in, before it writes
+    private void requireUsableToken(@Nullable DcbAppendCondition condition) {
+        if (condition != null) {
+            condition.consistencyToken().ifPresent(token -> {
+                ClientSession session = callerTransactionSession();
+                DcbTokenProvenance.requireUsable(token, namespace, session == null ? null : DcbTokenProvenance.Generation.of(session));
+            });
+        }
+    }
+
     private DcbAppendResult appendDcbInTransaction(String streamId, List<CloudEvent> eventsToAppend, @Nullable DcbAppendCondition condition, long firstPosition, long lastPosition, AppendId appendId) {
         return requireNonNull(transactionTemplate.execute(transactionStatus -> {
+            requireUsableToken(condition);
             long currentStreamVersion = currentStreamVersion(streamId);
             // The same stripe for every event and every attempt of this append, since the append id is created once
             int stripe = DcbMarkerModel.stripeOf(appendId, spreadTypeMarkerWrites);

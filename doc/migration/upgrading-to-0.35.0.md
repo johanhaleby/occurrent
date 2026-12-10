@@ -114,7 +114,8 @@ other sections compile fine and behave differently, so read them first.
   A `DcbAppendCondition` with a token read with other criteria throws `IllegalArgumentException`, on every store. A
   token value saved under 0.34.0 isn't valid. **Breaks the build** if you create a token, call
   `new DcbEventStream(events, head)` or `new DcbDomainEventStream(events, head)`, or call `value()`, which a
-  `DcbEventStore` of your own usually does.
+  `DcbEventStore` of your own usually does. On MongoDB, a token read in a transaction of yours works only in that
+  transaction, and an append anywhere else throws `IllegalStateException`.
 - [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). On MongoDB, sharing a type
   with a criteria item that has tags is no longer a reason for a condition to refuse.
 - [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
@@ -2484,8 +2485,8 @@ The store doesn't make a read in a transaction or session of yours wait, as befo
 counter and the events in that session, and so does one in a transaction that `SpringTransactionExecutor` or
 `SpringReactiveTransactionExecutor` opened. That includes a read while transaction synchronization is active, since the
 template then reads in the session bound there, or binds one. On `MongoEventStore`, a read with a session bound in
-`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers and the counter outside that
-session and only the events in it, as 0.34.0 did. No test checks whether such a read can miss the event. A read with `withVersions()`
+`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers, the counter and the events in
+that session's transaction. 0.34.0 read the markers and the counter outside that session. A read with `withVersions()`
 doesn't miss it when its stream reports `markerVersions()`, because it read the markers and the events in one snapshot
 transaction. On a replica set the read is the same as before.
 
@@ -2497,6 +2498,38 @@ held across the prune. A type has eight marker documents, `marker:type:<type>` a
 
 A `DcbEventStore` of your own needs no change, and `DcbConsistencyToken.of(criteria, version)` keeps working for it.
 A MongoDB store throws `IllegalArgumentException` for a token built that way.
+
+### Where a token works on MongoDB
+
+A MongoDB store accepts only a token that one of its own reads returned. It throws `IllegalArgumentException` for a
+token made with `DcbConsistencyToken.of(..)` and for a token read from a store on another database or event collection.
+
+A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
+committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
+these cases throws `IllegalStateException` before it reserves a position, and appends nothing:
+
+- after the transaction committed or aborted, with no transaction of yours
+- in another transaction, also one on the same session
+
+The store checks this before it reserves a position and again before it writes, also when the token holds no markers.
+A token read outside any transaction of yours works in any transaction on the same store, as before.
+
+This affects code that reads in one transaction and appends in a later one, for example a read in one
+`TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
+any transaction of yours.
+
+In a transaction of yours, a DCB `read`, `exists` and `count` also return the events the transaction appended. Those
+events have positions above the position counter the read saw, so they're above the head the stream reports, and a
+read that pages on from that head can return them again. The explicit bounds, direction, skip and limit of
+`DcbReadOptions` still apply.
+
+On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
+has no transaction, or when its transaction doesn't read from the primary. On every MongoDB store, a read in a
+transaction of yours through a mongos throws `IllegalStateException` unless the transaction uses read concern `snapshot`
+and write concern `majority`, so every shard is read at the same point in time. Set them on the transaction options,
+for example `TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()`.
+On a replica set the store accepts any read concern, because a transaction there reads every collection at one point in
+time.
 
 ## An append on MongoDB waits for majority on its position reservation
 

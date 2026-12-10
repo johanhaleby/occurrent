@@ -16,8 +16,13 @@
 
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -83,6 +88,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     private static final String ENROLLED = "StudentEnrolledInCourse";
     private static final String CONCERT_K1 = "concert:k1";
     private static final DcbCriteria TICKETS_OF_K1 = DcbCriteria.type(TICKET_SOLD).tags(tag(CONCERT_K1));
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     @Container
     private static final MongoDBContainer mongos =
@@ -97,6 +103,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     private MongoTransactionManager transactionManager;
     private SpringMongoEventStore transactionalStore;
     private final AtomicBoolean recordingCommands = new AtomicBoolean();
+    private final AtomicBoolean sessionsAtSnapshot = new AtomicBoolean();
     private final Queue<BsonDocument> commands = new ConcurrentLinkedQueue<>();
 
     @BeforeEach
@@ -117,8 +124,15 @@ class SpringMongoEventStoreDcbShardedClusterTest {
                 .applyConnectionString(new ConnectionString(mongos.getConnectionString()))
                 .addCommandListener(commandRecorder)
                 .build());
-        databaseFactory = new SimpleMongoClientDatabaseFactory(transactionalClient, database);
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        databaseFactory = new SimpleMongoClientDatabaseFactory(transactionalClient, database) {
+            @Override
+            public ClientSession getSession(ClientSessionOptions options) {
+                return super.getSession(sessionsAtSnapshot.get()
+                        ? ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build()
+                        : options);
+            }
+        };
+        transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         transactionalStore = new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -220,9 +234,8 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
-                .as("the snapshot transaction of the read runs in a session of its own")
-                .isNotEmpty()
-                .doesNotContain(sessionOfTheTransaction);
+                .as("the snapshot transaction of the read runs in a session of its own, beside the caller's transaction that runs at snapshot too")
+                .anySatisfy(lsid -> assertThat(lsid).isNotEqualTo(sessionOfTheTransaction));
     }
 
     @Test
@@ -264,7 +277,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
                 .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))))
                 .as("the read runs in a snapshot transaction beside the one it binds")
                 .isNotEmpty()
-                .doesNotContain(boundTransaction);
+                .anySatisfy(transaction -> assertThat(transaction).isNotEqualTo(boundTransaction));
     }
 
     @Test
@@ -281,6 +294,26 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         assertThat(read.get().markerVersions()).isPresent();
     }
 
+    @Test
+    void refuses_a_read_in_a_callers_transaction_with_the_default_transaction_options_through_a_mongos_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        new TransactionTemplate(new MongoTransactionManager(databaseFactory)).executeWithoutResult(status -> {
+            read.set(catchThrowable(() -> transactionalStore.read(TICKETS_OF_K1)));
+            exists.set(catchThrowable(() -> transactionalStore.exists(TICKETS_OF_K1)));
+            count.set(catchThrowable(() -> transactionalStore.count(TICKETS_OF_K1)));
+            status.setRollbackOnly();
+        });
+
+        assertThat(read.get()).as("A read through a mongos in a transaction without read concern snapshot reads each shard at its own point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(transactionalStore.read(DcbCriteria.all()).events()).as("The refused reads stored nothing").isEmpty();
+    }
+
     private void inTransactionThatRollsBack(Runnable body) {
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
             try {
@@ -294,7 +327,12 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     private void inScopeWithoutTransaction(Runnable body) {
         TransactionTemplate supports = new TransactionTemplate(transactionManager);
         supports.setPropagationBehavior(TransactionDefinition.PROPAGATION_SUPPORTS);
-        supports.executeWithoutResult(status -> body.run());
+        sessionsAtSnapshot.set(true);
+        try {
+            supports.executeWithoutResult(status -> body.run());
+        } finally {
+            sessionsAtSnapshot.set(false);
+        }
     }
 
     private static Document hello(String database) {

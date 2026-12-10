@@ -16,10 +16,15 @@
 
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
+import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -86,6 +91,7 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
     private static final String ENROLLED = "StudentEnrolledInCourse";
     private static final String CONCERT_K1 = "concert:k1";
     private static final DcbCriteria TICKETS_OF_K1 = DcbCriteria.type(TICKET_SOLD).tags(tag(CONCERT_K1));
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     @Container
     private static final MongoDBContainer mongos =
@@ -100,6 +106,7 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
     private ReactiveMongoTransactionManager transactionManager;
     private ReactorMongoEventStore transactionalStore;
     private final AtomicBoolean recordingCommands = new AtomicBoolean();
+    private final AtomicBoolean sessionsAtSnapshot = new AtomicBoolean();
     private final Queue<BsonDocument> commands = new ConcurrentLinkedQueue<>();
 
     @BeforeEach
@@ -120,8 +127,15 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
                 .applyConnectionString(new ConnectionString(mongos.getConnectionString()))
                 .addCommandListener(commandRecorder)
                 .build());
-        databaseFactory = new SimpleReactiveMongoDatabaseFactory(transactionalClient, database);
-        transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        databaseFactory = new SimpleReactiveMongoDatabaseFactory(transactionalClient, database) {
+            @Override
+            public Mono<ClientSession> getSession(ClientSessionOptions options) {
+                return super.getSession(sessionsAtSnapshot.get()
+                        ? ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build()
+                        : options);
+            }
+        };
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         transactionalStore = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -220,9 +234,8 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
-                .as("the snapshot transaction of the read runs in a session of its own")
-                .isNotEmpty()
-                .doesNotContain(sessionOfTheTransaction);
+                .as("the snapshot transaction of the read runs in a session of its own, beside the caller's transaction that runs at snapshot too")
+                .anySatisfy(lsid -> assertThat(lsid).isNotEqualTo(sessionOfTheTransaction));
     }
 
     @Test
@@ -262,7 +275,7 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
                 .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))))
                 .as("the read runs in a snapshot transaction beside the one it binds")
                 .isNotEmpty()
-                .doesNotContain(boundTransaction);
+                .anySatisfy(transaction -> assertThat(transaction).isNotEqualTo(boundTransaction));
     }
 
     @Test
@@ -279,6 +292,27 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
         assertThat(read.get().markerVersions()).isPresent();
     }
 
+    @Test
+    void refuses_a_read_in_a_callers_transaction_with_the_default_transaction_options_through_a_mongos_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        TransactionalOperator.create(new ReactiveMongoTransactionManager(databaseFactory)).execute(status -> {
+            status.setRollbackOnly();
+            return transactionalStore.read(TICKETS_OF_K1).doOnError(read::set).onErrorResume(e -> Mono.empty())
+                    .then(transactionalStore.exists(TICKETS_OF_K1, DcbReadOptions.fromBeginning()).doOnError(exists::set).onErrorResume(e -> Mono.empty()))
+                    .then(transactionalStore.count(TICKETS_OF_K1, DcbReadOptions.fromBeginning()).doOnError(count::set).onErrorResume(e -> Mono.empty()))
+                    .then();
+        }).then().block();
+
+        assertThat(read.get()).as("A read through a mongos in a transaction without read concern snapshot reads each shard at its own point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(transactionalStore.read(DcbCriteria.all()).block().events()).as("The refused reads stored nothing").isEmpty();
+    }
+
     private void append(String id) {
         transactionalStore.append(List.of(taggedEventWithId(id, TICKET_SOLD, CONCERT_K1))).block();
     }
@@ -291,7 +325,9 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
     }
 
     private <T> Mono<T> inScopeWithoutTransaction(Mono<T> body) {
-        return TransactionalOperator.create(transactionManager, new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_SUPPORTS)).transactional(body);
+        return TransactionalOperator.create(transactionManager, new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_SUPPORTS)).transactional(body)
+                .doOnSubscribe(subscription -> sessionsAtSnapshot.set(true))
+                .doFinally(signal -> sessionsAtSnapshot.set(false));
     }
 
     private static Document hello(String database) {

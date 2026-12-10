@@ -1,0 +1,374 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.eventstore.mongodb.spring.reactor;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoException;
+import com.mongodb.reactivestreams.client.MongoClient;
+import com.mongodb.reactivestreams.client.MongoClients;
+import io.cloudevents.CloudEvent;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbEventStream;
+import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.testing.mongodb.OccurrentMongoFlush;
+import org.occurrent.testsupport.mongodb.MongoTestDatabase;
+import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
+import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.transaction.reactive.TransactionalOperator;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
+
+/**
+ * Which transaction a consistency token from a read in a caller's reactive transaction can be used in on the reactor
+ * store. The read reads the markers, the counter and the events in the session of the transaction bound in the subscriber's
+ * context for the store's database, so the token holds what that transaction saw, and it can only be used in that same
+ * transaction. An append in any other transaction, or with no transaction, is refused before it reserves a position, and
+ * so is a token that no read on this store returned.
+ * <p>
+ * Also what the read sees in the transaction, which is its own events above the position counter it read.
+ */
+@Testcontainers
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class ReactorMongoEventStoreDcbTransactionIdentityTest {
+
+    private static final String DEPOSITED = "Deposited";
+    private static final String ACCOUNT_A = "account:a1";
+    private static final String ACCOUNT_B = "account:b1";
+    private static final DcbCriteria BOUNDARY_A = DcbCriteria.tags(tag(ACCOUNT_A));
+    private static final DcbCriteria BOUNDARY_B = DcbCriteria.tags(tag(ACCOUNT_B));
+    private static final int TIMEOUT_SECONDS = 30;
+    private static final Duration TIMEOUT = Duration.ofSeconds(TIMEOUT_SECONDS);
+
+    @Container
+    private static final MongoDBContainer mongoDBContainer =
+            ReplicaSetReadyMongoDBContainer.withDefaultVersion().withReuse(true);
+
+    @RegisterExtension
+    OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
+
+    private MongoClient client;
+    private TransactionalOperator callersTransaction;
+    private ReactorMongoEventStore store;
+    private ReactorMongoEventStore storeOnAnotherCollection;
+
+    @BeforeEach
+    void create_the_event_stores() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
+        client = MongoClients.create(connectionString);
+        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(client, connectionString.getDatabase());
+        ReactiveMongoTransactionManager transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        callersTransaction = TransactionalOperator.create(transactionManager);
+        store = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config("events", transactionManager));
+        storeOnAnotherCollection = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config("other-events", transactionManager));
+    }
+
+    @AfterEach
+    void close_the_client() {
+        client.close();
+    }
+
+    @Test
+    void appends_with_the_token_of_a_read_in_the_same_transaction() {
+        Throwable failure = catchThrowable(() -> committing(() -> store.read(BOUNDARY_A)
+                .flatMap(stream -> store.append(List.of(taggedEventWithId("deposited", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken())))));
+
+        assertThat(failure).as("The token holds what this transaction saw, so the append in the same transaction can use it").isNull();
+        assertThat(idsOf(read(BOUNDARY_A).events())).as("The transaction committed its append").containsExactly("deposited");
+    }
+
+    @Test
+    void refuses_the_token_of_a_read_in_a_transaction_that_committed_when_no_transaction_is_bound_and_appends_nothing() {
+        append("seed");
+        AtomicReference<DcbConsistencyToken> token = new AtomicReference<>();
+        committing(() -> store.read(BOUNDARY_A).doOnNext(stream -> token.set(stream.consistencyToken())));
+        long eventsBefore = count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("late", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token.get())).block(TIMEOUT))
+                .as("The token holds what a transaction saw that has ended, so an append outside any transaction can't use it")
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("read in a caller's transaction");
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_the_token_of_a_read_in_a_transaction_in_a_second_transaction_and_appends_nothing() {
+        AtomicReference<DcbConsistencyToken> token = new AtomicReference<>();
+        committing(() -> store.read(BOUNDARY_A).doOnNext(stream -> token.set(stream.consistencyToken())));
+        long eventsBefore = count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        assertThatThrownBy(() -> committing(() -> store.append(List.of(taggedEventWithId("next", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token.get()))))
+                .as("The transaction that read has ended, and the one that appends is another")
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("another");
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_a_token_made_with_of_although_it_holds_the_markers_a_read_returned_and_appends_nothing() {
+        append("seed");
+        DcbConsistencyToken read = read(BOUNDARY_A).consistencyToken();
+        DcbConsistencyToken made = DcbConsistencyToken.of(read.criteria(), read.version(), read.markers());
+        assertThat(made.markers()).as("The control of the refusal below: the token holds markers").isNotEmpty();
+        long eventsBefore = count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("made", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(made)).block(TIMEOUT))
+                .as("The store can't tell where a token made with of() was read, so it refuses it however much it holds")
+                .isExactlyInstanceOf(IllegalArgumentException.class);
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_a_token_made_with_of_and_no_markers_and_appends_nothing() {
+        long counterBefore = counter();
+        DcbConsistencyToken noMarkers = DcbConsistencyToken.of(DcbCriteria.all(), 0, Map.of());
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("made", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(noMarkers)).block(TIMEOUT))
+                .as("A token with no markers is as unknown to the store as any other made with of()")
+                .isExactlyInstanceOf(IllegalArgumentException.class);
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isZero();
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_a_token_read_from_a_store_on_another_event_collection_and_appends_nothing() {
+        long counterBefore = counter();
+        DcbConsistencyToken fromAnotherCollection = storeOnAnotherCollection.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("other", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(fromAnotherCollection)).block(TIMEOUT))
+                .as("The markers of the other collection say nothing about the events of this one")
+                .isExactlyInstanceOf(IllegalArgumentException.class);
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isZero();
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void reads_its_own_events_above_the_position_counter_it_read_in_the_transaction() {
+        append("seed");
+        AtomicReference<List<String>> read = new AtomicReference<>();
+
+        // The first read starts the snapshot of the transaction, so the counter it reads is the one from before the append reserves positions
+        aborting(() -> store.read(BOUNDARY_A).then(Mono.defer(() -> store.append(List.of(taggedEventWithId("own1", DEPOSITED, ACCOUNT_A), taggedEventWithId("own2", DEPOSITED, ACCOUNT_A)))))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A)))
+                .doOnNext(stream -> read.set(idsOf(stream.events()))));
+
+        assertThat(read.get()).as("The transaction reads the event it appended before the read").containsExactly("seed", "own1", "own2");
+    }
+
+    @Test
+    void reads_its_own_events_between_explicit_positions_in_the_transaction() {
+        append("seed");
+        long seedPosition = read(BOUNDARY_A).highestEventPosition();
+        AtomicReference<List<String>> after = new AtomicReference<>();
+        AtomicReference<List<String>> between = new AtomicReference<>();
+
+        // The first read starts the snapshot of the transaction, so the counter it reads is the one from before the append reserves positions
+        aborting(() -> store.read(BOUNDARY_A).then(Mono.defer(() -> store.append(List.of(taggedEventWithId("own1", DEPOSITED, ACCOUNT_A), taggedEventWithId("own2", DEPOSITED, ACCOUNT_A)))))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A, DcbReadOptions.afterPosition(seedPosition))))
+                .doOnNext(stream -> after.set(idsOf(stream.events())))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A, DcbReadOptions.between(seedPosition, seedPosition + 1_000))))
+                .doOnNext(stream -> between.set(idsOf(stream.events()))));
+
+        assertThat(after.get()).as("After the position of the seed event").containsExactly("own1", "own2");
+        assertThat(between.get()).as("Between two explicit positions").containsExactly("own1", "own2");
+    }
+
+    @Test
+    void reads_its_own_events_page_by_page_in_the_transaction() {
+        append("seed");
+        AtomicReference<List<String>> middle = new AtomicReference<>();
+        AtomicReference<List<String>> last = new AtomicReference<>();
+        AtomicReference<List<String>> backwards = new AtomicReference<>();
+
+        // The first read starts the snapshot of the transaction, so the counter it reads is the one from before the append reserves positions
+        aborting(() -> store.read(BOUNDARY_A).then(Mono.defer(() -> store.append(List.of(taggedEventWithId("own1", DEPOSITED, ACCOUNT_A), taggedEventWithId("own2", DEPOSITED, ACCOUNT_A), taggedEventWithId("own3", DEPOSITED, ACCOUNT_A)))))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().skip(1).limit(2))))
+                .doOnNext(stream -> middle.set(idsOf(stream.events())))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().skip(3).limit(2))))
+                .doOnNext(stream -> last.set(idsOf(stream.events())))
+                .then(Mono.defer(() -> store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().backwards().limit(1))))
+                .doOnNext(stream -> backwards.set(idsOf(stream.events()))));
+
+        assertThat(middle.get()).as("The second and third event, with skip and limit").containsExactly("own1", "own2");
+        assertThat(last.get()).as("The last page, which holds an event above the counter").containsExactly("own3");
+        assertThat(backwards.get()).as("The last event, read backwards").containsExactly("own3");
+    }
+
+    @Test
+    void finds_and_counts_its_own_events_in_the_transaction() {
+        AtomicReference<Boolean> existsBefore = new AtomicReference<>();
+        AtomicReference<Long> countBefore = new AtomicReference<>();
+        AtomicReference<Boolean> existsAfter = new AtomicReference<>();
+        AtomicReference<Long> countAfter = new AtomicReference<>();
+
+        aborting(() -> store.exists(BOUNDARY_B).doOnNext(existsBefore::set)
+                .then(Mono.defer(() -> store.count(BOUNDARY_B))).doOnNext(countBefore::set)
+                .then(Mono.defer(() -> store.append(List.of(taggedEventWithId("own1", DEPOSITED, ACCOUNT_B), taggedEventWithId("own2", DEPOSITED, ACCOUNT_B)))))
+                .then(Mono.defer(() -> store.exists(BOUNDARY_B))).doOnNext(existsAfter::set)
+                .then(Mono.defer(() -> store.count(BOUNDARY_B))).doOnNext(countAfter::set));
+
+        assertThat(existsBefore.get()).as("Before the append").isFalse();
+        assertThat(countBefore.get()).as("Before the append").isZero();
+        assertThat(existsAfter.get()).as("exists reads the events the transaction appended").isTrue();
+        assertThat(countAfter.get()).as("count reads the events the transaction appended").isEqualTo(2);
+    }
+
+    @Test
+    void refuses_an_append_in_a_transaction_after_a_matching_event_committed_outside_it_since_its_read_and_stores_none_of_its_events() {
+        CountDownLatch transactionRead = new CountDownLatch(1);
+        CountDownLatch outsideCommitted = new CountDownLatch(1);
+        Mono<Void> outside = Mono.fromRunnable(() -> awaitLatch(transactionRead))
+                .then(Mono.defer(() -> store.append(List.of(taggedEventWithId("outside", DEPOSITED, ACCOUNT_A)))))
+                .doOnSuccess(result -> outsideCommitted.countDown())
+                .subscribeOn(Schedulers.boundedElastic())
+                .then();
+        outside.subscribe();
+
+        Throwable failure = catchThrowable(() -> aborting(() -> store.read(BOUNDARY_A)
+                .flatMap(stream -> Mono.<Void>fromRunnable(transactionRead::countDown)
+                        .then(Mono.fromRunnable(() -> awaitLatch(outsideCommitted)).subscribeOn(Schedulers.boundedElastic()))
+                        .then(Mono.defer(() -> store.append(List.of(taggedEventWithId("inside", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken())))))));
+
+        assertThat(failure)
+                .as("A matching event committed after the transaction read, so the append in the caller's transaction conflicts with it, "
+                        + "and the store leaves the transient error to the caller's transaction, which retries it")
+                .isNotNull();
+        assertThat(causeChainOf(failure)).as("the conflict is labelled transient, as MongoDB labels a write conflict in a transaction")
+                .anySatisfy(cause -> assertThat(cause).isInstanceOfSatisfying(MongoException.class,
+                        e -> assertThat(e.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)).isTrue()));
+        assertThat(idsOf(read(DcbCriteria.all()).events())).as("Only the event committed outside the transaction is stored").containsExactly("outside");
+    }
+
+    @Test
+    void reads_again_after_an_aborted_transaction_and_appends_with_the_token_of_the_new_read_but_refuses_the_one_of_the_aborted() {
+        AtomicReference<DcbConsistencyToken> abortedToken = new AtomicReference<>();
+        aborting(() -> store.read(BOUNDARY_A)
+                .doOnNext(stream -> abortedToken.set(stream.consistencyToken()))
+                .flatMap(stream -> store.append(List.of(taggedEventWithId("aborted", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken()))));
+        assertThat(count(DcbCriteria.all())).as("The aborted transaction stored nothing").isZero();
+        AtomicReference<Throwable> refusal = new AtomicReference<>();
+
+        Throwable failure = catchThrowable(() -> committing(() -> store.read(BOUNDARY_A)
+                .flatMap(newRead -> store.append(List.of(taggedEventWithId("reused", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(abortedToken.get())).then()
+                        .onErrorResume(IllegalStateException.class, e -> {
+                            refusal.set(e);
+                            return Mono.empty();
+                        })
+                        .then(Mono.defer(() -> store.append(List.of(taggedEventWithId("again", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(newRead.consistencyToken())))))));
+
+        assertThat(refusal.get()).as("The token of the aborted transaction holds what that transaction saw, and the new one is another transaction").isNotNull();
+        assertThat(failure).as("The token of the new read is the one of this transaction").isNull();
+        assertThat(idsOf(read(DcbCriteria.all()).events())).containsExactly("again");
+    }
+
+    private void committing(Supplier<Mono<?>> body) {
+        callersTransaction.execute(status -> body.get().then()).then().block(TIMEOUT);
+    }
+
+    private void aborting(Supplier<Mono<?>> body) {
+        callersTransaction.execute(status -> {
+            status.setRollbackOnly();
+            return body.get().then();
+        }).then().block(TIMEOUT);
+    }
+
+    private void append(String id) {
+        store.append(List.of(taggedEventWithId(id, DEPOSITED, ACCOUNT_A))).block(TIMEOUT);
+    }
+
+    private DcbEventStream read(DcbCriteria criteria) {
+        return store.read(criteria).block(TIMEOUT);
+    }
+
+    private long count(DcbCriteria criteria) {
+        return store.count(criteria).block(TIMEOUT);
+    }
+
+    private long counter() {
+        return read(DcbCriteria.all()).lastSequencePosition();
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).as("The other side reached its latch in time").isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static List<Throwable> causeChainOf(Throwable failure) {
+        List<Throwable> chain = new ArrayList<>();
+        for (Throwable t = failure; t != null && !chain.contains(t); t = t.getCause()) {
+            chain.add(t);
+        }
+        return chain;
+    }
+
+    private static List<String> idsOf(List<CloudEvent> events) {
+        return events.stream().map(CloudEvent::getId).toList();
+    }
+
+    private static EventStoreConfig config(String collection, ReactiveMongoTransactionManager transactionManager) {
+        return new EventStoreConfig.Builder()
+                .eventStoreCollectionName(collection)
+                .transactionConfig(transactionManager)
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .build();
+    }
+}
