@@ -6015,10 +6015,9 @@ A call from code outside every feed, such as the startup code that runs `catchUp
 - The calls asked for this way on one target run in the order they were made, from any thread. A `goLive()` asked for
   after a `catchUp()` on the same target runs once that catch-up has ended, so the history is replayed before the
   target goes live.
-- A call whose fold has not returned holds up the calls made after it on that target, and on no other feed. Once it
-  has held them up for 10 seconds, and no call was made on that target in those 10 seconds, the calls behind it whose
-  folds have returned are given up without running and logged at `ERROR`.
-  The call whose fold had not returned runs once that fold returns. A call that a `stopCatchUp()` or a failed catch-up
+- A call whose fold has not returned holds up the calls made after it on that target, and on no other feed. Each call
+  behind it whose fold has returned is given up without running and logged at `ERROR` once 10 seconds have passed
+  since that call was made, and a call made later doesn't change that time. The call whose fold had not returned runs once that fold returns. A call that a `stopCatchUp()` or a failed catch-up
   has ended holds up nothing, even while its fold runs.
 
 ### What to do
@@ -6029,8 +6028,8 @@ catch-up failed, check `refusesPermanently()`.
 
 Don't wait in a fold for a catch-up that a fold on another thread asked for on the same target. When your fold asked
 for one on that target earlier, the other call runs only after your fold returns, or once a `stopCatchUp()` made
-between the two calls has ended your fold's call. Otherwise it is given up, at the earliest 10 seconds after it was
-made.
+between the two calls has ended your fold's call. Otherwise it is given up once 10 seconds have passed since it was
+made and its own fold has returned.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
 fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).

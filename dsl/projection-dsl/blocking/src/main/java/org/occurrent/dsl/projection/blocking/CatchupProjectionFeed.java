@@ -450,10 +450,10 @@ public final class CatchupProjectionFeed<E> {
      * of the calls just before it when its code has returned before the catch-up marker is read for that replay, and a
      * call on another thread can return before it has run. A {@link #goLive()} asked for this way after the call, on
      * any thread, runs once this catch-up has ended, so the history is replayed before this feed goes live. A call
-     * whose code has not returned holds up the calls made after it on this feed, and no other feed. Once it has held
-     * them up for 10 seconds, and no call was made on this feed in those 10 seconds, the calls behind it whose code has
-     * returned are given up without running, an error is logged, and a later
-     * {@code catchUp()} or {@link #goLive()} asks again. The call whose code had not returned runs once that code
+     * whose code has not returned holds up the calls made after it on this feed, and no other feed. Each call behind
+     * it whose code has returned is given up without running once 10 seconds have passed since that call was made,
+     * and a call made later doesn't change that time. An error is logged, and a later {@code catchUp()} or
+     * {@link #goLive()} asks again. The call whose code had not returned runs once that code
      * returns. A call that a {@link #stopCatchUp()} or a failed catch-up has ended, as the next paragraph describes,
      * holds up nothing, even while its code has not returned.
      * <p>
@@ -647,8 +647,9 @@ public final class CatchupProjectionFeed<E> {
      * failure of a catch-up on this feed is not thrown to it. A {@link #stopCatchUp()} called after the call and
      * before this feed goes live keeps the call from taking this feed live. When a {@link #catchUp()} was asked for
      * this way before the call, on any thread, this feed goes live only once that catch-up has ended. When the code
-     * that asked for that catch-up has not returned 10 seconds after the call was made, the call can be given up and
-     * doesn't take this feed live, as {@link #catchUp()} describes. A catch-up that a {@link #stopCatchUp()} or a
+     * that asked for that catch-up still hasn't returned once 10 seconds have passed since the call was made and the
+     * code that made the call has returned, the call is given up and doesn't take this feed live, as
+     * {@link #catchUp()} describes. A catch-up that a {@link #stopCatchUp()} or a
      * failed catch-up has ended doesn't hold up the call.
      * <p>
      * Delivery is still at-least-once here, so the view has to tolerate the same event arriving twice. A redelivery

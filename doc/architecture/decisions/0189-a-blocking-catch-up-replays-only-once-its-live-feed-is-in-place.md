@@ -84,9 +84,9 @@ counted before a stop that another one in the same replay came after, so the wai
 catch-up in the replay came after the last stop. A `goLive()` asked for from a fold is never part of that replay.
 The handover runs the asks in the order they were made, from any thread, so a `goLive()` asked after a `catchUp()`
 runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. An ask whose
-fold has not returned holds up the asks behind it. Once it has held them up for 10 seconds, the same bound as
-`LIFECYCLE_WAIT`, and no ask was made in those 10 seconds, the ones whose folds have returned are given up and logged. A stop or a failure that refuses such an ask takes it off
-the queue at once, so it holds up nothing. A `catchUp()` on another thread waits for the replay before it to
+fold has not returned holds up the asks behind it. Each of those whose fold has returned is given up and logged once
+10 seconds, the same bound as `LIFECYCLE_WAIT`, have passed since it was made, so a later ask moves no earlier ask's
+deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. A `catchUp()` on another thread waits for the replay before it to
 end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
 own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up

@@ -397,7 +397,8 @@ class BlockingHandoverAskOrderTest {
     }
 
     // The fold that asked the front catch-up has not returned, and a catch-up is asked when most of the bound has passed.
-    // It waits the whole bound from when it was asked, so it runs once that fold returns.
+    // The go-live asked first is given up at its own deadline. The catch-up asked late waits the whole bound from when it
+    // was asked, so it runs once the fold returns.
     @Test
     void a_catch_up_asked_late_in_the_wait_for_a_front_ask_whose_fold_has_not_returned_waits_the_whole_bound_from_when_it_was_asked() {
         // Given
@@ -433,8 +434,60 @@ class BlockingHandoverAskOrderTest {
         awaitLive(t);
         assertThat(logged.list).as("ERROR events saying asks were given up")
                 .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
-                .isEmpty();
-        assertThat(foldedByT).as("what T folded, the front ask's history before the history of the catch-up asked late").containsExactly("H1", "C1");
+                .hasSize(1);
+        assertThat(foldedByT).as("what T folded, the history of the catch-up asked late, which runs for the front ask too").containsExactly("C1");
+    }
+
+    // A fold of A asks T to catch up and does not return, and a go-live asked behind it is ready. Catch-ups keep being
+    // asked while it waits, and none of them moves the go-live's deadline. It is given up once its own bound has passed,
+    // and the catch-ups asked later still wait for the fold and run once it returns.
+    @Test
+    void a_go_live_behind_a_fold_that_does_not_return_is_given_up_at_its_own_deadline_while_later_asks_keep_coming() {
+        // Given
+        History front = new History("H1");
+        CountDownLatch frontAsked = new CountDownLatch(1);
+        onFoldOfA.put("ask-front-catch-up", () -> {
+            t.catchUp(front);
+            frontAsked.countDown();
+            await(releaseHeldFold, 40);
+        });
+        onFoldOfA.put("ask-go-live", t::goLive);
+        History askedAt3 = new History("C3");
+        History askedAt6 = new History("C6");
+        History askedAt9 = new History("C9");
+        CountDownLatch lastAskedReplayed = new CountDownLatch(1);
+        askedAt9.onReplay = lastAskedReplayed::countDown;
+        onFoldOfA.put("ask-catch-up-at-3", () -> t.catchUp(askedAt3));
+        onFoldOfA.put("ask-catch-up-at-6", () -> t.catchUp(askedAt6));
+        onFoldOfA.put("ask-catch-up-at-9", () -> t.catchUp(askedAt9));
+        FutureTask<Void> askingFront = feed(a, "ask-front-catch-up");
+        await(frontAsked, 5);
+        assertThat(feed(a, "ask-go-live")).as("A's fold that asked the go-live behind the front ask").succeedsWithin(Duration.ofSeconds(5));
+        long goLiveAsked = System.nanoTime();
+        runnersOfT.awaitEachWaitingOrEnded();
+        letTimePassUntil(goLiveAsked + Duration.ofSeconds(3).toNanos());
+        assertThat(feed(a, "ask-catch-up-at-3")).as("A's fold that asked a catch-up 3 seconds in").succeedsWithin(Duration.ofSeconds(5));
+        letTimePassUntil(goLiveAsked + Duration.ofSeconds(6).toNanos());
+        assertThat(feed(a, "ask-catch-up-at-6")).as("A's fold that asked a catch-up 6 seconds in").succeedsWithin(Duration.ofSeconds(5));
+        letTimePassUntil(goLiveAsked + Duration.ofSeconds(9).toNanos());
+        assertThat(feed(a, "ask-catch-up-at-9")).as("A's fold that asked a catch-up 9 seconds in").succeedsWithin(Duration.ofSeconds(5));
+
+        // When
+        letTimePassUntil(goLiveAsked + BlockingHandover.ASK_WAIT.toNanos() + Duration.ofMillis(1500).toNanos());
+
+        // Then
+        assertThat(logged.list).as("ERROR events saying asks were given up")
+                .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .hasSize(1);
+        assertThat(runnersOfT.first().isAlive()).as("T's runner still waiting for the catch-ups asked later").isTrue();
+        releaseHeldFold.countDown();
+        assertThat(askingFront).as("A's fold that asked the front catch-up").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(awaitWithin(lastAskedReplayed, 5)).as("history of the catch-up asked last replayed").isTrue();
+        awaitLive(t);
+        assertThat(logged.list).as("ERROR events saying asks were given up once the fold returned")
+                .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .hasSize(1);
+        assertThat(foldedByT).as("what T folded, the history of the catch-up asked last, which runs for the catch-ups before it too").containsExactly("C9");
     }
 
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {

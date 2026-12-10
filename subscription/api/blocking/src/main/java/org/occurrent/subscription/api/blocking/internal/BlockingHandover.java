@@ -391,8 +391,9 @@ public final class BlockingHandover<T, K> {
     // The failure a catch-up decided on and records once the drain after it ends. Written in the lock section that
     // decides it, so an ask made during that drain is made against it, see failureGenerationUnderLock().
     private @Nullable RecordedFailure failureDecided = null;
-    // How long the front ask holds up the ready asks behind it, with no ask made in that time, before a thread started
-    // for the queue gives them up. The same bound as the LIFECYCLE_WAIT of the catch-up subscription models
+    // How long after it was made a ready ask held up by the front ask is given up by a thread started for the queue. Each
+    // ask has its own deadline, and a later ask moves none. The same bound as the LIFECYCLE_WAIT of the catch-up
+    // subscription models
     static final Duration ASK_WAIT = Duration.ofSeconds(10);
     // How many times stopIfNotCatchingUp() has been called. Written under lock and read outside it by the keepReplaying()
     // of an asked run, so an ask a stop came after neither revives this handover nor goes on replaying.
@@ -911,13 +912,13 @@ public final class BlockingHandover<T, K> {
      * for a read of its own.
      * <p>
      * A call whose code has not returned holds up every call made after it on this handover, and no other handover. The
-     * virtual thread started for those calls waits for that code to return. Once that call has held them up for 10
-     * seconds, and no call was made on this handover in those 10 seconds, the thread gives up every call behind it
-     * whose code has returned and logs an error. None of those calls runs and no failure is recorded, so a later
+     * virtual thread started for those calls waits for that code to return. It gives up each call behind it whose code
+     * has returned once 10 seconds have passed since that call was made, and logs an error. A call made later doesn't
+     * change when an earlier one is given up. None of those calls runs and no failure is recorded, so a later
      * {@code catchUp} or {@link #goLive()} asks again. So a fold that makes a call and then waits for a call made after
-     * it on another thread waits at least 10 seconds, and that other call is then given up without running. The call whose code
-     * had not returned runs once that code returns. A refused call, as described below, holds up nothing, even while its
-     * code has not returned.
+     * it on another thread waits at least until 10 seconds after that other call was made, and that other call is then
+     * given up without running. The call whose code had not returned runs once that code returns. A refused call, as
+     * described below, holds up nothing, even while its code has not returned.
      * <p>
      * A call is refused when a {@link #stopIfNotCatchingUp()} comes after the call and before its replay starts, when a
      * failed catch-up on this handover comes after the call and before its replay takes its turn, or, when the history
@@ -1719,10 +1720,10 @@ public final class BlockingHandover<T, K> {
                 askedByOwnCode = new AskedCatchUp<>();
             }
             // Each ask answers keepReplaying() and a failure for itself
-            Ask<T> ask = new Ask<>(source, kind, Thread.currentThread(), failureGenerationUnderLock(), stopsAsked);
+            Ask<T> ask = new Ask<>(source, kind, Thread.currentThread(), failureGenerationUnderLock(), stopsAsked,
+                    System.nanoTime());
             askedByOwnCode.asks.add(ask);
             askedByOwnCode.notReady.add(ask);
-            askedByOwnCode.lastAskedAt = System.nanoTime();
         }
         Set<BlockingHandover<?, ?>> asked = askedFromHandoverCode.get();
         if (asked == null) {
@@ -1965,13 +1966,11 @@ public final class BlockingHandover<T, K> {
 
     // Assumes lock is held. Returns the front ask once it is ready, after dropping the refused asks in front of it. A
     // thread that may wait waits for the front ask while a ready ask is behind it. Code that never returns would hold
-    // those asks for good, so once the front ask has held them up for ASK_WAIT, with no ask made in that time, the
-    // thread gives up every ready ask, logs an error the way the catch-up subscription models log a lifecycle call held
-    // up by an action that did not return, and leaves the front ask to the thread that makes it ready. Null when there
-    // is nothing to run now, with the record gone when no ask is left.
+    // those asks for good, so the thread gives up each ready ask once ASK_WAIT has passed since that ask was made, and
+    // logs an error the way the catch-up subscription models log a lifecycle call held up by an action that did not
+    // return. Once no ready ask is left, it returns, and the thread that makes the front ask ready runs it. Null when
+    // there is nothing to run now, with the record gone when no ask is left.
     private @Nullable Ask<T> awaitReadyFrontUnderLock(AskedCatchUp<T> asked, boolean mayWait) {
-        @Nullable Ask<T> waitingFor = null;
-        long waitingSince = 0;
         while (true) {
             // Refused asks are dropped before they reach the run, ready or not, so the counts below are of asks still
             // to run, see everyAskRefusedUnderLock(..)
@@ -1984,34 +1983,45 @@ public final class BlockingHandover<T, K> {
             if (!asked.notReady.contains(front)) {
                 return front;
             }
-            if (front != waitingFor) {
-                // Started again for each front ask, so an ask that a refusal brings to the front is waited for in full
-                waitingFor = front;
-                waitingSince = System.nanoTime();
-            }
-            // ASK_WAIT from when the front ask came to the front or the last ask was made, whichever is later, so no ask
-            // is given up before it has waited ASK_WAIT
-            long waitFrom = asked.lastAskedAt - waitingSince > 0 ? asked.lastAskedAt : waitingSince;
-            long left = waitFrom + ASK_WAIT.toNanos() - System.nanoTime();
             if (!mayWait && asked.notReady.size() < asked.asks.size()) {
                 // Left to a thread of its own, which the caller starts
                 asked.askedOn = null;
                 return null;
             }
-            if (asked.notReady.size() == asked.asks.size() || left <= 0) {
-                int ready = asked.asks.size() - asked.notReady.size();
-                asked.asks.removeIf(ask -> !asked.notReady.contains(ask));
-                asked.askedOn = null;
-                if (ready > 0) {
-                    log.error("{} catch-up or go-live calls that handover code made on the {} waited {} ms for the code "
-                            + "that made a call before them to return, and are given up. That code may be waiting for "
-                            + "them. Don't wait inside a fold or a callback for a catch-up asked for on another thread. "
-                            + "Call catchUp or goLive again.", ready, describe(), ASK_WAIT.toMillis());
+            // Each ready ask is given up once ASK_WAIT has passed since it was made, and not before, so a later ask moves
+            // no deadline. An ask not ready yet is never given up here
+            long now = System.nanoTime();
+            long nextDeadline = 0;
+            boolean waitsForADeadline = false;
+            int expired = 0;
+            Iterator<Ask<T>> behind = asked.asks.iterator();
+            while (behind.hasNext()) {
+                Ask<T> ask = behind.next();
+                if (asked.notReady.contains(ask)) {
+                    continue;
                 }
+                long deadline = ask.askedAt() + ASK_WAIT.toNanos();
+                if (deadline - now <= 0) {
+                    behind.remove();
+                    expired++;
+                } else if (!waitsForADeadline || deadline - nextDeadline < 0) {
+                    nextDeadline = deadline;
+                    waitsForADeadline = true;
+                }
+            }
+            if (expired > 0) {
+                log.error("{} catch-up or go-live calls that handover code made on the {} waited {} ms for the code "
+                        + "that made a call before them to return, and are given up. That code may be waiting for "
+                        + "them. Don't wait inside a fold or a callback for a catch-up asked for on another thread. "
+                        + "Call catchUp or goLive again.", expired, describe(), ASK_WAIT.toMillis());
+            }
+            if (!waitsForADeadline) {
+                // No ready ask is left to wait for, and the thread that makes one ready runs it
+                asked.askedOn = null;
                 return null;
             }
             try {
-                lock.wait(Math.max(1, left / 1_000_000));
+                lock.wait(Math.max(1, (nextDeadline - now) / 1_000_000));
             } catch (InterruptedException e) {
                 // Gives up its own asks the way a run interrupted where it has to wait does, see letGoOfAnswered(..)
                 Thread.currentThread().interrupt();
@@ -2743,15 +2753,13 @@ public final class BlockingHandover<T, K> {
         private boolean gaveUp;
         // Guarded by lock. The last thread started to run the queue, the only one that waits for the front ask.
         private @Nullable Thread startedRunner;
-        // Guarded by lock. System.nanoTime() when the last ask was made, so a wait for the front ask never gives up an ask
-        // made after it started, see awaitReadyFrontUnderLock(..)
-        private long lastAskedAt;
         // Guarded by lock. Set by the run on askedOn when it fails on an interrupted thread, and cleared by that run
         // once it has left its asks for the next thread.
         private boolean left;
     }
 
-    private record Ask<T>(Source<T> source, AskKind kind, Thread askedBy, @Nullable RecordedFailure failureWhenAsked, long stopsWhenAsked) {
+    private record Ask<T>(Source<T> source, AskKind kind, Thread askedBy, @Nullable RecordedFailure failureWhenAsked, long stopsWhenAsked,
+                          long askedAt) {
     }
 
     // What an ask was made as, catchUp(..) or goLive(), so a run never reads it off the marker
