@@ -351,6 +351,12 @@ public final class BlockingHandover<T, K> {
     // rather than going live or writing a marker without it. Before a replay too, since a replay that reads its event
     // from the store still records nothing for its append.
     private @Nullable Throwable bufferOverflow = null;
+    // Payloads nobody waits on, fed through acceptReportingDelivery(..) or held by holdWhileNotRunning(..), that a
+    // give-up took out of the buffer, in the order they were fed. The replay from the beginning that follows reads each
+    // from the store inside the history phase, where a recording source writes nothing down, so the drain after it
+    // still owes the source Source.alreadyDeliveredByReplay(..) for each. Kept apart from the buffer so they take no
+    // buffer slot.
+    private final List<Held<T>> givenUpReporting = new ArrayList<>();
     // Replaced on every failed catch-up, not only the first, so a call waiting for a replay can tell a catch-up failed
     // while it waited on a handover that had already failed before. A catch-up refusing because another one failed does
     // not replace it, so a later waiter gets that failure rather than the refusal wrapping it.
@@ -858,9 +864,14 @@ public final class BlockingHandover<T, K> {
     }
 
     // Assumes lock is held. Gives up what the buffer holds to a replay from the beginning that reads it from the store.
-    // A caller waiting on one is answered as not applied.
+    // A caller waiting on one is answered as not applied. One nobody waits on moves to givenUpReporting, behind the
+    // ones already there, so the drain after that replay still reports it to the source.
     private void giveUpBufferedUnderLock() {
         answerAwaitedInBuffer(Answer.STOPPED, null);
+        for (Held<T> held : buffer) {
+            held.givenUp = true;
+            givenUpReporting.add(held);
+        }
         buffer.clear();
     }
 
@@ -2147,7 +2158,7 @@ public final class BlockingHandover<T, K> {
                 stopDrainUnderLock(drain, List.of());
                 return true;
             }
-            if (buffer.isEmpty()) {
+            if (buffer.isEmpty() && givenUpReporting.isEmpty()) {
                 // Asked under the lock, so no payload can buffer between this answer and going live.
                 Source<T> checked = drain.checked;
                 if (checked != null && !checked.keepReplaying() && stopsDrainUnderLock(drain)) {
@@ -2162,20 +2173,27 @@ public final class BlockingHandover<T, K> {
                 return true;
             }
             replayedBy = this.source;
-            taken = new ArrayList<>(buffer.size());
-            toDeliver = new ArrayList<>(buffer.size());
-            keysToDeliver = new ArrayList<>(buffer.size());
+            // The given-up payloads were fed before every buffered one, so the round takes them first
+            List<Held<T>> round = new ArrayList<>(givenUpReporting.size() + buffer.size());
+            round.addAll(givenUpReporting);
+            round.addAll(buffer);
+            taken = new ArrayList<>(round.size());
+            toDeliver = new ArrayList<>(round.size());
+            keysToDeliver = new ArrayList<>(round.size());
             alreadyReplayed = new ArrayList<>();
             repeats = new ArrayList<>();
             repeatKeys = new ArrayList<>();
-            for (Held<T> buffered : buffer) {
+            for (Held<T> buffered : round) {
                 K key = dedupKey(buffered.payload);
-                if (deliveredIds.contains(key)) {
+                if (deliveredIds.contains(key) || (buffered.givenUp && replayedBy == null)) {
+                    // A given-up payload with no source to report to belongs to a replay that was abandoned since
                     buffered.answer(Answer.APPLIED, null);
                     continue;
                 }
                 taken.add(buffered);
-                if (replayedIds.contains(key)) {
+                // A given-up payload was stored before the replay that cleared heldOverflowed opened its history, so
+                // that replay delivered it even when replayedIds has evicted its key
+                if (buffered.givenUp || replayedIds.contains(key)) {
                     // Applied by the replay already, so delivering it again would apply it twice. Collected instead,
                     // for the call the source is owed once this lock is released (ADR 137).
                     alreadyReplayed.add(buffered);
@@ -2195,6 +2213,7 @@ public final class BlockingHandover<T, K> {
             // Counted under the lock that took them, so a catch-up that starts once this drain ends waits for these
             // calls rather than replaying while the previous replay's source is still being told about them.
             replayCallbacksRunning += alreadyReplayed.size();
+            givenUpReporting.clear();
             buffer.clear();
             lock.notifyAll();
         }
@@ -2236,24 +2255,30 @@ public final class BlockingHandover<T, K> {
     }
 
     // Assumes lock is held. The payloads of the round not answered yet go back to the front of the buffer, in their
-    // order and ahead of every payload fed since the round was taken.
+    // order and ahead of every payload fed since the round was taken. A given-up one goes back to the front of
+    // givenUpReporting instead, so it takes no buffer slot. While heldOverflowed is set the whole round is given up,
+    // since only the replay from the beginning delivers the payloads in feed order. A caller waiting on one is answered
+    // as not applied, and one nobody waits on joins givenUpReporting.
     private void putBackUnansweredUnderLock(List<Held<T>> taken) {
-        if (heldOverflowed) {
-            // Given up with the rest of the held payloads, for the replay from the beginning that brings them back
-            for (Held<T> held : taken) {
-                if (!held.answered && held.awaited) {
-                    answer(held, Answer.STOPPED);
-                }
-            }
-            lock.notifyAll();
-            return;
-        }
+        List<Held<T>> givenUpBack = new ArrayList<>(taken.size() + givenUpReporting.size());
         List<Held<T>> putBack = new ArrayList<>(taken.size() + buffer.size());
         for (Held<T> held : taken) {
-            if (!held.answered) {
+            if (held.answered) {
+                continue;
+            }
+            if (heldOverflowed && held.awaited) {
+                // Given up with the rest of the held payloads, for the replay from the beginning that brings them back
+                answer(held, Answer.STOPPED);
+            } else if (heldOverflowed || held.givenUp) {
+                held.givenUp = true;
+                givenUpBack.add(held);
+            } else {
                 putBack.add(held);
             }
         }
+        givenUpBack.addAll(givenUpReporting);
+        givenUpReporting.clear();
+        givenUpReporting.addAll(givenUpBack);
         putBack.addAll(buffer);
         buffer.clear();
         buffer.addAll(putBack);
@@ -2622,6 +2647,9 @@ public final class BlockingHandover<T, K> {
         // Guarded by lock. Whether a drain has answered this payload, which is also set for one nobody waits on, so a
         // drain an interrupt cut short puts back exactly the payloads it did not get to.
         private boolean answered;
+        // Guarded by lock. Whether a give-up took this payload out of the buffer into givenUpReporting, so a drain that
+        // puts it back puts it there again rather than into a buffer slot.
+        private boolean givenUp;
 
         private Held(T payload, boolean awaited) {
             this.payload = payload;
