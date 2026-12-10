@@ -113,7 +113,7 @@ class CatchupLifecycleSlowStorageTest {
         int readsWhileWaiting = storage.readsOf(X);
         hold.release.countDown();
         assertThat(resume).as("the resume of x once the storage answered").succeedsWithin(BOUND);
-        assertThat(storage.readsOf(X)).as("the reads of the storage for x once the resume went on, as a stop came while it read").isGreaterThan(readsWhileWaiting + 1);
+        assertThat(storage.readsOf(X)).as("the reads of the storage for x once the resume went on, as a stop came while it read").isGreaterThan(readsWhileWaiting);
         assertThat(model.isRunning()).as("whether the model runs once the resume made after the stop took effect").isTrue();
         assertThat(model.isRunning(X)).as("whether x runs once the resume took effect").isTrue();
     }
@@ -135,7 +135,7 @@ class CatchupLifecycleSlowStorageTest {
         assertThat(resume).as("the resume of x once the storage answered").succeedsWithin(BOUND);
 
         // Then the resume read what is stored for x again after that stop, and so did not go on from the read made before it
-        assertThat(storage.readsOf(X)).as("the reads of the storage for x after the stop that came while the resume read, which the resume takes effect after").isGreaterThan(readsWhileWaiting + 1);
+        assertThat(storage.readsOf(X)).as("the reads of the storage for x after the stop that came while the resume read, which the resume takes effect after").isGreaterThan(readsWhileWaiting);
         assertThat(model.isRunning(X)).as("whether x runs once the resume took effect").isTrue();
     }
 
@@ -368,9 +368,13 @@ class CatchupLifecycleSlowStorageTest {
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
         assertThat(hold.entered.await(20, TimeUnit.SECONDS)).as("whether the start reached the read of x").isTrue();
 
-        // Then w is resumed from another thread and delivers, and a stop returns, though the read of x is held
-        assertThat(CompletableFuture.supplyAsync(() -> model.resumeSubscription(W), daemonExecutor("resume-of-w"))).as("the resume of w made while the start waited for the read of x").succeedsWithin(BOUND);
+        // Then w, which the start resumes on a thread of its own, runs and delivers, a resume of w from another thread finds
+        // it running, and a stop returns, though the read of x is held
+        await().atMost(BOUND).untilAsserted(() -> assertThat(model.isRunning(W)).as("whether w runs while the start waits for the read of x").isTrue());
+        assertThat(CompletableFuture.supplyAsync(() -> model.resumeSubscription(W), daemonExecutor("resume-of-w"))).as("the resume of w made while the start waited for the read of x, which the start resumed")
+                .failsWithin(BOUND).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(SubscriptionAlreadyRunningException.class);
         publishToY("live-1");
+        await().atMost(BOUND).untilAsserted(() -> assertThat(deliveredToW).as("the events w delivered while the start waited for the read of x").contains("live-1"));
         assertThat(CompletableFuture.runAsync(model::stop, daemonExecutor("stop-of-the-model"))).as("the stop made while the start waited for the read of x").succeedsWithin(BOUND);
         assertThat(start.isDone()).as("whether the start returned, though the read of x is held").isFalse();
         hold.release.countDown();

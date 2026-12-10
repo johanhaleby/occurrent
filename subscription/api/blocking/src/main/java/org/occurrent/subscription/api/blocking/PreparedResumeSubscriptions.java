@@ -17,6 +17,8 @@
 package org.occurrent.subscription.api.blocking;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 
@@ -46,6 +48,34 @@ public interface PreparedResumeSubscriptions extends SubscriptionModelCapability
     PreparedResume prepareResume(String subscriptionId);
 
     /**
+     * Mark where a read of {@code subscriptionId}'s checkpoint that the caller makes itself begins, so
+     * {@link #prepareResume(String, CheckpointRead)} can use that read rather than read the same checkpoint again. Call
+     * it before the read. The default marks nothing, and {@link #prepareResume(String, CheckpointRead)} then reads as
+     * {@link #prepareResume(String)} does.
+     *
+     * @param subscriptionId The id of the subscription whose checkpoint the caller is about to read.
+     * @return The mark, to pass to {@link #prepareResume(String, CheckpointRead)} with what was read.
+     */
+    default ReadMark markRead(String subscriptionId) {
+        return NO_MARK;
+    }
+
+    /**
+     * Prepare a resume of {@code subscriptionId} as {@link #prepareResume(String)} does, from the checkpoint the caller
+     * read after {@link #markRead(String)} when that read is one this model would have made. That is when it read this
+     * model's own checkpoint storage, and no write or delete of the checkpoint by this model has returned since the mark,
+     * and the subscription is the one it was then. Otherwise this reads the checkpoint again, as
+     * {@link #prepareResume(String)} does. The default reads again.
+     *
+     * @param subscriptionId The id of the subscription to prepare a resume for.
+     * @param read           The mark and the checkpoint the caller read after it.
+     * @return What the resume needs, to pass to {@link #resumeAsPrepared(String, PreparedResume)}.
+     */
+    default PreparedResume prepareResume(String subscriptionId, CheckpointRead read) {
+        return prepareResume(subscriptionId);
+    }
+
+    /**
      * Resume a paused subscription as {@code prepared} says, without reading storage, where
      * {@link SubscriptionModelLifeCycle#resumeSubscription(String)} would have resumed it when the preparation read. If
      * a change by this model to what the preparation read has returned since, or a call for this subscription that can
@@ -68,6 +98,28 @@ public interface PreparedResumeSubscriptions extends SubscriptionModelCapability
      * What {@link #prepareResume(String)} read, opaque to the caller.
      */
     interface PreparedResume {
+    }
+
+    /**
+     * What {@link #markRead(String)} marked, opaque to the caller.
+     */
+    interface ReadMark {
+    }
+
+    /**
+     * The mark of {@link #markRead(String)} that marks nothing.
+     */
+    ReadMark NO_MARK = new ReadMark() {
+    };
+
+    /**
+     * A checkpoint the caller read from {@code storage} after {@code mark}, {@code null} when nothing was stored.
+     *
+     * @param mark       What {@link #markRead(String)} returned before the read.
+     * @param storage    The storage the checkpoint was read from.
+     * @param checkpoint What the read returned.
+     */
+    record CheckpointRead(ReadMark mark, CheckpointStorage storage, @Nullable Checkpoint checkpoint) {
     }
 
     /**

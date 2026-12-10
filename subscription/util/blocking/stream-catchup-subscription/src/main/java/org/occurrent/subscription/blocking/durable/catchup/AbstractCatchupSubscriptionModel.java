@@ -40,6 +40,7 @@ import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.CheckpointWriteVersionSource;
 import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
@@ -2216,16 +2217,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         static ResumeRead read(String subscriptionId, List<AbstractCatchupSubscriptionModel> models, SubscriptionModel liveDelegate) {
-            IdentityHashMap<AbstractCatchupSubscriptionModel, StoredForResume> stored = new IdentityHashMap<>();
-            for (AbstractCatchupSubscriptionModel model : models) {
-                stored.put(model, model.readStoredForResume(subscriptionId));
-            }
             PreparedResumeSubscriptions split = PreparedResumeSubscriptions.findIn(liveDelegate).orElse(null);
+            // Before the reads below, so the live delegate can prepare from one of them rather than read the same
+            // checkpoint again
+            PreparedResumeSubscriptions.ReadMark mark = split == null ? PreparedResumeSubscriptions.NO_MARK : split.markRead(subscriptionId);
+            IdentityHashMap<AbstractCatchupSubscriptionModel, StoredForResume> stored = new IdentityHashMap<>();
+            PreparedResumeSubscriptions.CheckpointRead readAfterTheMark = null;
+            for (AbstractCatchupSubscriptionModel model : models) {
+                StoredForResume read = model.readStoredForResume(subscriptionId);
+                stored.put(model, read);
+                if (readAfterTheMark == null && read.storage() != null && read.failed() == null) {
+                    readAfterTheMark = new PreparedResumeSubscriptions.CheckpointRead(mark, read.storage(), read.stored());
+                }
+            }
             PreparedResumeSubscriptions.PreparedResume prepared = null;
             Throwable preparationFailed = null;
             if (split != null) {
                 try {
-                    prepared = split.prepareResume(subscriptionId);
+                    prepared = readAfterTheMark == null ? split.prepareResume(subscriptionId) : split.prepareResume(subscriptionId, readAfterTheMark);
                 } catch (Throwable e) {
                     // Throwable, since a live delegate written in Kotlin can throw a checked exception
                     preparationFailed = e;
@@ -2236,9 +2245,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // What replayThatResumeRuns reads from storage for one model, with what it was read under. Asked is false when the
-    // read found the subscription not one this model would replay, so nothing was read
+    // read found the subscription not one this model would replay, so nothing was read. Storage is the checkpoint storage
+    // stored was read from, null when nothing was read
     private record StoredForResume(@Nullable Subscribed made, @Nullable Long positionMovedAt, boolean asked, @Nullable Checkpoint stored,
-                                   @Nullable Throwable failed) {
+                                   @Nullable Throwable failed, @Nullable CheckpointStorage storage) {
     }
 
     /**
@@ -2264,14 +2274,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Long positionMovedAt = positionMoves.get(subscriptionId);
         Subscribed made = subscribed.get(subscriptionId);
         if (made == null || made.owner() != this || shuttingDown) {
-            return new StoredForResume(made, positionMovedAt, false, null, null);
+            return new StoredForResume(made, positionMovedAt, false, null, null, null);
         }
+        CheckpointStorage storage = this.<CheckpointStorage, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, UseCheckpointInStorage::storage).orElse(null);
         try {
-            Checkpoint stored = returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId)).orElse(null);
-            return new StoredForResume(made, positionMovedAt, true, stored, null);
+            Checkpoint stored = storage == null ? null : storage.read(subscriptionId);
+            return new StoredForResume(made, positionMovedAt, true, stored, null, storage);
         } catch (Throwable e) {
             // Throwable, since a storage written in Kotlin can throw a checked exception
-            return new StoredForResume(made, positionMovedAt, true, null, e);
+            return new StoredForResume(made, positionMovedAt, true, null, e, null);
         }
     }
 
