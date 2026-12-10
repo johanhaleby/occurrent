@@ -5679,7 +5679,7 @@ should read them names them itself, for example with `DcbCriteria.types(..)`.
 
 Changing the type a class is written under needs a rollout order. A criterion or filter built from a class matches only the types that class maps to today, and a subscription delivers only the types its criteria or filter name. Say the converter wrote `ClinicianAdded` and the class is now written as `ClinicianRegistered`. A node still on 0.34.0 that names only `ClinicianAdded` doesn't see a `ClinicianRegistered` event in its decision or in its append condition, and a subscription naming only `ClinicianAdded` isn't delivered it.
 
-Every decider, subscription and converter reads both types on every node before any node writes the new type, and keeps reading both for as long as any node can still write the old type or any event of it is stored.
+Every decider, subscription and converter reads both types on every node, and every durable subscription keeps its current id, before any node writes the new type. Each keeps reading both for as long as any node can still write the old type or any event of it is stored.
 
 Check that each reader can name both types before you rely on this. A Spring `@Subscription`, `@StreamSubscription`, `@SynchronousSubscription` or `@DcbSubscription` can't, since its `eventTypes` take classes and the registrar derives each CloudEvent type from the converter.
 
