@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -770,6 +771,95 @@ class AppliedAppendRecordingTest {
         assertThat(store.hasApplied(PROJECTION_ID, applied.getFirst())).as("the oldest of %d appends applied since the first given-up event", applied.size()).isFalse();
         assertThat(applied.subList(1, applied.size())).as("the newest %d of them", applied.size() - 1)
                 .allSatisfy(appendId -> assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue());
+    }
+
+    // A failed write must not forget the appends after it, since a projection that receives no further delivery would
+    // never record them, and a wait for one of them would time out.
+    @Test
+    void the_appends_a_failed_write_left_unwritten_are_written_by_the_poll_with_no_further_delivery() {
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppendId first = AppendId.mint();
+        AppendId failing = AppendId.mint();
+        AppendId last = AppendId.mint();
+        AtomicInteger failuresLeft = new AtomicInteger(2);
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                if (appendId.equals(failing) && failuresLeft.getAndDecrement() > 0) {
+                    throw new RuntimeException("write failed");
+                }
+                delegate.recordApplied(projectionId, appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(first));
+        recording.applied(metadataWithAppendId(failing));
+        recording.applied(metadataWithAppendId(last));
+        recording.historyRead(episode);
+
+        Throwable thrown = catchThrowable(() -> recording.recordAppliedSinceGivenUp(episode));
+        boolean owedAfterFailingPoll = recording.pollForClear();
+        boolean failingStillUnwritten = !store.hasApplied(PROJECTION_ID, failing);
+        boolean owedAfterWritingPoll = recording.pollForClear();
+
+        assertThat(thrown).as("what recordAppliedSinceGivenUp threw for the failing write").hasMessage("write failed");
+        assertThat(owedAfterFailingPoll).as("whether the poll whose write failed again says some are still not written").isTrue();
+        assertThat(failingStillUnwritten).as("whether the failing append was still unwritten after that poll").isTrue();
+        assertThat(owedAfterWritingPoll).as("whether the poll that wrote the rest says some are still not written").isFalse();
+        assertThat(List.of(first, failing, last)).as("the appends applied since the first given-up event")
+                .allSatisfy(appendId -> assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue());
+    }
+
+    @Test
+    void a_new_catch_up_drops_the_appends_a_failed_write_left_unwritten() {
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppendId failing = AppendId.mint();
+        AtomicBoolean failWrites = new AtomicBoolean(true);
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                if (failWrites.get()) {
+                    throw new RuntimeException("write failed");
+                }
+                delegate.recordApplied(projectionId, appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(failing));
+        recording.historyRead(episode);
+        catchThrowable(() -> recording.recordAppliedSinceGivenUp(episode));
+        recording.catchupStarted(new Object());
+        failWrites.set(false);
+
+        recording.pollForClear();
+
+        assertThat(store.hasApplied(PROJECTION_ID, failing)).as("the append a previous catch-up could not write, which the new catch-up rebuilds").isFalse();
     }
 
     // Written for a fresh catch-up of the recording that must not have been disturbed by the one before it

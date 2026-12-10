@@ -66,7 +66,9 @@ public interface CatchupListener {
     void historyRead(Object episode);
 
     /**
-     * The history read of {@code episode} is about to deliver the first event the model gave up. The model gives up
+     * The history read of {@code episode} is about to deliver the first event the model gave up, first in store
+     * order. For a given-up event with no readable position, it's sent before the first event of the history read
+     * instead. The model gives up
      * the events it holds for a subscription when its buffer is full, or when one arrives while a catch-up replays.
      * Nothing feeds a given-up event again, so this history read is its only delivery. A recording projection keeps
      * the appends it applies from this event on, writes them in {@link #recordAppliedSinceGivenUp(Object)}, and writes
@@ -85,8 +87,9 @@ public interface CatchupListener {
      * events held during the catch-up, and before it delivers any of them. A recording projection writes the appends
      * it kept since {@link #givenUpEventReached(Object)}, and does nothing when it kept none.
      * <p>
-     * May block on the store it writes to. The model logs a failure as a warning and the catch-up goes on, so a wait
-     * for an append that wasn't written times out. The default does nothing.
+     * May block on the store it writes to. The model logs a failure as a warning and the catch-up goes on. A
+     * recording projection keeps the appends it couldn't write and writes them on its next delivery or poll. The
+     * default does nothing.
      *
      * @param episode The catch-up whose history has been read, as given to {@link #catchupStarted(Object)}.
      */

@@ -41,6 +41,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -313,6 +316,69 @@ class RecordingProjectionGivenUpHeldEventsTest {
             });
         } finally {
             model.shutdown();
+        }
+    }
+
+    // The store calls its listener after it has released its lock, so two concurrent writers can feed the model in the
+    // other order than the store placed them. The replay reads in store order, so it must tell the projection to record
+    // from the earlier position, not from the event that was fed first.
+    @Test
+    void appends_of_two_concurrent_writers_fed_in_the_other_order_than_the_store_placed_them_are_both_recorded_when_both_are_given_up() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        CountDownLatch writerAStored = new CountDownLatch(1);
+        CountDownLatch writerBFed = new CountDownLatch(1);
+        InMemoryEventStore store = new InMemoryEventStore(events -> {
+            String id = events.getFirst().getId();
+            if (id.equals("A")) {
+                writerAStored.countDown();
+                awaitLatch(writerBFed);
+            }
+            feed.accept(events);
+            if (id.equals("B")) {
+                writerBFed.countDown();
+            }
+        });
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 1));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        subscribeRecording(model, appliedAppends, ignored -> {});
+        write(store, "L1");
+        model.stop();
+        ExecutorService writerA = Executors.newSingleThreadExecutor();
+        try {
+            // A is stored first but its feed waits for B's. B is held for the stopped subscription, and A finds the buffer of one full, so both are given up with B fed first
+            Future<?> writtenByA = writerA.submit(() -> write(store, "A"));
+            assertThat(writerAStored.await(5, TimeUnit.SECONDS)).as("writer A has stored its event and is waiting to feed it").isTrue();
+            write(store, "B");
+            writtenByA.get(5, TimeUnit.SECONDS);
+
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                for (String id : List.of("A", "B")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id)))
+                            .as("the append of %s, given up and replayed in store order", id).isTrue();
+                }
+            });
+        } finally {
+            writerBFed.countDown();
+            writerA.shutdownNow();
+            model.shutdown();
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("timed out waiting for a latch");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

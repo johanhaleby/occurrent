@@ -324,7 +324,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // Fail fast on a filter that cannot be replayed, before registering anything on the live feed.
         Filter replayFilter = ReplayFilters.replayFilterFor(filter);
 
-        BlockingHandover<CloudEvent, CloudEventKey> handover = BlockingHandover.create(action, CloudEventKey::of, options, "subscription", subscriptionId);
+        BlockingHandover<CloudEvent, CloudEventKey> handover = BlockingHandover.create(action, CloudEventKey::of, CatchupThenPushSubscriptionModel::readablePosition, options, "subscription", subscriptionId);
         // Register on the live feed first, so any event that commits during the replay is captured (buffered) and not
         // lost in the gap between the replay head and going live. Registers a delivery-reporting action rather than
         // a plain Consumer, so PushSubscriptionModel.accept(..) (the write path, bufferIfNotLive true) buffers during
@@ -509,10 +509,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     try {
                         listener.recordAppliedSinceGivenUp(self.get());
                     } catch (Exception e) {
-                        // A failure here would fail the catch-up for good, while losing the records only makes a wait
-                        // for those appends time out
+                        // A failure here would fail the catch-up for good, while the listener keeps what it couldn't
+                        // write and writes it later
                         log.warn("Subscription {} could not record the appends it applied since the first event it gave "
-                                + "up, so a wait for one of them times out.", subscriptionId, e);
+                                + "up. They're kept and written on the next delivery or recording poll, and a wait for "
+                                + "one of them answers true once it's written.", subscriptionId, e);
                     }
                 }
             }

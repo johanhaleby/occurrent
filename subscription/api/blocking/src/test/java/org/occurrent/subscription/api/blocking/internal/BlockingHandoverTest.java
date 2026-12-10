@@ -5555,7 +5555,7 @@ class BlockingHandoverTest {
         // Given
         List<String> delivered = new ArrayList<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(
-                delivered::add, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN);
+                delivered::add, payload -> payload, BlockingHandoverTest::positionOf, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN, "id");
         handover.catchUp(source(List.of(), false));
         handover.holdWhileNotRunning("H1");
         handover.holdWhileNotRunning("H2");
@@ -5574,6 +5574,31 @@ class BlockingHandoverTest {
             softly.assertThat(handover.isReadyForLiveDelivery()).as("live after that replay").isTrue();
             softly.assertThat(delivered).as("every payload once, by the replay").containsExactly("E0", "H1", "H2", "F3");
             softly.assertThat(deliveredWhenTold).as("what had been delivered each time the source was told the replay reached the first payload given up, H1").containsExactly(List.of("E0"));
+        });
+    }
+
+    @Test
+    void the_replay_tells_its_source_before_the_lowest_store_position_given_up_when_the_payloads_were_fed_in_the_other_order() {
+        // Given
+        List<String> delivered = new ArrayList<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(
+                delivered::add, payload -> payload, BlockingHandoverTest::positionOf, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1), NOUN, "id");
+        handover.catchUp(source(List.of(), false));
+        // P6 was fed before P5 although the store placed P5 first, and the second one overflows the buffer so both are given up
+        handover.holdWhileNotRunning("P6");
+        handover.holdWhileNotRunning("P5");
+        FakeSource replaying = source(List.of("E4", "P5", "P6"), false);
+        List<List<String>> deliveredWhenTold = new ArrayList<>();
+        replaying.onReplayReachedGivenUp = () -> deliveredWhenTold.add(new ArrayList<>(delivered));
+
+        // When
+        boolean caughtUp = handover.catchUp(replaying);
+
+        // Then
+        assertSoftly(softly -> {
+            softly.assertThat(caughtUp).as("the replay from the beginning that followed the give-up").isTrue();
+            softly.assertThat(delivered).as("every payload once, in store order").containsExactly("E4", "P5", "P6");
+            softly.assertThat(deliveredWhenTold).as("what had been delivered when the source was told, once, the replay reached P5, the lowest position given up").containsExactly(List.of("E4"));
         });
     }
 
@@ -6137,6 +6162,10 @@ class BlockingHandoverTest {
             Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         }
+    }
+
+    private static long positionOf(String payload) {
+        return Long.parseLong(payload.substring(1));
     }
 
     private static BlockingHandover<String, String> handover(List<String> delivered) {

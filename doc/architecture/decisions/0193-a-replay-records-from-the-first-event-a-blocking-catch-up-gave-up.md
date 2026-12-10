@@ -43,19 +43,25 @@ The first repair kept the given-up events in a list outside the buffer and repor
 
 ## Decision
 
-**The handover keeps one key after a give-up, and the replay records from that key on.**
+**The handover keeps one store position after a give-up, and the replay records from that position on.**
 
-`BlockingHandover` keeps the de-dup key of the first event it gave up, first in the order the events were fed, and
-nothing else per event. Every event that buffers or is held gets a sequence number when it's fed, so a give-up can
-compare the events it gives up with the key it already keeps and keep the earlier one. That covers the event that
-overflows the buffer, an event given up while the buffer was empty, and an event that was buffered before an earlier
-give-up and is given up later. The key is cleared when a replay from the beginning has read the whole history and
-nothing was given up after it opened the history.
+`BlockingHandover` keeps the lowest store position among the events it gave up, and nothing else per event. The
+blocking `CatchupThenPushSubscriptionModel` creates its handover with a function that reads the position from the
+CloudEvent. Every give-up compares the positions of the events it gives up with the one it keeps and keeps the lowest.
+That covers:
 
-The replay from the beginning calls `Source.replayReachedGivenUp()` once, right before it delivers the event with that key.
-The blocking `CatchupThenPushSubscriptionModel` passes it on to the subscription's `CatchupListener` as
-`givenUpEventReached(episode)`. Right after `historyRead(episode)`, and before the drain delivers anything, it calls
-`recordAppliedSinceGivenUp(episode)`.
+- the event that overflows the buffer,
+- an event given up while the buffer was empty,
+- an event that was buffered before an earlier give-up and is given up later,
+- an event dropped after an overflow, while the subscription is stopped or before its catch-up starts.
+
+The position is cleared when a replay from the beginning has read the whole history and nothing was given up after it
+opened the history.
+
+The replay from the beginning calls `Source.replayReachedGivenUp()` once, right before it delivers the first event at or
+past that position. The blocking `CatchupThenPushSubscriptionModel` passes it on to the subscription's
+`CatchupListener` as `givenUpEventReached(episode)`. Right after `historyRead(episode)`, and before the drain delivers
+anything, it calls `recordAppliedSinceGivenUp(episode)`.
 
 `AppliedAppendRecording` keeps every append the projection applies from `givenUpEventReached` until the history is read,
 and writes them in `recordAppliedSinceGivenUp`. That is what a live subscription would have recorded for the same
@@ -64,8 +70,10 @@ events. The writes follow ADR 132, decision 6:
 - Nothing is written before `historyRead`.
 - A catch-up that is abandoned, or that another catch-up replaces, writes nothing, since the next `catchupStarted`
   drops what was kept.
-- The clear a catch-up owes runs first, and while it keeps failing, the appends wait for it the way every other append
-  does.
+- The clear a catch-up owes runs first, and while it keeps failing, the appends wait for it.
+- When a write fails, the recorder keeps the appends it hasn't written yet. The next delivery and the recording poll
+  (`AppliedAppendRecorder.pollForClear()`) write them, and the poll keeps running while some are left. The next
+  catch-up drops them, like everything else the recorder kept for the read model it rebuilds.
 
 ADR 137, decision 5, holds as well. The recorder keeps an append only when `applied(..)` is called for it, which
 happens after the projection applied an event of it. An event the projection skips, because `Projection.id` returned
@@ -73,31 +81,32 @@ happens after the projection applied an event of it. An event the projection ski
 
 ### Event order
 
-The design assumes that an event fed live after the first given-up one was stored after it, in the order
-`readInPositionOrder` reads the history. Then every given-up event comes at or after the key in the replay.
+The replay reads the history with `readInPositionOrder`, sorted by position, so every given-up event comes at or after
+the lowest given-up position in the replay.
 
-Only events fed through `PushSubscriptionModel.accept(..)` are held, so only they are given up. The RabbitMQ and Kafka
-sources call `acceptOrDefer(..)`, which the model refuses while the subscription is not live, and the broker delivers
-the message again. The javadoc of `CatchupThenPushSubscriptionModel` supports feeding `accept(..)` from the write path of
-`InMemoryEventStore` only. That store assigns positions under its lock and calls the model after releasing it, and
-`readInPositionOrder` sorts by position. So the assumption holds for writes made one after another. Two writes from different threads can reach the model in the other
-order. When the later-positioned one is given up first, the replay reaches the earlier one before the key, and its
-append isn't recorded. A wait for it times out with `false`. It never answers `true`, because nothing is recorded that
-the projection didn't apply.
+The order the events were fed in doesn't decide it. `InMemoryEventStore` assigns positions under its lock and calls
+the model after releasing it, so two writes from different threads can reach the model in the other order than their
+positions.
+
+A given-up event without a readable position counts as position 0, before every stored event, so the replay records
+from its first event.
 
 ### Bounds
 
-The handover keeps one key and one number after any number of give-ups and stops, so it holds no more than
+The handover keeps one position and one count after any number of give-ups and stops, so it holds no more than
 `maxBufferedEvents()` events at any time.
 
-The recorder keeps at most 10,000 appends from the key on, the same bound as ADR 137, decision 5. Past that it forgets
-the oldest, logs a warning when it writes the rest, and a wait for a forgotten append times out.
+The recorder keeps at most 10,000 appends from the given-up position on, the same bound as ADR 137, decision 5. Past
+that it forgets the oldest, logs a warning when it writes the rest, and a wait for a forgotten append times out.
 
 ### Options not taken
 
 - **A list of given-up events.** The first repair. It had the three defects above, and capping the list would lose
   the appends of the events it dropped, the same way the second defect did.
-- **Recording during the history.** Writing each append as the replay applies it, once past the key, would need no
+- **A key of the first event fed.** The second repair. Two concurrent writes can reach the model in the other order
+  than their positions, and the replay then delivered the earlier-positioned one before the key and recorded nothing
+  for it.
+- **Recording during the history.** Writing each append as the replay applies it, once past the position, would need no
   memory in the recorder. ADR 132, decision 6, rules it out, since an abandoned replay would leave records for a read
   model a coalescing view never wrote.
 - **Writing in `historyRead`.** `CatchupListener.historyRead` must return promptly and must not throw. The writes block
@@ -110,9 +119,10 @@ the oldest, logs a warning when it writes the rest, and a wait for a forgotten a
   subscription runs again and its replay has read the history, with no other write needed.
 - `CatchupListener` gains `givenUpEventReached(Object)` and `recordAppliedSinceGivenUp(Object)`, both with a default
   that does nothing. A listener of your own keeps working, and records nothing extra.
-- `BlockingHandover.Source` gains `replayReachedGivenUp()`, with a default that does nothing.
+- `BlockingHandover.Source` gains `replayReachedGivenUp()`, with a default that does nothing, and
+  `BlockingHandover.create(..)` gains an overload that takes the store position of a payload.
 - The reactor model never sends either call, and `RecordingReactiveUpdate` doesn't forward them, so a reactor recorder
   keeps nothing from a given-up event on and records what it recorded before.
-- An event that reached the model concurrently with the first given-up one, and was stored ahead of it, stays
-  unrecorded.
-- More than 10,000 appends from the key to the end of the history leave the oldest of them unrecorded.
+- A failed write of the kept appends makes a wait for them answer later, not `false` for good, as long as a delivery
+  or a recording poll comes before the next catch-up.
+- More than 10,000 appends from the given-up position to the end of the history leave the oldest of them unrecorded.

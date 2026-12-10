@@ -36,6 +36,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import java.util.stream.Stream;
 
 /**
@@ -149,13 +150,13 @@ public final class BlockingHandover<T, K> {
         }
 
         /**
-         * The replay is about to fold the first payload {@link BlockingHandover#holdWhileNotRunning(Object)} or a full
-         * buffer gave up, first in the order the payloads were fed. Called at most once per replay, and only by the
-         * replay from the beginning that brings given-up payloads back.
+         * The replay is about to fold the first payload at or past the lowest store position among the payloads
+         * {@link BlockingHandover#holdWhileNotRunning(Object)} or a full buffer gave up. Called at most once per replay,
+         * and only by the replay from the beginning that brings given-up payloads back.
          * <p>
-         * Nothing delivers a given-up payload live again, so the replay is its only delivery. When the payloads were
-         * written one after another, the replay delivers every given-up payload at or after the first one. A payload
-         * written at the same time as the first one can come before it in the replay. The default does nothing.
+         * Nothing delivers a given-up payload live again, so the replay is its only delivery. The replay reads in store
+         * position order, so it delivers every given-up payload at or after this call, whatever order the payloads were
+         * fed in. The default does nothing.
          */
         default void replayReachedGivenUp() {
         }
@@ -282,6 +283,7 @@ public final class BlockingHandover<T, K> {
 
     private final Consumer<T> deliver;
     private final Function<T, K> dedupId;
+    private final ToLongFunction<T> storePosition;
     private final int maxBufferedEvents;
     private static final Logger log = LoggerFactory.getLogger(BlockingHandover.class);
 
@@ -327,15 +329,11 @@ public final class BlockingHandover<T, K> {
     // How many times holdWhileNotRunning(..) has given payloads up, so a replay can tell whether one came after it
     // opened the history it reads. Written under lock.
     private long givenUp = 0;
-    // The de-dup key of the first payload given up while heldOverflowed was last set, first in the order payloads
-    // were fed, and when it was fed. The replay from the beginning tells its source when it reaches this key, since a
-    // recording source wrote down nothing for the given-up payloads and nothing redelivers them. The only state a
-    // give-up keeps per payload, so the given-up payloads themselves take no memory. Cleared with heldOverflowed.
-    private @Nullable K firstGivenUp = null;
-    private long firstGivenUpFedAt = 0;
-    // Counts the payloads that buffer or are held, so a give-up can tell which of them was fed first. Written under
-    // lock.
-    private long fed = 0;
+    // The lowest store position among the payloads given up since heldOverflowed was last set. The replay from the
+    // beginning tells its source when it reaches it, since a recording source wrote down nothing for the given-up
+    // payloads and nothing redelivers them. Two writers can feed their payloads in the other order than the store
+    // placed them, so the lowest position is kept rather than the first payload fed. Cleared with heldOverflowed.
+    private @Nullable Long firstGivenUpPosition = null;
     // Held by the catch-up whose replay is running, from the moment the replay starts until that catch-up returns or
     // throws, so its drain, its marker and its failure handling all finish before another replay starts. Separate from
     // replayRunning, which ends when the drain starts, since the drain, the marker and the catch block read and write
@@ -404,18 +402,25 @@ public final class BlockingHandover<T, K> {
     private Runnable afterDrainStopped = () -> {
     };
 
-    private BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun,
-                             @Nullable String id) {
-        this(deliver, dedupId, options, noun, id, Thread::start);
+    private BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, ToLongFunction<T> storePosition,
+                             CatchupThenLiveOptions options, String noun, @Nullable String id) {
+        this(deliver, dedupId, storePosition, options, noun, id, Thread::start);
     }
 
     // Package-private for the tests that make the start of the thread an acceptIfLive(..) hands its asked catch-ups to
     // fail.
     BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun,
                      @Nullable String id, Consumer<Thread> startAskedCatchUpThread) {
+        this(deliver, dedupId, unknownPosition(), options, noun, id, startAskedCatchUpThread);
+    }
+
+    private BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, ToLongFunction<T> storePosition,
+                             CatchupThenLiveOptions options, String noun, @Nullable String id,
+                             Consumer<Thread> startAskedCatchUpThread) {
         this.startAskedCatchUpThread = startAskedCatchUpThread;
         this.deliver = deliver;
         this.dedupId = dedupId;
+        this.storePosition = storePosition;
         this.maxBufferedEvents = options.maxBufferedEvents();
         this.deliveredIds = new BoundedIdCache<>(options.dedupCacheSize());
         this.replayedIds = new BoundedIdCache<>(options.dedupCacheSize());
@@ -451,7 +456,7 @@ public final class BlockingHandover<T, K> {
         Objects.requireNonNull(dedupId, "dedupId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(noun, "noun cannot be null");
-        return new BlockingHandover<>(deliver, dedupId, options, noun, null);
+        return new BlockingHandover<>(deliver, dedupId, unknownPosition(), options, noun, null);
     }
 
     /**
@@ -465,7 +470,32 @@ public final class BlockingHandover<T, K> {
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(noun, "noun cannot be null");
         Objects.requireNonNull(id, "id cannot be null");
-        return new BlockingHandover<>(deliver, dedupId, options, noun, id);
+        return new BlockingHandover<>(deliver, dedupId, unknownPosition(), options, noun, id);
+    }
+
+    /**
+     * As {@link #create(Consumer, Function, CatchupThenLiveOptions, String, String)}, with where the store put each
+     * payload.
+     *
+     * @param storePosition The position of a payload in the store, in the order {@link Source#replay()} reads them.
+     *                      The replay from the beginning after a give-up uses it to find where the given-up payloads
+     *                      start, see {@link Source#replayReachedGivenUp()}. A handover made without it treats every
+     *                      payload as the first one in the store, so that replay calls its source at its first payload.
+     */
+    public static <T, K> BlockingHandover<T, K> create(
+            Consumer<T> deliver, Function<T, K> dedupId, ToLongFunction<T> storePosition, CatchupThenLiveOptions options,
+            String noun, String id) {
+        Objects.requireNonNull(deliver, "deliver cannot be null");
+        Objects.requireNonNull(dedupId, "dedupId cannot be null");
+        Objects.requireNonNull(storePosition, "storePosition cannot be null");
+        Objects.requireNonNull(options, "options cannot be null");
+        Objects.requireNonNull(noun, "noun cannot be null");
+        Objects.requireNonNull(id, "id cannot be null");
+        return new BlockingHandover<>(deliver, dedupId, storePosition, options, noun, id);
+    }
+
+    private static <T> ToLongFunction<T> unknownPosition() {
+        return payload -> Long.MIN_VALUE;
     }
 
     /**
@@ -595,11 +625,16 @@ public final class BlockingHandover<T, K> {
             } else if (stopped) {
                 // Dropped rather than buffered: the replay that would have drained this buffer was stopped, so
                 // nothing is coming to fold it and buffering would just fill up and overflow.
+                if (heldOverflowed) {
+                    // Dropped after an overflow, so the replay from the beginning that the overflow forces brings it
+                    // back
+                    givenUpUnderLock(payload);
+                }
                 notHandled = Answer.STOPPED;
             } else if (holdingPayloads && buffer.size() >= maxBufferedEvents) {
                 // The held payloads are given up for a replay from the beginning, which reads this payload too, so the
                 // catch-up that went live doesn't fail for it
-                overflowHeldUnderLock(payload, ++fed);
+                overflowHeldUnderLock(payload);
                 notHandled = Answer.STOPPED;
             } else if (buffer.size() >= maxBufferedEvents) {
                 PreDispatchRefusalException overflow = new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents));
@@ -617,7 +652,7 @@ public final class BlockingHandover<T, K> {
                 }
                 throw overflow;
             } else if (!waitUntilApplied) {
-                buffer.add(new Held<>(payload, false, ++fed));
+                buffer.add(new Held<>(payload, false));
                 return Answer.BUFFERED;
             } else if (callDepth.get() != null) {
                 throw new PreDispatchRefusalException(this, HandoverMessages.acceptedFromOwnDelivery(noun));
@@ -627,7 +662,7 @@ public final class BlockingHandover<T, K> {
                 // than waited for.
                 throw new PreDispatchRefusalException(this, HandoverMessages.acceptedFromAnotherHandover(noun));
             } else {
-                Held<T> held = new Held<>(payload, true, ++fed);
+                Held<T> held = new Held<>(payload, true);
                 buffer.add(held);
                 return awaitAnswerUnderLock(held);
             }
@@ -845,15 +880,14 @@ public final class BlockingHandover<T, K> {
             if (catchUpFailure != null) {
                 return;
             }
-            long fedAt = ++fed;
             if (!heldOverflowed && (live || holdingPayloads)) {
                 if (buffer.size() >= maxBufferedEvents) {
-                    overflowHeldUnderLock(payload, fedAt);
+                    overflowHeldUnderLock(payload);
                     return;
                 }
                 live = false;
                 holdingPayloads = true;
-                buffer.add(new Held<>(payload, false, fedAt));
+                buffer.add(new Held<>(payload, false));
                 return;
             }
             // Given up for the replay from the beginning that reads it from the store. A catch-up that is replaying or
@@ -863,21 +897,24 @@ public final class BlockingHandover<T, K> {
             if (replayRunning || draining) {
                 heldOverflowed = true;
                 givenUp++;
-                givenUpUnderLock(payload, fedAt);
+                givenUpUnderLock(payload);
+            } else if (heldOverflowed) {
+                // Dropped after an overflow, so the same replay from the beginning brings it back
+                givenUpUnderLock(payload);
             }
         }
     }
 
     // Gives up the held payloads and the one that overflowed the buffer, and stops, so what is fed until the replay
     // that brings them back starts is dropped too, since that replay reads it from the store as well
-    private void overflowHeldUnderLock(T overflowing, long fedAt) {
+    private void overflowHeldUnderLock(T overflowing) {
         log.warn("The live buffer of {} {} filled up with {} events while the subscription was stopped or paused, so it "
                 + "replays the whole history when it runs again.", noun, id, maxBufferedEvents);
         heldOverflowed = true;
         givenUp++;
         holdingPayloads = false;
         live = false;
-        givenUpUnderLock(overflowing, fedAt);
+        givenUpUnderLock(overflowing);
         giveUpBufferedUnderLock();
         stopUnderLock();
     }
@@ -890,28 +927,20 @@ public final class BlockingHandover<T, K> {
         buffer.clear();
     }
 
-    // Assumes lock is held. Keeps the key of the payload fed first among the given-up ones and the earlier first one
+    // Assumes lock is held. A payload a drain already answered was delivered, so it isn't given up.
     private void givenUpUnderLock(Collection<Held<T>> givenUpPayloads) {
-        Held<T> first = null;
         for (Held<T> held : givenUpPayloads) {
-            if (!held.answered && (first == null || held.fedAt < first.fedAt)) {
-                first = held;
+            if (!held.answered) {
+                givenUpUnderLock(held.payload);
             }
-        }
-        if (first != null) {
-            givenUpUnderLock(first.payload, first.fedAt);
         }
     }
 
-    // Assumes lock is held. A payload with no de-dup key can't be matched in the replay, so it is never the first one.
-    private void givenUpUnderLock(T payload, long fedAt) {
-        if (firstGivenUp != null && firstGivenUpFedAt <= fedAt) {
-            return;
-        }
-        K key = dedupId.apply(payload);
-        if (key != null) {
-            firstGivenUp = key;
-            firstGivenUpFedAt = fedAt;
+    // Assumes lock is held
+    private void givenUpUnderLock(T payload) {
+        long position = storePosition.applyAsLong(payload);
+        if (firstGivenUpPosition == null || position < firstGivenUpPosition) {
+            firstGivenUpPosition = position;
         }
     }
 
@@ -1394,7 +1423,7 @@ public final class BlockingHandover<T, K> {
             boolean caughtUpUnderTurn = !replayForcedByOverflow() && source.isAlreadyCaughtUp();
             boolean skipsDelivered = false;
             long givenUpBeforeHistory = 0;
-            K firstGivenUpBeforeHistory = null;
+            Long firstGivenUpPositionBeforeHistory = null;
             boolean stoppedUnderTurn = false;
             boolean goLiveAfterStop = false;
             synchronized (lock) {
@@ -1428,7 +1457,7 @@ public final class BlockingHandover<T, K> {
                     // Read before the history is opened, so a payload given up after it may be missing from that
                     // history
                     givenUpBeforeHistory = givenUp;
-                    firstGivenUpBeforeHistory = firstGivenUp;
+                    firstGivenUpPositionBeforeHistory = firstGivenUpPosition;
                 }
             }
             if (stoppedUnderTurn) {
@@ -1455,10 +1484,11 @@ public final class BlockingHandover<T, K> {
                     // Outside the monitor on purpose: only the cache write needs it, neither the caller's fold nor its
                     // key function.
                     K key = dedupKey(replayed);
-                    if (firstGivenUpBeforeHistory != null && firstGivenUpBeforeHistory.equals(key)) {
+                    if (firstGivenUpPositionBeforeHistory != null
+                            && storePosition.applyAsLong(replayed) >= firstGivenUpPositionBeforeHistory) {
                         // Told once, before the fold, so the source treats this payload and every one after it as
                         // live
-                        firstGivenUpBeforeHistory = null;
+                        firstGivenUpPositionBeforeHistory = null;
                         source.replayReachedGivenUp();
                     }
                     if (!skipsDelivered || !deliveredAlready(key)) {
@@ -1515,7 +1545,7 @@ public final class BlockingHandover<T, K> {
                 // and the next catch-up replays again.
                 if (givenUp == givenUpBeforeHistory) {
                     heldOverflowed = false;
-                    firstGivenUp = null;
+                    firstGivenUpPosition = null;
                 }
             }
             if (!deliverBufferAndGoLive(source)) {
@@ -2693,13 +2723,9 @@ public final class BlockingHandover<T, K> {
         // Guarded by lock. Whether a drain has answered this payload, which is also set for one nobody waits on, so a
         // drain an interrupt cut short puts back exactly the payloads it did not get to.
         private boolean answered;
-        // Where this payload came among the ones fed to the handover, so a give-up can tell which one came first
-        private final long fedAt;
-
-        private Held(T payload, boolean awaited, long fedAt) {
+        private Held(T payload, boolean awaited) {
             this.payload = payload;
             this.awaited = awaited;
-            this.fedAt = fedAt;
         }
 
         private void answer(Answer answer, @Nullable Throwable failure) {

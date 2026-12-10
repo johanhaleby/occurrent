@@ -76,6 +76,9 @@ public interface AppliedAppendRecorder extends CatchupListener {
      * that failed while a catch-up ran would only be retried by the next delivery, and a projection that receives
      * none would never record again. The default no-op, returning {@code false}, is for a caller that never polls.
      * <p>
+     * It also writes the appends {@link #recordAppliedSinceGivenUp(Object)} couldn't write, and reports
+     * {@code true} while some of those are still not written.
+     * <p>
      * The default here does nothing and blocks on nothing, so what follows is about the two recording wrappers,
      * which are what a poller is normally given. Both block. Each waits for its own lock, which a delivery that is
      * recording holds across its store call, and then calls {@link AppliedAppendStore#clear(String)} for a clear
