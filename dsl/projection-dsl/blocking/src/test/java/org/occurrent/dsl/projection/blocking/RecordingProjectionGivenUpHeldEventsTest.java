@@ -21,6 +21,7 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.projection.AppliedAppendStore;
@@ -39,12 +40,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -57,9 +61,9 @@ import static org.awaitility.Awaitility.await;
  * A recording projection learns of an append the replay applied only from the live copy of its event, which the drain
  * reports to it (ADR 137). An event fed while the subscription is stopped, or buffered while a replay runs, is given up
  * when too many are held, and the replay from the beginning that follows is its only delivery. That replay is the
- * history, where a recording projection records nothing, so the model tells the projection when the replay reaches the
- * first given-up event and the projection records what it applied from there once the history is read. Without it
- * {@code waitUntilApplied} times out for those appends with no failure.
+ * history, where a recording projection records nothing before the first given-up event, so the model tells the
+ * projection when the replay reaches it and the projection records each append it applies from there as it applies it.
+ * Without it {@code waitUntilApplied} times out for those appends with no failure.
  */
 @Timeout(60)
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -178,15 +182,13 @@ class RecordingProjectionGivenUpHeldEventsTest {
         }
     }
 
-    // The history before the first given-up event is as long as the cache of appends a replay applied (10,000), so a
-    // record that lived in that cache alone would have lost the append waited for
     @Test
-    void an_append_given_up_after_a_history_longer_than_the_replay_cache_is_recorded_and_the_history_before_it_is_not() {
+    void an_append_given_up_after_a_history_is_recorded_and_the_history_before_it_is_not() {
         // Given
         PushSubscriptionModel feed = new PushSubscriptionModel();
         feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
-        for (int i = 0; i <= 10_000; i++) {
+        for (int i = 0; i <= 2; i++) {
             write(store, "H" + i);
         }
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
@@ -206,9 +208,99 @@ class RecordingProjectionGivenUpHeldEventsTest {
                     softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s recorded", id).isTrue();
                 }
                 softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "H0"))).as("the first append of the history, read before the first given-up event").isFalse();
-                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "H10000"))).as("the last append of the history, read before the first given-up event").isFalse();
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "H2"))).as("the last append of the history, read before the first given-up event").isFalse();
             });
         } finally {
+            model.shutdown();
+        }
+    }
+
+    // More than the cache of appends a replay applied holds (10,000), which a record that lived in that cache alone would
+    // have lost the oldest of
+    @Test
+    void more_than_ten_thousand_appends_given_up_while_stopped_are_all_recorded() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        int givenUp = 10_001;
+        // The default in-memory store keeps 10,000 appends and would forget the oldest of these itself
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory(2 * givenUp);
+        subscribeRecording(model, appliedAppends, ignored -> {});
+        write(store, "L1");
+        model.stop();
+        for (int i = 0; i < givenUp; i++) {
+            write(store, "S" + i);
+        }
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                for (String id : List.of("S0", "S1", "S5000", "S" + (givenUp - 1))) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, one of %d given up", id, givenUp).isTrue();
+                }
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    // An exception from the drain of a buffered event fails the catch-up for good, so a failing write of a kept append
+    // must not throw from that delivery.
+    @Test
+    void a_buffered_event_is_delivered_and_the_subscription_goes_live_though_the_write_of_a_given_up_append_fails_and_a_poll_records_it_once_the_store_is_back() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        FailableAppliedAppendStore appliedAppends = new FailableAppliedAppendStore();
+        Gate firstGivenUp = new Gate("S1");
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        RecordingMaterializedView<String> recording = subscribeRecording(model, appliedAppends, id -> {
+            delivered.add(id);
+            firstGivenUp.passThrough(id);
+        });
+        write(store, "L1");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        AppendId s1 = appendIdOf(store, "S1");
+        appliedAppends.failWritesOf(s1);
+        try {
+            model.start(true);
+            assertThat(firstGivenUp.in.await(5, TimeUnit.SECONDS)).as("the replay start(true) launched is delivering S1").isTrue();
+            // Buffered while the replay runs, and delivered by the drain once the history is read
+            write(store, "W1");
+
+            // When
+            firstGivenUp.release.countDown();
+            boolean live = reachedLive(model);
+            int attemptsForS1WhileTheStoreIsDown = appliedAppends.attemptsOf(s1);
+            boolean s1RecordedWhileTheStoreIsDown = appliedAppends.hasApplied(SUBSCRIPTION_ID, s1);
+            boolean s2RecordedWhileTheStoreIsDown = appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "S2"));
+            appliedAppends.recover();
+            boolean owedAfterThePoll = recording.pollForClear();
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(live).as("the subscription went live though the write of the first given-up append failed").isTrue();
+                softly.assertThat(delivered).as("W1, buffered while the replay ran, delivered once").filteredOn("W1"::equals).hasSize(1);
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "W1"))).as("the append of W1, which the drain delivered").isTrue();
+                softly.assertThat(attemptsForS1WhileTheStoreIsDown).as("writes of the append that failed, which no delivery retried").isEqualTo(1);
+                softly.assertThat(s1RecordedWhileTheStoreIsDown).as("the append whose write failed, while the store is down").isFalse();
+                softly.assertThat(s2RecordedWhileTheStoreIsDown).as("the append applied after it, kept rather than written while the store is down").isFalse();
+                softly.assertThat(owedAfterThePoll).as("whether the poll after the store came back says some are still not written").isFalse();
+                for (String id : List.of("S1", "S2", "S3", "W1")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, once the poll has run", id).isTrue();
+                }
+            });
+        } finally {
+            firstGivenUp.release.countDown();
             model.shutdown();
         }
     }
@@ -404,8 +496,47 @@ class RecordingProjectionGivenUpHeldEventsTest {
         }
     }
 
+    // Wraps the in-memory store and fails the writes of the appends it is told to until it recovers, counting each attempt
+    private static final class FailableAppliedAppendStore implements AppliedAppendStore {
+        private final AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        private final Set<AppendId> failing = ConcurrentHashMap.newKeySet();
+        private final Map<AppendId, AtomicInteger> attempts = new ConcurrentHashMap<>();
+
+        private void failWritesOf(AppendId... appendIds) {
+            failing.addAll(List.of(appendIds));
+        }
+
+        private void recover() {
+            failing.clear();
+        }
+
+        private int attemptsOf(AppendId appendId) {
+            AtomicInteger counted = attempts.get(appendId);
+            return counted == null ? 0 : counted.get();
+        }
+
+        @Override
+        public void recordApplied(String projectionId, AppendId appendId) {
+            attempts.computeIfAbsent(appendId, ignored -> new AtomicInteger()).incrementAndGet();
+            if (failing.contains(appendId)) {
+                throw new IllegalStateException("the store is down");
+            }
+            delegate.recordApplied(projectionId, appendId);
+        }
+
+        @Override
+        public boolean hasApplied(String projectionId, AppendId appendId) {
+            return delegate.hasApplied(projectionId, appendId);
+        }
+
+        @Override
+        public void clear(String projectionId) {
+            delegate.clear(projectionId);
+        }
+    }
+
     // Records the append of every event the subscription delivers, after the given hook has seen its id
-    private static void subscribeRecording(CatchupThenPushSubscriptionModel model, AppliedAppendStore appliedAppends, Consumer<String> beforeUpdate) {
+    private static RecordingMaterializedView<String> subscribeRecording(CatchupThenPushSubscriptionModel model, AppliedAppendStore appliedAppends, Consumer<String> beforeUpdate) {
         MaterializedView<String> view = new MaterializedView<>() {
             @Override
             public void update(String event) {
@@ -415,6 +546,7 @@ class RecordingProjectionGivenUpHeldEventsTest {
         RecordingMaterializedView<String> recording = Projections.recordingAppliedAppends(view, SUBSCRIPTION_ID, appliedAppends);
         model.listenForCatchup(SUBSCRIPTION_ID, recording);
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> recording.update(EventMetadata.from(event), event.getId())).waitUntilStarted();
+        return recording;
     }
 
     private static AppendId appendIdOf(InMemoryEventStore store, String id) {
@@ -425,6 +557,16 @@ class RecordingProjectionGivenUpHeldEventsTest {
     // The replay is over once the subscription is live, so everything it records is written by then
     private static void waitUntilLive(CatchupThenPushSubscriptionModel model) {
         await().atMost(Duration.ofSeconds(30)).until(() -> model.isReadyForLiveDelivery(SUBSCRIPTION_ID));
+    }
+
+    // Answers instead of throwing when the subscription never goes live, so the assertion that follows names it
+    private static boolean reachedLive(CatchupThenPushSubscriptionModel model) {
+        try {
+            await().atMost(Duration.ofSeconds(10)).until(() -> model.isReadyForLiveDelivery(SUBSCRIPTION_ID));
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
     }
 
     private static void write(InMemoryEventStore store, String... ids) {

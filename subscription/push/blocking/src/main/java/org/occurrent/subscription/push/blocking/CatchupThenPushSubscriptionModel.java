@@ -506,15 +506,6 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 CatchupListener listener = catchupListeners.get(subscriptionId);
                 if (listener != null && !heldOnly) {
                     listener.historyRead(self.get());
-                    try {
-                        listener.recordAppliedSinceGivenUp(self.get());
-                    } catch (Exception e) {
-                        // A failure here would fail the catch-up for good, while the listener keeps what it couldn't
-                        // write and writes it later
-                        log.warn("Subscription {} could not record the appends it applied since the first event it gave "
-                                + "up. They're kept and written on the next delivery or recording poll, and a wait for "
-                                + "one of them answers true once it's written.", subscriptionId, e);
-                    }
                 }
             }
 

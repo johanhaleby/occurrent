@@ -613,7 +613,7 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
                 softly.assertThat(catchupSignals.stream().filter(signal -> signal.startsWith(replacement)).map(signal -> signal.replaceFirst(" after .*", "")).toList())
                         .as("what the replacement replay told the listener, in order, reaching the first given-up event once")
                         .containsExactly(replacement + " started", replacement + " reached the first given-up event",
-                                replacement + " read its history", replacement + " asked to record");
+                                replacement + " read its history");
                 for (String id : List.of("eY", "eZ")) {
                     softly.assertThat(delivered).as("%s delivered once", id).filteredOn(id::equals).hasSize(1);
                 }
@@ -775,11 +775,6 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
             @Override
             public void givenUpEventReached(Object episode) {
                 signals.add("catch-up " + episodes.indexOf(episode) + " reached the first given-up event after " + delivered);
-            }
-
-            @Override
-            public void recordAppliedSinceGivenUp(Object episode) {
-                signals.add("catch-up " + episodes.indexOf(episode) + " asked to record");
             }
         };
     }

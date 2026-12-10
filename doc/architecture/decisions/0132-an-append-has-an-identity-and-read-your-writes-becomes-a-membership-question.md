@@ -32,6 +32,11 @@ marker tells the recorder nothing about it, so the recorder records each append 
 model also sends `historyRead` for a catch-up that a stop, a cancel or a failure cut short, before the next catch-up of
 the id replays, where the body says a subscription model sends nothing for a catch-up a stop truncated.
 
+Amended by [ADR 193](0193-a-replay-records-from-the-first-event-a-blocking-catch-up-gave-up.md). On the blocking
+`CatchupThenPushSubscriptionModel`, decision 6's rule ends at the first event the model gave up while a subscription
+was stopped or paused. From that event on, the recorder records each append the replay applies, once the clear the
+catch-up owes has succeeded.
+
 ## Context
 
 A caller that has just written wants to know when an asynchronous projection has applied that write.

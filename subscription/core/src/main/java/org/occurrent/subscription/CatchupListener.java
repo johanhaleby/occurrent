@@ -68,11 +68,12 @@ public interface CatchupListener {
     /**
      * The history read of {@code episode} is about to deliver the first event the model gave up, first in store
      * order. For a given-up event with no readable position, it's sent before the first event of the history read
-     * instead. The model gives up
-     * the events it holds for a subscription when its buffer is full, or when one arrives while a catch-up replays.
-     * Nothing feeds a given-up event again, so this history read is its only delivery. A recording projection keeps
-     * the appends it applies from this event on, writes them in {@link #recordAppliedSinceGivenUp(Object)}, and writes
-     * nothing for a catch-up that is abandoned or replaced.
+     * instead. The model gives up the events it holds for a subscription when its buffer is full, or when one arrives
+     * while a catch-up replays. Nothing feeds a given-up event again, so this history read is its only delivery.
+     * <p>
+     * A recording projection records each append it applies from this event on as it applies it, once the clear the
+     * catch-up owes has succeeded. A write that fails doesn't fail the replay. The projection keeps that append and
+     * the ones after it, its recording poll writes them, and the next catch-up drops them.
      * <p>
      * Only the blocking {@code CatchupThenPushSubscriptionModel} sends this. Must return promptly and must not throw,
      * like {@link #historyRead(Object)}. The default does nothing.
@@ -80,20 +81,6 @@ public interface CatchupListener {
      * @param episode The catch-up whose history read reached the event, as given to {@link #catchupStarted(Object)}.
      */
     default void givenUpEventReached(Object episode) {
-    }
-
-    /**
-     * Sent right after {@link #historyRead(Object)} for the same {@code episode}, on the thread that then delivers the
-     * events held during the catch-up, and before it delivers any of them. A recording projection writes the appends
-     * it kept since {@link #givenUpEventReached(Object)}, and does nothing when it kept none.
-     * <p>
-     * May block on the store it writes to. The model logs a failure as a warning and the catch-up goes on. A
-     * recording projection keeps the appends it couldn't write and writes them on its next delivery or poll. The
-     * default does nothing.
-     *
-     * @param episode The catch-up whose history has been read, as given to {@link #catchupStarted(Object)}.
-     */
-    default void recordAppliedSinceGivenUp(Object episode) {
     }
 
     /**

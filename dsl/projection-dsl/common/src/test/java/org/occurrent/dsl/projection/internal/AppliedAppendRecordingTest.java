@@ -27,12 +27,13 @@ import org.occurrent.eventstore.api.AppendId;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -591,12 +592,11 @@ class AppliedAppendRecordingTest {
                 .as("the questions about the other appends did not make this one the oldest").isTrue();
     }
 
-    // The appends a replay applied from the first event the model gave up are the ones it applied as a live delivery
-    // would have, since nothing delivers a given-up event again. The history read records nothing, so they are kept,
-    // and written once it is read.
+    // From the first event the model gave up, the replay is the only delivery an event gets, so its append is recorded
+    // as the replay applies it rather than after the history read.
     @Test
-    void the_appends_applied_from_the_first_given_up_event_on_are_written_once_the_history_is_read_and_not_before() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
+    void the_appends_applied_from_the_first_given_up_event_on_are_recorded_as_the_replay_applies_them() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
         AppendId beforeTheGivenUpEvent = AppendId.mint();
@@ -604,156 +604,84 @@ class AppliedAppendRecordingTest {
         AppendId afterIt = AppendId.mint();
 
         recording.catchupStarted(episode);
-        recording.applied(metadataWithAppendId(beforeTheGivenUpEvent));
+        applyDuringHistory(recording, beforeTheGivenUpEvent);
         recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(firstGivenUp));
-        recording.applied(metadataWithAppendId(afterIt));
-        recording.recordAppliedSinceGivenUp(episode);
+        applyDuringHistory(recording, firstGivenUp);
+        applyDuringHistory(recording, afterIt);
 
-        assertThat(store.hasApplied(PROJECTION_ID, firstGivenUp)).as("written while the history is still being read").isFalse();
-        assertThat(store.hasApplied(PROJECTION_ID, afterIt)).as("written while the history is still being read").isFalse();
-
-        recording.historyRead(episode);
-        recording.recordAppliedSinceGivenUp(episode);
-
-        assertThat(store.hasApplied(PROJECTION_ID, firstGivenUp)).as("the first given-up event's append, once the history is read").isTrue();
-        assertThat(store.hasApplied(PROJECTION_ID, afterIt)).as("an append applied after it, once the history is read").isTrue();
+        assertThat(store.written).as("appends written while the history is still being read, in the order they were applied")
+                .containsExactly(firstGivenUp, afterIt);
         assertThat(store.hasApplied(PROJECTION_ID, beforeTheGivenUpEvent)).as("an append applied before the first given-up event, which the history read does not record").isFalse();
-    }
 
-    @Test
-    void the_appends_applied_since_the_first_given_up_event_are_written_once() {
-        List<String> writes = new ArrayList<>();
-        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
-        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, new AppliedAppendStore() {
-            @Override
-            public void recordApplied(String projectionId, AppendId appendId) {
-                writes.add(appendId.toString());
-                delegate.recordApplied(projectionId, appendId);
-            }
-
-            @Override
-            public boolean hasApplied(String projectionId, AppendId appendId) {
-                return delegate.hasApplied(projectionId, appendId);
-            }
-
-            @Override
-            public void clear(String projectionId) {
-                delegate.clear(projectionId);
-            }
-        });
-        Object episode = new Object();
-        AppendId givenUp = AppendId.mint();
-        AppendId afterIt = AppendId.mint();
-        recording.catchupStarted(episode);
-        recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(givenUp));
-        recording.applied(metadataWithAppendId(afterIt));
         recording.historyRead(episode);
 
-        recording.recordAppliedSinceGivenUp(episode);
-        recording.recordAppliedSinceGivenUp(episode);
-
-        assertThat(writes).as("writes, in order, of the appends applied since the first given-up event").containsExactly(givenUp.toString(), afterIt.toString());
+        assertThat(store.written).as("appends written once the history is read, which were all written already").containsExactly(firstGivenUp, afterIt);
     }
 
     @Test
-    void the_clear_a_catch_up_owes_runs_before_the_appends_applied_since_the_first_given_up_event_are_written() {
-        List<String> clears = new ArrayList<>();
-        AppliedAppendStore store = clearCountingStore(clears, new AtomicBoolean(false));
-        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
-        Object episode = new Object();
-        AppendId givenUp = AppendId.mint();
-        recording.catchupStarted(episode);
-        recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(givenUp));
-        recording.historyRead(episode);
-
-        recording.recordAppliedSinceGivenUp(episode);
-
-        assertThat(clears).as("clears of the projection's records").hasSize(1);
-        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append of the given-up event, written after that clear rather than wiped by it").isTrue();
-    }
-
-    @Test
-    void a_catch_up_whose_history_never_reached_a_given_up_event_records_nothing_when_asked_to() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
+    void a_catch_up_whose_history_never_reached_a_given_up_event_records_nothing_during_the_history() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object withoutGivenUp = new Object();
         AppendId history = AppendId.mint();
         recording.catchupStarted(withoutGivenUp);
-        recording.applied(metadataWithAppendId(history));
+
+        applyDuringHistory(recording, history);
         recording.historyRead(withoutGivenUp);
 
-        recording.recordAppliedSinceGivenUp(withoutGivenUp);
-
         assertThat(store.hasApplied(PROJECTION_ID, history)).as("an append only the history applied").isFalse();
-        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
     }
 
     @Test
-    void a_catch_up_abandoned_after_it_reached_a_given_up_event_writes_nothing() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
+    void a_given_up_event_reached_for_another_catch_up_changes_nothing() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
-        Object abandoned = new Object();
-        AppendId givenUp = AppendId.mint();
-        recording.catchupStarted(abandoned);
-        recording.givenUpEventReached(abandoned);
-        recording.applied(metadataWithAppendId(givenUp));
+        Object current = new Object();
+        AppendId applied = AppendId.mint();
+        recording.catchupStarted(current);
 
-        recording.historyAbandoned(abandoned);
-        recording.recordAppliedSinceGivenUp(abandoned);
+        recording.givenUpEventReached(new Object());
+        applyDuringHistory(recording, applied);
 
-        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append the abandoned history read applied").isFalse();
-        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
+        assertThat(store.hasApplied(PROJECTION_ID, applied)).as("an append applied by a catch-up whose history never reached a given-up event").isFalse();
     }
 
     @Test
-    void a_catch_up_replaced_after_it_reached_a_given_up_event_writes_nothing_for_the_one_that_replaced_it() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
-        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
-        Object replaced = new Object();
-        Object replacement = new Object();
-        AppendId appliedByTheReplaced = AppendId.mint();
-        recording.catchupStarted(replaced);
-        recording.givenUpEventReached(replaced);
-        recording.applied(metadataWithAppendId(appliedByTheReplaced));
-        recording.catchupStarted(replacement);
-
-        recording.historyRead(replaced);
-        recording.recordAppliedSinceGivenUp(replaced);
-        recording.historyRead(replacement);
-        recording.recordAppliedSinceGivenUp(replacement);
-
-        assertThat(store.hasApplied(PROJECTION_ID, appliedByTheReplaced)).as("an append the replaced catch-up applied after it reached a given-up event").isFalse();
-        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
-    }
-
-    @Test
-    void a_history_read_that_reaches_the_first_given_up_event_again_keeps_only_what_it_applied_since() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
+    void a_recorder_is_no_longer_certain_to_skip_an_append_during_the_history_once_the_given_up_event_is_reached() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
-        AppendId appliedBeforeItReachedItAgain = AppendId.mint();
-        AppendId appliedSince = AppendId.mint();
         recording.catchupStarted(episode);
-        recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(appliedBeforeItReachedItAgain));
-        recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(appliedSince));
-        recording.historyRead(episode);
+        recording.pollForClear();
+        EventMetadata metadata = metadataWithAppendId(AppendId.mint());
 
-        recording.recordAppliedSinceGivenUp(episode);
+        boolean skippedBefore = recording.cannotPossiblyRecord(metadata);
+        recording.givenUpEventReached(episode);
+        boolean skippedAfter = recording.cannotPossiblyRecord(metadata);
 
-        assertThat(store.hasApplied(PROJECTION_ID, appliedSince)).as("an append applied since the history read reached the event the second time").isTrue();
-        assertThat(store.hasApplied(PROJECTION_ID, appliedBeforeItReachedItAgain)).as("an append applied before the history read reached the event the second time").isFalse();
+        assertThat(skippedBefore).as("whether recording was certain to make no store call before the given-up event").isTrue();
+        assertThat(skippedAfter).as("whether recording was certain to make no store call once the given-up event was reached").isFalse();
     }
 
-    // Bounded like the appends a replay applied an event of, and the oldest are the ones forgotten, since a wait is more
-    // likely for an append written recently.
     @Test
-    void more_appends_than_the_bound_applied_since_the_first_given_up_event_forget_the_oldest() {
-        AppliedAppendStore store = AppliedAppendStore.inMemory();
+    void the_clear_a_catch_up_owes_runs_before_the_first_append_applied_from_the_given_up_event_is_written() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId givenUp = AppendId.mint();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+
+        applyDuringHistory(recording, givenUp);
+
+        assertThat(store.order).as("store calls, with the clear first so the write is not wiped by it").containsExactly("clear", "record " + givenUp);
+    }
+
+    // More than the replay cache holds, since a recorded append is remembered by the store alone and a wait for any
+    // of them has to answer true.
+    @Test
+    void more_than_ten_thousand_appends_applied_after_the_given_up_event_are_all_recorded() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
         recording.catchupStarted(episode);
@@ -762,116 +690,217 @@ class AppliedAppendRecordingTest {
         for (int i = 0; i <= CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE; i++) {
             AppendId appendId = AppendId.mint();
             applied.add(appendId);
-            recording.applied(metadataWithAppendId(appendId));
+            applyDuringHistory(recording, appendId);
         }
         recording.historyRead(episode);
 
-        recording.recordAppliedSinceGivenUp(episode);
-
-        assertThat(store.hasApplied(PROJECTION_ID, applied.getFirst())).as("the oldest of %d appends applied since the first given-up event", applied.size()).isFalse();
-        assertThat(applied.subList(1, applied.size())).as("the newest %d of them", applied.size() - 1)
-                .allSatisfy(appendId -> assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue());
+        assertThat(store.written).as("the %d appends applied since the first given-up event, oldest first", applied.size()).containsExactlyElementsOf(applied);
     }
 
-    // A failed write must not forget the appends after it, since a projection that receives no further delivery would
-    // never record them, and a wait for one of them would time out.
+    // A failing retry of the kept append must not throw out of the delivery before the delivered append is recorded.
     @Test
-    void the_appends_a_failed_write_left_unwritten_are_written_by_the_poll_with_no_further_delivery() {
-        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+    void a_delivery_after_a_failed_write_of_a_kept_append_records_its_own_append_and_leaves_the_kept_one_to_the_poll() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId kept = AppendId.mint();
+        AppendId delivered = AppendId.mint();
+        store.failingFor(kept);
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        applyDuringHistory(recording, kept);
+        recording.historyRead(episode);
+
+        Throwable thrown = catchThrowable(() -> applyAfterHistory(recording, delivered));
+        boolean owedWhileStillFailing = recording.pollForClear();
+        store.stopFailingFor(kept);
+        boolean owedAfterRecovery = recording.pollForClear();
+
+        assertThat(thrown).as("what the delivery threw while the write of the kept append was failing").isNull();
+        assertThat(store.attempts).as("the writes attempted, where the delivery made none for the kept append").containsExactly(kept, delivered, kept, kept);
+        assertThat(owedWhileStillFailing).as("whether the poll whose write failed again says some are still not written").isTrue();
+        assertThat(owedAfterRecovery).as("whether the poll that wrote the kept append says some are still not written").isFalse();
+        assertThat(store.written).as("what was written, in order").containsExactly(delivered, kept);
+    }
+
+    @Test
+    void a_failed_write_during_the_history_is_not_thrown_and_the_poll_writes_the_appends_when_no_delivery_follows() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
         AppendId first = AppendId.mint();
         AppendId failing = AppendId.mint();
         AppendId last = AppendId.mint();
-        AtomicInteger failuresLeft = new AtomicInteger(2);
-        AppliedAppendStore store = new AppliedAppendStore() {
-            @Override
-            public void recordApplied(String projectionId, AppendId appendId) {
-                if (appendId.equals(failing) && failuresLeft.getAndDecrement() > 0) {
-                    throw new RuntimeException("write failed");
-                }
-                delegate.recordApplied(projectionId, appendId);
-            }
-
-            @Override
-            public boolean hasApplied(String projectionId, AppendId appendId) {
-                return delegate.hasApplied(projectionId, appendId);
-            }
-
-            @Override
-            public void clear(String projectionId) {
-                delegate.clear(projectionId);
-            }
-        };
-        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
-        Object episode = new Object();
+        store.failingFor(failing);
         recording.catchupStarted(episode);
         recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(first));
-        recording.applied(metadataWithAppendId(failing));
-        recording.applied(metadataWithAppendId(last));
+
+        Throwable thrown = catchThrowable(() -> {
+            applyDuringHistory(recording, first);
+            applyDuringHistory(recording, failing);
+            applyDuringHistory(recording, last);
+        });
         recording.historyRead(episode);
+        boolean owedWhileFailing = recording.pollForClear();
+        store.stopFailingFor(failing);
+        boolean owedAfterRecovery = recording.pollForClear();
 
-        Throwable thrown = catchThrowable(() -> recording.recordAppliedSinceGivenUp(episode));
-        boolean owedAfterFailingPoll = recording.pollForClear();
-        boolean failingStillUnwritten = !store.hasApplied(PROJECTION_ID, failing);
-        boolean owedAfterWritingPoll = recording.pollForClear();
+        assertThat(thrown).as("what the replay's deliveries threw for the failing write").isNull();
+        assertThat(owedWhileFailing).as("whether the poll whose write failed again says some are still not written").isTrue();
+        assertThat(owedAfterRecovery).as("whether the poll that wrote the rest says some are still not written").isFalse();
+        assertThat(store.written).as("what was written, in the order the appends were applied").containsExactly(first, failing, last);
+    }
 
-        assertThat(thrown).as("what recordAppliedSinceGivenUp threw for the failing write").hasMessage("write failed");
-        assertThat(owedAfterFailingPoll).as("whether the poll whose write failed again says some are still not written").isTrue();
-        assertThat(failingStillUnwritten).as("whether the failing append was still unwritten after that poll").isTrue();
-        assertThat(owedAfterWritingPoll).as("whether the poll that wrote the rest says some are still not written").isFalse();
-        assertThat(List.of(first, failing, last)).as("the appends applied since the first given-up event")
-                .allSatisfy(appendId -> assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue());
+    // One store call per delivery while the store is down would make a replay of a long history as slow as the store's
+    // timeout times the number of events.
+    @Test
+    void while_the_store_is_down_a_delivery_makes_no_store_call_after_the_first_failure_and_the_poll_records_every_append_once_it_is_up() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        List<AppendId> applied = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            applied.add(AppendId.mint());
+        }
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+
+        applyDuringHistory(recording, applied.get(0));
+        applyDuringHistory(recording, applied.get(1));
+        store.failWrites.set(true);
+        applyDuringHistory(recording, applied.get(2));
+        applyDuringHistory(recording, applied.get(3));
+        applyDuringHistory(recording, applied.get(4));
+        store.failWrites.set(false);
+        applyDuringHistory(recording, applied.get(5));
+        recording.historyRead(episode);
+        List<AppendId> attemptedBeforeThePoll = List.copyOf(store.attempts);
+        boolean owedAfterPoll = recording.pollForClear();
+
+        assertThat(attemptedBeforeThePoll).as("writes attempted by the deliveries, the failed one being the last").containsExactly(applied.get(0), applied.get(1), applied.get(2));
+        assertThat(owedAfterPoll).as("whether the poll says some are still not written").isFalse();
+        assertThat(store.written).as("every append, in the order it was applied").containsExactlyElementsOf(applied);
     }
 
     @Test
-    void a_new_catch_up_drops_the_appends_a_failed_write_left_unwritten() {
-        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
-        AppendId failing = AppendId.mint();
-        AtomicBoolean failWrites = new AtomicBoolean(true);
-        AppliedAppendStore store = new AppliedAppendStore() {
-            @Override
-            public void recordApplied(String projectionId, AppendId appendId) {
-                if (failWrites.get()) {
-                    throw new RuntimeException("write failed");
-                }
-                delegate.recordApplied(projectionId, appendId);
-            }
-
-            @Override
-            public boolean hasApplied(String projectionId, AppendId appendId) {
-                return delegate.hasApplied(projectionId, appendId);
-            }
-
-            @Override
-            public void clear(String projectionId) {
-                delegate.clear(projectionId);
-            }
-        };
+    void appends_kept_during_the_history_are_written_before_the_one_a_delivery_after_the_history_records() {
+        ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
+        AppendId keptByTheHistory = AppendId.mint();
+        AppendId delivered = AppendId.mint();
+        store.failClear.set(true);
         recording.catchupStarted(episode);
         recording.givenUpEventReached(episode);
-        recording.applied(metadataWithAppendId(failing));
+        applyDuringHistory(recording, keptByTheHistory);
         recording.historyRead(episode);
-        catchThrowable(() -> recording.recordAppliedSinceGivenUp(episode));
-        recording.catchupStarted(new Object());
-        failWrites.set(false);
+        store.failClear.set(false);
 
-        recording.pollForClear();
+        applyAfterHistory(recording, delivered);
 
-        assertThat(store.hasApplied(PROJECTION_ID, failing)).as("the append a previous catch-up could not write, which the new catch-up rebuilds").isFalse();
+        assertThat(store.written).as("what was written, in order").containsExactly(keptByTheHistory, delivered);
     }
 
-    // Written for a fresh catch-up of the recording that must not have been disturbed by the one before it
-    private static void assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(AppliedAppendRecording recording, AppliedAppendStore store) {
-        Object next = new Object();
-        AppendId givenUp = AppendId.mint();
-        recording.catchupStarted(next);
-        recording.givenUpEventReached(next);
-        recording.applied(metadataWithAppendId(givenUp));
-        recording.historyRead(next);
-        recording.recordAppliedSinceGivenUp(next);
-        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append of a given-up event the next catch-up reached").isTrue();
+    @Test
+    void a_replaced_catch_up_drops_the_appends_a_failed_write_kept() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object replaced = new Object();
+        AppendId kept = AppendId.mint();
+        store.failWrites.set(true);
+        recording.catchupStarted(replaced);
+        recording.givenUpEventReached(replaced);
+        applyDuringHistory(recording, kept);
+        boolean owedBeforeTheReplacement = recording.pollForClear();
+        store.failWrites.set(false);
+
+        recording.catchupStarted(new Object());
+        boolean owedAfterTheReplacement = recording.pollForClear();
+        applyDuringHistory(recording, AppendId.mint());
+
+        assertThat(owedBeforeTheReplacement).as("whether the append was kept before the catch-up was replaced").isTrue();
+        assertThat(owedAfterTheReplacement).as("whether anything is owed once the replacement has cleared").isFalse();
+        assertThat(store.hasApplied(PROJECTION_ID, kept)).as("the append a replaced catch-up could not write, which the replacement rebuilds").isFalse();
+        assertThat(store.written).as("what was written after the replacement started").isEmpty();
+    }
+
+    @Test
+    void a_replaced_catch_up_drops_the_appends_kept_while_its_clear_was_owed() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object replaced = new Object();
+        store.failClear.set(true);
+        recording.catchupStarted(replaced);
+        recording.givenUpEventReached(replaced);
+        applyDuringHistory(recording, AppendId.mint());
+        applyDuringHistory(recording, AppendId.mint());
+        store.failClear.set(false);
+
+        recording.catchupStarted(new Object());
+        recording.pollForClear();
+        applyDuringHistory(recording, AppendId.mint());
+
+        assertThat(store.written).as("what was written once the replacement had cleared").isEmpty();
+    }
+
+    // No record exists for this projection until the clear has succeeded, since a record written before it would be
+    // deleted by it.
+    @Test
+    void appends_applied_during_the_history_are_not_written_while_the_clear_fails_and_are_written_once_a_delivery_clears() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId first = AppendId.mint();
+        AppendId second = AppendId.mint();
+        AppendId third = AppendId.mint();
+        store.failClear.set(true);
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+
+        applyDuringHistory(recording, first);
+        applyDuringHistory(recording, second);
+        List<AppendId> writtenWhileTheClearFailed = List.copyOf(store.written);
+        store.failClear.set(false);
+        applyDuringHistory(recording, third);
+
+        assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
+        assertThat(store.written).as("what was written once the clear succeeded, in order").containsExactly(first, second, third);
+        assertThat(store.order.indexOf("record " + first)).as("position of the first write").isGreaterThan(store.order.lastIndexOf("clear failed"));
+    }
+
+    @Test
+    void appends_applied_during_the_history_are_written_by_the_poll_that_clears_and_none_before_it() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId first = AppendId.mint();
+        AppendId second = AppendId.mint();
+        store.failClear.set(true);
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        applyDuringHistory(recording, first);
+        applyDuringHistory(recording, second);
+        boolean owedWhileTheClearFails = recording.pollForClear();
+        List<AppendId> writtenWhileTheClearFailed = List.copyOf(store.written);
+        store.failClear.set(false);
+
+        boolean owedAfterThePoll = recording.pollForClear();
+
+        assertThat(owedWhileTheClearFails).as("whether the poll says the clear and the appends are still owed").isTrue();
+        assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
+        assertThat(owedAfterThePoll).as("whether the poll that cleared says something is still owed").isFalse();
+        assertThat(store.written).as("what was written once the clear succeeded, in order").containsExactly(first, second);
+    }
+
+    // What the model does for each event the replay applies, before and after the history is read.
+    private static void applyDuringHistory(AppliedAppendRecording recording, AppendId appendId) {
+        EventMetadata metadata = metadataWithAppendId(appendId);
+        recording.applied(metadata);
+        recording.recordIfReady(metadata);
+    }
+
+    private static void applyAfterHistory(AppliedAppendRecording recording, AppendId appendId) {
+        recording.recordIfReady(metadataWithAppendId(appendId));
     }
 
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
@@ -905,6 +934,51 @@ class AppliedAppendRecordingTest {
                 delegate.clear(projectionId);
             }
         };
+    }
+
+    // An in-memory store that fails on demand, and remembers every write it was asked for and every one that succeeded.
+    private static final class ScriptedStore implements AppliedAppendStore {
+        private final AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        private final Set<AppendId> failingAppends = new HashSet<>();
+        private final AtomicBoolean failWrites = new AtomicBoolean(false);
+        private final AtomicBoolean failClear = new AtomicBoolean(false);
+        private final List<AppendId> attempts = new ArrayList<>();
+        private final List<AppendId> written = new ArrayList<>();
+        private final List<String> order = new ArrayList<>();
+
+        private void failingFor(AppendId appendId) {
+            failingAppends.add(appendId);
+        }
+
+        private void stopFailingFor(AppendId appendId) {
+            failingAppends.remove(appendId);
+        }
+
+        @Override
+        public void recordApplied(String projectionId, AppendId appendId) {
+            attempts.add(appendId);
+            if (failWrites.get() || failingAppends.contains(appendId)) {
+                throw new RuntimeException("write failed");
+            }
+            delegate.recordApplied(projectionId, appendId);
+            written.add(appendId);
+            order.add("record " + appendId);
+        }
+
+        @Override
+        public boolean hasApplied(String projectionId, AppendId appendId) {
+            return delegate.hasApplied(projectionId, appendId);
+        }
+
+        @Override
+        public void clear(String projectionId) {
+            if (failClear.get()) {
+                order.add("clear failed");
+                throw new RuntimeException("clear failed");
+            }
+            delegate.clear(projectionId);
+            order.add("clear");
+        }
     }
 
     @SuppressWarnings("unchecked")
