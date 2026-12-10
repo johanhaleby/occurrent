@@ -810,7 +810,7 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
             }
         };
         ReactorMongoEventStore store = storeOver(wrapping, config -> config.resumeFromMarkerVersions(false));
-        store.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A))).block();
+        storeOver(config -> config.resumeFromMarkerVersions(false)).append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A))).block();
         AtomicReference<Throwable> refusal = new AtomicReference<>();
         AtomicReference<List<TransactionSynchronization>> registeredAfterRead = new AtomicReference<>();
 

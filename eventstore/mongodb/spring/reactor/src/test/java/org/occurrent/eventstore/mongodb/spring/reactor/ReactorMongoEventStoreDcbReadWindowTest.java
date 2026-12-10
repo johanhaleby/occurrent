@@ -131,7 +131,7 @@ class ReactorMongoEventStoreDcbReadWindowTest {
 
         assertAll(
                 () -> assertThat(stream.events()).as("Events of the read").extracting(CloudEvent::getId).containsExactly("appended-while-reading"),
-                () -> assertThatCode(() -> writer.append(List.of(taggedEventWithId("next", "Deposited", ACCOUNT)), failIfEventsMatch(stream.consistencyToken())).block(TIMEOUT))
+                () -> assertThatCode(() -> reader.append(List.of(taggedEventWithId("next", "Deposited", ACCOUNT)), failIfEventsMatch(stream.consistencyToken())).block(TIMEOUT))
                         .as("The token covers the append, or the events above prove nothing about it")
                         .doesNotThrowAnyException());
     }
