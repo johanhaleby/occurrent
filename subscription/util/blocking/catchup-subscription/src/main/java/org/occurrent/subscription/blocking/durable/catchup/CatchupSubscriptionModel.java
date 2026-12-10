@@ -720,6 +720,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
                     return null;
                 }
+                AbstractCatchupSubscriptionModel.CallsBeforeTheDecision callsBeforeTheDecision = anyCatchupModel().callsBeforeTheDecision();
                 // A child a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
                 // would have left the replay the resume started
                 Predicate<AbstractCatchupSubscriptionModel> parks = model -> owed != null && owed.parksOn(model);
@@ -749,7 +750,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 }
                 // Opened under the claim alone from here, so a replay, a listener or a delegate slow to open this
                 // subscription holds up no other
-                AbstractCatchupSubscriptionModel.OpeningUnderTheClaim opening = anyCatchupModel().openUnderTheClaimAlone(subscriptionId);
+                AbstractCatchupSubscriptionModel.OpeningUnderTheClaim opening = anyCatchupModel().openUnderTheClaimAlone(subscriptionId, callsBeforeTheDecision);
                 try {
                     return openUnderTheClaim(subscriptionId, read, whatChanged, parks, owed, since, shutdownsBegunBefore, opening);
                 } finally {

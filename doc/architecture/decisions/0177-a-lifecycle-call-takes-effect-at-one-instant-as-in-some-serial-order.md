@@ -345,6 +345,10 @@ The three cases that still hold the model lock across I/O or code the caller sup
    it there before it stops the wrapped model. Once the wrapped model has opened the subscription, the resume pauses
    it under the claim when a `stop()` marked it. Neither call waits for the other, and the two read as the resume
    followed by the stop. A `start(true)` after that `stop()` resumes the subscription once the claim is free.
+   A resume made from that code, such as from the `CatchupListener` of another subscription's replay, has no turn and
+   decides without the lock. It is listed the same way, and it marks itself when a `stop()` began after it read the
+   lifecycle calls and no `start(..)` since left the wrapped model running, since that `stop()` can have looked for the
+   listing before it was made.
 
 For a `start(..)`, `stop()` or resume made on a thread that runs no action, the one bound on the wait for the lock
 comes from code the caller supplied. A call handed over from an action waits for the lock with no deadline. A

@@ -1941,6 +1941,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
                 }
+                CallsBeforeTheDecision callsBeforeTheDecision = callsBeforeTheDecision();
                 // A resume a stopReplay() came after leaves a replay parked or owing its park as it is, as that
                 // stopReplay() would have left the replay the resume started
                 boolean parks = owed != null && owed.parksOn(this);
@@ -1972,7 +1973,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
                 // Opened under the claim alone from here, so a replay, a listener or a live delegate slow to open this
                 // subscription holds up no other
-                OpeningUnderTheClaim opening = openUnderTheClaimAlone(subscriptionId);
+                OpeningUnderTheClaim opening = openUnderTheClaimAlone(subscriptionId, callsBeforeTheDecision);
                 try {
                     return openUnderTheClaim(subscriptionId, read, whatChanged, parks, owed, since, shutdownsBegunBefore, opening);
                 } finally {
@@ -6594,12 +6595,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * followed by the stop. A {@code start(true)} after that stop lists the subscription as one to resume after its turn,
      * see {@link #subscriptionsOpeningUnderTheClaimAlone}, and that resume waits for the claim, so the subscription runs
      * again once the start has resumed it.
+     * <p>
+     * A resume made from code that another resume runs under its claim alone, such as a {@link CatchupListener} or a
+     * {@code StartAt.dynamic} function, has no turn and decides without the model lock. It is listed too, and marked
+     * at once when a stop began after {@code before} and no call since has left the live delegate running, as such a
+     * stop can have looked for the listing before it was made.
      *
+     * @param before the lifecycle calls read under the claim before the resume decided whether to start the model
      * @return what a stop marks while the subscription opens, which the caller hands to
-     *         {@link #pauseIfAStopCameWhileOpening} and {@link #openedUnderTheClaimAlone}, or {@code null} when the lock
-     *         wasn't given back, so no stop can come before the subscription is open
+     *         {@link #pauseIfAStopCameWhileOpening} and {@link #openedUnderTheClaimAlone}, or {@code null} when the
+     *         thread holds the lock through the opening, so no stop can come before the subscription is open
      */
-    @Nullable OpeningUnderTheClaim openUnderTheClaimAlone(String subscriptionId) {
+    @Nullable OpeningUnderTheClaim openUnderTheClaimAlone(String subscriptionId, CallsBeforeTheDecision before) {
         if (RESUME_TURN.get() == modelLock && modelLock.getHoldCount() == 1) {
             // Listed while the lock is held, so every stop after this marks it
             OpeningUnderTheClaim opening = new OpeningUnderTheClaim();
@@ -6609,7 +6616,31 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             MODEL_LOCK_GIVEN_BACK.set(modelLock);
             return opening;
         }
-        return null;
+        if (modelLock.isHeldByCurrentThread()) {
+            return null;
+        }
+        OpeningUnderTheClaim opening = new OpeningUnderTheClaim();
+        // Listed before the counts are read again, and a stop counts itself before it marks, so either the stop
+        // marks this or this sees the stop
+        openingsUnderTheClaimAlone.put(subscriptionId, opening);
+        if (stopsBegun.get() != before.stopsBegun()) {
+            LifecycleCall last = lastLifecycleCall.get();
+            if (last.number() <= before.lastCall().number() || last.liveDelegateStopped()) {
+                opening.stopCame();
+            }
+        }
+        return opening;
+    }
+
+    /**
+     * The lifecycle calls a resume reads under the claim before it decides whether to start the model, which it hands
+     * to {@link #openUnderTheClaimAlone}.
+     */
+    record CallsBeforeTheDecision(long stopsBegun, LifecycleCall lastCall) {
+    }
+
+    CallsBeforeTheDecision callsBeforeTheDecision() {
+        return new CallsBeforeTheDecision(stopsBegun.get(), lastLifecycleCall.get());
     }
 
     /**
