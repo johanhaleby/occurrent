@@ -70,6 +70,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -529,7 +530,8 @@ class LateBeanAnnotationRegistrationTest {
 
     // The catch-up drain polls until the queue is empty rather than iterating it and clearing, so a feed added
     // while the drain is running is still caught up. Iterating and then clearing drops such an entry, and a
-    // dropped entry there is a projection that never replays its history.
+    // dropped entry there is a projection that never replays its history. The added feed's catch-up is asked from
+    // inside the first feed's replay, so it runs later on a thread of its own and can end after the context started.
     @Test
     @Timeout(60)
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
@@ -539,6 +541,8 @@ class LateBeanAnnotationRegistrationTest {
             assertThat(context).hasNotFailed();
 
             assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+            DomainEventFeed<?> lateFeed = context.getBean("lateFeed", DomainEventFeed.class);
+            await("the feed added during the drain to go live").atMost(20, TimeUnit.SECONDS).until(lateFeed::isReadyForLiveDelivery);
             assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up too").hasValueGreaterThan(0);
         });
     }
