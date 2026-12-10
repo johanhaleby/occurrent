@@ -51,6 +51,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -106,13 +107,15 @@ class BlockingHandoverAskKindTest {
 
     enum Point {
         FIRST_MARKER_LOOKUP, SECOND_MARKER_LOOKUP, REPLAY_STARTED, REPLAY, FIRST_HAS_NEXT, FOLD_OF_A_REPLAYED_PAYLOAD,
-        REPLAY_COMPLETED, REPLAY_ABANDONED, HISTORY_DONE, DEDUP_KEY_OF_A_BUFFERED_PAYLOAD,
+        REPLAY_COMPLETED, REPLAY_ABANDONED, HISTORY_DONE, DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD,
         DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD, MARK_CAUGHT_UP
     }
 
-    // A second throw, in the drain that delivers what buffered during a stopped replay
+    // A second throw, in the drain that delivers what buffered during a stopped replay. In the delivery of the payload
+    // a caller waits on, or in the one buffered ahead of it while that caller still waits in the buffer
     enum Recovery {
-        NONE(null), DRAIN_DELIVERY(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD), DEDUP_KEY(Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD);
+        NONE(null), DRAIN_DELIVERY(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD),
+        DRAIN_DELIVERY_AHEAD_OF_THE_WAITING_CALLER(Point.DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD);
 
         private final Point point;
 
@@ -198,9 +201,9 @@ class BlockingHandoverAskKindTest {
     static Stream<Arguments> throwPoints() {
         List<Arguments> arguments = new ArrayList<>();
         for (Point point : Point.values()) {
-            // The first lookup has a matrix of its own, nothing abandons a replay before a stop or a throw, and the key
-            // function runs under the handover's monitor, so no stop can come while it is held
-            if (point == Point.FIRST_MARKER_LOOKUP || point == Point.REPLAY_ABANDONED || point == Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD) {
+            // The first lookup has a matrix of its own, nothing abandons a replay before a stop or a throw, and these runs
+            // buffer only L1, so nothing reaches the delivery of a payload buffered ahead of it
+            if (point == Point.FIRST_MARKER_LOOKUP || point == Point.REPLAY_ABANDONED || point == Point.DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD) {
                 continue;
             }
             for (Start start : Start.values()) {
@@ -361,7 +364,7 @@ class BlockingHandoverAskKindTest {
     @Test
     void an_awaited_accept_is_answered_when_the_drain_after_a_stopped_replay_that_threw_fails() {
         // Given
-        Fixture fixture = new Fixture(new Trap(Point.FIRST_HAS_NEXT, false, true), Recovery.DEDUP_KEY.trap(), Start.LIVE);
+        Fixture fixture = new Fixture(new Trap(Point.FIRST_HAS_NEXT, false, true), Recovery.DRAIN_DELIVERY_AHEAD_OF_THE_WAITING_CALLER.trap(), Start.LIVE);
 
         // When
         StoppedReplay ran = fixture.runStoppedReplayWithAnAwaitedAccept(Run.ASKED);
@@ -384,13 +387,13 @@ class BlockingHandoverAskKindTest {
     }
 
     @Test
-    void a_key_function_that_throws_for_a_buffered_payload_leaves_no_key_of_its_round_reserved() {
+    void a_drain_whose_delivery_throws_for_a_buffered_payload_leaves_no_key_of_its_round_reserved() {
         // Given
-        Fixture fixture = new Fixture(new Trap(Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD, false, true), Trap.none(), Start.COLD);
+        Fixture fixture = new Fixture(new Trap(Point.DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD, false, true), Trap.none(), Start.COLD);
         assertThat(fixture.t.acceptReportingDelivery("L0")).as("L0 buffered").isTrue();
         assertThat(fixture.t.acceptReportingDelivery("L1")).as("L1 buffered behind L0").isTrue();
         Throwable thrown = catchThrowable(() -> fixture.t.catchUp(fixture.history));
-        assertThat(thrown).as("what the first catch-up threw").hasMessage("thrown at DEDUP_KEY_OF_A_BUFFERED_PAYLOAD");
+        assertThat(thrown).as("what the first catch-up threw").hasMessage("thrown at DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD");
 
         // When
         FutureTask<Boolean> later = fixture.catchUpOnAThreadOfItsOwn();
@@ -402,7 +405,7 @@ class BlockingHandoverAskKindTest {
     @Test
     void an_asked_catch_up_whose_drain_after_a_stop_fails_ends_as_that_failure() {
         // Given
-        Fixture fixture = new Fixture(new Trap(Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD, false, true), Trap.none(), Start.COLD);
+        Fixture fixture = new Fixture(new Trap(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD, false, true), Trap.none(), Start.COLD);
         ScriptedSource other = new ScriptedSource(List.of("H2"), Trap.none(), fixture.journal);
         Gate otherReplayStarted = new Gate();
         other.replayStartedGate = otherReplayStarted;
@@ -424,7 +427,7 @@ class BlockingHandoverAskKindTest {
         assertAll(
                 () -> assertThat(catchUp).as("the direct catch-up that ran the asked one").failsWithin(Duration.ofSeconds(5))
                         .withThrowableOfType(ExecutionException.class)
-                        .havingCause().withMessage("thrown at DEDUP_KEY_OF_A_BUFFERED_PAYLOAD"),
+                        .havingCause().withMessage("thrown at DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD"),
                 () -> assertThat(fixture.t.refusesPermanently()).as("T refuses for good").isTrue());
     }
 
@@ -470,7 +473,7 @@ class BlockingHandoverAskKindTest {
     @Test
     void a_caller_waiting_in_the_buffer_is_answered_when_the_drain_after_a_failed_replay_records_the_failure() {
         // Given
-        Fixture fixture = new Fixture(new Trap(Point.FIRST_HAS_NEXT, false, true), Recovery.DEDUP_KEY.trap(), Start.LIVE);
+        Fixture fixture = new Fixture(new Trap(Point.FIRST_HAS_NEXT, false, true), Recovery.DRAIN_DELIVERY_AHEAD_OF_THE_WAITING_CALLER.trap(), Start.LIVE);
         FutureTask<Void> accepting = new FutureTask<>(() -> fixture.t.accept("L1"), null);
         // Between the drain after the failed replay and the rest of the failure handling, which answers it too
         AtomicBoolean answeredWhenTheDrainEnded = new AtomicBoolean();
@@ -479,6 +482,8 @@ class BlockingHandoverAskKindTest {
         fixture.history.replayStartedGate = replayStarted;
         FutureTask<Boolean> catchUp = fixture.catchUpOnAThreadOfItsOwn();
         replayStarted.awaitReached();
+        // Buffered ahead of L1, so the drain throws while the accept of L1 still waits in the buffer
+        assertThat(fixture.t.acceptReportingDelivery("L0")).as("L0 buffered during the replay").isTrue();
         awaitWaiting(startDaemon(accepting, "accepts-L1"));
 
         // When
@@ -490,6 +495,46 @@ class BlockingHandoverAskKindTest {
                         .withThrowableOfType(ExecutionException.class)
                         .havingCause().withMessage("thrown at FIRST_HAS_NEXT"),
                 () -> assertThat(answeredWhenTheDrainEnded).as("the accept of L1 answered by the time the drain ended").isTrue());
+    }
+
+    // The key is taken as the payload arrives, so a key function that throws refuses that payload alone and never runs
+    // in the drain, where a throw would fail T for good
+    @Test
+    void a_key_function_that_throws_for_a_payload_fed_during_an_asked_replay_runs_once_on_the_feeding_thread_and_never_in_the_drain_after_a_stop() {
+        // Given
+        Fixture fixture = new Fixture(Trap.none(), Start.LIVE);
+        RuntimeException keyThrows = new IllegalStateException("no key for BAD");
+        List<Thread> keyCallsForBad = new CopyOnWriteArrayList<>();
+        fixture.keyOf = payload -> {
+            if (payload.equals("BAD")) {
+                keyCallsForBad.add(Thread.currentThread());
+                throw keyThrows;
+            }
+            return payload;
+        };
+        Gate replayStarted = new Gate();
+        fixture.history.replayStartedGate = replayStarted;
+        fixture.askFromOneFold(List.of(Kind.CATCH_UP));
+        fixture.runners.startHeld();
+        replayStarted.awaitReached();
+        Throwable refused = catchThrowable(() -> fixture.t.acceptReportingDelivery("BAD"));
+        assertThat(fixture.t.acceptReportingDelivery("L1")).as("L1 buffered during the asked replay").isTrue();
+        fixture.t.stopIfNotCatchingUp();
+
+        // When
+        replayStarted.release();
+        fixture.runners.joinAll();
+        FutureTask<Boolean> later = fixture.catchUpOnAThreadOfItsOwn();
+
+        // Then
+        assertAll(
+                () -> assertThat(refused).as("what feeding BAD threw").isInstanceOfSatisfying(BlockingHandover.PreDispatchRefusalException.class,
+                        refusal -> assertThat(refusal.refusedCallTo(fixture.t)).as("refused by T").isTrue()),
+                () -> assertThat(refused).as("what feeding BAD threw").extracting(Throwable::getCause).as("its cause").isSameAs(keyThrows),
+                () -> assertThat(later).as("a later direct catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true),
+                () -> assertThat(keyCallsForBad).as("the threads the key function ran on for BAD").containsExactly(Thread.currentThread()),
+                () -> assertThat(fixture.folded).as("what T folded").contains("L1").doesNotContain("BAD"),
+                () -> assertThat(fixture.t.refusesPermanently()).as("T refuses for good").isFalse());
     }
 
     record StoppedReplay(FutureTask<Void> accepting, Throwable thrown) {
@@ -506,6 +551,7 @@ class BlockingHandoverAskKindTest {
         final BlockingHandover<String, String> a;
         volatile Consumer<String> onFold = payload -> {
         };
+        volatile Function<String, String> keyOf = payload -> payload;
         private final Trap trap;
         private final Map<String, List<Kind>> asksByTrigger = new ConcurrentHashMap<>();
         private final AtomicInteger triggers = new AtomicInteger();
@@ -521,6 +567,9 @@ class BlockingHandoverAskKindTest {
             this.t = new BlockingHandover<>(payload -> {
                 if (payload.equals("H1")) {
                     trap.at(Point.FOLD_OF_A_REPLAYED_PAYLOAD);
+                } else if (payload.equals("L0")) {
+                    trap.at(Point.DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD);
+                    second.at(Point.DRAIN_DELIVERY_OF_THE_FIRST_BUFFERED_PAYLOAD);
                 } else if (payload.equals("L1")) {
                     trap.at(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD);
                     second.at(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD);
@@ -528,13 +577,7 @@ class BlockingHandoverAskKindTest {
                 onFold.accept(payload);
                 folded.add(payload);
                 journal.add(payload);
-            }, payload -> {
-                if (payload.equals("L1")) {
-                    trap.at(Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD);
-                    second.at(Point.DEDUP_KEY_OF_A_BUFFERED_PAYLOAD);
-                }
-                return payload;
-            }, CatchupThenLiveOptions.defaults(), "T", null, runners);
+            }, payload -> keyOf.apply(payload), CatchupThenLiveOptions.defaults(), "T", null, runners);
             this.a = new BlockingHandover<>(payload -> {
                 for (Kind kind : asksByTrigger.getOrDefault(payload, List.of())) {
                     if (kind == Kind.CATCH_UP) {

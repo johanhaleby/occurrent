@@ -100,6 +100,10 @@ public final class DomainEventFeed<E> {
      *                        {@link #acceptAndWaitCloudEvent(CloudEvent)} and
      *                        {@link #acceptOrDeferCloudEvent(CloudEvent)}, which do.
      * @param eventId         Extracts a stable id from a domain event, the replay-to-live de-dup key.
+     *                        Runs on the thread that feeds a live event, as the event arrives and outside the
+     *                        feed's lock, and on the replay's thread for a replayed one, so it must be a pure
+     *                        function of the event. A throw or a {@code null} for a live event refuses that event
+     *                        alone, and the feed goes on taking every other one.
      * @param catchupMarker Records catch-up completion so a restart skips the replay, or {@code null}
      *                        to always catch up. The marker is stored under the projection's id alone, so
      *                        register a projection whose filter or logic changes under a new id. Under the old id

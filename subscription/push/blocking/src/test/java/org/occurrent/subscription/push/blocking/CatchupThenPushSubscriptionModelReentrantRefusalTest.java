@@ -33,6 +33,7 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover.PreDispatchRefusalException;
+import org.occurrent.subscription.internal.HandoverMessages;
 
 import java.net.URI;
 import java.time.Duration;
@@ -131,6 +132,40 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
         assertThat(outcome).isEqualTo(RoutingOutcome.NOT_DELIVERABLE);
         assertThat(handlerCalls).hasValue(0);
         assertThat(outcomeOf(withoutId)).containsExactly(outcome);
+    }
+
+    // The key is taken as the event arrives, so an event without an id is refused to its caller rather than buffered
+    // for the drain, where its key would fail the catch-up for good and every event after it would be REFUSED
+    @Test
+    void an_event_without_an_id_during_the_catch_up_is_not_deliverable_and_the_catch_up_delivers_the_next_event_and_goes_live() {
+        InMemoryEventStore store = new InMemoryEventStore();
+        store.write("s1", List.of(event("1")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, liveFeed, null);
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch replayMayGoOn = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            if (ce.getId().equals("1")) {
+                replaying.countDown();
+                await(replayMayGoOn);
+            }
+            handled.add(ce.getId());
+        });
+        await(replaying);
+        CloudEvent withoutId = eventWithoutId();
+        CloudEvent buffered = event("2");
+
+        Throwable thrown = catchThrowable(() -> liveFeed.accept(withoutId));
+        liveFeed.accept(buffered);
+        replayMayGoOn.countDown();
+        // Bounded only, so a catch-up that never goes live is caught by the outcome below
+        eventually(() -> model.isReadyForLiveDelivery("sub"));
+        RoutingOutcome afterTheCatchUp = liveFeed.acceptOrDefer(event("3"));
+
+        assertThat(thrown).isInstanceOf(PreDispatchRefusalException.class).hasMessage(HandoverMessages.dedupKeyRequired());
+        assertThat(outcomeOf(withoutId)).containsExactly(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(afterTheCatchUp).isEqualTo(RoutingOutcome.DELIVERED);
+        assertThat(handled).containsExactly("1", "2", "3");
     }
 
     @Test
@@ -544,6 +579,13 @@ class CatchupThenPushSubscriptionModelReentrantRefusalTest {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("Timed out waiting for the condition");
             }
+            Thread.yield();
+        }
+    }
+
+    private static void eventually(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
             Thread.yield();
         }
     }

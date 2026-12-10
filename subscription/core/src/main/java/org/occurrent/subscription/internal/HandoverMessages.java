@@ -248,6 +248,15 @@ public final class HandoverMessages {
     }
 
     /**
+     * Refuses a live payload whose de-dup key function threw, with that throw as the cause. Only that payload is
+     * refused, so its caller offers it again and the handover goes on taking every other payload.
+     */
+    public static String dedupKeyFailed() {
+        return "The de-dup key function threw for a payload, so the payload is refused. It must return a stable "
+                + "non-null id per event, since that id is what suppresses the replay-to-live overlap.";
+    }
+
+    /**
      * Rejects a non-default {@code StartAt} passed to a catch-up-then-push subscription model. The model replays a
      * projection's history from the beginning, or on the reactor stack after its stored catch-up marker, and then
      * hands over to the live feed, so there is no position for a caller to choose.
