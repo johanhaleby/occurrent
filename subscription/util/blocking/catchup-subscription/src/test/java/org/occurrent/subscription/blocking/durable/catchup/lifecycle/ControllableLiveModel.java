@@ -9,6 +9,7 @@ import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.catchup.TimeBasedCheckpoint;
@@ -26,10 +27,11 @@ import java.util.function.Predicate;
 
 /**
  * A change-stream-like live model. A subscribe while the model is stopped is held, a resume starts the model and that
- * subscription, start(true) resumes every held one. A start can fail before it takes effect or after it, and can wait.
+ * subscription, start(true) resumes every held one, and the gate-only start resumes none. A start can fail before it
+ * takes effect or after it, and can wait. A failure before the effect leaves the model as it was, running or stopped.
  * Pausing a subscription that is not running throws, as {@code SubscriptionModelLifeCycle#pauseSubscription} says.
  */
-final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
 
     static final class InjectedStartFailure extends RuntimeException {
         InjectedStartFailure(String message) {
@@ -54,8 +56,21 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     // Runs at the start of shutdown(), before it is counted as done, so a test can hold a shutdown in the live model
     volatile Runnable beforeShutdown = () -> {
     };
+    // Runs at the start of resumeSubscription(id) with the id, before beforeResume, so a test can hold the resume of one id
+    volatile Runnable afterTheGateOnlyStart = () -> {
+    };
+    volatile Consumer<String> beforeResumeOf = id -> {
+    };
+    // Thrown by isRunning() while set, so a test can make the model's state unreadable
+    volatile @Nullable RuntimeException isRunningFailure = null;
+    // Thrown by the next start after it took effect while set, so a test can have a start throw a throwable it knows
+    volatile @Nullable RuntimeException startFailureAfterTheEffect = null;
     final Map<String, FakeSubscription> subscriptions = new ConcurrentHashMap<>();
     final AtomicInteger shutdowns = new AtomicInteger();
+    // Calls of start(boolean), the start that resumes, which a catch-up model must never make
+    final AtomicInteger resumingStarts = new AtomicInteger();
+    // How often each id was opened, by a subscribe or by a resume that started it
+    final Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
 
     @Override
     public @Nullable Checkpoint globalCheckpoint() {
@@ -77,6 +92,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
         FakeSubscription subscription = new FakeSubscription(subscriptionId, action);
         subscription.started = running;
         subscriptions.put(subscriptionId, subscription);
+        opened(subscriptionId);
         return subscription;
     }
 
@@ -97,8 +113,28 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
         subscriptions.values().forEach(subscription -> subscription.started = false);
     }
 
+    int opensOf(String subscriptionId) {
+        AtomicInteger count = opens.get(subscriptionId);
+        return count == null ? 0 : count.get();
+    }
+
+    private void opened(String subscriptionId) {
+        opens.computeIfAbsent(subscriptionId, __ -> new AtomicInteger()).incrementAndGet();
+    }
+
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        resumingStarts.incrementAndGet();
+        startFailingAsAsked(resumeSubscriptionsAutomatically);
+    }
+
+    @Override
+    public void startGateOnly() {
+        startFailingAsAsked(false);
+        afterTheGateOnlyStart.run();
+    }
+
+    private void startFailingAsAsked(boolean resumeSubscriptionsAutomatically) {
         StartFailure mode = failStartOnThisThread.get();
         long delay = startDelayMicros;
         if (delay > 0) {
@@ -113,6 +149,11 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
                 new ArrayList<>(subscriptions.values()).forEach(FakeSubscription::go);
             }
         }
+        RuntimeException failure = startFailureAfterTheEffect;
+        if (failure != null) {
+            startFailureAfterTheEffect = null;
+            throw failure;
+        }
         if (mode == StartFailure.AFTER_EFFECT) {
             throw new InjectedStartFailure("start failed after taking effect");
         }
@@ -120,6 +161,10 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public boolean isRunning() {
+        RuntimeException failure = isRunningFailure;
+        if (failure != null) {
+            throw failure;
+        }
         return running;
     }
 
@@ -131,7 +176,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     }
 
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+    public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         return resumeSubscription(subscriptionId);
     }
 
@@ -149,6 +194,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
+        beforeResumeOf.accept(subscriptionId);
         beforeResume.run();
         return resumeHoldingTheMonitor(subscriptionId);
     }
@@ -163,6 +209,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
         }
         running = true;
         subscription.go();
+        opened(subscriptionId);
         return subscription;
     }
 

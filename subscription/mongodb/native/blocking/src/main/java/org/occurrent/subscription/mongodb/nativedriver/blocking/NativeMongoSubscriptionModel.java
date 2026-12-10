@@ -35,6 +35,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.CommitOrderedSubscriptions;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.QuietPositionReportingSubscriptions;
@@ -72,7 +73,7 @@ import static java.util.Objects.requireNonNull;
  * module.
  */
 @NullMarked
-public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {
+public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, GateOnlyStartSubscriptions {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, a restart after the
@@ -520,6 +521,14 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         subscriptions.start(resumeSubscriptionsAutomatically);
+    }
+
+    /**
+     * Marks the model started and resumes nothing, also in a subclass that overrides {@link #start(boolean)}.
+     */
+    @Override
+    public void startGateOnly() {
+        subscriptions.start(false);
     }
 
     @Override

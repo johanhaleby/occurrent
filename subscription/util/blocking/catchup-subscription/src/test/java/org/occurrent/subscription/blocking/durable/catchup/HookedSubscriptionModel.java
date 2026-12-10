@@ -23,6 +23,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -34,14 +35,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * A live delegate over the in-memory model that runs a hook of the test before each of its {@code start(..)},
+ * A live delegate over the in-memory model that runs a hook of the test before each of its {@code start(..)} and {@code startGateOnly()},
  * {@code stop()}, {@code shutdown()}, {@code cancelSubscription(id)}, {@code pauseSubscription(id)} and {@code resumeSubscription(id)}, and counts them, so a test can hold, fail or look at a call from inside it. It
  * records each id passed to {@code resumeSubscription(..)}. It also runs a hook before each {@code isPaused(id)}, which
  * it doesn't count.
  */
-class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
+class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
     private final InMemorySubscriptionModel delegate;
     final AtomicInteger starts = new AtomicInteger();
+    // Only the starts that resume, start(boolean), which a catch-up model never makes
+    final AtomicInteger resumingStarts = new AtomicInteger();
     final AtomicInteger stops = new AtomicInteger();
     final AtomicInteger shutdowns = new AtomicInteger();
     final List<String> resumed = new CopyOnWriteArrayList<>();
@@ -100,9 +103,17 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        resumingStarts.incrementAndGet();
         starts.incrementAndGet();
         beforeStart.run();
         delegate.start(resumeSubscriptionsAutomatically);
+    }
+
+    @Override
+    public void startGateOnly() {
+        starts.incrementAndGet();
+        beforeStart.run();
+        delegate.startGateOnly();
     }
 
     @Override

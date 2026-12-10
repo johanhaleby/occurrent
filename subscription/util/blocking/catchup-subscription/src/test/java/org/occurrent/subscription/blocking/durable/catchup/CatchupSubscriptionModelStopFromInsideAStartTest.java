@@ -31,6 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -491,7 +492,7 @@ class CatchupSubscriptionModelStopFromInsideAStartTest {
     }
 
     // Runs a hook of the test before its own start(..) and before it reports a subscription paused, and otherwise passes on to the in-memory model
-    private static final class HookedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class HookedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final AtomicInteger starts = new AtomicInteger();
         final AtomicInteger stops = new AtomicInteger();
@@ -526,6 +527,13 @@ class CatchupSubscriptionModelStopFromInsideAStartTest {
             starts.incrementAndGet();
             beforeStart.run();
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            starts.incrementAndGet();
+            beforeStart.run();
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

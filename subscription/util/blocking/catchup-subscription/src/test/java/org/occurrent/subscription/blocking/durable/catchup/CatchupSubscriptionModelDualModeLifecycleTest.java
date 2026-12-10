@@ -33,6 +33,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.lang.reflect.Field;
@@ -147,7 +148,7 @@ class CatchupSubscriptionModelDualModeLifecycleTest {
      * {@code stop}/{@code start} have no id to key by (they are subscription-agnostic lifecycle calls), so a
      * double-fire there would show up directly as their aggregate count exceeding one.
      */
-    private static final class CountingCheckpointAwareSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class CountingCheckpointAwareSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final AtomicInteger shutdownCount = new AtomicInteger();
         private final AtomicInteger stopCount = new AtomicInteger();
         private final AtomicInteger startCount = new AtomicInteger();
@@ -187,6 +188,11 @@ class CatchupSubscriptionModelDualModeLifecycleTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+            startCount.incrementAndGet();
+        }
+
+        @Override
+        public void startGateOnly() {
             startCount.incrementAndGet();
         }
 

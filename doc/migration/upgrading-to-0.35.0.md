@@ -214,6 +214,10 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned](#a-blocking-catch-ups-start-stop-and-resume-from-inside-an-action-take-effect-once-the-action-has-returned).
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
+- [A blocking catch-up needs a live model that can start without resuming](#a-blocking-catch-up-needs-a-live-model-that-can-start-without-resuming).
+  A catch-up over a live model without `GateOnlyStartSubscriptions`, such as a `CompetingConsumerSubscriptionModel`,
+  throws `UnsupportedOperationException` from `start(..)`. Over a `DurableSubscriptionModel` a subscription that
+  `start(true)` resumes can get an event again. Compiles unchanged.
 - [A dynamic `StartAt.now()` over `ReactorDurableSubscriptionModel` fails when the wrapped model answers nothing](#a-dynamic-startatnow-over-reactordurablesubscriptionmodel-fails-when-the-wrapped-model-answers-nothing).
   `waitUntilStarted()` fails where 0.34.0 started the subscription from wherever the feed had reached. Over
   `ReactorMongoSubscriptionModel` it fails only when MongoDB's reply to `hello` has no `localTime`, where 0.34.0 didn't
@@ -5006,6 +5010,60 @@ throws there has stopped the model all the same. No lifecycle call waits for the
 `andPersistCheckpointDuringCatchupPhaseWhen(..)`, so a call that predicate waits for goes ahead. When a `shutdown()` throws that way, the wrapped model is shut down once the function or the
 listener has returned, so there's no need to call it again. A `shutdown()` you do call again doesn't shut the wrapped
 model down a second time.
+
+## A blocking catch-up needs a live model that can start without resuming
+
+`start(..)` on `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and `CatchupSubscriptionModel` now
+calls `startGateOnly()` of the new `GateOnlyStartSubscriptions` on the live model it wraps, instead of that model's
+`start(..)`. `startGateOnly()` marks the live model started and resumes nothing. With `start(true)` the catch-up then
+resumes each of its own subscriptions, one thread each, as `resumeSubscription(id)` resumes it. So a subscription
+whose replay is about to hand over is opened by that replay, and the live model no longer opens it a second time.
+
+`NativeMongoSubscriptionModel`, `SpringMongoSubscriptionModel` and `InMemorySubscriptionModel` implement it, and so
+does a `DurableSubscriptionModel` that wraps one of them. Over any other live model, `start(..)` throws
+`UnsupportedOperationException` and changes nothing. So does a `resumeSubscription(id)` on a stopped catch-up, since
+it would start the model. A `CompetingConsumerSubscriptionModel` under a catch-up is refused this way, because its own
+start can resume a consumer paused for its lease and start a consumer that waited for one. The MongoDB Spring Boot
+starter wraps the catch-up in the competing consumer, which keeps working.
+
+`start(true)` behaves differently in four more ways:
+
+- A subscription made directly on the live model, or through another model that wraps it, isn't resumed by the
+  catch-up's `start(true)`. In 0.34.0 the live model's own `start(true)` resumed it. Resume it through the model that
+  made it.
+- Over a `DurableSubscriptionModel`, a subscription that was live before is resumed through the durable model's
+  resume, which goes on from the checkpoint it stored. The handler can get an event after that checkpoint again, where
+  in 0.34.0 the durable model's `start(true)` went on from the position it had read to.
+- When the live model's start throws after it went from stopped to running, the catch-up resumes every subscription,
+  as when the start returns, and then throws what the live model threw. In 0.34.0 it threw at once and left the parked
+  replays parked ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)). When the live model ran already,
+  or the catch-up can't read whether it runs, a start that throws resumes nothing.
+- A `StartAt.dynamic(..)` function that a resume asks runs on that resume's thread, and a `start(..)` or `stop()` made
+  from it throws `IllegalStateException` and changes nothing. A `start(true)` made from the live model's own
+  `start(..)` returns without waiting for its resumes, which run once the outer start has let go of the model.
+
+### Who is affected
+
+- A catch-up over a live model of your own, or over a `CompetingConsumerSubscriptionModel`.
+- An application that subscribes on the live model directly and relies on the catch-up's `start(true)` to resume those
+  subscriptions.
+- A handler behind a `DurableSubscriptionModel` that can't take an event twice.
+- A `StartAt.dynamic(..)` function that starts or stops the model.
+
+### What to do
+
+For a live model of your own, implement `GateOnlyStartSubscriptions`. `startGateOnly()` must mark the model started
+without opening, resuming or calling back any subscription, and `isRunning()` must answer whether it is started. A
+wrapper implements it only by passing the call to a model beneath it that implements it, and answers
+`capability(GateOnlyStartSubscriptions.class)` with nothing when that model doesn't. A model that resumes anything of
+its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
+competing consumer.
+
+Call `resumeSubscription(id)` on the live model for each subscription you made on it directly, after the catch-up's
+`start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `start(..)` or `stop()` out of a `StartAt.dynamic(..)` function.
+
+The code compiles unchanged, and there is no OpenRewrite recipe. See
+[ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
 ## A dynamic `StartAt.now()` over `ReactorDurableSubscriptionModel` fails when the wrapped model answers nothing
 

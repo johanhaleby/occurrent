@@ -24,6 +24,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -42,7 +43,7 @@ import java.util.function.Consumer;
  * call under way does, and calls it when told to, recording what the call threw. Public, since a test in another package
  * subclasses a catch-up model over it.
  */
-public final class KeepsTheLiveActionSubscriptionModel implements CheckpointAwareSubscriptionModel {
+public final class KeepsTheLiveActionSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
     private final Map<String, Consumer<CloudEvent>> kept = new ConcurrentHashMap<>();
     private final Set<String> running = ConcurrentHashMap.newKeySet();
     private final List<Throwable> thrownByTheAction = new CopyOnWriteArrayList<>();
@@ -115,6 +116,10 @@ public final class KeepsTheLiveActionSubscriptionModel implements CheckpointAwar
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+    }
+
+    @Override
+    public void startGateOnly() {
     }
 
     @Override

@@ -51,6 +51,7 @@ import org.occurrent.filter.Filter;
 import org.occurrent.retry.AttemptNotMade;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
@@ -4970,7 +4971,7 @@ class StreamCatchupSubscriptionModelTest {
      * these tests, mirroring the catchup-subscription module's own test double: any position start is translated
      * to {@code now}, since the in-memory model only supports {@code now}/{@code default}.
      */
-    private static final class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    private static final class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final @Nullable Checkpoint checkpoint;
         // The live starts canResumeFrom answers false for, every one when losesEveryLiveStart is set, and what it and
@@ -5086,6 +5087,15 @@ class StreamCatchupSubscriptionModelTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+
+        @Override
+
+        public void startGateOnly() {
+
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
+
         }
 
         @Override

@@ -38,6 +38,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModelLifeCycle;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -483,7 +484,7 @@ class CatchupSubscriptionModelStartStopOrderTest {
     }
 
     // Wraps the in-memory model so a test can hold its start or its stop until it releases the gate
-    private static final class GatedLifecycleSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class GatedLifecycleSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         volatile @Nullable Gate startGate;
         volatile @Nullable Gate stopGate;
@@ -533,6 +534,16 @@ class CatchupSubscriptionModelStartStopOrderTest {
                 gate.pass();
             }
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            starts.incrementAndGet();
+            Gate gate = startGate;
+            if (gate != null) {
+                gate.pass();
+            }
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

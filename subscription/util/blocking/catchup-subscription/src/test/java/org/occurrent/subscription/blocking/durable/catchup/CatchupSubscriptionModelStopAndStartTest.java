@@ -38,6 +38,7 @@ import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
@@ -208,25 +209,26 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_that_throws_after_resuming_one_subscription_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_start_true_that_throws_after_starting_the_live_model_keeps_the_model_started_and_resumes_every_subscription(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
+        List<String> receivedByA = new CopyOnWriteArrayList<>();
         List<String> receivedByC = new CopyOnWriteArrayList<>();
-        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
+        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> receivedByA.add(e.getId())).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
         assertThat(model.subscribe("c", StartAtTime.beginningOfTime(), e -> receivedByC.add(e.getId())).waitUntilStarted(STARTED_WITHIN)).as("c handed over").isTrue();
         model.stop();
-        live.failNextStart = FailMode.AFTER_RESUMING_ONE;
-        live.resumedBeforeFailing = "a";
+        live.failNextStart = FailMode.AFTER_EFFECT;
         assertThat(catchThrowable(() -> model.start(true))).isInstanceOf(IllegalStateException.class);
         List<String> receivedByB = new CopyOnWriteArrayList<>();
 
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
         assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
+        assertThat(model.isRunning("a")).as("a, which the failing start resumed").isTrue();
+        assertThat(model.isRunning("c")).as("c, which the failing start resumed").isTrue();
         live.publish(cloudEvent("3"));
         assertThat(receivedByB).containsExactly("1", "2", "3");
-        assertThat(model.isPaused("c")).as("c, which the failing start did not resume, paused").isTrue();
-        assertThat(model.resumeSubscription("c").waitUntilStarted(STARTED_WITHIN)).as("c resumed").isTrue();
+        assertThat(receivedByA).containsExactly("1", "2", "3");
         assertThat(receivedByC).containsExactly("1", "2", "3");
     }
 
@@ -768,20 +770,18 @@ class CatchupSubscriptionModelStopAndStartTest {
         }
     }
 
-    enum FailMode {NONE, BEFORE_EFFECT, AFTER_EFFECT, AFTER_RESUMING_ONE}
+    enum FailMode {NONE, BEFORE_EFFECT, AFTER_EFFECT}
 
     // Behaves as a change-stream model does. A subscription made while stopped is held, a resume starts the model and
-    // that one subscription, start(true) starts every held subscription, start(false) none, and a held subscription
+    // that one subscription, start(true) starts every held subscription, start(false) and the gate-only start none, and a held subscription
     // gets the events published meanwhile once it starts. A start can fail before it takes effect, or after it, as
     // ChangeStreamSubscriptions.start(..) marks the model running before a resume in it throws.
-    static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
         private volatile boolean running = true;
         // isRunning() takes the monitor that publish(..), stop() and a resume hold while they deliver
         volatile boolean isRunningTakesTheMonitor = false;
         volatile boolean isRunningThrows = false;
         volatile FailMode failNextStart = FailMode.NONE;
-        // With FailMode.AFTER_RESUMING_ONE, the one subscription the failing start resumes
-        volatile @Nullable String resumedBeforeFailing = null;
         // A start that finds this set waits for it before doing anything else, and counts down startEntered
         volatile @Nullable CountDownLatch blockNextStartUntil = null;
         final CountDownLatch startEntered = new CountDownLatch(1);
@@ -821,10 +821,21 @@ class CatchupSubscriptionModelStopAndStartTest {
             subscriptions.values().forEach(subscription -> subscription.started = false);
         }
 
-        // Not synchronized as a whole, so a start blocked by blockNextStartUntil does not hold up another start
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             startCalls.add(resumeSubscriptionsAutomatically);
+            startFailingAsAsked(resumeSubscriptionsAutomatically);
+        }
+
+        // Recorded as a start(false), since it resumes nothing either
+        @Override
+        public void startGateOnly() {
+            startCalls.add(false);
+            startFailingAsAsked(false);
+        }
+
+        // Not synchronized as a whole, so a start blocked by blockNextStartUntil does not hold up another start
+        private void startFailingAsAsked(boolean resumeSubscriptionsAutomatically) {
             FailMode failMode = failNextStart;
             failNextStart = FailMode.NONE;
             CountDownLatch block = blockNextStartUntil;
@@ -838,9 +849,7 @@ class CatchupSubscriptionModelStopAndStartTest {
             }
             synchronized (this) {
                 running = true;
-                if (failMode == FailMode.AFTER_RESUMING_ONE) {
-                    subscriptions.get(resumedBeforeFailing).go();
-                } else if (resumeSubscriptionsAutomatically) {
+                if (resumeSubscriptionsAutomatically) {
                     subscriptions.values().forEach(FakeSubscription::go);
                 }
             }

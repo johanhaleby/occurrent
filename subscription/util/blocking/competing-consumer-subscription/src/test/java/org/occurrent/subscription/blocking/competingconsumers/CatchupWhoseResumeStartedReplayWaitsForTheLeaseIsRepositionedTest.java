@@ -36,6 +36,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
@@ -249,7 +250,7 @@ class CatchupWhoseResumeStartedReplayWaitsForTheLeaseIsRepositionedTest {
     }
 
     // A live model that tracks which subscriptions run and which are paused, and can resume one at a position
-    private static final class LiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    private static final class LiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
         private final Set<String> running = ConcurrentHashMap.newKeySet();
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
 
@@ -322,6 +323,10 @@ class CatchupWhoseResumeStartedReplayWaitsForTheLeaseIsRepositionedTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+        }
+
+        @Override
+        public void startGateOnly() {
         }
 
         private static Subscription subscription(String subscriptionId) {

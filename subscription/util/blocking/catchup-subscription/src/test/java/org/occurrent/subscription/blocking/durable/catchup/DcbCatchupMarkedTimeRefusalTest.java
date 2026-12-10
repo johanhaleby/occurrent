@@ -38,6 +38,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -130,7 +131,7 @@ class DcbCatchupMarkedTimeRefusalTest {
         assertThat(delivered).as("what the refusal delivered").isEmpty();
     }
 
-    private static class RecordingLiveModel implements CheckpointAwareSubscriptionModel {
+    private static class RecordingLiveModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final List<String> subscribed = new CopyOnWriteArrayList<>();
 
@@ -157,6 +158,11 @@ class DcbCatchupMarkedTimeRefusalTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

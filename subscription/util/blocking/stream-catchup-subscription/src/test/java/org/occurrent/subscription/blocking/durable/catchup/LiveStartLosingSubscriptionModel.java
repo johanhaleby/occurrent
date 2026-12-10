@@ -29,6 +29,7 @@ import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -82,7 +83,7 @@ import java.util.function.Supplier;
  * resume. A resume without a position resumes at the present, and start(true) doesn't resume what this model holds
  * paused itself, unless the test asks either one to resume where the subscription was held.
  */
-final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions {
+final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, GateOnlyStartSubscriptions {
 
     private final InMemorySubscriptionModel delegate;
     private final boolean restartSubscriptionsOnHistoryLost;
@@ -779,6 +780,17 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 });
             }
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+    }
+
+    @Override
+    public void startGateOnly() {
+        Runnable beforeThisStart = beforeTheNextStart;
+        beforeTheNextStart = () -> {
+        };
+        beforeThisStart.run();
+        synchronized (opening) {
+            delegate.startGateOnly();
         }
     }
 

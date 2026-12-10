@@ -61,6 +61,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
@@ -2417,7 +2418,7 @@ class StreamCatchupResumeReplayMongoTest {
     }
 
     @Test
-    void a_resume_whose_registration_fails_to_take_the_handover_lock_leaves_no_resume_replay_registered() throws Exception {
+    void a_resume_whose_registration_fails_to_take_the_handover_lock_leaves_the_subscription_to_a_start_that_resumes() throws Exception {
         // Given B holds the subscription paused, with the position another node stored, and taking the handover lock fails while a resume replay is registered
         handoverLockOfBCanFail = true;
         givenAnotherNodeStoredAPosition(event -> receivedByB.add(nameOf(event)));
@@ -2429,10 +2430,9 @@ class StreamCatchupResumeReplayMongoTest {
         // And nothing else is left that would resume it from a replay
         storage.delete(subscriptionId);
 
-        // Then no resume replay is registered, so a start that resumes lets the live delegate resume the subscriptions
-        var resumes = catchupB.new StartResumes(catchupB, List.of(catchupB), (id, read, mayStart, owed) -> null);
-        resumes.readBeforeTheTurn();
-        assertThat(catchupB.anyResumeReplays(resumes.reads())).as("a resume replay or a cancel is registered").isFalse();
+        // Then a start that resumes resumes the subscription, as no replay the failed resume registered is left holding it
+        assertThat(catchThrowable(() -> catchupB.start(true))).as("what the start threw").isNull();
+        assertThat(catchupB.isRunning(subscriptionId)).as("the subscription is running").isTrue();
     }
 
     @Test
@@ -3010,6 +3010,14 @@ class StreamCatchupResumeReplayMongoTest {
         }
 
         @Override
+        public void startGateOnly() {
+            if (startFailuresLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
+                throw new IllegalStateException(UNAVAILABLE);
+            }
+            super.startGateOnly();
+        }
+
+        @Override
         public void pauseSubscription(String subscriptionId) {
             pauseCalls.incrementAndGet();
             if (pauseFailuresLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
@@ -3402,7 +3410,7 @@ class StreamCatchupResumeReplayMongoTest {
      * Passes everything on to the model it is made over, and says nothing about being a wrapper of it, so no
      * capability of that model can be found through it.
      */
-    private static class DelegatingModel implements CheckpointAwareSubscriptionModel {
+    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         final CheckpointAwareSubscriptionModel delegate;
 
         DelegatingModel(CheckpointAwareSubscriptionModel delegate) {
@@ -3427,6 +3435,11 @@ class StreamCatchupResumeReplayMongoTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

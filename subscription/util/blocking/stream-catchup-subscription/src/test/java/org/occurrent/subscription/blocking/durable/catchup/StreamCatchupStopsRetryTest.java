@@ -42,6 +42,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
@@ -758,7 +759,7 @@ class StreamCatchupStopsRetryTest {
      * calls stopRetrying, as a finite retry does when it gives up on its last attempt. The one argument forms retry the same way, for as long as the test lets them, since they have no
      * stillWanted to read.
      */
-    private static final class RetryingLiveModel implements CheckpointAwareSubscriptionModel {
+    private static final class RetryingLiveModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final boolean retriesGlobalCheckpoint;
         private final boolean givesUpWithoutAskingStillWanted;
@@ -875,6 +876,17 @@ class StreamCatchupStopsRetryTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+            failTheStartIfAsked();
+            delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            failTheStartIfAsked();
+            delegate.startGateOnly();
+        }
+
+        private void failTheStartIfAsked() {
             CompletableFuture<Void> entered = enteredTheStartThatFails;
             CompletableFuture<Void> mayFail = mayFailTheStart;
             if (entered != null && mayFail != null) {
@@ -883,7 +895,6 @@ class StreamCatchupStopsRetryTest {
                 mayFail.join();
                 throw new IllegalStateException("the live delegate failed to start");
             }
-            delegate.start(resumeSubscriptionsAutomatically);
         }
 
         @Override

@@ -154,13 +154,15 @@ The serial result of each call, as one step on that state:
 | `resumeSubscription(X, startAt)` | running | `SubscriptionAlreadyRunningException`, nothing changes |
 | `stop()` | any | model stopped, a replay becomes parked, a live subscription becomes paused |
 | `start(false)` | any | model running, nothing resumed |
-| `start(true)` | any | model running, parked replays and paused subscriptions run again |
+| `start(true)` | any | model running, the catch-up's own parked replays and paused subscriptions run again |
 
 Four more rows decide what a failure means:
 
 * A `start(..)` whose wrapped model throws before it started leaves the model stopped, as if the call never happened.
-  One that throws after the wrapped model started leaves everything as a successful `start(..)` would, and the
-  caller still gets the exception.
+  One that throws after it moved the wrapped model from stopped to running leaves everything as a successful
+  `start(..)` would, and the caller still gets the wrapped model's exception, with each distinct later failure added
+  to it as suppressed. One whose wrapped model ran already, or whose state can't be read before or after the call,
+  resumes nothing new.
 * A `resumeSubscription(X)` on a stopped model starts the model first. When the wrapped model throws before it
   started, nothing changes. When it throws after it started, the model runs, X stays as it was, and the caller gets
   the exception.
@@ -170,6 +172,15 @@ Four more rows decide what a failure means:
   `MAX_REPLAYS_AGAIN` allows, and once those are used, the resume fails as a takeover fails today when every replay lost
   its live start. This replaces the ADR 146 rule that the resume fails at once
   ([#1269](https://github.com/johanhaleby/occurrent/issues/1269)).
+
+The catch-up starts the wrapped model only through `startGateOnly()` of `GateOnlyStartSubscriptions`, found on the
+wrapped model itself. It opens no subscription, resumes none and calls no code that belongs to one. A `start(..)` over
+a wrapped model without it, such as a `CompetingConsumerSubscriptionModel`, throws `UnsupportedOperationException`
+before it changes anything, and so does a `resumeSubscription(X)` that would start the model. A subscription made on
+the wrapped model directly, or through another model that wraps it, isn't resumed by the catch-up's `start(true)`, and
+is resumed through the model that made it. Over a `DurableSubscriptionModel`, a subscription that was live is resumed
+through the durable model's resume, which goes on from the checkpoint it stored. So an event after that checkpoint can
+be delivered again, where the durable model's own `start(true)` went on from the position it had read to.
 
 A `cancelSubscription(X)` or `stop()` that takes effect while the replay thread retries `canResumeFrom` ends the
 retry, and the replay ends as cancelled or parked. For that the two methods on the blocking
@@ -218,8 +229,8 @@ No thread holds the model lock across a checkpoint storage call, a call to the w
 can wait for I/O, or code the caller supplied, apart from the three cases at the end of this part. So a checkpoint
 storage that never answers for subscription X holds up only X. A resume of Y runs and delivers, a `start(true)`
 resumes the other subscriptions, and `shutdown()` shuts the wrapped model down. A `stop()` waits up to 10 seconds for
-that storage at each of its waits. Behind a `start(true)` handed over from an action, the reads before its turn and
-the resumes after it hold the lifecycle thread up for 10 seconds at most in all, apart from the turn itself.
+that storage at each of its waits. Behind a `start(true)` handed over from an action, the resumes after its turn
+hold the lifecycle thread up for 10 seconds at most in all, apart from the turn itself.
 
 A resume reads before its turn, without the lock. It reads the position each catch-up model stored for X, and, when
 the wrapped model implements `PreparedResumeSubscriptions`, what the wrapped model's resume of X reads, by calling
@@ -235,10 +246,12 @@ over the same storage, isn't seen, and the turn uses what was read. So no `stop(
 the wrapped model's resume. A resume that was reading when a `stop()` took effect takes effect after that stop, as a
 resume made once the stop had returned would.
 
-A `start(true)` makes the same read before its turn for every subscription it may resume, one thread per
-subscription, and waits up to 10 seconds for those reads. In its turn it resumes each subscription whose read came in
-time and is still current. It resumes every other one once its turn is over, without the lock, unless a `stop()` or a
-`shutdown()` came after the turn. It does so also when a resume in its turn threw. After a `stopReplay()` since the
+A `start(true)` reads nothing before or in its turn. In its turn it starts the wrapped model with `startGateOnly()`,
+which opens and resumes nothing, and lists each subscription made through the catch-up that it is to resume, a parked
+replay or one the wrapped model holds paused, with the registration it has then. Once its turn is over it resumes each
+of them as `resumeSubscription(X)` does, reading first, without the lock, unless a `stop()` or a `shutdown()` came
+after the turn. It does so also when a resume of another one threw, and when the wrapped model's start threw after it
+had moved the wrapped model from stopped to running. After a `stopReplay()` since the
 turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
@@ -253,30 +266,27 @@ returns, as a pause made once the resume had run would, and after a `stop()` sin
 `SubscriptionNotRunningException`, as a pause of X in a stopped model does. A `resumeSubscription(X)` while that
 resume is still owed throws `SubscriptionAlreadyRunningException` and changes nothing, as a resume of a running X
 does, and after a `stop()` since the turn it resumes X. Each of those resumes runs on a thread of its own, at the same time as the others, so a checkpoint storage that never answers for X holds up the
-resume of X and no other. A resume whose read didn't come in time waits for that read and resumes from it. It reads
-again when that read failed, or when its subscription's registration or stored position changed after the read
-began. So the `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none
-of them. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each
-of them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It
-withdraws none of them, since the start they belong to has taken effect. One whose read takes longer resumes once
-that read answers, after the calls handed over after the start.
+resume of X and no other.
 
-A `start(true)` made on a thread that already holds the lock, from code another start runs such as a
-`StartAt.dynamic(..)` function or the wrapped model's `start(..)`, reads nothing before its turn. It resumes each of
-those subscriptions after its turn on that same thread, one after another, and each of them reads under the lock. A
-thread of their own would wait for the lock while the `start(true)` waited for them, and neither would return. So
-those reads run under the lock that the wrapped model's own `start(..)` or the `StartAt.dynamic(..)` function already
-holds, two of the cases listed below that still hold the model lock. A `shutdown()` from another thread that waits
-for the lock behind one of those reads shuts the wrapped model down without the lock, and throws after 10 seconds, as
-described below. When the wrapped model lost the history from the live start of one of those subscriptions and holds
-it paused for a takeover, the takeover stores the position its replay starts from, and that store doesn't run under
-the lock. So the takeover runs on a thread of its own once the thread that holds the lock has let go of it, and the
-`start(true)` returns without waiting for it. That thread runs the takeover and no other turn of the resume, because
-the `start(true)` has returned by then, and a turn that resumed the subscription there would take effect after it. A
-`pauseSubscription(id)` made after the `start(true)` returned, also from the wrapped model's `start(..)` before the
-lock is free, then keeps the subscription paused, as a pause made while a takeover waits does, and the takeover
-stores the position it would have replayed from. A pause made once the wrapped model holds the subscription paused
-for a takeover counts as one made while the takeover waits, also before the wrapped model has told the catch-up it
+The `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none of their
+reads. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each of
+them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It
+withdraws none of them, since the start they belong to has taken effect. For each one that hasn't begun by then it logs
+at `ERROR` either that the resume is still pending and resumes the subscription once it begins, after the calls handed
+over after the start, or that a pause, a cancel or a new subscribe of the subscription, or a `stop()` or a
+`shutdown()`, withdrew it since the start, so it changes nothing once it gets that far.
+
+A `start(true)` made on a thread that already holds the lock, such as from the wrapped model's `start(..)` that
+another start runs, lists the subscriptions in its turn as above. A thread of their own would wait for the lock while
+the `start(true)` waited for them, and neither would return. So the resumes wait on a thread of their own until the
+thread that holds the lock has let go of it, and the `start(true)` returns without waiting for them. Each of them then
+runs as a resume after the turn of a `start(true)` made on any other thread does. A `pauseSubscription(id)` made before
+such a resume gets there, also from the wrapped model's `start(..)` before the lock is free, takes the resume off, and
+the subscription stays paused. A `start(..)` or `stop()` from a `StartAt.dynamic(..)` function that such a resume asks
+throws `IllegalStateException` and changes nothing, as one from a function that a resume of one subscription asks
+does.
+
+A pause made once the wrapped model holds the subscription paused for a takeover counts as one made while the takeover waits, also before the wrapped model has told the catch-up it
 paused it. So does a pause made once the catch-up has answered the wrapped model that it takes the subscription over,
 before the wrapped model has paused it. That pause goes to the wrapped model too, which can pause the subscription for
 the takeover in between and then refuse the pause as one of a paused subscription, and the catch-up takes that refusal
@@ -299,9 +309,8 @@ model or a takeover. It takes effect once it gets to that second turn, also afte
 the `StartAt.dynamic(..)` function of a handed subscribe runs without the lock, and a `start(..)`, `stop()` or
 `shutdown()` made meanwhile doesn't wait for it. Another call for X waits for X's claim, at most 10 seconds.
 
-A thread that holds the model lock and waits for one subscription gives up after 10 seconds, apart from the reads of
-a `start(true)` made on a thread that already holds the lock, above, and the wrapped model's resume in case 2 below,
-which have no deadline of their own. That covers a `stop()` waiting for the claim or the handover lock of a replay it parks, while the replay waits for its
+A thread that holds the model lock and waits for one subscription gives up after 10 seconds, apart from the wrapped
+model's resume in case 2 below, which has no deadline of its own. That covers a `stop()` waiting for the claim or the handover lock of a replay it parks, while the replay waits for its
 checkpoint storage or the wrapped model, and a resume's turn waiting for a cancelled replay to return. A `stop()` that
 gives up has stopped the model all the same (`STOPPED_ALL_THE_SAME`), and that replay parks itself, as described below.
 A replay a resume started can be in its handover then, waiting for its storage to give it the live start. Once the read
@@ -314,8 +323,7 @@ wrapped model down again under the lock, as behind code the caller supplied, des
 
 The three cases that still hold the model lock across I/O or code the caller supplied are these:
 
-1. The wrapped model's own `start(..)`, `stop()` and `shutdown()`, and whatever they read. That includes the checkpoint
-   reads of a `start(true)` made inside the wrapped model's `start(..)`, described above.
+1. The wrapped model's own `start(..)`, `stop()` and `shutdown()`, and whatever they read.
 2. The wrapped model's `resumeSubscription(X)`, which the turn calls. A wrapped model that doesn't implement
    `PreparedResumeSubscriptions` reads in it. A wrapped model that isn't part of Occurrent and whose resume blocks holds
    the lock until it returns, also when a `DurableSubscriptionModel` around it prepared the resume. A
@@ -327,14 +335,14 @@ The three cases that still hold the model lock across I/O or code the caller sup
    change stream cursor, and closing one can wait for the server. So the turn can wait under the lock until that close
    returns. A `shutdown()` made meanwhile shuts the MongoDB model down without the lock, and the MongoDB model's
    `shutdown()` waits for the same monitor, so it returns once the close has.
-3. A `StartAt.dynamic(..)` function that a start's or a resume's turn asks, and a `CatchupListener` that a resume
-   relaunching a parked replay tells. Both run under the lock, bounded as follows. So do the checkpoint reads of a
-   `start(true)` made inside such a function, described above.
+3. A `StartAt.dynamic(..)` function that a resume's turn asks, also the turn of a resume a `start(true)` left until
+   after its own turn, and a `CatchupListener` that a resume relaunching a parked replay tells. Both run under the
+   lock, bounded as follows.
 
 For a `start(..)`, `stop()` or resume made on a thread that runs no action, the one bound on the wait for the lock
 comes from code the caller supplied. A call handed over from an action waits for the lock with no deadline. A
 `shutdown()` has a second bound, a wait for one subscription that has lasted 10 seconds, such as a resume that blocks
-in the wrapped model or the reads of a `start(true)` made inside another start, after which it throws. Code
+in the wrapped model, after which it throws. Code
 the caller supplied is also one of the two bounds on a resume's wait behind the handed calls. The other is the wait
 for the actions that handed those calls over, described under the lifecycle thread below. Such code can wait for
 a `start(..)` or `stop()` made on another thread, and that call waits for the lock the code holds. The catch-up marks
@@ -689,11 +697,6 @@ These are disabled today:
 * [#1256](https://github.com/johanhaleby/occurrent/issues/1256), a pause during a replay that a subscribe started
   returns, and the replay keeps delivering to the action until the handover. S2 with a pause, the mixed serial-order
   property with a pause, and 1 example.
-* [#1516](https://github.com/johanhaleby/occurrent/issues/1516), `resumeSubscription(id)` after `stop()` returns
-  normally and the model stays stopped, when the subscribe it resumes overlapped the stop. The mixed serial-order
-  property without a pause, and 1 example.
-* [#1520](https://github.com/johanhaleby/occurrent/issues/1520), a `start(true)` whose wrapped model throws after it
-  started keeps the parked replays parked. The serial property on scripts that can hold such a call, and 1 example.
 * [#1524](https://github.com/johanhaleby/occurrent/issues/1524), a second `pauseSubscription(X)` during a replay that a
   subscribe started returns normally instead of throwing `SubscriptionNotRunningException`. Both serial-order
   properties with a pause, and 1 example.

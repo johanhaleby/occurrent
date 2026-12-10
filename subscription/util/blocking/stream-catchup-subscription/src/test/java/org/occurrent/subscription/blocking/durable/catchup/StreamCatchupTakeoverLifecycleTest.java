@@ -450,30 +450,13 @@ class StreamCatchupTakeoverLifecycleTest {
     @ParameterizedTest(name = "storing={0}")
     @ValueSource(booleans = {true, false})
     @Timeout(60)
-    void a_start_that_resumes_the_subscription_where_the_live_model_lost_the_history_while_the_takeover_replays_skips_nothing_when_the_loss_is_reported_before_the_takeover_hands_over(boolean storing) throws InterruptedException {
-        verifiesAStartThatResumesTheLostLiveStartWhileTheTakeoverReplaysSkipsNothing(storing, true);
-    }
-
-    @ParameterizedTest(name = "storing={0}")
-    @ValueSource(booleans = {true, false})
-    @Timeout(60)
-    void a_start_that_resumes_the_subscription_where_the_live_model_lost_the_history_while_the_takeover_replays_skips_nothing_when_the_takeover_hands_over_before_the_loss_is_reported(boolean storing) throws InterruptedException {
-        verifiesAStartThatResumesTheLostLiveStartWhileTheTakeoverReplaysSkipsNothing(storing, false);
-    }
-
-    // The start finds no takeover while the live model opens at the live start, and the live model resumes the
-    // subscription where it lost the history once the takeover replays
-    private void verifiesAStartThatResumesTheLostLiveStartWhileTheTakeoverReplaysSkipsNothing(boolean storing, boolean lossReportedFirst) throws InterruptedException {
+    void a_start_made_while_the_first_open_is_held_resumes_nothing_in_the_live_model_and_the_takeover_after_the_lost_live_start_delivers_each_event_once(boolean storing) throws InterruptedException {
         CountDownLatch inTheFirstOpen = new CountDownLatch(1);
         CountDownLatch letTheFirstOpenGo = new CountDownLatch(1);
         liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap))
                 .beforeTheFirstOpen(() -> {
                     inTheFirstOpen.countDown();
                     awaitUnchecked(letTheFirstOpenGo);
-                })
-                .startResumingWhereItWasHeldOnceThisReturns(() -> {
-                    letTheFirstOpenGo.countDown();
-                    awaitUnchecked(inTheTakeoverReplay);
                 });
         blocksInTheTakeoverReplay = true;
         create(storing);
@@ -482,20 +465,17 @@ class StreamCatchupTakeoverLifecycleTest {
 
         catchup.start(true);
 
+        // The start only starts the live model's gate, so nothing opens or resumes behind the held first open
         assertAll(
-                () -> assertThat(inTheTakeoverReplay.getCount()).as("the takeover replays").isZero(),
-                () -> assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost").hasSize(1),
-                () -> assertThat(liveModel.isRunning(ID)).as("the start resumed the subscription where the live model lost the history").isTrue()
+                () -> assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost while the first open is held").isEmpty(),
+                () -> assertThat(liveModel.openedAt).as("the live starts the live model opened while the first open is held").isEmpty(),
+                () -> assertThat(liveModel.resumeCalls).as("the resumes the live model got while the first open is held").hasValue(0),
+                () -> assertThat(liveModel.resumedInTheDelegate).as("the subscriptions the live model resumed while the first open is held").isEmpty(),
+                () -> assertThat(inTheTakeoverReplay.getCount()).as("whether a takeover replays while the first open is held").isOne()
         );
-        Checkpoint lost = liveModel.lostLiveStarts.getFirst();
-        if (lossReportedFirst) {
-            liveModel.losesWhatAStartResumedAt(lost);
-            letTheTakeoverReplayGo.countDown();
-        } else {
-            letTheTakeoverReplayGo.countDown();
-            assertThat(waitUpTo(Duration.ofSeconds(10), () -> !catchup.isCatchingUp(ID))).as("the takeover replay has ended").isTrue();
-            liveModel.losesWhatAStartResumedAt(lost);
-        }
+        letTheFirstOpenGo.countDown();
+        assertThat(inTheTakeoverReplay.await(10, TimeUnit.SECONDS)).as("the takeover replays once the first open lost its live start").isTrue();
+        letTheTakeoverReplayGo.countDown();
         boolean handedOver = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.openedAt.isEmpty() && !catchup.isCatchingUp(ID) && catchup.isRunning(ID));
         NameDefined afterTheHandover = nameDefined("afterTheHandover");
         write(afterTheHandover);
@@ -503,11 +483,13 @@ class StreamCatchupTakeoverLifecycleTest {
 
         assertAll(
                 () -> assertThat(liveModel.restartedFromThePresent).as("restarts from the present").isEmpty(),
+                () -> assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost").hasSize(1),
                 () -> assertThat(handedOver).as("the takeover resumed the subscription at the live start it read again").isTrue(),
                 () -> assertThat(liveModel.openedAt).as("the live starts the live model opened").hasSize(1),
                 () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse(),
-                () -> assertThat(received).as("the event written in between").contains(writtenInTheGap),
-                () -> assertThat(delivered).as("the event written after the handover is delivered").isTrue()
+                () -> assertThat(delivered).as("the event written after the handover is delivered").isTrue(),
+                () -> assertThat(received).as("the event written in between").filteredOn(writtenInTheGap::equals).hasSize(1),
+                () -> assertThat(received).as("the event written after the handover").filteredOn(afterTheHandover::equals).hasSize(1)
         );
     }
 

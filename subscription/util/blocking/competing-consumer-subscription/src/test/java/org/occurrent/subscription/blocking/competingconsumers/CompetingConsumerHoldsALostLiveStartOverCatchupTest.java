@@ -40,6 +40,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
@@ -190,7 +191,7 @@ class CompetingConsumerHoldsALostLiveStartOverCatchupTest {
     }
 
     // A live model that cannot resume from any live start the catch-up model hands it, as one whose history is gone
-    private static final class LiveModelThatLosesEveryLiveStart implements CheckpointAwareSubscriptionModel {
+    private static final class LiveModelThatLosesEveryLiveStart implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
         private final InMemorySubscriptionModel delegate;
 
         private LiveModelThatLosesEveryLiveStart(InMemorySubscriptionModel delegate) {
@@ -220,6 +221,11 @@ class CompetingConsumerHoldsALostLiveStartOverCatchupTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public void startGateOnly() {
+            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

@@ -131,6 +131,10 @@ final class CatchupLifecycleSpec {
         }
         State started = state.running(true);
         if (failure == StartFailure.AFTER_EFFECT) {
+            if (state.running()) {
+                // A start that throws on a model that already ran moved nothing from stopped to running, so it resumes nothing
+                return new Step(INJECTED, state);
+            }
             // The exception reaches the caller, and everything else is as after a start(..) that returned
             return new Step(INJECTED, resumeAutomatically ? started.mapPhases(p -> p == Phase.PARKED ? Phase.REPLAYING : p == Phase.PAUSED ? Phase.RUNNING : p) : started);
         }

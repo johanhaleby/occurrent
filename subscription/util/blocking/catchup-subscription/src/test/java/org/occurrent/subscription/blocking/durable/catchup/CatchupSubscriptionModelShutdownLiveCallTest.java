@@ -38,6 +38,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
@@ -124,7 +125,7 @@ class CatchupSubscriptionModelShutdownLiveCallTest {
     // Keeps the action it was given, as a live delegate that is mid-delivery does, and calls it when told to. Also a
     // model that reports history loss, since the catch-up model takes its listener off at the start of every child's
     // shutdown, which is a point in the shutdown after the first child but before the later ones.
-    private static final class KeepsTheLiveAction implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions {
+    private static final class KeepsTheLiveAction implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, GateOnlyStartSubscriptions {
         private final Map<String, Consumer<CloudEvent>> kept = new ConcurrentHashMap<>();
         private final List<Throwable> thrownByTheAction = new CopyOnWriteArrayList<>();
         private final AtomicBoolean firstRemoval = new AtomicBoolean(true);
@@ -192,6 +193,10 @@ class CatchupSubscriptionModelShutdownLiveCallTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+        }
+
+        @Override
+        public void startGateOnly() {
         }
 
         @Override
