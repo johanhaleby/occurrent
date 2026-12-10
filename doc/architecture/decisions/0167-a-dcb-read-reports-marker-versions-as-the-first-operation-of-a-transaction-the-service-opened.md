@@ -79,26 +79,34 @@ session's default options. That transaction has no read concern `snapshot`, so a
 bound until the synchronization ends.
 
 The stores check the bound session, and they run every command of an append, and of a `read`, `exists` and `count` in
-the caller's transaction, in that session. Before they do, they ask the template for the database it hands its
-commands, through `MongoTemplate.execute` on the blocking store and `ReactiveMongoTemplate.createMono` on the reactive
-one, and compare its class with the class of the database the factory binds to that session. A class proxy of the
-template answers for its target there. When the two match, the store's own template runs the commands, so its entity
-callbacks, such as a `BeforeSaveCallback`, a proxy of it and an override in a subclass of it apply to a DCB append the same way they
-apply to a stream write. When they don't, which is the case on `NEVER`, a copy of the template that `withSession` bound
-to that session, set to `NEVER`, runs them. Spring Data MongoDB doesn't copy the entity callbacks to that template and
-has no public method that reads them, so on `NEVER` a DCB operation runs without them.
+the caller's transaction, through a copy of the template that `withSession` bound to that session, set to `NEVER`. The
+template's own setting doesn't decide where those commands run, so a template set back to `NEVER` after the store set
+`ALWAYS` still runs them in the transaction the store checked. The reactive store binds when the append runs, so a
+`Mono` built on `ALWAYS` and subscribed on `NEVER` runs in the transaction in force at subscription. When the
+transaction is on another resource and no session is bound for the store's database yet, the append binds one the way
+the template does on `ALWAYS`.
 
-The template's own setting doesn't decide which transaction those commands run in, so a template set back to `NEVER`
-after the store set `ALWAYS` still runs them in the transaction the store checked. The reactive store binds when the
-append runs, so a `Mono` built on `ALWAYS` and subscribed on `NEVER` runs in the transaction in force at subscription.
-When the transaction is on another resource and no session is bound for the store's database yet, the append binds one
-the way the template does on `ALWAYS`.
+A subclass of the template that overrides a command method such as `find` doesn't see those commands unless its
+`withSession` returns a template with the same override.
+
+A DCB append writes its events with the driver's `insertMany`, on the collection the session-bound copy hands out, and
+not with the template's `insert`. So no entity callback, such as a `BeforeSaveCallback`, and no mapping event
+listener, such as an `AbstractMongoEventListener`, runs on a DCB append, and an override of `insert` doesn't see it.
+The append computes the markers it increments from the types and tags of its events before it writes them. A callback
+that changed a tag or a type would store an event that matches a boundary whose marker the append never advanced, so a
+conditional append with a token read before it would pass the check. A callback that dropped a document would leave
+the markers advanced for an event that was never stored. In 0.34.0 a DCB append went through `insert` on the store's
+template, so its callbacks and listeners ran. A stream write still runs them.
 
 An earlier version of this decision refused a template on `NEVER` by reading its private `sessionSynchronization`
 field. A Spring class proxy of the template has that field `null` while its target is on `NEVER`, so the refusal let
-such a template through and its writes ran outside the transaction. The version after it ran every command through the
-`withSession` copy, which kept the store's own commands in the transaction but dropped the template's entity callbacks
-on every setting, and it let a synchronous handler on `NEVER` write through the template outside the transaction.
+such a template through and its writes ran outside the transaction.
+
+Another earlier version ran those commands through the store's own template when the database it hands its commands
+had the class of the one the factory binds to the checked session, so the template's entity callbacks applied to a
+DCB append. A template on a factory that `withSession` already bound to another session hands out a database of the
+same class, so the store ran its commands in that other session, and they stayed when the checked transaction rolled
+back. That version also refused a synchronous dispatch over a template on `NEVER`, which the current version doesn't.
 
 An earlier version of this decision had the Spring stores bind that session transaction on purpose, for a read with
 `confirmsAppendBeforeSaving`, so the decider's append joined it and a failing handler undid the append. That was the
@@ -116,13 +124,6 @@ so an executor whose transaction manager is on another database factory, called 
 on the store's factory, is refused. Nothing is read, reserved or written when it refuses. The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run
 the command again.
 
-On the Spring stores the check also refuses when the store's template doesn't run its commands in that transaction's
-session, which is the case when it's set back to `NEVER` after the store is created. It asks the template the same way
-the append does, so a class proxy of a template on `NEVER` is refused too. A synchronous handler may write a projection
-through that template, and on `NEVER` that write runs in no session and stays when a later handler throws and the
-append rolls back. The store's own commands run in the transaction on either setting, as described above, so the
-refusal covers only synchronous dispatch.
-
 That refuses `noTransaction()`, a Spring executor on the three propagations above, an executor that joins a
 transaction the caller opened, and a `NativeMongoTransactionExecutor` called with a `ClientSession` already bound. On
 the blocking service a refusal in a transaction the executor joined takes the same path as a failure of the domain
@@ -138,6 +139,12 @@ each DCB API module. It isn't public API, as `DcbCatchupReads` isn't. The native
 stores implement it, with the check in `DcbTokenProvenance`. A store that doesn't implement it, such as
 `InMemoryEventStore`, appends and dispatches in any scope, as before. So does a decorator of a MongoDB store that
 doesn't implement it, which this decision doesn't cover.
+
+The Spring stores bind their own commands to that transaction themselves, as described above, whatever session
+synchronization their template is set to. A synchronous handler's writes join the transaction only through a template
+that follows it. A `MongoTemplate` or `ReactiveMongoTemplate` does on Spring's default, `ON_ACTUAL_TRANSACTION`, and on
+`ALWAYS`. On `NEVER` a handler's write runs in no session and stays when the append rolls back. The service can't see
+which template a handler writes through, so it doesn't refuse that.
 
 #### The store binds nothing in a scope without a transaction
 
@@ -244,17 +251,19 @@ transaction the executor joined.
   that the caller opened, is refused on both Spring stacks. `FailureAfterWriteOverNativeMongoEventStoreTest` refuses an
   executor that reports a transaction it opened on another resource while the caller's session is bound. In these the
   handler throws if it runs, but neither it nor the domain function runs, the caller catches the refusal and commits,
-  and the boundary stays empty.
-- On both Spring stacks, a store whose template is set back to `SessionSynchronization.NEVER`, directly or behind a
-  class proxy, refuses a command with a synchronous handler that writes a projection through the template and then
-  throws. Neither the domain function nor the handler runs, and the boundary and the projection collection stay empty.
-  On `ALWAYS` the same handler runs once, and the append and the projection both roll back.
+  and the boundary stays empty. On a template set back to `SessionSynchronization.NEVER`, a handler that throws runs
+  once on both Spring stacks and the append rolls back with it.
 - `SpringMongoEventStoreDcbTransactionIdentityTest` and its reactive twin run a read and a conditional append on a
   `NEVER` template in a caller's transaction that rolls back, and on a class proxy of the template whose target is on
   `NEVER`. The read sees the transaction's own event and nothing survives the rollback. The reactive test also builds
-  both append overloads on `ALWAYS` and subscribes them on `NEVER`. A `BeforeSaveCallback` registered on the store's
-  template adds its field to the event an unconditional and a conditional DCB append store, as it does for a stream
-  write, and one that throws fails the append with its exception, and the collection stays empty.
+  both append overloads on `ALWAYS` and subscribes them on `NEVER`.
+- The same two classes build a store on a template over a factory that `withSession` bound to a session A, set to
+  `NEVER`, with a transaction manager on that factory whose transaction runs in a session B. A read, a conditional and
+  an unconditional append in that transaction leave no event and no marker increment after it rolls back. A
+  `BeforeSaveCallback`, and on the reactive store a `ReactiveBeforeSaveCallback`, that adds a field doesn't add it to the
+  event an unconditional or a conditional DCB append stores, and does add it to the event a stream write stores. An
+  `AbstractMongoEventListener` that adds a field in `onBeforeSave` gives the same result. On the reactive store an append of two
+  events through a callback that completes empty stores both and reports two.
 - `SnapshotDcbDeciderApplicationServiceTest` and `ReactiveSnapshotDcbDeciderCriteriaTest` each have a control over
   `InMemoryEventStore`, where a synchronous subscription gets the event with no transaction.
 - One test per gap over a Spring MongoDB store, for a snapshot decider. On the blocking stack a write of the domain

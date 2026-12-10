@@ -63,6 +63,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
+import org.springframework.data.mongodb.core.ReactiveCollectionCallback;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.core.query.Query;
@@ -764,20 +765,42 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         assertThat(eventStore.query(Filter.id("unrelated")).collectList().block()).as("the delete ran before the cancel, or this proves nothing about a write").isEmpty();
     }
 
+    // The append inserts its events with the driver through the session-bound copy of the template, so the copy signals the same way
+    private static ReactiveMongoTemplate signallingAfterEventInserts(ReactiveMongoTemplate base, Sinks.Empty<Void> inserted) {
+        return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
+            @Override
+            public ReactiveMongoTemplate withSession(ClientSession session) {
+                return signallingInTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserted);
+            }
+        };
+    }
+
+    private static ReactiveMongoTemplate signallingInTheSession(ReactiveMongoTemplate base, Sinks.Empty<Void> inserted) {
+        return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
+            @Override
+            public <T> Flux<T> execute(String collectionName, ReactiveCollectionCallback<T> action) {
+                if (!"events".equals(collectionName)) {
+                    return super.execute(collectionName, action);
+                }
+                return super.execute(collectionName, action).collectList().flatMapMany(result -> {
+                    inserted.tryEmitEmpty();
+                    return Flux.<T>never();
+                });
+            }
+
+            @Override
+            public ReactiveMongoTemplate withSession(ClientSession session) {
+                return signallingInTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserted);
+            }
+        };
+    }
+
     @Test
     void reports_no_marker_versions_for_a_read_without_the_confirmation_mark_in_a_session_bound_to_the_synchronization_after_a_dcb_append_was_cancelled() {
         // The insert has run in the session the template bound when the signal fires, and the cancel then ends the append before it completes
         eventStore.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A))).block();
         Sinks.Empty<Void> inserted = Sinks.empty();
-        ReactiveMongoTemplate signalling = new ReactiveMongoTemplate(databaseFactory) {
-            @Override
-            public <T> Flux<T> insert(Collection<? extends T> batchToSave, String collectionName) {
-                return super.insert(batchToSave, collectionName).collectList().flatMapMany(result -> {
-                    inserted.tryEmitEmpty();
-                    return Flux.<T>never();
-                });
-            }
-        };
+        ReactiveMongoTemplate signalling = signallingAfterEventInserts(new ReactiveMongoTemplate(databaseFactory), inserted);
         ReactorMongoEventStore store = storeOver(signalling, config -> {
         });
         AtomicReference<DcbEventStream> withoutMark = new AtomicReference<>();

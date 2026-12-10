@@ -41,6 +41,7 @@ import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.core.ReactiveCollectionCallback;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.transaction.TransactionDefinition;
@@ -477,20 +478,29 @@ class ReactorMongoEventStoreDcbTest {
         return new ReactorMongoEventStore(failingTemplate, config);
     }
 
-    // The append runs its commands through the session-bound copy of the template, so the copy fails the same way
+    // The append inserts its events with the driver through the session-bound copy of the template, so the copy fails the same way
     private static ReactiveMongoTemplate failingFirstInsert(ReactiveMongoTemplate base, AtomicInteger inserts) {
         return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
             @Override
-            public <T> Flux<T> insert(java.util.Collection<? extends T> batchToSave, String collectionName) {
+            public ReactiveMongoTemplate withSession(ClientSession session) {
+                return failingFirstInsertOfTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserts);
+            }
+        };
+    }
+
+    private static ReactiveMongoTemplate failingFirstInsertOfTheSession(ReactiveMongoTemplate base, AtomicInteger inserts) {
+        return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
+            @Override
+            public <T> Flux<T> execute(String collectionName, ReactiveCollectionCallback<T> action) {
                 if ("events".equals(collectionName) && inserts.incrementAndGet() == 1) {
                     return Flux.error(new DuplicateKeyException("Simulated partition stream-version collision"));
                 }
-                return super.insert(batchToSave, collectionName);
+                return super.execute(collectionName, action);
             }
 
             @Override
             public ReactiveMongoTemplate withSession(ClientSession session) {
-                return failingFirstInsert(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserts);
+                return failingFirstInsertOfTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserts);
             }
         };
     }

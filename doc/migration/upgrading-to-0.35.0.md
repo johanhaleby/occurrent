@@ -123,6 +123,9 @@ other sections compile fine and behave differently, so read them first.
   On MongoDB, `spreadTypeMarkerWrites(true)` lets appends of one type with different tags commit at the same time.
   Whatever the setting, a read or conditional append on a criteria item without tags uses eight marker documents per
   type. Don't turn it on while a 0.34.0 node uses the store.
+- [A DCB append runs no entity callbacks](#a-dcb-append-runs-no-entity-callbacks). On the Spring MongoDB stores no
+  entity callback or mapping event listener runs on a DCB append. In 0.34.0 they ran there. A stream write still runs
+  them.
 - [An append on MongoDB waits for majority on its position reservation](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation).
   This overrides a w:1 on that one write, which on the Spring and reactor stores now runs outside a transaction of yours
   too. On a set of a primary, a secondary and an arbiter with the secondary down, an append throws after
@@ -2475,7 +2478,7 @@ that didn't match. On 0.34.0 a failover can cause it as well, when it loses a po
 So can a rollback of your transaction on the Spring and reactor stores, when the store's own transaction manager uses
 the same database factory as yours and its transaction is set to `REQUIRES_NEW` or `NOT_SUPPORTED`. The event then
 commits above the last reserved position. 0.35.0 reserves positions outside every transaction and waits for majority on
-the reservation, as [the next section](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
+the reservation, as [the section on the reservation](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
 
 Through a mongos, a read without `withVersions()` reads the markers and the events in separate operations, which can
 reach different shards. Outside a transaction or session of yours, the store reads the markers, the position counter
@@ -2544,14 +2547,14 @@ transaction of yours, run their commands in the session of the transaction the s
 template back to `SessionSynchronization.NEVER` afterwards. `ReactorMongoEventStore` finds that transaction when the
 append runs, not when you build the `Mono`.
 
-On `SessionSynchronization.ALWAYS` those commands run through your template, so its entity callbacks, such as a
-`BeforeSaveCallback`, apply to a DCB append the same way they apply to a stream write, and so does an override of a
-method such as `insert` in a subclass. On `NEVER` they run through the template your template's `withSession` returns,
-which Spring Data MongoDB gives none of your template's entity callbacks, so a DCB append runs without them there.
+Those commands run through the template that your template's `withSession` returns. A subclass of `MongoTemplate` or
+`ReactiveMongoTemplate` that overrides a method such as `find` doesn't see them unless its `withSession` returns a
+template with the same override. An append writes its events with the driver, so an override of `insert` never sees
+them, see [a DCB append runs no entity callbacks](#a-dcb-append-runs-no-entity-callbacks).
 
 An append throws `IllegalStateException` after it reserved its positions when it finds no transaction to run in on the
-store's database. On `NEVER`, `ReactorMongoEventStore` also throws it there when the template's `withSession` returns
-something other than a `ReactiveMongoTemplate`.
+store's database. `ReactorMongoEventStore` also throws it there when the template's `withSession` returns something
+other than a `ReactiveMongoTemplate`.
 
 In a transaction of yours, a DCB `read`, `exists` and `count` also return the events the transaction appended. Those
 events have positions above the position counter the read saw, so they're above the head the stream reports, and a
@@ -2585,6 +2588,22 @@ Where to set them:
 
 In 0.34.0 the starters' transaction manager used read concern `majority`, and `NativeMongoTransactionExecutor` used the
 client's defaults.
+
+## A DCB append runs no entity callbacks
+
+On `SpringMongoEventStore` and `ReactorMongoEventStore` a DCB append writes its events with the driver's `insertMany`,
+in the session of the transaction the store checked. No Spring entity callback runs on those events, such as a
+`BeforeConvertCallback`, a `BeforeSaveCallback`, an `AfterSaveCallback` or their reactive counterparts, and no mapping
+event listener, such as an `AbstractMongoEventListener`, gets a `BeforeSaveEvent` or an `AfterSaveEvent` for them. In
+0.34.0 a DCB append went through `insert` on the store's template, so the callbacks and listeners ran.
+
+The append computes the markers it increments from the types and tags of its events before it writes them. A callback
+that changed a tag or a type stored an event that matched a boundary whose marker the append never advanced, so a
+conditional append with a token read before that event passed its check. A reactive callback that completed empty
+dropped its event from the insert, and the append still advanced the markers and reported the event as stored.
+
+A stream `write` still runs the callbacks and listeners. If a callback or listener of yours enriches or checks an
+event, do that before you append, in the `CloudEvent` you pass. See [ADR 167](../architecture/decisions/0167-a-dcb-read-reports-marker-versions-as-the-first-operation-of-a-transaction-the-service-opened.md).
 
 ## An append on MongoDB waits for majority on its position reservation
 
@@ -2953,9 +2972,6 @@ transaction manager has the options below. A service without synchronous subscri
   wouldn't roll the append back.
 - It throws when the transaction the executor opened doesn't read from the primary with read concern `snapshot`, and,
   through a mongos, with write concern `majority`. The message quotes the option that's missing.
-- Over `SpringMongoEventStore` and `ReactorMongoEventStore`, it throws when the store's template is set back to
-  `SessionSynchronization.NEVER` after the store was created, also behind a Spring class proxy. A handler that writes a
-  projection through that template would write it in no session, and the write would stay when the append rolls back.
 - The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run the command
   again.
 - On the blocking service, a refusal in a transaction of yours that the executor joins doesn't mark that transaction
@@ -2973,8 +2989,6 @@ transaction manager has the options below. A service without synchronous subscri
   `new MongoTransactionManager(databaseFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build())`,
   on the same database factory as the event store.
 - With `NativeMongoTransactionExecutor`, call it with no `ClientSession` bound in `ClientSessionHolder`.
-- Leave the template of a Spring MongoDB store on `SessionSynchronization.ALWAYS`, which the store sets when it's
-  created.
 - If you call `execute` inside a transaction of yours, use `PROPAGATION_REQUIRES_NEW` on the executor so it opens a
   transaction of its own, or move the call outside your transaction.
 - If you relied on a handler running after the append with no transaction, move that handler to an asynchronous

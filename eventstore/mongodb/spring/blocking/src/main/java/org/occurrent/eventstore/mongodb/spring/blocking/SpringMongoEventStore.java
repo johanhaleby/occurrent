@@ -339,23 +339,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return DcbTokenProvenance.Generation.of(session);
     }
 
-    // Runs every command in session, the one bound for this store's database, whatever session synchronization the
-    // store's template is set to. The store's template runs them when it binds that session itself, so its entity
-    // callbacks and any proxy around it apply. Otherwise the copy withSession returns runs them, without those callbacks.
+    // Runs every command in session, whatever session synchronization the store's template is set to
     private MongoTemplate boundTo(ClientSession session) {
-        if (templateRunsInBoundSession(session)) {
-            return mongoTemplate;
-        }
         MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
         sessionTemplate.setSessionSynchronization(NEVER);
         return sessionTemplate;
-    }
-
-    // Compares the class of the database the template gives its commands with the one the factory binds to session. A
-    // proxy of the template answers for its target, and on SessionSynchronization.NEVER that database is bound to no session.
-    private boolean templateRunsInBoundSession(ClientSession session) {
-        Class<?> sessionBound = mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getClass();
-        return Boolean.TRUE.equals(mongoTemplate.execute(database -> database.getClass() == sessionBound));
     }
 
     // Bound to the session of the transaction in force on this store's database, the one the token check reads. A
@@ -417,7 +405,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         ClientSession bound = callerTransactionSession();
         DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor, bound == null ? null : DcbTokenProvenance.Generation.of(bound), bound == null ? null : bound.getTransactionOptions(), deployment);
-        DcbTokenProvenance.requireTemplateInTransactionForSynchronousDispatch(bound != null && templateRunsInBoundSession(bound));
     }
 
     // The markers, the counter and the events are read in the session of the caller's transaction itself, not wherever
@@ -1353,9 +1340,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
     }
 
+    // Inserts with the driver, so no entity callback or mapping event listener can change or drop an event after the
+    // append computed its markers
     private void insertAllDcb(String streamId, long streamVersion, List<Document> documents, MongoTemplate template) {
         try {
-            template.insert(documents, eventStoreCollectionName);
+            template.execute(eventStoreCollectionName, collection -> collection.insertMany(documents));
         } catch (DataAccessException e) {
             final Throwable rootCause = e.getRootCause();
             if (rootCause instanceof MongoException mongoException) {

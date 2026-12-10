@@ -16,6 +16,7 @@
 
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
@@ -47,12 +48,16 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.mapping.callback.EntityCallbacks;
+import org.springframework.data.mongodb.MongoDatabaseFactory;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.mapping.event.AbstractMongoEventListener;
 import org.springframework.data.mongodb.core.mapping.event.BeforeSaveCallback;
+import org.springframework.data.mongodb.core.mapping.event.BeforeSaveEvent;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -456,27 +461,61 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
-    void a_before_save_callback_registered_on_the_stores_template_adds_its_field_to_the_event_a_dcb_append_stores_and_to_the_one_a_stream_write_stores() {
+    void a_before_save_callback_registered_on_the_stores_template_does_not_run_for_a_dcb_append_that_stores_its_events_with_the_driver() {
         SpringMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FieldAddingCallback()));
 
-        storeOnCallbackTemplate.write("stream", List.of(ConformanceEvents.event("written", DEPOSITED)));
         storeOnCallbackTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_A)));
         DcbConsistencyToken token = storeOnCallbackTemplate.read(BOUNDARY_B).consistencyToken();
         storeOnCallbackTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_B)), failIfEventsMatch(token));
 
-        assertThat(storedEvent("written").get(FieldAddingCallback.FIELD)).as("The callback fires on the stream write path, so it is wired and matches the document type").isEqualTo(FieldAddingCallback.VALUE);
-        assertThat(storedEvent("unconditional").get(FieldAddingCallback.FIELD)).as("An unconditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
-        assertThat(storedEvent("conditional").get(FieldAddingCallback.FIELD)).as("A conditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
+        assertThat(eventsCollection().countDocuments()).as("Both appends stored their event").isEqualTo(2);
+        assertThat(storedEvent("unconditional").containsKey(FieldAddingCallback.FIELD)).as("An unconditional DCB append runs no entity callback").isFalse();
+        assertThat(storedEvent("conditional").containsKey(FieldAddingCallback.FIELD)).as("A conditional DCB append runs no entity callback").isFalse();
     }
 
     @Test
-    void a_dcb_append_fails_with_the_exception_of_a_before_save_callback_that_throws_and_stores_no_event() {
-        SpringMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FailingCallback()));
+    void a_before_save_callback_registered_on_the_stores_template_still_runs_for_a_stream_write() {
+        SpringMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FieldAddingCallback()));
 
-        Throwable thrown = catchThrowable(() -> storeOnCallbackTemplate.append(List.of(taggedEventWithId("refused", DEPOSITED, ACCOUNT_A))));
+        storeOnCallbackTemplate.write("stream", List.of(ConformanceEvents.event("written", DEPOSITED)));
 
-        assertThat(thrown).as("The callback's failure reaches the caller").hasStackTraceContaining("callback failed");
-        assertThat(eventsCollection().countDocuments()).as("A failed append stores nothing").isZero();
+        assertThat(storedEvent("written").get(FieldAddingCallback.FIELD)).as("The callback is wired and matches the document type, so the stream write runs it").isEqualTo(FieldAddingCallback.VALUE);
+    }
+
+    @Test
+    void a_mapping_event_listener_on_the_stores_template_does_not_see_a_dcb_append_but_sees_a_stream_write() {
+        SpringMongoEventStore storeOnListenerTemplate = storeOn(templateWithListener(new FieldAddingListener()));
+
+        storeOnListenerTemplate.write("stream", List.of(ConformanceEvents.event("written", DEPOSITED)));
+        storeOnListenerTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_A)));
+        DcbConsistencyToken token = storeOnListenerTemplate.read(BOUNDARY_B).consistencyToken();
+        storeOnListenerTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_B)), failIfEventsMatch(token));
+
+        assertThat(storedEvent("written").get(FieldAddingListener.FIELD)).as("The listener sees the stream write, so it is wired and matches the document type").isEqualTo(FieldAddingListener.VALUE);
+        assertThat(storedEvent("unconditional").containsKey(FieldAddingListener.FIELD)).as("An unconditional DCB append publishes no mapping event").isFalse();
+        assertThat(storedEvent("conditional").containsKey(FieldAddingListener.FIELD)).as("A conditional DCB append publishes no mapping event").isFalse();
+    }
+
+    @Test
+    void a_dcb_command_in_a_transaction_manager_session_rolls_back_with_it_when_the_stores_template_is_bound_to_another_session_set_to_session_synchronization_never() {
+        try (ClientSession sessionA = databaseFactory.getSession(ClientSessionOptions.builder().build())) {
+            MongoDatabaseFactory boundToA = databaseFactory.withSession(sessionA);
+            MongoTemplate templateBoundToA = new MongoTemplate(boundToA);
+            SpringMongoEventStore storeOnBoundTemplate = new SpringMongoEventStore(templateBoundToA, config("events", new MongoTransactionManager(boundToA, SNAPSHOT_AND_MAJORITY)));
+            templateBoundToA.setSessionSynchronization(SessionSynchronization.NEVER);
+            TransactionTemplate transactionInSessionB = new TransactionTemplate(new MongoTransactionManager(boundToA, SNAPSHOT_AND_MAJORITY));
+            Map<String, ?> markersBefore = store.read(BOUNDARY_A).consistencyToken().markers();
+
+            transactionInSessionB.executeWithoutResult(status -> {
+                status.setRollbackOnly();
+                DcbConsistencyToken token = storeOnBoundTemplate.read(BOUNDARY_A).consistencyToken();
+                storeOnBoundTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token));
+                storeOnBoundTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_B)));
+            });
+
+            assertThat(store.count(DcbCriteria.all())).as("The commands ran in the transaction's session, not in the one the template is bound to, so the rollback removed both events").isZero();
+            assertThat(store.read(BOUNDARY_A).consistencyToken().markers()).as("The marker increments rolled back too").isEqualTo(markersBefore);
+        }
     }
 
     private void committing(Runnable body) {
@@ -493,6 +532,15 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     private MongoTemplate templateWith(BeforeSaveCallback<Document> callback) {
         MongoTemplate template = new MongoTemplate(databaseFactory);
         template.setEntityCallbacks(EntityCallbacks.create(callback));
+        return template;
+    }
+
+    private MongoTemplate templateWithListener(FieldAddingListener listener) {
+        MongoTemplate template = new MongoTemplate(databaseFactory);
+        GenericApplicationContext context = new GenericApplicationContext();
+        context.addApplicationListener(listener);
+        context.refresh();
+        template.setApplicationContext(context);
         return template;
     }
 
@@ -519,10 +567,13 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
         }
     }
 
-    private static final class FailingCallback implements BeforeSaveCallback<Document> {
+    private static final class FieldAddingListener extends AbstractMongoEventListener<Document> {
+        static final String FIELD = "addedByListener";
+        static final String VALUE = "yes";
+
         @Override
-        public Document onBeforeSave(Document entity, Document document, String collection) {
-            throw new IllegalStateException("callback failed");
+        public void onBeforeSave(BeforeSaveEvent<Document> event) {
+            event.getDocument().put(FIELD, VALUE);
         }
     }
 

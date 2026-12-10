@@ -457,6 +457,11 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
          * on the event store's database, with {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}. So
          * {@link TransactionExecutor#noTransaction()} and an executor that joins a transaction the caller opened are
          * refused there, since a handler that throws couldn't roll the append back.
+         * <p>
+         * A Spring MongoDB event store binds its own commands to that transaction itself, whatever session
+         * synchronization its template is set to. A handler's writes join the transaction only through a template that
+         * follows it. A {@code MongoTemplate} follows it on Spring's default,
+         * {@code SessionSynchronization.ON_ACTUAL_TRANSACTION}, and on {@code ALWAYS}, and not on {@code NEVER}.
          */
         public Builder<E> transactionExecutor(TransactionExecutor transactionExecutor) {
             this.transactionExecutor = Objects.requireNonNull(transactionExecutor, "transactionExecutor cannot be null");

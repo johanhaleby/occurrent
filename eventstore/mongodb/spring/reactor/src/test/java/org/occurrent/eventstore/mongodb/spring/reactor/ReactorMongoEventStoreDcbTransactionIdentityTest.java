@@ -16,6 +16,7 @@
 
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
@@ -49,12 +51,16 @@ import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.aop.framework.ProxyFactory;
 import org.reactivestreams.Publisher;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.mapping.callback.ReactiveEntityCallbacks;
+import org.springframework.data.mongodb.ReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.data.mongodb.core.mapping.event.AbstractMongoEventListener;
+import org.springframework.data.mongodb.core.mapping.event.BeforeSaveEvent;
 import org.springframework.data.mongodb.core.mapping.event.ReactiveBeforeSaveCallback;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
@@ -502,27 +508,73 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
-    void a_reactive_before_save_callback_registered_on_the_stores_template_adds_its_field_to_the_event_a_dcb_append_stores_and_to_the_one_a_stream_write_stores() {
+    void a_reactive_before_save_callback_registered_on_the_stores_template_does_not_run_for_a_dcb_append_that_stores_its_events_with_the_driver() {
         ReactorMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FieldAddingCallback()));
 
-        storeOnCallbackTemplate.write("stream", Flux.just(ConformanceEvents.event("written", DEPOSITED))).block(TIMEOUT);
         storeOnCallbackTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_A))).block(TIMEOUT);
         DcbConsistencyToken token = storeOnCallbackTemplate.read(BOUNDARY_B).block(TIMEOUT).consistencyToken();
         storeOnCallbackTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_B)), failIfEventsMatch(token)).block(TIMEOUT);
 
-        assertThat(storedEvent("written").get(FieldAddingCallback.FIELD)).as("The callback fires on the stream write path, so it is wired and matches the document type").isEqualTo(FieldAddingCallback.VALUE);
-        assertThat(storedEvent("unconditional").get(FieldAddingCallback.FIELD)).as("An unconditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
-        assertThat(storedEvent("conditional").get(FieldAddingCallback.FIELD)).as("A conditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
+        assertThat(Mono.from(eventsCollection().countDocuments()).block(TIMEOUT)).as("Both appends stored their event").isEqualTo(2);
+        assertThat(storedEvent("unconditional").containsKey(FieldAddingCallback.FIELD)).as("An unconditional DCB append runs no entity callback").isFalse();
+        assertThat(storedEvent("conditional").containsKey(FieldAddingCallback.FIELD)).as("A conditional DCB append runs no entity callback").isFalse();
     }
 
     @Test
-    void a_dcb_append_fails_with_the_exception_of_a_reactive_before_save_callback_that_errors_and_stores_no_event() {
-        ReactorMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FailingCallback()));
+    void a_reactive_before_save_callback_registered_on_the_stores_template_still_runs_for_a_stream_write() {
+        ReactorMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FieldAddingCallback()));
 
-        Throwable thrown = catchThrowable(() -> storeOnCallbackTemplate.append(List.of(taggedEventWithId("refused", DEPOSITED, ACCOUNT_A))).block(TIMEOUT));
+        storeOnCallbackTemplate.write("stream", Flux.just(ConformanceEvents.event("written", DEPOSITED))).block(TIMEOUT);
 
-        assertThat(thrown).as("The callback's failure reaches the caller").hasStackTraceContaining("callback failed");
-        assertThat(Mono.from(eventsCollection().countDocuments()).block(TIMEOUT)).as("A failed append stores nothing").isZero();
+        assertThat(storedEvent("written").get(FieldAddingCallback.FIELD)).as("The callback is wired and matches the document type, so the stream write runs it").isEqualTo(FieldAddingCallback.VALUE);
+    }
+
+    @Test
+    void a_dcb_append_of_two_events_stores_both_when_a_reactive_before_save_callback_on_the_stores_template_completes_empty() {
+        ReactorMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new EmptyCallback()));
+
+        DcbAppendResult result = storeOnCallbackTemplate.append(List.of(taggedEventWithId("first", DEPOSITED, ACCOUNT_A), taggedEventWithId("second", DEPOSITED, ACCOUNT_A))).block(TIMEOUT);
+
+        assertThat(requireNonNull(result).eventCount()).as("The append reports both events").isEqualTo(2);
+        assertThat(Mono.from(eventsCollection().countDocuments()).block(TIMEOUT)).as("Both events are stored, whatever the callback completes with").isEqualTo(2);
+        assertThat(idsOf(read(BOUNDARY_A).events())).as("Both events are readable").containsExactly("first", "second");
+    }
+
+    @Test
+    void a_mapping_event_listener_on_the_stores_template_does_not_see_a_dcb_append_but_sees_a_stream_write() {
+        ReactorMongoEventStore storeOnListenerTemplate = storeOn(templateWithListener(new FieldAddingListener()));
+
+        storeOnListenerTemplate.write("stream", Flux.just(ConformanceEvents.event("written", DEPOSITED))).block(TIMEOUT);
+        storeOnListenerTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_A))).block(TIMEOUT);
+        DcbConsistencyToken token = storeOnListenerTemplate.read(BOUNDARY_B).block(TIMEOUT).consistencyToken();
+        storeOnListenerTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_B)), failIfEventsMatch(token)).block(TIMEOUT);
+
+        assertThat(storedEvent("written").get(FieldAddingListener.FIELD)).as("The listener sees the stream write, so it is wired and matches the document type").isEqualTo(FieldAddingListener.VALUE);
+        assertThat(storedEvent("unconditional").containsKey(FieldAddingListener.FIELD)).as("An unconditional DCB append publishes no mapping event").isFalse();
+        assertThat(storedEvent("conditional").containsKey(FieldAddingListener.FIELD)).as("A conditional DCB append publishes no mapping event").isFalse();
+    }
+
+    @Test
+    void a_dcb_command_in_a_transaction_managers_session_rolls_back_with_it_when_the_stores_template_is_bound_to_another_session_set_to_session_synchronization_never() {
+        try (ClientSession sessionA = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
+            ReactiveMongoDatabaseFactory boundToA = databaseFactory.withSession(sessionA);
+            ReactiveMongoTemplate templateBoundToA = new ReactiveMongoTemplate(boundToA);
+            ReactorMongoEventStore storeOnBoundTemplate = new ReactorMongoEventStore(templateBoundToA, config("events", new ReactiveMongoTransactionManager(boundToA, SNAPSHOT_AND_MAJORITY)));
+            templateBoundToA.setSessionSynchronization(SessionSynchronization.NEVER);
+            TransactionalOperator transactionInSessionB = TransactionalOperator.create(new ReactiveMongoTransactionManager(boundToA, SNAPSHOT_AND_MAJORITY));
+            Map<String, ?> markersBefore = read(BOUNDARY_A).consistencyToken().markers();
+
+            transactionInSessionB.execute(status -> {
+                status.setRollbackOnly();
+                return storeOnBoundTemplate.read(BOUNDARY_A)
+                        .flatMap(stream -> storeOnBoundTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken())))
+                        .then(storeOnBoundTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_B))))
+                        .then();
+            }).then().block(TIMEOUT);
+
+            assertThat(count(DcbCriteria.all())).as("The commands ran in the transaction's session, not in the one the template is bound to, so the rollback removed both events").isZero();
+            assertThat(read(BOUNDARY_A).consistencyToken().markers()).as("The marker increments rolled back too").isEqualTo(markersBefore);
+        }
     }
 
     private void committing(Supplier<Mono<?>> body) {
@@ -554,6 +606,15 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
         return template;
     }
 
+    private ReactiveMongoTemplate templateWithListener(FieldAddingListener listener) {
+        ReactiveMongoTemplate template = new ReactiveMongoTemplate(databaseFactory);
+        GenericApplicationContext context = new GenericApplicationContext();
+        context.addApplicationListener(listener);
+        context.refresh();
+        template.setApplicationContext(context);
+        return template;
+    }
+
     private ReactorMongoEventStore storeOn(ReactiveMongoTemplate template) {
         return new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
     }
@@ -577,10 +638,20 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
         }
     }
 
-    private static final class FailingCallback implements ReactiveBeforeSaveCallback<Document> {
+    private static final class EmptyCallback implements ReactiveBeforeSaveCallback<Document> {
         @Override
         public Publisher<Document> onBeforeSave(Document entity, Document document, String collection) {
-            return Mono.error(new IllegalStateException("callback failed"));
+            return Mono.empty();
+        }
+    }
+
+    private static final class FieldAddingListener extends AbstractMongoEventListener<Document> {
+        static final String FIELD = "addedByListener";
+        static final String VALUE = "yes";
+
+        @Override
+        public void onBeforeSave(BeforeSaveEvent<Document> event) {
+            event.getDocument().put(FIELD, VALUE);
         }
     }
 

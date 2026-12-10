@@ -376,28 +376,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return DcbTokenProvenance.Generation.of(session);
     }
 
-    // Runs every command in session, the one bound for this store's database in the subscriber's context, whatever
-    // session synchronization the store's template is set to. The store's template runs them when it binds that session
-    // itself, so its entity callbacks and any proxy around it apply. Otherwise the copy withSession returns runs them,
-    // without those callbacks.
-    private Mono<ReactiveMongoTemplate> boundTo(ClientSession session) {
-        return templateRunsInBoundSession(session).map(runsInBoundSession -> {
-            if (runsInBoundSession) {
-                return mongoTemplate;
-            }
-            if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
-                throw new IllegalStateException("The session-bound template is not a ReactiveMongoTemplate, so a DCB operation can't keep its commands in the session it checked.");
-            }
-            sessionTemplate.setSessionSynchronization(NEVER);
-            return sessionTemplate;
-        });
-    }
-
-    // Compares the class of the database the template gives its commands with the one the factory binds to session. A
-    // proxy of the template answers for its target, and on SessionSynchronization.NEVER that database is bound to no session.
-    private Mono<Boolean> templateRunsInBoundSession(ClientSession session) {
-        return mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().map(Object::getClass)
-                .zipWith(mongoTemplate.createMono(database -> Mono.just(database.getClass())), (sessionBound, ofTemplate) -> sessionBound == ofTemplate);
+    // Runs every command in session, whatever session synchronization the store's template is set to
+    private ReactiveMongoTemplate boundTo(ClientSession session) {
+        if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
+            throw new IllegalStateException("The session-bound template is not a ReactiveMongoTemplate, so a DCB operation can't keep its commands in the session it checked.");
+        }
+        sessionTemplate.setSessionSynchronization(NEVER);
+        return sessionTemplate;
     }
 
     // Bound to the session of the transaction in force on this store's database in the subscriber's context, the one the
@@ -409,7 +394,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .then(callerTransactionSession())
                 .switchIfEmpty(Mono.error(() -> new IllegalStateException("No transaction is in force on the event store's database, so a DCB operation that needs one can't run its commands in it. "
                         + "Give the store a TransactionalOperator whose manager opens or joins a transaction on it.")))
-                .flatMap(this::boundTo);
+                .map(this::boundTo);
     }
 
     // Also the full read a read with versions falls back to
@@ -422,7 +407,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // the template's session synchronization would send them. The explicit bounds alone select, so the transaction reads
     // back its own events, whose positions are above the counter it read.
     private Mono<DcbEventStream> readInCallerTransaction(ClientSession session, DcbCriteria criteria, DcbReadOptions options) {
-        return boundTo(session).flatMap(template -> readWithoutMarkerVersionsInSession(criteria, options, template, true));
+        return Mono.defer(() -> readWithoutMarkerVersionsInSession(criteria, options, boundTo(session), true));
     }
 
     // With synchronization active and no session bound, the template would bind a session transaction at the default
@@ -449,8 +434,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty())
                 .doOnNext(bound -> DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor.orElse(null),
                         bound.map(DcbTokenProvenance.Generation::of).orElse(null), bound.map(ClientSession::getTransactionOptions).orElse(null), deployment))
-                .flatMap(bound -> bound.map(this::templateRunsInBoundSession).orElse(Mono.just(false)))
-                .doOnNext(DcbTokenProvenance::requireTemplateInTransactionForSynchronousDispatch)
                 .then();
     }
 
@@ -788,7 +771,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 return withTemplateBindingNothing(template -> commands.apply(template, false));
             }
             readableTransaction(caller.get());
-            return boundTo(caller.get()).flatMap(template -> commands.apply(template, true));
+            return commands.apply(boundTo(caller.get()), true);
         });
     }
 
@@ -1116,8 +1099,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return documents;
     }
 
+    // Inserts with the driver, so no entity callback or mapping event listener can change or drop an event after the
+    // append computed its markers
     private Mono<Void> insertAllDcb(String streamId, long streamVersion, List<Document> documents, ReactiveMongoOperations template) {
-        return template.insert(documents, eventStoreCollectionName)
+        return template.execute(eventStoreCollectionName, collection -> collection.insertMany(documents))
                 .onErrorResume(throwable -> {
                     // A transient transaction conflict is retried by the append retry rather than mapped to the
                     // stream-path WriteConditionNotFulfilledException, which DCB does not use.
