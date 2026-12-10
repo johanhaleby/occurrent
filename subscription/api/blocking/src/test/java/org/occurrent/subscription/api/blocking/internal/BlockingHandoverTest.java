@@ -2821,35 +2821,39 @@ class BlockingHandoverTest {
         }
     }
 
-    // The thread that runs a catch-up two threads asked for is interrupted before the replay starts. It warns and
-    // gives up its own ask, and the ask of the other thread is run by the next call that leaves this handover, here
-    // the live delivery of that other thread.
+    // The thread that runs a catch-up two threads asked for is interrupted before its replay takes its turn, while it
+    // waits for a live delivery still in its fold. The other thread's ask joined that run once the fold that made it
+    // returned. The interrupted thread warns and gives up its own ask, and the ask of the other thread is run by the
+    // next call that leaves this handover, here the live delivery the run waited for.
     @Test
     void an_interrupt_of_the_thread_running_an_asked_catch_up_leaves_the_ask_of_another_thread_for_the_next_call() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
         FakeSource askedFirst = source(List.of("R1"), false);
         FakeSource askedByOther = source(List.of("R2"), false);
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch otherAsked = new CountDownLatch(1);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
+        CountDownLatch heldInFold = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger lookups = new AtomicInteger();
-        askedByOther.onIsAlreadyCaughtUp = () -> {
+        askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
-                // The run of the first thread looks up the latest ask, then waits for the other thread's delivery.
+                // The run of the first thread is held before its turn, then waits for the held delivery
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
             }
         };
+        AtomicReference<String> replayedOn = new AtomicReference<>();
+        askedByOther.onReplayStarted = () -> replayedOn.set(Thread.currentThread().getName());
         AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
             log.add(payload);
             if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(otherAsked);
             } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
                 handoverRef.get().catchUp(askedByOther);
-                otherAsked.countDown();
+            } else if (payload.equals("held")) {
+                heldInFold.countDown();
                 awaitOrFail(release);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
@@ -2861,29 +2865,41 @@ class BlockingHandoverTest {
             interruptedAfter.set(Thread.currentThread().isInterrupted());
         }, null);
         FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
+        FutureTask<Void> held = new FutureTask<>(() -> handover.accept("held"), null);
         Thread firstThread = new Thread(first, "first");
         Thread secondThread = new Thread(second, "second");
+        Thread heldThread = new Thread(held, "held");
         firstThread.start();
-        secondThread.start();
 
         try {
+            awaitOrFail(lookingUp);
+            secondThread.start();
+            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            heldThread.start();
+            awaitOrFail(heldInFold);
+            resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             assertThat(interruptedAfter).isTrue();
+            assertThat(askedByOther.replayCallCount).isZero();
             release.countDown();
-            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(held).succeedsWithin(Duration.ofSeconds(5));
             assertThat(askedByOther.replayCallCount).isEqualTo(1);
+            assertThat(replayedOn).hasValue("held");
             assertThat(askedFirst.replayCallCount).isZero();
-            assertThat(log).containsExactlyInAnyOrder("L1", "L2", "R2");
+            assertThat(log).containsExactlyInAnyOrder("L1", "L2", "held", "R2");
         } finally {
+            resumeLookup.countDown();
             release.countDown();
             firstThread.interrupt();
             secondThread.interrupt();
+            heldThread.interrupt();
         }
     }
 
-    // The ask of the second thread stays when the first thread's run is interrupted. The second thread is then
-    // interrupted too, and keeps delivering while its view asks each time. Nothing is running, so none of its runs
-    // has to wait, and the interrupt does not keep it from replaying.
+    // The ask of the second thread, which joined the first thread's run once the fold that made it returned, stays
+    // when that run is interrupted while it waits for a live delivery still in its fold. The thread of that delivery
+    // is then interrupted too, takes the ask over and keeps delivering while its view asks each time. Nothing is
+    // running, so none of its runs has to wait, and the interrupt does not keep it from replaying.
     @Test
     void an_interrupted_thread_runs_the_asked_catch_ups_it_can_run_without_waiting() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -2893,13 +2909,16 @@ class BlockingHandoverTest {
                 "L3", source(List.of("R3"), false),
                 "L4", source(List.of("R4"), false),
                 "L5", source(List.of("R5"), false));
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch secondAsked = new CountDownLatch(1);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
+        CountDownLatch heldInFold = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger lookups = new AtomicInteger();
-        askedBySecond.onIsAlreadyCaughtUp = () -> {
+        askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
-                // The run of the first thread looks up the latest ask, then waits for the second thread's delivery.
+                // The run of the first thread is held before its turn, then waits for the held delivery
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
             }
         };
@@ -2908,12 +2927,10 @@ class BlockingHandoverTest {
             log.add(payload);
             if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(secondAsked);
             } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
                 handoverRef.get().catchUp(askedBySecond);
-                secondAsked.countDown();
+            } else if (payload.equals("held")) {
+                heldInFold.countDown();
                 awaitOrFail(release);
                 Thread.currentThread().interrupt();
             } else if (askedLater.containsKey(payload)) {
@@ -2924,8 +2941,9 @@ class BlockingHandoverTest {
         handover.catchUp(source(List.of(), true));
         AtomicBoolean interruptedAfter = new AtomicBoolean();
         FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
-        FutureTask<Void> second = new FutureTask<>(() -> {
-            handover.accept("L2");
+        FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
+        FutureTask<Void> held = new FutureTask<>(() -> {
+            handover.accept("held");
             handover.accept("L3");
             handover.accept("L4");
             handover.accept("L5");
@@ -2933,23 +2951,31 @@ class BlockingHandoverTest {
         }, null);
         Thread firstThread = new Thread(first, "first");
         Thread secondThread = new Thread(second, "second");
+        Thread heldThread = new Thread(held, "held");
         firstThread.start();
-        secondThread.start();
 
         try {
+            awaitOrFail(lookingUp);
+            secondThread.start();
+            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            heldThread.start();
+            awaitOrFail(heldInFold);
+            resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             release.countDown();
-            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(held).succeedsWithin(Duration.ofSeconds(5));
             assertThat(interruptedAfter).isTrue();
             assertThat(askedFirst.replayCallCount).isZero();
             assertThat(askedBySecond.replayCallCount).isEqualTo(1);
             assertThat(askedLater.values()).allSatisfy(asked -> assertThat(asked.replayCallCount).isEqualTo(1));
-            assertThat(log.subList(0, 2)).containsExactlyInAnyOrder("L1", "L2");
-            assertThat(log.subList(2, log.size())).containsExactly("R2", "L3", "R3", "L4", "R4", "L5", "R5");
+            assertThat(log.subList(0, 3)).containsExactlyInAnyOrder("L1", "L2", "held");
+            assertThat(log.subList(3, log.size())).containsExactly("R2", "L3", "R3", "L4", "R4", "L5", "R5");
         } finally {
+            resumeLookup.countDown();
             release.countDown();
             firstThread.interrupt();
             secondThread.interrupt();
+            heldThread.interrupt();
         }
     }
 
@@ -3006,84 +3032,29 @@ class BlockingHandoverTest {
         }
     }
 
-    // The first thread's run is interrupted, gives up its own ask and keeps that of the second thread. A third thread
-    // that is interrupted too delivers next and takes that ask over. Its marker lookup fails on the interrupted thread,
-    // which puts the ask back for the second thread rather than failing the handover.
+    // The first thread's run is interrupted while it waits for a live delivery still in its fold, gives up its own
+    // ask and keeps that of the second thread, which joined the run once the fold that made it returned. A third
+    // thread that is interrupted too delivers next and takes that ask over. Its marker lookup fails on the
+    // interrupted thread, which puts the ask back for a later call, here the delivery the first run waited for,
+    // rather than failing the handover.
     @Test
     void an_interrupted_thread_that_takes_over_a_catch_up_another_thread_asked_for_does_not_fail_the_handover() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
         FakeSource askedFirst = source(List.of("R1"), false);
         FakeSource askedBySecond = source(List.of("R2"), false);
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch secondAsked = new CountDownLatch(1);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
+        CountDownLatch heldInFold = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        AtomicInteger lookups = new AtomicInteger();
-        askedBySecond.onIsAlreadyCaughtUp = () -> {
-            if (lookups.incrementAndGet() == 1) {
-                // The run of the first thread looks up the latest ask, then waits for the second thread's delivery.
+        AtomicInteger firstLookups = new AtomicInteger();
+        askedFirst.onIsAlreadyCaughtUp = () -> {
+            if (firstLookups.incrementAndGet() == 1) {
+                // The run of the first thread is held before its turn, then waits for the held delivery
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
-            } else if (Thread.currentThread().isInterrupted()) {
-                throw new IllegalStateException("store read on an interrupted thread");
             }
         };
-        AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
-        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
-            log.add(payload);
-            if (payload.equals("L1")) {
-                handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(secondAsked);
-            } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
-                handoverRef.get().catchUp(askedBySecond);
-                secondAsked.countDown();
-                awaitOrFail(release);
-            }
-        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
-        handoverRef.set(handover);
-        handover.catchUp(source(List.of(), true));
-        FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
-        FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
-        FutureTask<Boolean> interrupted = new FutureTask<>(() -> {
-            Thread.currentThread().interrupt();
-            return handover.acceptReportingDelivery("L3");
-        });
-        Thread firstThread = new Thread(first, "first");
-        Thread secondThread = new Thread(second, "second");
-        Thread interruptedThread = new Thread(interrupted, "interrupted");
-        firstThread.start();
-        secondThread.start();
-
-        try {
-            assertThat(first).succeedsWithin(Duration.ofSeconds(5));
-            interruptedThread.start();
-            assertThat(interrupted).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
-            // The second lookup is the interrupted thread's, so it did take the ask over and its lookup failed.
-            assertThat(lookups).hasValue(2);
-            assertThat(handover.refusesPermanently()).isFalse();
-            release.countDown();
-            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
-            assertThat(askedBySecond.replayCallCount).isEqualTo(1);
-            assertThat(handover.refusesPermanently()).isFalse();
-            assertThat(log).contains("R2");
-        } finally {
-            release.countDown();
-            firstThread.interrupt();
-            secondThread.interrupt();
-        }
-    }
-
-    // The first thread asks first, so the replay is its to run, and a second thread asks for the same replay. The
-    // first thread is interrupted by the time it would run it, and its marker lookup fails there, so it puts the
-    // replay back and the second thread runs it.
-    @Test
-    void an_interrupted_thread_whose_catch_up_lookup_fails_leaves_it_to_another_thread_that_asked_for_it() throws Exception {
-        List<String> log = new CopyOnWriteArrayList<>();
-        FakeSource askedFirst = source(List.of("R1"), false);
-        FakeSource askedBySecond = source(List.of("R2"), false);
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch secondAsked = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
         AtomicInteger lookups = new AtomicInteger();
         askedBySecond.onIsAlreadyCaughtUp = () -> {
             lookups.incrementAndGet();
@@ -3096,13 +3067,10 @@ class BlockingHandoverTest {
             log.add(payload);
             if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(secondAsked);
-                Thread.currentThread().interrupt();
             } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
                 handoverRef.get().catchUp(askedBySecond);
-                secondAsked.countDown();
+            } else if (payload.equals("held")) {
+                heldInFold.countDown();
                 awaitOrFail(release);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
@@ -3110,46 +3078,139 @@ class BlockingHandoverTest {
         handover.catchUp(source(List.of(), true));
         FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
         FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
+        FutureTask<Void> held = new FutureTask<>(() -> handover.accept("held"), null);
+        FutureTask<Boolean> interrupted = new FutureTask<>(() -> {
+            Thread.currentThread().interrupt();
+            return handover.acceptReportingDelivery("L3");
+        });
+        Thread firstThread = new Thread(first, "first");
+        Thread secondThread = new Thread(second, "second");
+        Thread heldThread = new Thread(held, "held");
+        Thread interruptedThread = new Thread(interrupted, "interrupted");
+        firstThread.start();
+
+        try {
+            awaitOrFail(lookingUp);
+            secondThread.start();
+            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            heldThread.start();
+            awaitOrFail(heldInFold);
+            resumeLookup.countDown();
+            assertThat(first).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(lookups).hasValue(0);
+            interruptedThread.start();
+            assertThat(interrupted).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+            // The only lookup of the second thread's ask is the interrupted thread's, so it did take the ask over and
+            // its lookup failed.
+            assertThat(lookups).hasValue(1);
+            assertThat(handover.refusesPermanently()).isFalse();
+            release.countDown();
+            assertThat(held).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(askedBySecond.replayCallCount).isEqualTo(1);
+            assertThat(askedFirst.replayCallCount).isZero();
+            assertThat(handover.refusesPermanently()).isFalse();
+            assertThat(log).contains("R2");
+        } finally {
+            resumeLookup.countDown();
+            release.countDown();
+            firstThread.interrupt();
+            secondThread.interrupt();
+            heldThread.interrupt();
+        }
+    }
+
+    // The first thread hands its ask off first, so the replay is its to run, and the ask of a second thread joins it
+    // once the fold that made it returns, while the first thread's marker lookup still runs. The first thread is
+    // interrupted there and its lookup fails, so it puts the replay back, and the next call of the second thread runs
+    // it, once, for both asks.
+    @Test
+    void an_interrupted_thread_whose_catch_up_lookup_fails_leaves_it_to_another_thread_that_asked_for_it() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        FakeSource askedFirst = source(List.of("R1"), false);
+        FakeSource askedBySecond = source(List.of("R2"), false);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
+        CountDownLatch secondReturned = new CountDownLatch(1);
+        CountDownLatch firstReturned = new CountDownLatch(1);
+        AtomicInteger lookups = new AtomicInteger();
+        askedFirst.onIsAlreadyCaughtUp = () -> {
+            if (lookups.incrementAndGet() == 1) {
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("store read on an interrupted thread");
+            }
+        };
+        AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            log.add(payload);
+            if (payload.equals("L1")) {
+                handoverRef.get().catchUp(askedFirst);
+            } else if (payload.equals("L2")) {
+                handoverRef.get().catchUp(askedBySecond);
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        handoverRef.set(handover);
+        handover.catchUp(source(List.of(), true));
+        FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
+        AtomicInteger replaysWhenSecondReturned = new AtomicInteger(-1);
+        FutureTask<Void> second = new FutureTask<>(() -> {
+            handover.accept("L2");
+            replaysWhenSecondReturned.set(askedFirst.replayCallCount + askedBySecond.replayCallCount);
+            secondReturned.countDown();
+            awaitOrFail(firstReturned);
+            handover.accept("L3");
+        }, null);
         Thread firstThread = new Thread(first, "first");
         Thread secondThread = new Thread(second, "second");
         firstThread.start();
-        secondThread.start();
 
         try {
+            awaitOrFail(lookingUp);
+            secondThread.start();
+            awaitOrFail(secondReturned);
+            resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             // The only lookup is the interrupted run of the first thread, since an ask from a fold reads no marker.
             assertThat(lookups).hasValue(1);
             assertThat(handover.refusesPermanently()).isFalse();
-            release.countDown();
+            firstReturned.countDown();
             assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(replaysWhenSecondReturned).hasValue(0);
             assertThat(askedFirst.replayCallCount + askedBySecond.replayCallCount).isEqualTo(1);
             assertThat(handover.refusesPermanently()).isFalse();
-            assertThat(log).endsWith("R2");
+            assertThat(log).containsExactly("L1", "L2", "L3", "R2");
         } finally {
-            release.countDown();
+            resumeLookup.countDown();
+            firstReturned.countDown();
             firstThread.interrupt();
             secondThread.interrupt();
         }
     }
 
-    // The ask of the second thread is left unowned. A third thread takes it over and waits for a fold on a fourth, so
-    // the second thread's own delivery returns before the replay of its ask has run, and the third thread runs it.
+    // The ask of the second thread joins the first thread's run once the fold that made it returns, and is left
+    // unowned when that run is interrupted while it waits for a fold on another thread. A third thread takes it over
+    // and waits for that fold too, so the second thread's own delivery returns before the replay of its ask has run,
+    // and the third thread runs it before its call returns.
     @Test
     void a_left_ask_replays_before_the_call_that_takes_it_over_returns() throws Exception {
         FakeSource askedFirst = source(List.of("R1"), false);
         FakeSource askedBySecond = source(List.of("R2"), false);
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch secondAsked = new CountDownLatch(1);
-        CountDownLatch firstReturned = new CountDownLatch(1);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
         CountDownLatch otherFolding = new CountDownLatch(1);
         CountDownLatch releaseOther = new CountDownLatch(1);
-        AtomicReference<Thread> takingOver = new AtomicReference<>();
         AtomicInteger lookups = new AtomicInteger();
-        askedBySecond.onIsAlreadyCaughtUp = () -> {
+        askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
+                // The run of the first thread is held before its turn, then waits for the fold of L0
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
             }
         };
+        AtomicReference<String> replayedOn = new AtomicReference<>();
+        askedBySecond.onReplayStarted = () -> replayedOn.set(Thread.currentThread().getName());
         AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
             if (payload.equals("L0")) {
@@ -3157,14 +3218,8 @@ class BlockingHandoverTest {
                 awaitOrFail(releaseOther);
             } else if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(secondAsked);
             } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
                 handoverRef.get().catchUp(askedBySecond);
-                secondAsked.countDown();
-                awaitOrFail(firstReturned);
-                awaitWaiting(takingOver.get());
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         handoverRef.set(handover);
@@ -3177,26 +3232,31 @@ class BlockingHandoverTest {
         Thread firstThread = new Thread(first, "first");
         Thread secondThread = new Thread(second, "second");
         Thread takingOverThread = new Thread(takeOver, "taking over");
-        takingOver.set(takingOverThread);
         otherThread.start();
         awaitOrFail(otherFolding);
         firstThread.start();
-        secondThread.start();
 
         try {
-            assertThat(first).succeedsWithin(Duration.ofSeconds(5));
-            takingOverThread.start();
-            firstReturned.countDown();
+            awaitOrFail(lookingUp);
+            secondThread.start();
             assertThat(second).succeedsWithin(Duration.ofSeconds(5));
             int replaysWhenSecondReturned = askedBySecond.replayCallCount;
+            resumeLookup.countDown();
+            assertThat(first).succeedsWithin(Duration.ofSeconds(5));
+            takingOverThread.start();
+            awaitWaiting(takingOverThread);
+            int replaysWhileTakingOverWaits = askedBySecond.replayCallCount;
             releaseOther.countDown();
             assertThat(takeOver).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
 
             assertThat(replaysWhenSecondReturned).isZero();
+            assertThat(replaysWhileTakingOverWaits).isZero();
             assertThat(askedBySecond.replayCallCount).isEqualTo(1);
+            assertThat(replayedOn).hasValue("taking over");
+            assertThat(askedFirst.replayCallCount).isZero();
         } finally {
+            resumeLookup.countDown();
             releaseOther.countDown();
-            firstReturned.countDown();
             otherThread.interrupt();
             firstThread.interrupt();
             secondThread.interrupt();
@@ -3249,23 +3309,26 @@ class BlockingHandoverTest {
         }
     }
 
-    // The ask of the second thread is left unowned while its fold still runs. acceptIfLive finds it and hands it to a
-    // thread of its own rather than running it, though that replay waits for the folds of L0 and L2. The replay runs
-    // once they end.
+    // The ask of the second thread joins the first thread's run once the fold that made it returns, and is left
+    // unowned when that run is interrupted while it waits for the fold of L0. acceptIfLive finds it and hands it to a
+    // thread of its own rather than running it, though that replay waits for the fold of L0. The replay runs once that
+    // fold ends.
     @Test
     void acceptIfLive_hands_a_left_ask_to_another_thread_and_returns_before_it_replays() throws Exception {
         FakeSource askedFirst = source(List.of("R1"), false);
         FakeSource askedBySecond = source(List.of("R2"), false);
-        CountDownLatch firstAsked = new CountDownLatch(1);
-        CountDownLatch secondAsked = new CountDownLatch(1);
+        CountDownLatch lookingUp = new CountDownLatch(1);
+        CountDownLatch resumeLookup = new CountDownLatch(1);
         CountDownLatch otherFolding = new CountDownLatch(1);
         CountDownLatch releaseOther = new CountDownLatch(1);
-        CountDownLatch takeOverReturned = new CountDownLatch(1);
         CountDownLatch marked = new CountDownLatch(1);
         AtomicReference<String> replayThread = new AtomicReference<>();
         AtomicInteger lookups = new AtomicInteger();
-        askedBySecond.onIsAlreadyCaughtUp = () -> {
+        askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
+                // The run of the first thread is held before its turn, then waits for the fold of L0
+                lookingUp.countDown();
+                awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
             }
         };
@@ -3277,13 +3340,8 @@ class BlockingHandoverTest {
                 holdQuietly(releaseOther);
             } else if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
-                firstAsked.countDown();
-                awaitOrFail(secondAsked);
             } else if (payload.equals("L2")) {
-                awaitOrFail(firstAsked);
                 handoverRef.get().catchUp(askedBySecond);
-                secondAsked.countDown();
-                holdQuietly(takeOverReturned);
             } else if (payload.equals("R2")) {
                 replayThread.set(Thread.currentThread().getName());
             }
@@ -3301,25 +3359,27 @@ class BlockingHandoverTest {
         otherThread.start();
         awaitOrFail(otherFolding);
         firstThread.start();
-        secondThread.start();
 
         try {
+            awaitOrFail(lookingUp);
+            secondThread.start();
+            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
+            resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             takingOverThread.start();
-            assertThat(takeOver).as("acceptIfLive while L0 and L2 are folded").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+            assertThat(takeOver).as("acceptIfLive while L0 is folded").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
             int replaysWhenItReturned = askedBySecond.replayCallCount;
-            takeOverReturned.countDown();
-            assertThat(second).succeedsWithin(Duration.ofSeconds(5));
             releaseOther.countDown();
             awaitOrFail(marked);
             awaitReady(handover);
 
             assertThat(replaysWhenItReturned).isZero();
             assertThat(askedBySecond.replayCallCount).isEqualTo(1);
+            assertThat(askedFirst.replayCallCount).isZero();
             assertThat(replayThread.get()).isNotIn("taking over", "second", "first", "other");
         } finally {
+            resumeLookup.countDown();
             releaseOther.countDown();
-            takeOverReturned.countDown();
             otherThread.interrupt();
             firstThread.interrupt();
             secondThread.interrupt();

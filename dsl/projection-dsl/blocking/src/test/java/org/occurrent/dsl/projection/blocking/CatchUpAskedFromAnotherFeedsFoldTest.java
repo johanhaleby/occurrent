@@ -32,6 +32,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.dsl.view.MaterializedView;
+import org.occurrent.dsl.view.ReplayAware;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -44,6 +45,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -152,6 +154,92 @@ class CatchUpAskedFromAnotherFeedsFoldTest {
             assertThat(other.refusesPermanently()).as("the other feed refuses for good").isFalse();
         } finally {
             handoverLog.detachAppender(appender);
+        }
+    }
+
+    // A's replay aware view asks B to go live from replayStarted(), and A's history read is held until B is live. B's
+    // go-live gets a thread of its own once replayStarted() has returned, before A opens its history, so B goes live
+    // while the read is held and A's catch-up then completes.
+    @Test
+    void a_feed_asked_to_go_live_from_another_feed_s_replay_started_goes_live_while_that_feed_s_history_read_is_held() throws Exception {
+        // Given
+        store.write("history", converter.toCloudEvents(List.of(new Counted("h1"))));
+        CountDownLatch probeAppliedByB = new CountDownLatch(1);
+        List<String> foldedByB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Counted> b = CatchupProjectionFeed.create("B", event -> {
+            foldedByB.add(event.eventId());
+            probeAppliedByB.countDown();
+        }, Filter.all(), store, converter, Counted::eventId, null);
+        b.liveFeedReady();
+        AtomicBoolean bWentLiveWhileTheReadOfAWasHeld = new AtomicBoolean();
+        PositionOrderedReader heldUntilBIsLive = new PositionOrderedReader() {
+            // Held until B's go-live delivers the event fed to B before it, which it does on its way live
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                try {
+                    bWentLiveWhileTheReadOfAWasHeld.set(probeAppliedByB.await(5, SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return store.readInPositionOrder(filter, range);
+            }
+
+            @Override
+            public long currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return store.writesPosition();
+            }
+        };
+        List<String> foldedByA = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Counted> a = CatchupProjectionFeed.create("A", new GoesLiveOnReplayStarted(b, foldedByA),
+                Filter.all(), heldUntilBIsLive, converter, Counted::eventId, marker);
+        a.liveFeedReady();
+        // Waits in B until B goes live, which applies it
+        Future<?> probe = executor.submit(() -> b.acceptAndWait(new Counted("probe")));
+
+        // When
+        Future<?> catchingUp = executor.submit((Runnable) a::catchUp);
+
+        // Then
+        assertThat(catchingUp).as("A's catch-up").succeedsWithin(Duration.ofSeconds(10));
+        assertThat(bWentLiveWhileTheReadOfAWasHeld).as("B's go-live delivered the event fed to B while A's history read was held").isTrue();
+        assertThat(probe).as("the event fed to B").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(b.isReadyForLiveDelivery()).as("B live").isTrue();
+        assertThat(foldedByB).as("events B's view folded").containsExactly("probe");
+        assertThat(foldedByA).as("events A's view folded").containsExactly("h1");
+        assertThat(a.isReadyForLiveDelivery()).as("A live").isTrue();
+        assertThat(marker.exists("A")).as("A's marker written").isTrue();
+    }
+
+    private static final class GoesLiveOnReplayStarted implements MaterializedView<Counted>, ReplayAware {
+        private final CatchupProjectionFeed<Counted> other;
+        private final List<String> folded;
+
+        private GoesLiveOnReplayStarted(CatchupProjectionFeed<Counted> other, List<String> folded) {
+            this.other = other;
+            this.folded = folded;
+        }
+
+        @Override
+        public void update(Counted event) {
+            folded.add(event.eventId());
+        }
+
+        @Override
+        public void replayStarted() {
+            other.goLive();
+        }
+
+        @Override
+        public void replayCompleted() {
+        }
+
+        @Override
+        public void replayAbandoned() {
         }
     }
 

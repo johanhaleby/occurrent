@@ -5978,7 +5978,8 @@ before it returns.
 
 A call on another feed than the one whose code is running then starts the catch-up on a virtual thread of its own. When
 the thread is replaying the feed whose code ran, that happens before the replay reads or folds the next event, so a
-replay that stalls on its event store doesn't hold the catch-up up.
+replay that stalls on its event store doesn't hold the catch-up up. A call from `replayStarted()` starts the catch-up
+before that replay reads any history.
 
 A call on the feed whose code is running asks for a catch-up that runs once the thread has left the code of every
 feed. When the thread leaves through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs

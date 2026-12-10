@@ -427,16 +427,18 @@ public final class CatchupProjectionFeed<E> {
      * run, and that goes for a call that finds the marker written too.
      * <p>
      * Nothing changes on this feed for the catch-up until the fold or callback that called and every one around it on
-     * the thread have returned, so that code can still deliver to this feed while it is live. A call made from code
+     * the thread have returned, so that code can still deliver to this feed while it is live. Until then no catch-up on
+     * another thread runs for the call or takes it into its replay. A call made from code
      * another feed is running, and not this feed, then starts a virtual thread for the catch-up, before a replay of that
-     * other feed on the thread reads or folds anything more, so that replay doesn't hold it up. When the thread
+     * other feed on the thread reads or folds anything more, so that replay doesn't hold it up. That includes a call
+     * from a replay aware view's {@code replayStarted()}, which runs before the replay reads its history. When the thread
      * instead leaves the code of every feed through a {@code catchUp()}, {@link #goLive()} or
      * {@link #acceptAndWait(Object)} on this feed, such as the {@link #acceptAndWait(Object)} that delivered the event,
      * it runs on that thread before that call returns, unless an interrupt makes the thread give it up, leave it or
      * hand it off as described below. When the thread leaves the code of every feed through
      * {@link #acceptOrDefer(Object)} on this feed, or through a call on another feed, it runs on a virtual thread
-     * started for it, and that call returns without waiting for it. A call from another
-     * thread that asks before that replay starts asks for the same replay, and can return before it has run. A view
+     * started for it, and that call returns without waiting for it. A call from another thread joins that replay when
+     * the code that made it has returned before the replay starts, and can return before it has run. A view
      * that hands the call to another thread and waits for it is not recognized, and waits for a replay that cannot
      * start while it waits.
      * <p>
@@ -496,7 +498,7 @@ public final class CatchupProjectionFeed<E> {
         // marker lookup throws
         boolean refusedWhenAsked = handover.refusesPermanently();
         BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
-            // Set once the view has been told the replay started, which happens only after the wait in replay()
+            // Set once the view has been told the replay started, which happens only after the wait in replayStarted()
             private boolean viewToldReplayStarted;
 
             @Override
@@ -504,12 +506,27 @@ public final class CatchupProjectionFeed<E> {
                 return CatchupProjectionFeed.this.isAlreadyCaughtUp();
             }
 
+            // The wait and the view's replayStarted() go here rather than in replay(), so a catch-up the view asks for
+            // from replayStarted() is handed off before replay() opens the history, and a store that stalls doesn't
+            // hold it up
             @Override
-            public Stream<Delivered<E>> replay() {
+            public void replayStarted() {
                 // Waits here rather than before handover.catchUp(..), so a catch-up asked for from code any feed is
                 // running is deferred by the handover before anything waits. The history then ends no earlier than what reaches
                 // the broker queue once it is bound (ADR 189).
                 if (!awaitLiveFeedReady(refusedWhenAsked)) {
+                    return;
+                }
+                if (view instanceof ReplayAware replayAware) {
+                    replayAware.replayStarted();
+                }
+                viewToldReplayStarted = true;
+            }
+
+            @Override
+            public Stream<Delivered<E>> replay() {
+                if (!viewToldReplayStarted) {
+                    // The wait in replayStarted() ended without the fence opening
                     if (!refusedWhenAsked) {
                         handover.throwIfRefusesPermanently();
                     }
@@ -517,10 +534,6 @@ public final class CatchupProjectionFeed<E> {
                     // false for each and nothing is marked
                     return Stream.empty();
                 }
-                if (view instanceof ReplayAware replayAware) {
-                    replayAware.replayStarted();
-                }
-                viewToldReplayStarted = true;
                 return reader.readInPositionOrder(replayFilter, PositionRange.fromBeginning())
                         // Replay decodes CloudEvents, so metadata is available here (unlike the live acceptAndWait(E) path).
                         .map(cloudEvent -> Delivered.replayed(EventMetadata.from(cloudEvent), converter.toDomainEvent(cloudEvent)));
@@ -569,7 +582,7 @@ public final class CatchupProjectionFeed<E> {
 
     // False when a stop newer than every catchUp() call in this replay ends the wait, or a failure recorded during it
     // unless the handover had already failed when the catch-up was asked for. The handover runs the calls it deferred
-    // from code any feed is running as one replay, through the replay() of the call that reached it last, which can be
+    // from code any feed is running as one replay, through the replayStarted() of the call made last, which can be
     // older than another call in it, so the handover is asked rather than this call. A call waiting for a later turn
     // isn't in this replay, and waits at the fence in a replay of its own. A stop made while the thread is parked is seen once
     // the fence opens, since awaitPass asks once more then.

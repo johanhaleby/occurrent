@@ -569,6 +569,72 @@ class BlockingHandoverCrossHandoverLifecycleTest {
         assertThat(historyOfB.replays).as("replays of B's history").hasValue(1);
     }
 
+    // A fold on A asks the live B to catch up, a stop on B ends that ask, and a fold on C asks B to catch up and stays
+    // in its fold. A's fold returns, so its thread hands its stopped ask off, and the run that takes it must not start
+    // C's ask, since C's fold can still deliver to B. B stays live while C's fold runs, C's delivery to B from that fold
+    // is applied, and B's catch-up for C's ask runs once that fold has returned.
+    @Test
+    void a_stopped_ask_handed_off_by_one_fold_does_not_start_the_ask_another_fold_still_running_made_on_the_same_target() throws Exception {
+        List<String> logOfB = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        RecordingSource askedFromA = new RecordingSource(List.of("HB1"), false);
+        RecordingSource askedFromC = new RecordingSource(List.of("HB2"), false);
+        CountDownLatch releaseReplayOfC = new CountDownLatch(1);
+        askedFromC.holdAfterHistory = releaseReplayOfC;
+        CountDownLatch askedOnA = new CountDownLatch(1);
+        CountDownLatch askedOnC = new CountDownLatch(1);
+        CountDownLatch foldOfAReturned = new CountDownLatch(1);
+        AtomicBoolean liveWhenFoldOfCDelivers = new AtomicBoolean();
+        AtomicBoolean liveWhenFoldOfCReturns = new AtomicBoolean();
+        AtomicReference<Throwable> deliveryFromFoldOfC = new AtomicReference<>();
+        BlockingHandover<String, String> b = handover("B", logOfB::add, askRunners);
+        BlockingHandover<String, String> a = handover("A", payload -> {
+            b.catchUp(askedFromA);
+            askedOnA.countDown();
+            awaitLatch(askedOnC);
+        }, askRunners);
+        BlockingHandover<String, String> c = handover("C", payload -> {
+            b.catchUp(askedFromC);
+            askedOnC.countDown();
+            awaitLatch(foldOfAReturned);
+            // The run the thread of A's fold started either ends, having nothing current to run, or has taken B
+            // offline for C's ask and holds in its replay
+            assertThat(askRunners).as("threads started for an ask while C's fold runs").hasSize(1);
+            Thread runnerOfA = askRunners.get(0);
+            awaitTrue(() -> !runnerOfA.isAlive() || askedFromC.holding.getCount() == 0, "the run of A's ask settled");
+            liveWhenFoldOfCDelivers.set(b.isReadyForLiveDelivery());
+            releaseReplayOfC.countDown();
+            deliveryFromFoldOfC.set(catchThrowable(() -> b.accept("CB")));
+            liveWhenFoldOfCReturns.set(b.isReadyForLiveDelivery());
+        }, askRunners);
+        goLive(a);
+        goLive(b);
+        goLive(c);
+
+        try {
+            Future<?> foldOfA = executor.submit(() -> a.accept("A1"));
+            awaitLatch(askedOnA);
+            b.stopIfNotCatchingUp();
+            Future<?> foldOfC = executor.submit(() -> c.accept("C1"));
+            assertThat(foldOfA).as("A's delivery").succeedsWithin(Duration.ofSeconds(5));
+            foldOfAReturned.countDown();
+            assertThat(foldOfC).as("C's delivery").succeedsWithin(Duration.ofSeconds(5));
+        } finally {
+            foldOfAReturned.countDown();
+            releaseReplayOfC.countDown();
+        }
+
+        assertThat(liveWhenFoldOfCDelivers).as("B live while C's fold runs, after A's fold returned").isTrue();
+        assertThat(deliveryFromFoldOfC).as("what B.accept(..) from C's fold threw").hasValue(null);
+        assertThat(liveWhenFoldOfCReturns).as("B live when C's fold returns").isTrue();
+        joinAll(askRunners, 2);
+        awaitTrue(b::isReadyForLiveDelivery, "B live once the catch-up C asked for ended");
+        assertThat(b.refusesPermanently()).as("B failed").isFalse();
+        assertThat(askedFromA.replays).as("replays of the stopped ask").hasValue(0);
+        assertThat(askedFromC.replays).as("replays of C's ask").hasValue(1);
+        assertThat(logOfB).as("folds of B").containsExactly("CB", "HB2");
+    }
+
     // The stop comes inside the asked run's first marker lookup, while a live delivery on the target is held. The ask
     // ends there without waiting for that delivery, and the target stays live.
     @Test
