@@ -360,6 +360,59 @@ class BlockingHandoverCrossHandoverLifecycleTest {
         assertThat(logOfTarget).as("folds, none of them from the stale ask").containsExactly("R1");
     }
 
+    // The stop reaches the asked run while it waits for the replay turn, after its one marker lookup. The run ends
+    // there without reading the marker a second time, which would fail the target, and the replay that held the turn
+    // still takes the target live.
+    @Test
+    void a_stop_while_an_asked_replay_waits_for_its_turn_does_not_fail_the_target_and_leaves_the_replay_that_holds_the_turn_to_take_it_live() throws Exception {
+        List<String> logOfTarget = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch replayFolding = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        CountDownLatch lookedUp = new CountDownLatch(1);
+        AtomicInteger lookupsOfAsked = new AtomicInteger();
+        RecordingSource running = new RecordingSource(List.of("R1", "R2"), false);
+        RecordingSource asked = new RecordingSource(List.of("A1", "A2"), false);
+        asked.onLookup = () -> {
+            if (lookupsOfAsked.incrementAndGet() > 1) {
+                throw new RuntimeException("the asked run read the marker a second time");
+            }
+            lookedUp.countDown();
+        };
+        BlockingHandover<String, String> target = handover("target", payload -> {
+            logOfTarget.add(payload);
+            if (payload.equals("R1")) {
+                replayFolding.countDown();
+                awaitLatch(releaseReplay);
+            }
+        }, askRunners);
+        BlockingHandover<String, String> caller = handover("caller", payload -> target.catchUp(asked), askRunners);
+        goLive(caller);
+        Future<Boolean> replaying = executor.submit(() -> target.catchUp(running));
+        awaitLatch(replayFolding);
+
+        try {
+            feedWithin5Seconds(caller, "C1");
+            awaitLatch(lookedUp);
+            assertThat(askRunners).as("threads started for the ask").hasSize(1);
+            awaitWaiting(askRunners.get(0));
+            target.stopIfNotCatchingUp();
+        } finally {
+            releaseReplay.countDown();
+        }
+
+        assertThat(replaying).as("the replay that held the turn").succeedsWithin(Duration.ofSeconds(5));
+        joinAll(askRunners, 1);
+        assertThat(target.refusesPermanently()).as("target failed").isFalse();
+        assertThat(lookupsOfAsked).as("marker lookups of the stale ask").hasValue(1);
+        assertThat(asked.replays).as("replays of the stale ask").hasValue(0);
+        assertThat(asked.marks).as("markers the stale ask wrote").hasValue(0);
+        assertThat(logOfTarget).as("folds, none of them from the stale ask").doesNotContain("A1", "A2");
+        assertThat(target.isReadyForLiveDelivery()).as("target live").isTrue();
+        assertThat(target.acceptIfLive("P1")).as("a live payload fed to the target").isTrue();
+        assertThat(logOfTarget).endsWith("P1");
+    }
+
     // The replay a fold asked for on another handover fails where it runs, on a thread of its own. The call that fed the
     // fold returns normally, and the target records the failure.
     @Test
@@ -381,6 +434,223 @@ class BlockingHandoverCrossHandoverLifecycleTest {
         assertThat(catchThrowable(target::throwIfRefusesPermanently)).as("what the target throws for a later payload")
                 .hasStackTraceContaining("deferred replay failed");
         assertThat(caller.refusesPermanently()).as("caller refuses for good").isFalse();
+    }
+
+    // A's fold asks for a replay of A's history, which holds open, and a catch-up of B that has nothing to replay. B does
+    // not wait for A's replay.
+    @Test
+    void a_replay_on_one_handover_does_not_hold_up_a_catch_up_asked_on_another_from_the_same_live_fold() throws Exception {
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseReplayOfA = new CountDownLatch(1);
+        RecordingSource historyOfA = new RecordingSource(List.of(), false);
+        historyOfA.holdAfterHistory = releaseReplayOfA;
+        RecordingSource goLiveOfB = new RecordingSource(List.of(), true);
+        AtomicReference<BlockingHandover<String, String>> a = new AtomicReference<>();
+        AtomicReference<BlockingHandover<String, String>> b = new AtomicReference<>();
+        a.set(handover("A", payload -> {
+            a.get().catchUp(historyOfA);
+            b.get().catchUp(goLiveOfB);
+        }, askRunners));
+        b.set(handover("B", payload -> {
+        }, askRunners));
+        goLive(a.get());
+
+        Future<?> feeding = executor.submit(() -> a.get().accept("A1"));
+
+        try {
+            awaitLatch(historyOfA.holding);
+            awaitTrue(() -> b.get().isReadyForLiveDelivery(), "B live while A's replay is held");
+            assertThat(a.get().isReadyForLiveDelivery()).as("A live while its replay is held").isFalse();
+        } finally {
+            releaseReplayOfA.countDown();
+        }
+
+        assertThat(feeding).as("the call that fed A's fold").succeedsWithin(Duration.ofSeconds(5));
+        awaitTrue(() -> a.get().isReadyForLiveDelivery(), "A live once its replay ended");
+        assertThat(historyOfA.replays).as("replays of A's history").hasValue(1);
+        assertThat(goLiveOfB.lookups).as("marker lookups of the catch-up asked on B").hasValue(1);
+    }
+
+    // The same when the ask on B comes from a fold of A's replay.
+    @Test
+    void a_replay_on_one_handover_does_not_hold_up_a_catch_up_asked_on_another_from_a_fold_of_that_replay() throws Exception {
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseReplayOfA = new CountDownLatch(1);
+        RecordingSource historyOfA = new RecordingSource(List.of("HA"), false);
+        historyOfA.holdAfterHistory = releaseReplayOfA;
+        RecordingSource goLiveOfB = new RecordingSource(List.of(), true);
+        AtomicReference<BlockingHandover<String, String>> a = new AtomicReference<>();
+        AtomicReference<BlockingHandover<String, String>> b = new AtomicReference<>();
+        a.set(handover("A", payload -> b.get().catchUp(goLiveOfB), askRunners));
+        b.set(handover("B", payload -> {
+        }, askRunners));
+
+        Future<Boolean> replaying = executor.submit(() -> a.get().catchUp(historyOfA));
+
+        try {
+            awaitLatch(historyOfA.holding);
+            awaitTrue(() -> b.get().isReadyForLiveDelivery(), "B live while A's replay is held");
+            assertThat(replaying).as("A's catch-up while its history read is held").isNotDone();
+        } finally {
+            releaseReplayOfA.countDown();
+        }
+
+        assertThat(replaying).as("A's catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+        assertThat(a.get().isReadyForLiveDelivery()).isTrue();
+        assertThat(goLiveOfB.lookups).as("marker lookups of the catch-up asked on B").hasValue(1);
+    }
+
+    // A's replay folds a payload by delivering to B, and B's fold catches B up. Leaving B's fold and A's is what lets
+    // that catch-up run, so it has run before A's replay reads on.
+    @Test
+    void a_catch_up_asked_from_a_fold_nested_inside_a_replay_fold_runs_when_that_fold_ends_not_when_the_replay_does() throws Exception {
+        List<String> logOfB = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseReplayOfA = new CountDownLatch(1);
+        RecordingSource historyOfA = new RecordingSource(List.of("HA"), false);
+        historyOfA.holdAfterHistory = releaseReplayOfA;
+        RecordingSource historyOfB = new RecordingSource(List.of("HB"), false);
+        AtomicReference<BlockingHandover<String, String>> a = new AtomicReference<>();
+        AtomicReference<BlockingHandover<String, String>> b = new AtomicReference<>();
+        a.set(handover("A", payload -> b.get().accept("B1"), askRunners));
+        b.set(handover("B", payload -> {
+            logOfB.add(payload);
+            if (payload.equals("B1")) {
+                b.get().catchUp(historyOfB);
+            }
+        }, askRunners));
+        goLive(b.get());
+
+        Future<Boolean> replaying = executor.submit(() -> a.get().catchUp(historyOfA));
+
+        try {
+            awaitLatch(historyOfA.holding);
+            awaitTrue(() -> historyOfB.marks.get() == 1, "B's catch-up marked while A's replay is held");
+            awaitTrue(() -> b.get().isReadyForLiveDelivery(), "B live again while A's replay is held");
+            assertThat(replaying).as("A's catch-up while its history read is held").isNotDone();
+        } finally {
+            releaseReplayOfA.countDown();
+        }
+
+        assertThat(replaying).as("A's catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+        assertThat(logOfB).containsExactly("B1", "HB");
+        assertThat(historyOfB.replays).as("replays of B's history").hasValue(1);
+        assertThat(a.get().isReadyForLiveDelivery()).isTrue();
+    }
+
+    // The stop comes inside the asked run's first marker lookup, while a live delivery on the target is held. The ask
+    // ends there without waiting for that delivery, and the target stays live.
+    @Test
+    void a_stop_that_lands_while_an_asked_replay_reads_the_marker_ends_the_ask_without_waiting_for_a_held_live_delivery_and_leaves_the_target_live() throws Exception {
+        List<String> logOfTarget = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveryFolding = new CountDownLatch(1);
+        CountDownLatch releaseDelivery = new CountDownLatch(1);
+        AtomicInteger lookupsOfAsked = new AtomicInteger();
+        RecordingSource asked = new RecordingSource(List.of("A1", "A2"), false);
+        AtomicReference<BlockingHandover<String, String>> targetRef = new AtomicReference<>();
+        asked.onLookup = () -> {
+            if (lookupsOfAsked.incrementAndGet() > 1) {
+                throw new RuntimeException("the asked run read the marker a second time");
+            }
+            targetRef.get().stopIfNotCatchingUp();
+        };
+        BlockingHandover<String, String> target = handover("target", payload -> {
+            logOfTarget.add(payload);
+            if (payload.equals("L1")) {
+                deliveryFolding.countDown();
+                awaitLatch(releaseDelivery);
+            }
+        }, askRunners);
+        targetRef.set(target);
+        BlockingHandover<String, String> caller = handover("caller", payload -> target.catchUp(asked), askRunners);
+        goLive(caller);
+        goLive(target);
+        Future<?> delivering = executor.submit(() -> target.accept("L1"));
+        awaitLatch(deliveryFolding);
+
+        try {
+            feedWithin5Seconds(caller, "C1");
+            joinAll(askRunners, 1);
+            assertThat(delivering).as("the held live delivery while the ask has ended").isNotDone();
+            assertThat(target.isReadyForLiveDelivery()).as("target live while the delivery is held").isTrue();
+        } finally {
+            releaseDelivery.countDown();
+        }
+
+        assertThat(delivering).as("the held live delivery").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(target.refusesPermanently()).as("target failed").isFalse();
+        assertThat(lookupsOfAsked).as("marker lookups of the stopped ask").hasValue(1);
+        assertThat(asked.replays).as("replays of the stopped ask").hasValue(0);
+        assertThat(asked.marks).as("markers the stopped ask wrote").hasValue(0);
+        assertThat(logOfTarget).as("folds, none of them from the stopped ask").containsExactly("L1");
+        assertThat(target.acceptIfLive("P1")).as("a live payload fed to the target").isTrue();
+    }
+
+    // The stop comes inside the second marker lookup, which the asked run makes under its turn after the live
+    // deliveries that were running when it asked have ended.
+    @Test
+    void a_stop_that_lands_while_an_asked_replay_reads_the_marker_under_its_turn_replays_and_marks_nothing_and_leaves_the_target_live() throws Exception {
+        List<String> logOfTarget = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveryFolding = new CountDownLatch(1);
+        CountDownLatch releaseDelivery = new CountDownLatch(1);
+        CountDownLatch lookedUp = new CountDownLatch(1);
+        AtomicInteger lookupsOfAsked = new AtomicInteger();
+        RecordingSource asked = new RecordingSource(List.of("A1", "A2"), false);
+        AtomicReference<BlockingHandover<String, String>> targetRef = new AtomicReference<>();
+        asked.onLookup = () -> {
+            int lookup = lookupsOfAsked.incrementAndGet();
+            if (lookup == 1) {
+                lookedUp.countDown();
+            } else if (lookup == 2) {
+                targetRef.get().stopIfNotCatchingUp();
+            } else {
+                throw new RuntimeException("the asked run read the marker a third time");
+            }
+        };
+        BlockingHandover<String, String> target = handover("target", payload -> {
+            logOfTarget.add(payload);
+            if (payload.equals("L1")) {
+                deliveryFolding.countDown();
+                awaitLatch(releaseDelivery);
+            }
+        }, askRunners);
+        targetRef.set(target);
+        BlockingHandover<String, String> caller = handover("caller", payload -> target.catchUp(asked), askRunners);
+        goLive(caller);
+        goLive(target);
+        Future<?> delivering = executor.submit(() -> target.accept("L1"));
+        awaitLatch(deliveryFolding);
+
+        try {
+            feedWithin5Seconds(caller, "C1");
+            awaitLatch(lookedUp);
+            assertThat(askRunners).as("threads started for the ask").hasSize(1);
+            awaitWaiting(askRunners.get(0));
+        } finally {
+            releaseDelivery.countDown();
+        }
+
+        assertThat(delivering).as("the held live delivery").succeedsWithin(Duration.ofSeconds(5));
+        joinAll(askRunners, 1);
+        assertThat(lookupsOfAsked).as("marker lookups of the stopped ask").hasValue(2);
+        assertThat(asked.replays).as("replays of the stopped ask").hasValue(0);
+        assertThat(asked.marks).as("markers the stopped ask wrote").hasValue(0);
+        assertThat(target.refusesPermanently()).as("target failed").isFalse();
+        assertThat(logOfTarget).as("folds, none of them from the stopped ask").containsExactly("L1");
+        assertThat(target.isReadyForLiveDelivery()).as("target live").isTrue();
+        assertThat(target.acceptIfLive("P2")).as("a live payload fed to the target").isTrue();
+    }
+
+    private static void awaitTrue(java.util.function.BooleanSupplier condition, String what) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                fail(what + " did not hold within 5 seconds");
+            }
+            Thread.onSpinWait();
+        }
     }
 
     private static BlockingHandover<String, String> handover(String noun, Consumer<String> deliver, List<Thread> askRunners) {
@@ -474,6 +744,8 @@ class BlockingHandoverCrossHandoverLifecycleTest {
         };
         volatile java.util.function.BooleanSupplier keepReplaying = () -> true;
         volatile RuntimeException replayFailure;
+        volatile CountDownLatch holdAfterHistory;
+        final CountDownLatch holding = new CountDownLatch(1);
 
         private RecordingSource(List<String> history, boolean alreadyCaughtUp) {
             this.history = history;
@@ -494,7 +766,15 @@ class BlockingHandoverCrossHandoverLifecycleTest {
             if (replayFailure != null) {
                 throw replayFailure;
             }
-            return history.stream();
+            CountDownLatch hold = holdAfterHistory;
+            if (hold == null) {
+                return history.stream();
+            }
+            return Stream.concat(history.stream(), Stream.of(0).flatMap(ignored -> {
+                holding.countDown();
+                awaitLatch(hold);
+                return Stream.<String>empty();
+            }));
         }
 
         @Override

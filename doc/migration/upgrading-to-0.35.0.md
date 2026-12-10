@@ -5972,10 +5972,12 @@ method that applies an event to the view, or a replay callback such as `replaySt
 another one, or an action a `CatchupThenPushSubscriptionModel` runs. The call doesn't read the catch-up marker, change anything on the feed or
 wait. It only asks for the catch-up.
 
-The catch-up runs once the thread has left the code of every feed. When the thread came in through an
-`acceptAndWait(..)`, `catchUp()` or `goLive()` on the feed the call was made on, the catch-up runs on that thread
-before that call returns. Otherwise it runs on a virtual thread of its own, and the call the thread came in through
-returns without waiting for it.
+A call on another feed than the one whose code is running starts the catch-up on a virtual thread of its own at
+once, so a replay of the feed whose code is running doesn't hold it up. A call on the feed whose code is running asks
+for a catch-up that runs once the thread has left that feed's code. When the thread then leaves the code of every feed
+through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs on that thread before that
+call returns. Otherwise it runs on a virtual thread of its own, and the call the thread came in through returns
+without waiting for it.
 
 In 0.34.0 only a `catchUp()` with history to replay, called from the feed's own view, was asked for this way. A
 `goLive()`, or a `catchUp()` that found its marker written, took the feed live before it returned, and a `catchUp()`
@@ -5994,8 +5996,9 @@ A call from code outside every feed, such as the startup code that runs `catchUp
 
 - The call returns before the catch-up has run, also when there is nothing to replay. An `acceptOrDefer(..)` on the
   target right after it can still return `DEFERRED`.
-- A `stopCatchUp()` on the target after the call and before the catch-up goes live ends that catch-up without
-  replaying, writing a marker or taking the feed live. A stop after that stops it like any other catch-up.
+- A `stopCatchUp()` on the target after the call and before its replay starts, or before it goes live when there is
+  nothing to replay, ends that catch-up without replaying or writing a marker. A target that was live stays live, and
+  one that wasn't isn't taken live. A stop after that stops it like any other catch-up.
 - A failure of the catch-up is recorded on the target, so it refuses later events as after any other failed catch-up,
   and it is logged at `ERROR`. It is not thrown to the fold that asked. A `catchUp()` or `goLive()` that runs the
   catch-up on its own thread throws it.

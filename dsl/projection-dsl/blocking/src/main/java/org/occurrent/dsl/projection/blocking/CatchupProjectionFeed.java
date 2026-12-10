@@ -426,20 +426,24 @@ public final class CatchupProjectionFeed<E> {
      * {@code CatchupThenPushSubscriptionModel} runs. Returning then means the catch-up was asked for, not that it has
      * run, and that goes for a call that finds the marker written too.
      * <p>
-     * The catch-up runs once the thread has left the code of every feed. When the thread entered through a
+     * A call made from code another feed is running, and not this feed, starts a virtual thread for the catch-up at
+     * once, so a replay of that other feed doesn't hold it up. A call made from code this feed is running waits until
+     * the thread has left this feed's code. When the thread then leaves the code of every feed through a
      * {@code catchUp()}, {@link #goLive()} or {@link #acceptAndWait(Object)} on this feed, such as the
      * {@link #acceptAndWait(Object)} that delivered the event, it runs on that thread before that call returns, unless
-     * an interrupt makes the thread give it up, leave it or hand it off as described below. When the thread entered
-     * through {@link #acceptOrDefer(Object)} on this feed, or through a call on another feed, it runs on a virtual
-     * thread started for it, and that call returns without waiting for it. A call from another thread that asks before
-     * that replay starts asks for the same replay, and can return before it has run. A view that hands the call to
-     * another thread and waits for it is not recognized, and waits for a replay that cannot start while it waits.
+     * an interrupt makes the thread give it up, leave it or hand it off as described below. When the thread leaves
+     * through {@link #acceptOrDefer(Object)} on this feed, or while it is still inside the code of another feed, it
+     * runs on a virtual thread started for it, and that call returns without waiting for it. A call from another
+     * thread that asks before that replay starts asks for the same replay, and can return before it has run. A view
+     * that hands the call to another thread and waits for it is not recognized, and waits for a replay that cannot
+     * start while it waits.
      * <p>
-     * The catch-up ends without changing anything on this feed when a {@link #stopCatchUp()} is called after the call
-     * that asked for it and before the catch-up starts, or when another catch-up on this feed fails in that time, or,
-     * when the history turned out to be caught up already, before this feed went live. A {@link #stopCatchUp()} called
-     * once it has started stops it like any other catch-up, before it goes live too. Another catch-up that fails while
-     * the replay runs does not refuse it. The view's code is not told, though a stopped replay calls
+     * The catch-up ends without replaying or writing a marker when a {@link #stopCatchUp()} is called after the call
+     * that asked for it and before its replay starts, or when another catch-up on this feed fails before the replay
+     * takes its turn, or, when the history turned out to be caught up already, when either comes before this feed went
+     * live. A feed that was live delivers what it held meanwhile and stays live. A {@link #stopCatchUp()} called once
+     * the replay has started stops it like any other catch-up, before it goes live too. Another catch-up that fails
+     * once the replay holds its turn does not refuse it. The view's code is not told, though a stopped replay calls
      * {@code replayStarted()} and {@code replayAbandoned()} on a replay aware view like any other stopped replay. When
      * the catch-up fails, this feed refuses every later event, the same as after any other failed catch-up, unless it
      * failed on an interrupted thread. A {@code catchUp()} or {@link #goLive()} that runs it throws the failure, and
@@ -604,7 +608,7 @@ public final class CatchupProjectionFeed<E> {
      * <p>
      * A call made from code that a {@code CatchupProjectionFeed} or a {@code CatchupThenPushSubscriptionModel} is
      * running, this feed or another, returns at once. That includes a call from the view's fold and one from the fold
-     * of another feed's view. This feed goes live once the thread has left that code, as {@link #catchUp()} describes,
+     * of another feed's view. This feed goes live later, at the time {@link #catchUp()} describes,
      * so {@link #acceptOrDefer(Object)} can still return {@link RoutingOutcome#DEFERRED} right after the call, and a
      * failure of a catch-up on this feed is not thrown to it. A {@link #stopCatchUp()} called after the call and
      * before this feed goes live keeps the call from taking this feed live.

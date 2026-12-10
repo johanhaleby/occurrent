@@ -556,10 +556,10 @@ public final class DomainEventFeed<E> {
      * unless the projection's code asked for this replay after the stop. A call on another thread that waits for this
      * catch-up to end doesn't keep this catch-up waiting.
      * A failure the feed records while it waits ends the wait too, and the call throws it. A call made from code any
-     * feed is running, the projection's fold say, returns without waiting, and the catch-up it asks for waits once the
-     * thread has left that code. When the
-     * thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
-     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
+     * feed is running, the projection's fold say, returns without waiting, and the catch-up it asks for waits instead,
+     * where {@link CatchupProjectionFeed#catchUp()} says it runs. When the thread is interrupted while it waits, or is
+     * already interrupted when the wait starts, it throws an {@link IllegalStateException} with the
+     * {@link InterruptedException} as its cause, replays nothing, records no
      * failure and leaves the thread interrupted, so a later call replays the history. A call interrupted while it waits
      * for a catch-up already running throws an {@link IllegalStateException} too and leaves the thread interrupted,
      * unless {@link #stopCatchUp()} was called after it was made, and then it returns.
@@ -577,9 +577,10 @@ public final class DomainEventFeed<E> {
      * recorded, so the projection does not reject later events for it and a later call replays the history.
      * <p>
      * A call made from code any feed is running, this feed or another, returns once the catch-up has been asked for,
-     * without reading the marker or waiting. The catch-up runs once the thread has left that code, and
-     * {@link #isReadyForLiveDelivery()} answers whether the projection has gone live. A {@link #stopCatchUp()} called
-     * after the call and before the projection goes live ends that catch-up without changing anything.
+     * without reading the marker or waiting. The catch-up runs later, and {@link #isReadyForLiveDelivery()} answers
+     * whether the projection has gone live. A {@link #stopCatchUp()} called after the call and before the replay
+     * starts, or before the projection goes live when there is nothing to replay, ends that catch-up without replaying
+     * or writing a marker.
      * {@link CatchupProjectionFeed#catchUp()} says which calls those are, where the catch-up runs, and what a call for
      * an event a replay delivers again leads to.
      * <p>
@@ -607,9 +608,10 @@ public final class DomainEventFeed<E> {
      * as {@link #catchUpAll()} does.
      * <p>
      * A call made from code any feed is running, this feed or another, returns once the catch-up has been asked for,
-     * without reading the marker or waiting. The catch-up runs once the thread has left that code, and
-     * {@link #isReadyForLiveDelivery()} answers whether the projection has gone live. A {@link #stopCatchUp()} called
-     * after the call and before the projection goes live ends that catch-up without changing anything.
+     * without reading the marker or waiting. The catch-up runs later, and {@link #isReadyForLiveDelivery()} answers
+     * whether the projection has gone live. A {@link #stopCatchUp()} called after the call and before the replay
+     * starts, or before the projection goes live when there is nothing to replay, ends that catch-up without replaying
+     * or writing a marker.
      * {@link CatchupProjectionFeed#catchUp()} says which calls those are, where the catch-up runs, and what a call for
      * an event a replay delivers again leads to.
      *
@@ -643,7 +645,7 @@ public final class DomainEventFeed<E> {
      * another thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
      * A call made from code any feed is running, this feed or another, returns at once, and the projection goes live
-     * once the thread has left that code. So {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return
+     * later. So {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return
      * {@link RoutingOutcome#DEFERRED} right after it, and {@link #isReadyForLiveDelivery()} answers whether it has gone
      * live. A {@link #stopCatchUp()} called after the call and before the projection goes live keeps the call from
      * taking it live. {@link CatchupProjectionFeed#goLive()} has the details.
