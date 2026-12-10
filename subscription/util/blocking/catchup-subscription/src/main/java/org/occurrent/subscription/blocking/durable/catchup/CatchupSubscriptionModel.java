@@ -806,13 +806,15 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && owed.openedByAnother(anyCatchupModel())) {
             return null;
         }
-        Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);
+        Subscription resumed = anyCatchupModel().resumeTheLiveDelegateUnlessAStopCame(opening, read);
         // And once the delegate has resumed it, since a shutdown() can shut the delegate down meanwhile
-        if (anyCatchupModel().shutDownSince(since)) {
+        if (resumed == null || anyCatchupModel().shutDownSince(since)) {
             return null;
         }
         presentCatchupModels().forEach(AbstractCatchupSubscriptionModel::liveDelegateResumed);
-        anyCatchupModel().pauseIfAStopCameWhileOpening(opening, subscriptionId);
+        if (owed != null) {
+            owed.resumedInTheLiveDelegate(resumed);
+        }
         return resumed;
     }
 

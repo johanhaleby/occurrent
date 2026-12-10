@@ -50,8 +50,8 @@ import static org.awaitility.Awaitility.await;
 /**
  * A {@code resumeSubscription(y)} made by the code a {@code resumeSubscription(x)} runs under the claim of x, the
  * {@code StartAt.dynamic} function of x or the {@code catchupStarted} of a listener of x, followed by a {@code stop()}
- * from another thread while the live delegate's resume of y is under way, leaves the model and y as the resume followed
- * by the stop would: the model stopped and y paused.
+ * from another thread while the live delegate's resume of y is under way, waits for that resume of y and leaves the
+ * model and y as the resume followed by the stop would, with the model stopped and y paused.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -100,7 +100,7 @@ class StreamCatchupResumeFromTheCodeOfAResumeWithStopTest {
     }
 
     @Test
-    void a_stop_from_another_thread_made_while_the_live_delegate_resumes_y_for_the_start_at_function_of_a_resumed_x_leaves_the_model_stopped_and_y_paused_and_a_later_start_runs_y() throws Exception {
+    void a_stop_from_another_thread_made_while_the_live_delegate_resumes_y_for_the_start_at_function_of_a_resumed_x_waits_for_it_and_leaves_the_model_stopped_and_y_paused_and_a_later_start_runs_y() throws Exception {
         // Given x held paused, whose StartAt.dynamic function resumes y when the resume of x asks it
         AtomicBoolean armed = new AtomicBoolean();
         AtomicBoolean asked = new AtomicBoolean();
@@ -119,7 +119,7 @@ class StreamCatchupResumeFromTheCodeOfAResumeWithStopTest {
         awaitTheHeldResumeOfYOrTheEndOfTheResumeOfX(resume);
         assertThat(codeOfXMadeTheResume.get()).as("whether the function of x was asked on the resume of x and resumed y").isTrue();
         assertThat(liveResumeOfYHeld.getCount()).as("whether the live delegate was asked to resume y").isZero();
-        assertTheStopReturnsWhileTheResumeOfYIsHeldThenReleaseIt(resume);
+        assertTheStopWaitsForTheHeldResumeOfYAndReturnsOnceItIsReleased(resume);
 
         // Then y and a later historical subscription read as the resume followed by the stop
         assertThat(readAndALaterHistoricalSubscription(Y))
@@ -130,7 +130,7 @@ class StreamCatchupResumeFromTheCodeOfAResumeWithStopTest {
     }
 
     @Test
-    void a_stop_from_another_thread_made_while_the_live_delegate_resumes_y_for_the_catchup_listener_of_a_resumed_x_leaves_the_model_stopped_and_y_paused_and_a_later_start_runs_y() throws Exception {
+    void a_stop_from_another_thread_made_while_the_live_delegate_resumes_y_for_the_catchup_listener_of_a_resumed_x_waits_for_it_and_leaves_the_model_stopped_and_y_paused_and_a_later_start_runs_y() throws Exception {
         // Given x held paused with a parked replay, and a listener of x that resumes y when the resume of x relaunches the replay
         AtomicBoolean told = new AtomicBoolean();
         model.listenForCatchup(X, new CatchupListener() {
@@ -154,7 +154,7 @@ class StreamCatchupResumeFromTheCodeOfAResumeWithStopTest {
         awaitTheHeldResumeOfYOrTheEndOfTheResumeOfX(resume);
         assertThat(codeOfXMadeTheResume.get()).as("whether the listener of x was told on the resume of x and resumed y").isTrue();
         assertThat(liveResumeOfYHeld.getCount()).as("whether the live delegate was asked to resume y").isZero();
-        assertTheStopReturnsWhileTheResumeOfYIsHeldThenReleaseIt(resume);
+        assertTheStopWaitsForTheHeldResumeOfYAndReturnsOnceItIsReleased(resume);
 
         // Then y and a later historical subscription read as the resume followed by the stop
         assertThat(readAndALaterHistoricalSubscription(Y))
@@ -178,16 +178,17 @@ class StreamCatchupResumeFromTheCodeOfAResumeWithStopTest {
         await().atMost(WAIT).until(() -> liveResumeOfYHeld.getCount() == 0 || resume.isDone());
     }
 
-    private void assertTheStopReturnsWhileTheResumeOfYIsHeldThenReleaseIt(CompletableFuture<?> resume) throws Exception {
+    private void assertTheStopWaitsForTheHeldResumeOfYAndReturnsOnceItIsReleased(CompletableFuture<?> resume) throws Exception {
         CompletableFuture<Void> stop = CompletableFuture.runAsync(model::stop, daemonExecutor("stop-of-the-model"));
-        boolean returned = true;
+        boolean returnedWhileHeld = true;
         try {
-            stop.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+            stop.get(2, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            returned = false;
+            returnedWhileHeld = false;
         }
-        assertThat(returned).as("whether stop() returned while the live delegate's resume of y was held").isTrue();
+        assertThat(returnedWhileHeld).as("whether stop() returned while the live delegate's resume of y was held").isFalse();
         liveResumeOfYReleased.countDown();
+        stop.get(WAIT.toSeconds(), TimeUnit.SECONDS);
         resume.get(30, TimeUnit.SECONDS);
         assertThat(resumeOfYReturned.await(10, TimeUnit.SECONDS)).as("whether resumeSubscription(y) returned in the code of x once the live delegate was released").isTrue();
     }

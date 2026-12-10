@@ -545,6 +545,17 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
         subscriptions.start(false);
     }
 
+    /**
+     * Waits for a handle this model returned as {@link #start(boolean) start(true)} waits for each subscription it
+     * resumes, and throws what that wait throws. Waits for nothing for a handle this model didn't return.
+     */
+    @Override
+    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        if (resumed instanceof SpringMongoSubscription handle) {
+            subscriptions.waitAsStartDoes(subscriptionId, handle, handle.startedLatch());
+        }
+    }
+
     // Takes the monitor itself while it pauses, and waits for the running actions without it
     @Override
     public void stop() {

@@ -39,15 +39,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A {@code start(true)} whose turn runs after a {@code stop()} marked a resume of x that the live delegate opened, and
- * before the resume has paused x again for that stop, owes x a resume that runs once the opening is over. The live
- * delegate doesn't hold x paused then, so only that debt makes x run and get a live event.
+ * A {@code start(true)} made after a {@code stop()} marked a resume of x that is still opening x under its claim alone,
+ * held in the {@code StartAt.dynamic} function the resume asks before it would resume the live delegate, owes x a
+ * resume that runs once the opening is over. The marked resume leaves x paused in the live delegate, so only that debt
+ * makes x run and get a live event, and the live delegate is asked to resume x once, by that debt.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -56,10 +58,10 @@ class StreamCatchupStartAfterAStopMarkedAnOpeningResumeTest {
     private static final String X = "x";
     private static final Duration WAIT = Duration.ofSeconds(10);
 
-    private final CountDownLatch liveResumeOfXHeld = new CountDownLatch(1);
-    private final CountDownLatch liveResumeOfXReleased = new CountDownLatch(1);
-    private final CountDownLatch livePauseOfXHeld = new CountDownLatch(1);
-    private final CountDownLatch livePauseOfXReleased = new CountDownLatch(1);
+    private final CountDownLatch functionOfXHeld = new CountDownLatch(1);
+    private final CountDownLatch functionOfXReleased = new CountDownLatch(1);
+    private final AtomicBoolean armed = new AtomicBoolean();
+    private final AtomicBoolean asked = new AtomicBoolean();
     private final AtomicInteger eventsOfX = new AtomicInteger();
     private InMemorySubscriptionModel inMemory;
     private HookedSubscriptionModel live;
@@ -67,30 +69,26 @@ class StreamCatchupStartAfterAStopMarkedAnOpeningResumeTest {
     private StreamCatchupSubscriptionModel model;
 
     @BeforeEach
-    void create_a_started_model_with_x_paused_and_a_live_delegate_whose_resume_of_x_waits_for_a_latch() {
+    void create_a_started_model_with_x_paused_whose_start_at_function_waits_for_a_latch_on_the_next_resume() {
         inMemory = new InMemorySubscriptionModel();
         live = new HookedSubscriptionModel(inMemory);
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
         model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
-        model.subscribe(X, null, StartAt.now(), event -> eventsOfX.incrementAndGet());
+        model.subscribe(X, null, StartAt.dynamic(() -> {
+            if (armed.get() && asked.compareAndSet(false, true)) {
+                functionOfXHeld.countDown();
+                awaitLatch(functionOfXReleased);
+            }
+            return StartAt.now();
+        }), event -> eventsOfX.incrementAndGet());
         model.pauseSubscription(X);
         assertThat(model.isPaused(X)).as("whether x is held paused before the test starts").isTrue();
-        live.beforeResume = () -> {
-            liveResumeOfXHeld.countDown();
-            awaitLatch(liveResumeOfXReleased);
-        };
-        live.beforePause = id -> {
-            if (X.equals(id)) {
-                livePauseOfXHeld.countDown();
-                awaitLatch(livePauseOfXReleased);
-            }
-        };
+        armed.set(true);
     }
 
     @AfterEach
     void release_everything_and_shut_down() throws Exception {
-        liveResumeOfXReleased.countDown();
-        livePauseOfXReleased.countDown();
+        functionOfXReleased.countDown();
         CompletableFuture.runAsync(() -> {
             model.shutdown();
             inMemory.shutdown();
@@ -98,28 +96,25 @@ class StreamCatchupStartAfterAStopMarkedAnOpeningResumeTest {
     }
 
     @Test
-    void a_start_true_made_after_a_stop_marked_the_resume_of_x_that_the_live_delegate_holds_runs_x_once_the_resume_is_released() throws Exception {
-        // Given a resume of x that the live delegate holds, a stop that returned and marked it, and a live delegate that then runs x
-        // but whose pause of x, which the mark makes the resume ask for, is held, so x reads as running when start(true) runs its turn
+    void a_start_true_made_after_a_stop_marked_the_resume_of_x_that_is_still_opening_runs_x_once_the_resume_is_released() throws Exception {
+        // Given a resume of x held in the StartAt.dynamic function it asks under the claim of x, and a stop that returned and marked it
         CompletableFuture<?> resume = CompletableFuture.runAsync(() -> model.resumeSubscription(X), daemonExecutor("resume-of-x"));
-        assertThat(liveResumeOfXHeld.await(10, TimeUnit.SECONDS)).as("whether the live delegate was asked to resume x").isTrue();
+        assertThat(functionOfXHeld.await(10, TimeUnit.SECONDS)).as("whether the resume of x asked the function of x").isTrue();
         CompletableFuture.runAsync(model::stop, daemonExecutor("stop-of-the-model")).get(WAIT.toSeconds(), TimeUnit.SECONDS);
         assertThat(model.isRunning()).as("whether the model runs after the stop").isFalse();
-        liveResumeOfXReleased.countDown();
-        assertThat(livePauseOfXHeld.await(10, TimeUnit.SECONDS)).as("whether the live delegate was asked to pause x again for the stop").isTrue();
 
-        // When start(true) runs its turn while the pause is held, and the live delegate then lets the pause go on
+        // When start(true) runs its turn while the resume is held, and the function then returns
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
         try {
             start.get(2, TimeUnit.SECONDS);
         } catch (TimeoutException ignored) {
             // The resume start(true) owes for x waits for the claim the held resume has, and runs once it is released
         }
-        livePauseOfXReleased.countDown();
+        functionOfXReleased.countDown();
         start.get(30, TimeUnit.SECONDS);
         resume.get(30, TimeUnit.SECONDS);
 
-        // Then x runs, and gets an event the model is sent
+        // Then x runs, and gets an event the model is sent, and only the resume start(true) owed resumed x in the live delegate
         try {
             await().atMost(WAIT).until(() -> model.isRunning(X) && !model.isPaused(X));
         } catch (ConditionTimeoutException ignored) {
@@ -128,6 +123,7 @@ class StreamCatchupStartAfterAStopMarkedAnOpeningResumeTest {
         assertThat(model.isRunning()).as("whether the model runs after the start(true)").isTrue();
         assertThat(model.isRunning(X)).as("whether x runs after the start(true) and the released resume").isTrue();
         assertThat(model.isPaused(X)).as("whether x is paused after the start(true) and the released resume").isFalse();
+        assertThat(live.resumed).as("the resumes of the live delegate, where the marked resume of x makes none").containsExactly(X);
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         try {
             await().atMost(WAIT).until(() -> eventsOfX.get() > 0);

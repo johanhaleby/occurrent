@@ -1459,6 +1459,15 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 .startGateOnly();
     }
 
+    /**
+     * Waits as the wrapped model's own {@code start(true)} waits, since a resume through this model returns the wrapped
+     * model's handle. Waits for nothing when the wrapped model has no {@link GateOnlyStartSubscriptions}.
+     */
+    @Override
+    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        GateOnlyStartSubscriptions.findIn(subscriptionModel).ifPresent(gate -> gate.waitAsStartDoes(subscriptionId, resumed));
+    }
+
     @Override
     public boolean isRunning() {
         return getWrappedSubscriptionModel().isRunning();

@@ -269,7 +269,11 @@ does, and after a `stop()` since the turn it resumes X. Each of those resumes ru
 resume of X and no other.
 
 The `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none of their
-reads. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each of
+reads. When a resume has resumed the subscription in the wrapped model, the `start(true)` then waits for that
+subscription without the lock or the claim, by calling `GateOnlyStartSubscriptions.waitAsStartDoes(..)`, the same way
+the wrapped model's own `start(true)` waits for a subscription it resumed. It throws what that wait throws. Over a
+MongoDB model it waits until the subscription has started, and throws a start position the MongoDB model refused after
+the resume returned. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each of
 them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It
 withdraws none of them, since the start they belong to has taken effect. For each one that hasn't begun by then it logs
 at `ERROR` either that the resume is still pending and resumes the subscription once it begins, after the calls handed
@@ -310,7 +314,8 @@ the `StartAt.dynamic(..)` function of a handed subscribe runs without the lock, 
 `shutdown()` made meanwhile doesn't wait for it. Another call for X waits for X's claim, at most 10 seconds.
 
 A thread that holds the model lock and waits for one subscription gives up after 10 seconds, apart from the wrapped
-model's resume in case 2 below, which has no deadline of its own. That covers a `stop()` waiting for the claim or the handover lock of a replay it parks, while the replay waits for its
+model's resume in case 2 below, and a `stop()` waiting for the wrapped model's resume in case 3, neither of which has a
+deadline of its own. That covers a `stop()` waiting for the claim or the handover lock of a replay it parks, while the replay waits for its
 checkpoint storage or the wrapped model, and a resume's turn waiting for a cancelled replay to return. A `stop()` that
 gives up has stopped the model all the same (`STOPPED_ALL_THE_SAME`), and that replay parks itself, as described below.
 A replay a resume started can be in its handover then, waiting for its storage to give it the live start. Once the read
@@ -340,11 +345,14 @@ The three cases that still hold the model lock across I/O or code the caller sup
    lock for its own turn, also one a `start(true)` left until after its own turn, gives the lock back once it has
    decided to open the subscription and holds its claim. The `StartAt.dynamic(..)` function it then asks, the
    `CatchupListener` of a parked replay it runs again, and the wrapped model's resume all run under that claim alone,
-   so they hold up no other subscription. A `stop()` can then stop the wrapped model before the wrapped model's resume
-   opens the subscription. So the resume lists the subscription before it gives the lock back, and a `stop()` marks
-   it there before it stops the wrapped model. Once the wrapped model has opened the subscription, the resume pauses
-   it under the claim when a `stop()` marked it. Neither call waits for the other, and the two read as the resume
-   followed by the stop. A `start(true)` after that `stop()` resumes the subscription once the claim is free.
+   so they hold up no other subscription. A `stop()` can then come before the wrapped model's resume opens the
+   subscription. So the resume lists the subscription before it gives the lock back, and a `stop()` marks it there
+   before it stops the wrapped model. A resume that finds the mark doesn't call the wrapped model's resume, so the
+   subscription stays paused there, and the two read as the resume followed by the stop. A `stop()` that comes while
+   the wrapped model's resume runs waits for that call to return, with no deadline, and then stops the wrapped model
+   after it. So no resume a `stop()` overtook resumes the subscription in the wrapped model, or starts the wrapped
+   model, after that `stop()` has stopped it. A `start(true)` after that `stop()` resumes the subscription once the
+   claim is free.
    A resume made from that code, such as from the `CatchupListener` of another subscription's replay, has no turn and
    decides without the lock. It is listed the same way, and it marks itself when a `stop()` began after it read the
    lifecycle calls and no `start(..)` since left the wrapped model running, since that `stop()` can have looked for the

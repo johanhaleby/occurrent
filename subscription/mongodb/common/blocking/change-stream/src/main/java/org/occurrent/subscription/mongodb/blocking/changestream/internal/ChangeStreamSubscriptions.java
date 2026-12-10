@@ -1176,6 +1176,22 @@ public final class ChangeStreamSubscriptions {
     private record ResumedByStart(Subscription subscription, InternalSubscription run) {
     }
 
+    /**
+     * Waits for the run of {@code subscriptionId} whose latch is {@code startedLatch}, as {@code start(true)} waits for
+     * a subscription it resumed, and throws what that wait throws. {@code subscription} is the handle a resume outside
+     * {@link #start(boolean)} returned for that run. A run that no longer runs, or that a later run replaced, isn't
+     * waited for. Its handle's {@code waitUntilStarted} is then called once without waiting, so a refused or held run
+     * throws what it recorded.
+     */
+    public void waitAsStartDoes(String subscriptionId, Subscription subscription, CountDownLatch startedLatch) {
+        InternalSubscription run = runningRun(subscriptionId);
+        if (run != null && run.startedLatch == startedLatch) {
+            waitUntilStartedOrNoLongerRunning(subscriptionId, new ResumedByStart(subscription, run));
+        } else {
+            subscription.waitUntilStarted(Duration.ZERO);
+        }
+    }
+
     private void waitUntilStartedOrNoLongerRunning(String subscriptionId, ResumedByStart resumedByStart) {
         Subscription subscription = resumedByStart.subscription();
         InternalSubscription internalSubscription = resumedByStart.run();

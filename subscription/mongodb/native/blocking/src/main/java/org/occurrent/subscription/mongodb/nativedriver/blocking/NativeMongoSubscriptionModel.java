@@ -531,6 +531,17 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
         subscriptions.start(false);
     }
 
+    /**
+     * Waits for a handle this model returned as {@link #start(boolean) start(true)} waits for each subscription it
+     * resumes, and throws what that wait throws. Waits for nothing for a handle this model didn't return.
+     */
+    @Override
+    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        if (resumed instanceof NativeMongoSubscription handle) {
+            subscriptions.waitAsStartDoes(subscriptionId, handle, handle.subscriptionStartedLatch());
+        }
+    }
+
     @Override
     public boolean isRunning() {
         return subscriptions.isRunning();

@@ -50,6 +50,20 @@ public interface GateOnlyStartSubscriptions extends SubscriptionModelCapability 
     boolean isRunning();
 
     /**
+     * Waits for {@code resumed}, the handle a resume of {@code subscriptionId} returned after {@link #startGateOnly()},
+     * as this model's {@code start(true)} waits for each subscription it resumes, and throws what that wait throws,
+     * such as a start position the model refused once the resume had returned. A catch-up subscription model whose
+     * {@code start(true)} resumes its subscriptions itself calls this without holding any lock, so its start waits and
+     * fails as this model's {@code start(true)} would. The default waits for nothing, as fits a model whose
+     * {@code start(true)} doesn't wait for what it resumes.
+     *
+     * @param subscriptionId The subscription that was resumed.
+     * @param resumed        The handle that resume returned.
+     */
+    default void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+    }
+
+    /**
      * The model's own start without resuming, without looking beneath a {@link SubscriptionModelWrapper} that doesn't
      * implement it, since such a wrapper would never hear about the start.
      *

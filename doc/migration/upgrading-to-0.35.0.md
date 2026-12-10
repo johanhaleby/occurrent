@@ -5059,7 +5059,9 @@ without opening, resuming or calling back any subscription, and `isRunning()` mu
 wrapper implements it only by passing the call to a model beneath it that implements it, and answers
 `capability(GateOnlyStartSubscriptions.class)` with nothing when that model doesn't. A model that resumes anything of
 its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
-competing consumer.
+competing consumer. When the model's own `start(true)` waits for the subscriptions it resumes, as the MongoDB models'
+does, implement `waitAsStartDoes(id, resumed)` too, so the catch-up's `start(true)` waits for them and throws what
+that wait throws.
 
 Call `resumeSubscription(id)` on the live model for each subscription you made on it directly, after the catch-up's
 `start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `stop()` out of a
