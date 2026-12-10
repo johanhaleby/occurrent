@@ -426,14 +426,16 @@ public final class CatchupProjectionFeed<E> {
      * {@code CatchupThenPushSubscriptionModel} runs. Returning then means the catch-up was asked for, not that it has
      * run, and that goes for a call that finds the marker written too.
      * <p>
-     * A call made from code another feed is running, and not this feed, starts a virtual thread for the catch-up at
-     * once, so a replay of that other feed doesn't hold it up. A call made from code this feed is running waits until
-     * the thread has left this feed's code. When the thread then leaves the code of every feed through a
-     * {@code catchUp()}, {@link #goLive()} or {@link #acceptAndWait(Object)} on this feed, such as the
-     * {@link #acceptAndWait(Object)} that delivered the event, it runs on that thread before that call returns, unless
-     * an interrupt makes the thread give it up, leave it or hand it off as described below. When the thread leaves
-     * through {@link #acceptOrDefer(Object)} on this feed, or while it is still inside the code of another feed, it
-     * runs on a virtual thread started for it, and that call returns without waiting for it. A call from another
+     * Nothing changes on this feed for the catch-up until the fold or callback that called and every one around it on
+     * the thread have returned, so that code can still deliver to this feed while it is live. A call made from code
+     * another feed is running, and not this feed, then starts a virtual thread for the catch-up, before a replay of that
+     * other feed on the thread reads or folds anything more, so that replay doesn't hold it up. When the thread
+     * instead leaves the code of every feed through a {@code catchUp()}, {@link #goLive()} or
+     * {@link #acceptAndWait(Object)} on this feed, such as the {@link #acceptAndWait(Object)} that delivered the event,
+     * it runs on that thread before that call returns, unless an interrupt makes the thread give it up, leave it or
+     * hand it off as described below. When the thread leaves the code of every feed through
+     * {@link #acceptOrDefer(Object)} on this feed, or through a call on another feed, it runs on a virtual thread
+     * started for it, and that call returns without waiting for it. A call from another
      * thread that asks before that replay starts asks for the same replay, and can return before it has run. A view
      * that hands the call to another thread and waits for it is not recognized, and waits for a replay that cannot
      * start while it waits.

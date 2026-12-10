@@ -538,6 +538,37 @@ class BlockingHandoverCrossHandoverLifecycleTest {
         assertThat(a.get().isReadyForLiveDelivery()).isTrue();
     }
 
+    // A's replay fold asks for a catch-up of the live B and then delivers to B from the same fold. B stays live until
+    // that fold has returned, so the delivery is not refused.
+    @Test
+    void a_catch_up_asked_on_a_live_handover_from_a_replay_fold_leaves_it_live_for_a_delivery_from_that_same_fold() throws Exception {
+        List<String> logOfB = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        RecordingSource historyOfA = new RecordingSource(List.of("HA"), false);
+        RecordingSource historyOfB = new RecordingSource(List.of("HB"), false);
+        AtomicReference<BlockingHandover<String, String>> a = new AtomicReference<>();
+        AtomicReference<BlockingHandover<String, String>> b = new AtomicReference<>();
+        a.set(handover("A", payload -> {
+            b.get().catchUp(historyOfB);
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(700);
+            while (b.get().isReadyForLiveDelivery() && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            b.get().accept("B1");
+        }, askRunners));
+        b.set(handover("B", logOfB::add, askRunners));
+        goLive(b.get());
+
+        Future<Boolean> replaying = executor.submit(() -> a.get().catchUp(historyOfA));
+
+        assertThat(replaying).as("A's catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+        assertThat(a.get().refusesPermanently()).as("A failed").isFalse();
+        joinAll(askRunners, 1);
+        awaitTrue(() -> b.get().isReadyForLiveDelivery(), "B live once its asked catch-up ended");
+        assertThat(logOfB).contains("B1");
+        assertThat(historyOfB.replays).as("replays of B's history").hasValue(1);
+    }
+
     // The stop comes inside the asked run's first marker lookup, while a live delivery on the target is held. The ask
     // ends there without waiting for that delivery, and the target stays live.
     @Test

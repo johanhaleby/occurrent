@@ -5972,12 +5972,18 @@ method that applies an event to the view, or a replay callback such as `replaySt
 another one, or an action a `CatchupThenPushSubscriptionModel` runs. The call doesn't read the catch-up marker, change anything on the feed or
 wait. It only asks for the catch-up.
 
-A call on another feed than the one whose code is running starts the catch-up on a virtual thread of its own at
-once, so a replay of the feed whose code is running doesn't hold it up. A call on the feed whose code is running asks
-for a catch-up that runs once the thread has left that feed's code. When the thread then leaves the code of every feed
-through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs on that thread before that
-call returns. Otherwise it runs on a virtual thread of its own, and the call the thread came in through returns
-without waiting for it.
+Nothing changes on the feed that was called until the fold or callback that called it, and every one around it on the
+thread, has returned. So a fold that catches up a live feed can still deliver to that feed with `acceptAndWait(..)`
+before it returns.
+
+A call on another feed than the one whose code is running then starts the catch-up on a virtual thread of its own. When
+the thread is replaying the feed whose code ran, that happens before the replay reads or folds the next event, so a
+replay that stalls on its event store doesn't hold the catch-up up.
+
+A call on the feed whose code is running asks for a catch-up that runs once the thread has left the code of every
+feed. When the thread leaves through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs
+on that thread before that call returns. Otherwise it runs on a virtual thread of its own, and the call the thread
+came in through returns without waiting for it.
 
 In 0.34.0 only a `catchUp()` with history to replay, called from the feed's own view, was asked for this way. A
 `goLive()`, or a `catchUp()` that found its marker written, took the feed live before it returned, and a `catchUp()`

@@ -320,10 +320,9 @@ public final class BlockingHandover<T, K> {
     // for a drain closes no cycle, and a thread inside one that waited could.
     private static final ThreadLocal<Integer> callsIntoAnyHandover = new ThreadLocal<>();
     // The handovers that code on this thread asked for a catch-up on from inside some handover's code, in the order of
-    // their first ask. The thread hands each one off once it has left that handover's code, or runs it once it has left
-    // every handover's code, see runCatchUpsAskedByOwnCode(..). An ask from outside the asked handover's code is handed
-    // off and taken out again before the catchUp call that asked returns. Removed when emptied, so a pooled thread
-    // keeps no entry.
+    // their first ask. Each one is taken out when its asks are handed off or run, never while the call that asked or a
+    // fold or callback around it still runs, see handOffAsksOnOtherHandoversBetweenCalls() and
+    // runCatchUpsAskedByOwnCode(..). Removed when emptied, so a pooled thread keeps no entry.
     private static final ThreadLocal<@Nullable Set<BlockingHandover<?, ?>>> askedFromHandoverCode = new ThreadLocal<>();
     // How many catchUp(Source) calls are running, counted from the first thing each one does. An interrupted call
     // marks the handover stopped only when it is the only one, since every other state where another call owns this
@@ -346,11 +345,12 @@ public final class BlockingHandover<T, K> {
     // accept(..) is handed no source of its own. Written when a replay starts rather than by every catchUp(Source), so
     // a catch-up that replays nothing leaves it in place, and cleared with replayedIds when a replay is abandoned.
     private @Nullable Source<T> source = null;
-    // A catch-up asked for from inside the code of any handover, this handover's or another's. Asked from outside
-    // this handover's code, it goes to a thread of its own at once. Asked from inside it, it could wait for that code,
-    // so the thread that asked first runs it once it has left that code. It runs on that thread when the thread leaves
-    // every handover's code through a call into this handover, and on a thread of its own when the thread is still
-    // inside another handover's code, or leaves from acceptIfLive(..) or from a catch-up whose wait was interrupted.
+    // A catch-up asked for from inside the code of any handover, this handover's or another's. Nothing here changes
+    // for it until the call that asked and every fold or callback around it have returned, since that code can still
+    // deliver to this handover. Asked during a catch-up of another handover, it then goes to a thread of its own
+    // between that catch-up's calls. Otherwise the thread that asked first runs it once it leaves every handover's code
+    // through a call into this handover, and hands it to a thread of its own when it leaves through another handover,
+    // through acceptIfLive(..) or from a catch-up whose wait was interrupted.
     // After an interrupt made the thread running it give up or leave it, the next thread that returns from a call into
     // this handover takes it over, and so does an ask from outside this handover's code. Held until its
     // replay takes the replay turn, so asking again before then, from any thread, adds an ask to it rather than a
@@ -832,17 +832,18 @@ public final class BlockingHandover<T, K> {
      * {@link Source} callback, {@link Source#isAlreadyCaughtUp()} included. The {@code true} means the catch-up was
      * asked for, not that it has run, whether or not there is something to replay.
      * <p>
-     * The catch-up runs like any other. A call made from outside this handover's own code, from a fold of another
-     * handover say, starts a virtual thread for it at once, since nothing here waits for that code, so no replay the
-     * calling thread runs or waits for in another handover holds it up. A call made from inside this handover's own
-     * code waits until the thread has left that code. When the thread then leaves the code of every handover through
-     * an {@link #accept(Object)}, {@link #acceptReportingDelivery(Object)} or {@code catchUp} call on this handover,
-     * the catch-up runs on that thread before that call returns, unless an interrupt makes the thread give it up, leave
-     * it or hand it off as described below. Before it runs, a virtual thread has been started for each call the thread
+     * The catch-up runs like any other, once the call that asked and every fold or {@link Source} callback around it
+     * have returned, since until then that code can still deliver to this handover. A call made while the thread runs a
+     * catch-up of another handover, from a fold of its replay say, then gets a virtual thread of its own before that
+     * catch-up waits, reads its marker or its history, folds, calls its source again or returns, so a replay that
+     * stalls on its store doesn't hold it up. When the thread instead leaves the code of every handover through an
+     * {@link #accept(Object)}, {@link #acceptReportingDelivery(Object)} or {@code catchUp} call on this handover, the
+     * catch-up runs on that thread before that call returns, unless an interrupt makes the thread give it up, leave it
+     * or hand it off as described below. Before it runs, a virtual thread has been started for each call the thread
      * made on another handover that is still asked for.
      * <p>
-     * When the thread leaves this handover's code through {@link #acceptIfLive(Object)} on it, or while it is still
-     * inside the code of another handover, the catch-up runs on a virtual thread started for it, and the call returns
+     * When the thread leaves the code of every handover through {@link #acceptIfLive(Object)} on this handover, or
+     * through a call on another handover, the catch-up runs on a virtual thread started for it, and the call returns
      * without waiting for it. When that thread cannot be built or does not start, a warning is logged and the calls
      * stay asked for, as described below for an interrupt. An {@link #acceptIfLive(Object)} made from outside the code
      * of every handover then throws what building or starting it threw, or, when the delivery threw too, throws what
@@ -879,9 +880,11 @@ public final class BlockingHandover<T, K> {
      * over when it is made from outside the code of every blocking handover, on any thread, and is a {@code catchUp}, or an
      * {@link #accept(Object)} or {@link #acceptReportingDelivery(Object)} that delivers its payload live or finds it
      * delivered already. Before that call returns or throws, their replay has run, been refused, or been given up or
-     * put back again as above. An {@link #acceptIfLive(Object)} that returns, a {@code catchUp} interrupted as
-     * described below, and each of these calls made from inside the code of another handover, start a virtual thread
-     * for them instead, and return without waiting for their replay. A
+     * put back again as above. An {@link #acceptIfLive(Object)} that returns and a {@code catchUp} interrupted as
+     * described below start a virtual thread for them instead, and return without waiting for their replay. So does a
+     * {@code catchUp} made from inside the code of another handover, once it is handed off as described above. An
+     * {@link #accept(Object)}, {@link #acceptReportingDelivery(Object)} or {@link #acceptIfLive(Object)} made from
+     * there doesn't take them over. A
      * call on another thread that finds them taken over returns without waiting for that replay. The call that takes
      * them over can be on a thread where no code asked, and a {@code catchUp} throws the failure of that replay like
      * any replay it runs. Calls left this way replay only when such a call comes, so if none comes, their replay does
@@ -1035,7 +1038,10 @@ public final class BlockingHandover<T, K> {
         try {
             enterOwnCall();
             enteredOwnCall = true;
-            if (source.isAlreadyCaughtUp()) {
+            boolean alreadyCaughtUp = source.isAlreadyCaughtUp();
+            // An ask the marker read made starts before this call waits, reads or folds anything else
+            handOffAsksOnOtherHandoversBetweenCalls();
+            if (alreadyCaughtUp) {
                 Throwable failedWhileWaiting = null;
                 synchronized (lock) {
                     // This thread is outside every handover's code, so the replay and the drain waited for here
@@ -1208,6 +1214,7 @@ public final class BlockingHandover<T, K> {
             // Read again under the turn, since the catch-up that held the turn while this call waited can have written
             // the marker
             boolean caughtUpUnderTurn = source.isAlreadyCaughtUp();
+            handOffAsksOnOtherHandoversBetweenCalls();
             boolean stoppedUnderTurn = false;
             boolean goLiveAfterStop = false;
             synchronized (lock) {
@@ -1243,9 +1250,15 @@ public final class BlockingHandover<T, K> {
             }
             source.replayStarted();
             replayOpen = true;
+            handOffAsksOnOtherHandoversBetweenCalls();
             try (Stream<T> history = source.replay()) {
                 Iterator<T> replaying = history.iterator();
-                while (replaying.hasNext()) {
+                while (true) {
+                    // Before the history is read again, so an ask the last fold made does not wait for that read
+                    handOffAsksOnOtherHandoversBetweenCalls();
+                    if (!replaying.hasNext()) {
+                        break;
+                    }
                     // Checked before the fold rather than after, so a stop takes effect on the payload it arrived for
                     // rather than one later.
                     if (!source.keepReplaying()) {
@@ -1256,6 +1269,7 @@ public final class BlockingHandover<T, K> {
                     // Outside the monitor on purpose: only the cache write needs it, neither the caller's fold nor its
                     // key function.
                     K key = dedupKey(replayed);
+                    handOffAsksOnOtherHandoversBetweenCalls();
                     deliver.accept(replayed);
                     synchronized (lock) {
                         replayedIds.add(key);
@@ -1263,6 +1277,7 @@ public final class BlockingHandover<T, K> {
                     }
                 }
             }
+            handOffAsksOnOtherHandoversBetweenCalls();
             // Checked again here, once more, even though the loop above already checks it before every fold: that
             // check runs before each payload, never after the last one, so a stop or a cancelled attempt landing
             // while the final fold is still in flight would otherwise reach markCaughtUp() unnoticed, for a
@@ -1272,6 +1287,7 @@ public final class BlockingHandover<T, K> {
             if (!stoppedMidReplay && !source.keepReplaying()) {
                 stoppedMidReplay = true;
             }
+            handOffAsksOnOtherHandoversBetweenCalls();
             if (stoppedMidReplay) {
                 // No drain, no going live, and no marker. Recording completion here is the one thing that would make
                 // the next start skip a history it never finished folding.
@@ -1308,6 +1324,7 @@ public final class BlockingHandover<T, K> {
                 // Stopped after the history was read. No marker, so the next catch-up replays the history again.
                 return CatchUpOutcome.STOPPED;
             }
+            handOffAsksOnOtherHandoversBetweenCalls();
             source.markCaughtUp();
             return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
@@ -1328,6 +1345,7 @@ public final class BlockingHandover<T, K> {
             // catch-up returns, which answers every payload a caller waits on as not applied and keeps the rest for
             // the drain after the next replay.
             boolean failedOnInterrupt = !refusedForAnotherFailure && isInterruption();
+            handOffAsksOnOtherHandoversBetweenCalls();
             if (replayOpen) {
                 abandonReplayWithoutMasking(source);
             }
@@ -1500,9 +1518,9 @@ public final class BlockingHandover<T, K> {
 
     // Records a catch-up asked for from inside the code of any handover, which every wait, drain and replay here could
     // be waiting for. Nothing else changes here, and the marker is not read. Asked from outside this handover's own
-    // code, the catchUp call that asked hands it off before it returns, see handOffWhileInsideOtherHandoverCode().
-    // Asked from inside it, the thread hands it off once it has left this handover's code, or runs it once it has left
-    // every handover's code through a call into this handover.
+    // code, the thread hands it off once the call that asked and every fold or callback around it have returned,
+    // between the calls of the catch-up it runs or after its outermost call. Asked from inside it, the outermost call
+    // into this handover runs it or hands it off once it has returned.
     private void askFromHandoverCode(Source<T> source) {
         synchronized (lock) {
             if (askedByOwnCode == null) {
@@ -1543,19 +1561,23 @@ public final class BlockingHandover<T, K> {
         }
     }
 
-    // Answers whether the thread is still inside some handover's code, where the caller neither runs nor hands off the
-    // asks of the others. When it is outside this handover's code, nothing here waits for it any more, so the asks it
-    // made here go to a thread of their own now, rather than once it has left the others too, where a replay there
-    // could hold them up for as long as it runs.
-    private boolean handOffWhileInsideOtherHandoverCode() {
-        if (callsIntoAnyHandover.get() == null) {
-            return false;
+    // Called by the catch-up this thread runs, between its own calls, so outside every fold and every Source callback.
+    // The asks a fold or callback of that catch-up made on another handover go to a thread of their own here, before
+    // the catch-up waits, reads its marker or its history, folds, calls its source again or returns, so a replay that
+    // stalls on its store holds none of them up. Nothing is handed off while the call that asked, or any fold or
+    // callback around it, is still running, since the code that asked can still deliver to that handover. The asks on
+    // the handover that runs the catch-up wait for it to return, see runCatchUpsAskedByOwnCode(..).
+    private void handOffAsksOnOtherHandoversBetweenCalls() {
+        Set<BlockingHandover<?, ?>> asked = askedFromHandoverCode.get();
+        if (asked == null) {
+            return;
         }
-        if (callDepth.get() == null) {
-            forgetAskedOnThisThread();
-            handOffAsksOfThisHandoverQuietly();
+        for (BlockingHandover<?, ?> handover : List.copyOf(asked)) {
+            if (handover != this) {
+                handover.forgetAskedOnThisThread();
+                handover.handOffAsksOfThisHandoverQuietly();
+            }
         }
-        return true;
     }
 
     // For a caller that throws nothing for the asks of this handover. A thread that does not start is logged by
@@ -1580,10 +1602,11 @@ public final class BlockingHandover<T, K> {
     // thread must not wait for one either, since a fold can have cleared its flag, and for the asks of another handover
     // this thread left through. The asks this thread would run go to a thread of their own, in the same record and
     // order, and that thread runs them the way runCatchUpsAskedByOwnCode(..) does. An ask another thread runs is left
-    // to it. While the thread is still inside another handover's code, only the asks on this handover go, see
-    // handOffWhileInsideOtherHandoverCode().
+    // to it. Nothing goes while the thread is still inside some handover's code, since the code that asked can still
+    // deliver to this handover. The catch-up that thread runs hands them off between its calls, see
+    // handOffAsksOnOtherHandoversBetweenCalls(), and otherwise the outermost call does once it has returned.
     private void handOffCatchUpsAskedByOwnCode() {
-        if (handOffWhileInsideOtherHandoverCode()) {
+        if (callsIntoAnyHandover.get() != null) {
             return;
         }
         forgetAskedOnThisThread();
@@ -1632,17 +1655,16 @@ public final class BlockingHandover<T, K> {
 
     // Runs once the calling thread has left every handover's code, so the replay no longer waits for it. The asks on
     // every other handover the thread asked on go to a thread of their own before the asks of this handover run on
-    // this thread, so a replay here that waits on its store holds none of them up. An ask on another handover made
-    // from outside its code went before its catchUp call returned, see handOffWhileInsideOtherHandoverCode(). A
-    // failure is recorded by the catch-up and refuses every later payload, unless the thread is interrupted. It is
-    // thrown only when throwFailure is set, since the code that asked was told true and a live payload's caller has
-    // its payload applied.
+    // this thread, so a replay here that waits on its store holds none of them up. The ones asked during a catch-up of
+    // this handover went between its calls, see handOffAsksOnOtherHandoversBetweenCalls(), and the ones asked while
+    // it runs here go before each of its runs and once it is done. A failure is recorded by the catch-up and refuses
+    // every later payload, unless the thread is interrupted. It is thrown only when throwFailure is set, since the
+    // code that asked was told true and a live payload's caller has its payload applied.
     private void runCatchUpsAskedByOwnCode(boolean throwFailure) {
-        if (handOffWhileInsideOtherHandoverCode()) {
+        if (callsIntoAnyHandover.get() != null) {
             return;
         }
         forgetAskedOnThisThread();
-        handOffAsksOnOtherHandovers();
         try {
             runCatchUpsOfThisHandover(throwFailure);
         } finally {
@@ -1652,6 +1674,8 @@ public final class BlockingHandover<T, K> {
 
     private void runCatchUpsOfThisHandover(boolean throwFailure) {
         while (true) {
+            // Asked from the end of the run before, after the last hand-off inside it
+            handOffAsksOnOtherHandovers();
             AskedCatchUp<T> asked;
             Source<T> latestSource;
             synchronized (lock) {
@@ -1877,15 +1901,18 @@ public final class BlockingHandover<T, K> {
         Throwable thrown = null;
         try {
             drain = new Drain<>(source, failure);
+            handOffAsksOnOtherHandoversBetweenCalls();
             if (source != null) {
                 // Every drain with a source runs through here, including the one for a source that was already
                 // caught up and ran no replay at all, which is why the signal sits here rather than beside
                 // replayCompleted().
                 source.historyDone();
             }
-            while (!deliverRound(drain)) {
+            do {
                 // A payload fed from this handover's own code during the round waits in the buffer for the next one.
-            }
+                // An ask made from the round before starts before this round takes anything.
+                handOffAsksOnOtherHandoversBetweenCalls();
+            } while (!deliverRound(drain));
             if (drain.stopped) {
                 afterDrainStopped.run();
             }
@@ -2099,6 +2126,7 @@ public final class BlockingHandover<T, K> {
                 // Ahead of the drained deliveries, so a payload the replay already applied is reported before any
                 // payload that comes after it.
                 for (Held<T> replayedPayload : alreadyReplayed) {
+                    handOffAsksOnOtherHandoversBetweenCalls();
                     reportHeldAlreadyDeliveredByReplay(replayedBy, replayedPayload);
                 }
             } finally {
@@ -2114,6 +2142,7 @@ public final class BlockingHandover<T, K> {
             // deliveries, and a delivery that throws here still reaches catchUp's own catch block exactly as it did
             // before this method stopped holding the lock for the delivery itself.
             for (; delivered < toDeliver.size(); delivered++) {
+                handOffAsksOnOtherHandoversBetweenCalls();
                 Source<T> checked = drain.checked;
                 if (checked != null && !checked.keepReplaying()) {
                     synchronized (lock) {
