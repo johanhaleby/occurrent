@@ -555,10 +555,11 @@ public final class DomainEventFeed<E> {
      * ends the wait without a replay or a marker, even when {@link #liveFeedReady()} is called right after the stop,
      * unless the projection's code asked for this replay after the stop. A call on another thread that waits for this
      * catch-up to end doesn't keep this catch-up waiting.
-     * A failure the feed records while it waits ends the wait too, and the call throws it. A call the projection makes
-     * from its fold returns without waiting, and the replay it asks for waits once the fold has returned. When the
-     * thread is interrupted while it waits, or is already interrupted when the wait starts, it throws an
-     * {@link IllegalStateException} with the {@link InterruptedException} as its cause, replays nothing, records no
+     * A failure the feed records while it waits ends the wait too, and the call throws it. A call made from code any
+     * feed is running, the projection's fold say, returns without waiting, and the catch-up it asks for waits instead,
+     * where {@link CatchupProjectionFeed#catchUp()} says it runs. When the thread is interrupted while it waits, or is
+     * already interrupted when the wait starts, it throws an {@link IllegalStateException} with the
+     * {@link InterruptedException} as its cause, replays nothing, records no
      * failure and leaves the thread interrupted, so a later call replays the history. A call interrupted while it waits
      * for a catch-up already running throws an {@link IllegalStateException} too and leaves the thread interrupted,
      * unless {@link #stopCatchUp()} was called after it was made, and then it returns.
@@ -575,8 +576,12 @@ public final class DomainEventFeed<E> {
      * build a new feed. The exception is a failure on an interrupted thread, which reaches the caller too but is not
      * recorded, so the projection does not reject later events for it and a later call replays the history.
      * <p>
-     * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
-     * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
+     * A call made from code any feed is running, this feed or another, returns once the catch-up has been asked for,
+     * without reading the marker or waiting. The catch-up runs later, and {@link #isReadyForLiveDelivery()} answers
+     * whether the projection has gone live. A {@link #stopCatchUp()} called after the call and before the replay
+     * starts, or before the projection goes live when there is nothing to replay, ends that catch-up without replaying
+     * or writing a marker.
+     * {@link CatchupProjectionFeed#catchUp()} says which calls those are, where the catch-up runs, and what a call for
      * an event a replay delivers again leads to.
      * <p>
      * Named for when a feed could carry several projections. It carries one, so this and {@link #catchUp(String)} do
@@ -602,8 +607,12 @@ public final class DomainEventFeed<E> {
      * the same way. Once the Spring Boot starter has withdrawn the registration it made on this feed, it returns at once
      * as {@link #catchUpAll()} does.
      * <p>
-     * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
-     * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
+     * A call made from code any feed is running, this feed or another, returns once the catch-up has been asked for,
+     * without reading the marker or waiting. The catch-up runs later, and {@link #isReadyForLiveDelivery()} answers
+     * whether the projection has gone live. A {@link #stopCatchUp()} called after the call and before the replay
+     * starts, or before the projection goes live when there is nothing to replay, ends that catch-up without replaying
+     * or writing a marker.
+     * {@link CatchupProjectionFeed#catchUp()} says which calls those are, where the catch-up runs, and what a call for
      * an event a replay delivers again leads to.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
@@ -632,15 +641,14 @@ public final class DomainEventFeed<E> {
      * that the projection takes, since the call waits for this feed to apply an event to the
      * projection, and applying it waits for that lock. When a catch-up of that projection failed
      * while it waited, this throws an {@link IllegalStateException} whose cause is a catch-up failure recorded while it
-     * waited. An interrupt ends the wait early and stays on the thread. A call the view makes while this feed is
-     * calling it, from its fold or from a callback such as {@code replayStarted()}, returns without waiting for the
-     * replay, since that replay cannot end before the call returns. During a replay, a call the view hands to another
-     * thread waits for that replay, which cannot end while the view waits for the call.
+     * waited. An interrupt ends the wait early and stays on the thread. During a replay, a call the view hands to
+     * another thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
-     * A call from inside the fold, view or handler of another blocking feed or catch-up subscription waits only when it
-     * comes while the replay runs. One that comes while this feed delivers the events it held returns without waiting,
-     * so {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return {@link RoutingOutcome#DEFERRED} right after it.
-     * {@link CatchupProjectionFeed#goLive()} has the details.
+     * A call made from code any feed is running, this feed or another, returns at once, and the projection goes live
+     * later. So {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return
+     * {@link RoutingOutcome#DEFERRED} right after it, and {@link #isReadyForLiveDelivery()} answers whether it has gone
+     * live. A {@link #stopCatchUp()} called after the call and before the projection goes live keeps the call from
+     * taking it live. {@link CatchupProjectionFeed#goLive()} has the details.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */
