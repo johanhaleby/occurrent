@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -64,8 +65,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     private volatile @Nullable RuntimeException nextRepositioningResumeThrows;
     private volatile Runnable betweenTheNextTakeOverPauseAndWhatFollows = () -> {
     };
-    private volatile Runnable beforeTheNextResumeAt = () -> {
-    };
+    private final AtomicReference<Runnable> beforeTheNextResumeAt = new AtomicReference<>(() -> {
+    });
     private volatile boolean defersTheNextAfterPause;
     private volatile @Nullable Runnable deferredAfterPause;
 
@@ -106,7 +107,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     // Runs once, at the start of the next resume at a given position and before the subscription is resumed
     HistoryLosingLiveModel beforeTheNextResumeAt(Runnable beforeTheNextResumeAt) {
-        this.beforeTheNextResumeAt = beforeTheNextResumeAt;
+        this.beforeTheNextResumeAt.set(beforeTheNextResumeAt);
         return this;
     }
 
@@ -197,9 +198,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
-        Runnable beforeThisResume = beforeTheNextResumeAt;
-        beforeTheNextResumeAt = () -> {
-        };
+        Runnable beforeThisResume = beforeTheNextResumeAt.getAndSet(() -> {
+        });
         beforeThisResume.run();
         resumedAt.add(startAt);
         RuntimeException failure = nextRepositioningResumeThrows;
