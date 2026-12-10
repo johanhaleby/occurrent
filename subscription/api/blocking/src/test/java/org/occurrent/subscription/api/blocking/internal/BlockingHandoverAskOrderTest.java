@@ -368,6 +368,75 @@ class BlockingHandoverAskOrderTest {
         awaitLive(t);
     }
 
+    // The marker read again under the replay turn is for the stopped ask only. The catch-up made ready during that read
+    // reads its own marker, finds it written and replays nothing.
+    @Test
+    void a_catch_up_made_ready_after_a_stop_while_the_marker_of_the_stopped_ask_is_read_again_reads_its_own_marker_rather_than_replaying() {
+        // Given
+        CountDownLatch releaseLookup = new CountDownLatch(1);
+        MarkerSource stopped = new MarkerSource(2, releaseLookup, false);
+        WrittenMarkerSource askedAfterTheStop = new WrittenMarkerSource("h1");
+        onFoldOfA.put("ask-stopped-catch-up", () -> t.catchUp(stopped));
+        onFoldOfA.put("ask-catch-up-after-the-stop", () -> t.catchUp(askedAfterTheStop));
+        assertThat(feed(a, "ask-stopped-catch-up")).as("A's fold that asked the catch-up the stop cancels").succeedsWithin(Duration.ofSeconds(5));
+        await(stopped.inBlockedLookup, 5);
+        t.stopIfNotCatchingUp();
+        assertThat(feed(a, "ask-catch-up-after-the-stop")).as("A's fold that asked the catch-up after the stop").succeedsWithin(Duration.ofSeconds(5));
+
+        // When
+        releaseLookup.countDown();
+        runnersOfT.awaitEachEnded(5);
+
+        // Then
+        assertThat(askedAfterTheStop.lookups.get()).as("marker lookups of the catch-up asked after the stop").isPositive();
+        assertThat(askedAfterTheStop.replays).as("replays of the history of the catch-up asked after the stop").hasValue(0);
+        assertThat(askedAfterTheStop.markerWrites).as("marker writes for the catch-up asked after the stop").hasValue(0);
+        assertThat(stopped.replays).as("replays of the history of the stopped ask").hasValue(0);
+        awaitLive(t);
+        assertThat(foldedByT).as("what T folded").isEmpty();
+    }
+
+    // The fold that asked the front catch-up has not returned, and a catch-up is asked when most of the bound has passed.
+    // It waits the whole bound from when it was asked, so it runs once that fold returns.
+    @Test
+    void a_catch_up_asked_late_in_the_wait_for_a_front_ask_whose_fold_has_not_returned_waits_the_whole_bound_from_when_it_was_asked() {
+        // Given
+        History front = new History("H1");
+        CountDownLatch frontAsked = new CountDownLatch(1);
+        onFoldOfA.put("ask-front-catch-up", () -> {
+            t.catchUp(front);
+            frontAsked.countDown();
+            await(releaseHeldFold, 40);
+        });
+        onFoldOfA.put("ask-go-live", t::goLive);
+        History askedLate = new History("C1");
+        CountDownLatch askedLateReplayed = new CountDownLatch(1);
+        askedLate.onReplay = askedLateReplayed::countDown;
+        onFoldOfA.put("ask-catch-up-late", () -> t.catchUp(askedLate));
+        FutureTask<Void> askingFront = feed(a, "ask-front-catch-up");
+        await(frontAsked, 5);
+        assertThat(feed(a, "ask-go-live")).as("A's fold that asked the go-live behind the front ask").succeedsWithin(Duration.ofSeconds(5));
+        runnersOfT.awaitEachWaitingOrEnded();
+        long waitStarted = System.nanoTime();
+        assertThat(runnersOfT.first().isAlive()).as("T's runner waiting for the front ask").isTrue();
+        letTimePassUntil(waitStarted + BlockingHandover.ASK_WAIT.minusSeconds(3).toNanos());
+        assertThat(runnersOfT.first().isAlive()).as("T's runner still waiting for the front ask").isTrue();
+        assertThat(feed(a, "ask-catch-up-late")).as("A's fold that asked the catch-up late in the wait").succeedsWithin(Duration.ofSeconds(5));
+        letTimePassUntil(waitStarted + BlockingHandover.ASK_WAIT.plusSeconds(2).toNanos());
+
+        // When
+        releaseHeldFold.countDown();
+
+        // Then
+        assertThat(askingFront).as("A's fold that asked the front catch-up").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(awaitWithin(askedLateReplayed, 5)).as("history of the catch-up asked late replayed").isTrue();
+        awaitLive(t);
+        assertThat(logged.list).as("ERROR events saying asks were given up")
+                .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .isEmpty();
+        assertThat(foldedByT).as("what T folded, the front ask's history before the history of the catch-up asked late").containsExactly("H1", "C1");
+    }
+
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {
         return startDaemon(new FutureTask<>(() -> handover.accept(payload), null), "feeds-" + payload);
     }
@@ -411,6 +480,28 @@ class BlockingHandoverAskOrderTest {
         return true;
     }
 
+    private static boolean awaitWithin(CountDownLatch latch, int seconds) {
+        try {
+            return latch.await(seconds, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while waiting for a latch", e);
+        }
+    }
+
+    // Measured on System.nanoTime(), the clock the handover measures its wait for the front ask on
+    private static void letTimePassUntil(long nanoTime) {
+        CountDownLatch neverReleased = new CountDownLatch(1);
+        try {
+            for (long left = nanoTime - System.nanoTime(); left > 0; left = nanoTime - System.nanoTime()) {
+                neverReleased.await(left, TimeUnit.NANOSECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while letting time pass", e);
+        }
+    }
+
     private static void awaitEnded(Thread thread, int seconds) {
         try {
             if (!thread.join(Duration.ofSeconds(seconds))) {
@@ -450,6 +541,35 @@ class BlockingHandoverAskOrderTest {
 
         @Override
         public void markCaughtUp() {
+        }
+    }
+
+    // A history whose marker is written already, counting its marker lookups, replays and marker writes
+    private static final class WrittenMarkerSource implements BlockingHandover.Source<String> {
+        final AtomicInteger lookups = new AtomicInteger();
+        final AtomicInteger replays = new AtomicInteger();
+        final AtomicInteger markerWrites = new AtomicInteger();
+        private final String[] history;
+
+        WrittenMarkerSource(String... history) {
+            this.history = history;
+        }
+
+        @Override
+        public boolean isAlreadyCaughtUp() {
+            lookups.incrementAndGet();
+            return true;
+        }
+
+        @Override
+        public Stream<String> replay() {
+            replays.incrementAndGet();
+            return Stream.of(history);
+        }
+
+        @Override
+        public void markCaughtUp() {
+            markerWrites.incrementAndGet();
         }
     }
 

@@ -382,9 +382,8 @@ public final class BlockingHandover<T, K> {
     // see StopBound, and a throw after a stop that came after every ask the run answers records no failure, see the
     // catch block of catchUpNow(..) and endsAsStopUnderLock(..).
     //
-    // Three rules hold for the queue. A throw, a stop and a caught-up answer are decided only for the asks the last
-    // marker lookup ran for, so an ask made ready during that lookup waits for a lookup of its own. A replay still
-    // takes the asks made ready before it starts, since it reads their history from the newest source. A refused ask is
+    // Three rules hold for the queue. A throw, a stop, a caught-up answer and a replay are decided only for the asks the
+    // last marker lookup ran for, so an ask made ready during that lookup waits for a lookup of its own. A refused ask is
     // removed from the queue wherever it is, ready or not, unless a run already chose it, so a refused ask whose fold
     // still runs holds up nothing behind it. Whatever refuses an ask wakes the runner, so a runner waiting for the
     // front ask looks again at once.
@@ -392,8 +391,8 @@ public final class BlockingHandover<T, K> {
     // The failure a catch-up decided on and records once the drain after it ends. Written in the lock section that
     // decides it, so an ask made during that drain is made against it, see failureGenerationUnderLock().
     private @Nullable RecordedFailure failureDecided = null;
-    // How long a thread started for the queue waits for the front ask to be ready before it gives up the ready asks
-    // behind it. The same bound as the LIFECYCLE_WAIT of the catch-up subscription models
+    // How long the front ask holds up the ready asks behind it, with no ask made in that time, before a thread started
+    // for the queue gives them up. The same bound as the LIFECYCLE_WAIT of the catch-up subscription models
     static final Duration ASK_WAIT = Duration.ofSeconds(10);
     // How many times stopIfNotCatchingUp() has been called. Written under lock and read outside it by the keepReplaying()
     // of an asked run, so an ask a stop came after neither revives this handover nor goes on replaying.
@@ -907,15 +906,16 @@ public final class BlockingHandover<T, K> {
      * {@link #goLive()}, or the first call whose code has not returned. So a call on another thread can return before
      * the replay has run. That replay keeps replaying while the {@link Source} of any call it stands for answers
      * {@link Source#keepReplaying()} with {@code true} and no {@link #stopIfNotCatchingUp()} came after that call, and
-     * makes every other call on the source of the last call it answers. A run that finds the history caught up answers
-     * only the calls it read the marker for, and a call whose code returned during that read waits for a read of its
-     * own.
+     * makes every other call on the source of the last call it answers. A run answers only the calls it read the marker
+     * for, whether it finds the history caught up or replays it, and a call whose code returned during that read waits
+     * for a read of its own.
      * <p>
      * A call whose code has not returned holds up every call made after it on this handover, and no other handover. The
-     * virtual thread started for those calls waits up to 10 seconds for that code to return. Then it gives up every
-     * call behind it whose code has returned and logs an error. None of those calls runs and no failure is recorded,
-     * so a later {@code catchUp} or {@link #goLive()} asks again. So a fold that makes a call and then waits for a call
-     * made after it on another thread waits 10 seconds, and that other call is then given up without running. The call whose code
+     * virtual thread started for those calls waits for that code to return. Once that call has held them up for 10
+     * seconds, and no call was made on this handover in those 10 seconds, the thread gives up every call behind it
+     * whose code has returned and logs an error. None of those calls runs and no failure is recorded, so a later
+     * {@code catchUp} or {@link #goLive()} asks again. So a fold that makes a call and then waits for a call made after
+     * it on another thread waits at least 10 seconds, and that other call is then given up without running. The call whose code
      * had not returned runs once that code returns. A refused call, as described below, holds up nothing, even while its
      * code has not returned.
      * <p>
@@ -1322,9 +1322,10 @@ public final class BlockingHandover<T, K> {
             boolean everyAskRefusedUnderTurn = false;
             boolean goLiveAfterRefusal = false;
             synchronized (lock) {
-                // The asks are taken off the queue here, so a stop or a failure up to this point refuses them. A
-                // replay also takes an ask made ready since the marker was read, and a caught-up answer does not
-                Source<T> taken = asked == null ? source : answerEligibleAsksUnderLock(asked, kind, !caughtUpUnderTurn);
+                // The asks are taken off the queue here, so a stop or a failure up to this point refuses them. Only the
+                // asks the marker was read for, so an ask made ready during that read waits for a read of its own
+                // rather than being replayed or answered as caught up without one
+                Source<T> taken = asked == null ? source : answerEligibleAsksUnderLock(asked, kind, false);
                 if (taken == null) {
                     // Refused while the marker was read again. Ends the way a stopped replay ends, without starting
                     // one. A handover that was not live is stopped by the last catch-up to return.
@@ -1721,6 +1722,7 @@ public final class BlockingHandover<T, K> {
             Ask<T> ask = new Ask<>(source, kind, Thread.currentThread(), failureGenerationUnderLock(), stopsAsked);
             askedByOwnCode.asks.add(ask);
             askedByOwnCode.notReady.add(ask);
+            askedByOwnCode.lastAskedAt = System.nanoTime();
         }
         Set<BlockingHandover<?, ?>> asked = askedFromHandoverCode.get();
         if (asked == null) {
@@ -1963,11 +1965,13 @@ public final class BlockingHandover<T, K> {
 
     // Assumes lock is held. Returns the front ask once it is ready, after dropping the refused asks in front of it. A
     // thread that may wait waits for the front ask while a ready ask is behind it. Code that never returns would hold
-    // those asks for good, so after ASK_WAIT the thread gives up every ready ask, logs an error the way the catch-up
-    // subscription models log a lifecycle call held up by an action that did not return, and leaves the front ask to
-    // the thread that makes it ready. Null when there is nothing to run now, with the record gone when no ask is left.
+    // those asks for good, so once the front ask has held them up for ASK_WAIT, with no ask made in that time, the
+    // thread gives up every ready ask, logs an error the way the catch-up subscription models log a lifecycle call held
+    // up by an action that did not return, and leaves the front ask to the thread that makes it ready. Null when there
+    // is nothing to run now, with the record gone when no ask is left.
     private @Nullable Ask<T> awaitReadyFrontUnderLock(AskedCatchUp<T> asked, boolean mayWait) {
-        long deadline = System.nanoTime() + ASK_WAIT.toNanos();
+        @Nullable Ask<T> waitingFor = null;
+        long waitingSince = 0;
         while (true) {
             // Refused asks are dropped before they reach the run, ready or not, so the counts below are of asks still
             // to run, see everyAskRefusedUnderLock(..)
@@ -1980,7 +1984,15 @@ public final class BlockingHandover<T, K> {
             if (!asked.notReady.contains(front)) {
                 return front;
             }
-            long left = deadline - System.nanoTime();
+            if (front != waitingFor) {
+                // Started again for each front ask, so an ask that a refusal brings to the front is waited for in full
+                waitingFor = front;
+                waitingSince = System.nanoTime();
+            }
+            // ASK_WAIT from when the front ask came to the front or the last ask was made, whichever is later, so no ask
+            // is given up before it has waited ASK_WAIT
+            long waitFrom = asked.lastAskedAt - waitingSince > 0 ? asked.lastAskedAt : waitingSince;
+            long left = waitFrom + ASK_WAIT.toNanos() - System.nanoTime();
             if (!mayWait && asked.notReady.size() < asked.asks.size()) {
                 // Left to a thread of its own, which the caller starts
                 asked.askedOn = null;
@@ -2731,6 +2743,9 @@ public final class BlockingHandover<T, K> {
         private boolean gaveUp;
         // Guarded by lock. The last thread started to run the queue, the only one that waits for the front ask.
         private @Nullable Thread startedRunner;
+        // Guarded by lock. System.nanoTime() when the last ask was made, so a wait for the front ask never gives up an ask
+        // made after it started, see awaitReadyFrontUnderLock(..)
+        private long lastAskedAt;
         // Guarded by lock. Set by the run on askedOn when it fails on an interrupted thread, and cleared by that run
         // once it has left its asks for the next thread.
         private boolean left;
