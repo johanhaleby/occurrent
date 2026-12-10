@@ -45,6 +45,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.occurrent.condition.Condition.eq;
 
@@ -498,6 +499,64 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
             });
         } finally {
             releaseFirstGivenUp.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void events_buffered_before_a_given_up_event_leave_the_replacement_replay_the_whole_buffer_for_what_is_written_while_it_runs() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch inFirstGivenUp = new CountDownLatch(1);
+        CountDownLatch releaseFirstGivenUp = new CountDownLatch(1);
+        CountDownLatch inReplacementReplay = new CountDownLatch(1);
+        CountDownLatch releaseReplacementReplay = new CountDownLatch(1);
+        Consumer<CloudEvent> firstReplayHeldOnS1 = blockingOn("S1", delivered, inFirstGivenUp, releaseFirstGivenUp);
+        // eX is given up while the first replay runs, so only the replacement replay delivers it
+        Consumer<CloudEvent> handler = ce -> {
+            firstReplayHeldOnS1.accept(ce);
+            if (ce.getId().equals("eX") && inReplacementReplay.getCount() > 0) {
+                inReplacementReplay.countDown();
+                await(releaseReplacementReplay);
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted();
+        write(store, "L1", "L2");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            model.start(true);
+            assertThat(inFirstGivenUp.await(5, TimeUnit.SECONDS)).as("the overflow replay start(true) launched is delivering S1").isTrue();
+            model.stop();
+            write(store, "eX");
+            model.start(true);
+            // Buffered while the first replay runs, filling the buffer of two
+            write(store, "eY", "eZ");
+            releaseFirstGivenUp.countDown();
+            assertThat(inReplacementReplay.await(5, TimeUnit.SECONDS)).as("the replay that replaced the first one is delivering eX").isTrue();
+
+            // When
+            Throwable writeWhileReplacementReplayRuns = catchThrowable(() -> write(store, "eW"));
+            releaseReplacementReplay.countDown();
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(writeWhileReplacementReplayRuns).as("eW, written while the replacement replay ran, finds room in the buffer").isNull();
+                softly.assertThat(model.isReadyForLiveDelivery(ID)).as("the subscription went live after the replacement replay").isTrue();
+                softly.assertThat(delivered).as("eY and eZ, buffered before the replacement replay, and eW, fed while it ran, in write order after the earlier events")
+                        .containsSubsequence("L1", "L2", "S1", "S2", "S3", "eX", "eY", "eZ", "eW");
+                for (String id : List.of("eX", "eY", "eZ", "eW")) {
+                    softly.assertThat(delivered).as("%s delivered once", id).filteredOn(id::equals).hasSize(1);
+                }
+            });
+        } finally {
+            releaseFirstGivenUp.countDown();
+            releaseReplacementReplay.countDown();
             model.shutdown();
         }
     }

@@ -853,9 +853,15 @@ public final class BlockingHandover<T, K> {
         givenUp++;
         holdingPayloads = false;
         live = false;
+        giveUpBufferedUnderLock();
+        stopUnderLock();
+    }
+
+    // Assumes lock is held. Gives up what the buffer holds to a replay from the beginning that reads it from the store.
+    // A caller waiting on one is answered as not applied.
+    private void giveUpBufferedUnderLock() {
         answerAwaitedInBuffer(Answer.STOPPED, null);
         buffer.clear();
-        stopUnderLock();
     }
 
     private boolean deliveredAlready(K key) {
@@ -1362,6 +1368,11 @@ public final class BlockingHandover<T, K> {
                     // A replay an overflow of held payloads forced is after the payloads the handler lost, not the
                     // ones it has, so it skips what deliveredIds still holds
                     skipsDelivered = heldOverflowed;
+                    if (heldOverflowed) {
+                        // Every buffered payload was stored before it was fed, so the history opened below holds it
+                        // too, and this replay starts with the whole buffer free
+                        giveUpBufferedUnderLock();
+                    }
                     // Read before the history is opened, so a payload given up after it may be missing from that
                     // history
                     givenUpBeforeHistory = givenUp;
