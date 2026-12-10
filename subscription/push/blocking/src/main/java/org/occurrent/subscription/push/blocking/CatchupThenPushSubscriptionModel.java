@@ -368,8 +368,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 handover.holdWhileNotRunning(cloudEvent);
                 // A resume that unpaused the subscription after the live feed found it paused, and before the event
                 // was held, can have found nothing held and launched no drain. It unpauses first and looks second,
-                // and this holds first and looks second, so one of the two finds the other.
-                drainHeldIfRunning(subscriptionId, handover);
+                // and this holds first and looks second, so one of the two finds the other. Looked at first without the
+                // monitor, so a write fed to a registration still paused or stopped never waits behind a lifecycle
+                // call holding it, such as a cancel deleting a checkpoint. drainHeldIfRunning looks again under it.
+                if (liveFeed.isRunning(subscriptionId)) {
+                    drainHeldIfRunning(subscriptionId, handover);
+                }
             }
         };
 

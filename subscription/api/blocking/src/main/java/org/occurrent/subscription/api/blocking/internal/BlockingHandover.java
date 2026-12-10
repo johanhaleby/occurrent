@@ -308,8 +308,8 @@ public final class BlockingHandover<T, K> {
     private boolean holdingPayloads = false;
     // Set when holdWhileNotRunning(..) found the buffer full and gave up what it held, or gave up a payload while a
     // catch-up was past the start of its replay. Only a replay from the beginning brings those payloads back, so no
-    // drain goes live while it is set, and a replay that has read the whole history clears it, unless a payload was
-    // given up after its history was opened.
+    // drain delivers a round or goes live while it is set, and a replay that has read the whole history clears it,
+    // unless a payload was given up after its history was opened.
     private boolean heldOverflowed = false;
     // How many times holdWhileNotRunning(..) has given payloads up, so a replay can tell whether one came after it
     // opened the history it reads. Written under lock.
@@ -2129,17 +2129,17 @@ public final class BlockingHandover<T, K> {
         Source<T> replayedBy;
         synchronized (lock) {
             throwIfBufferOverflowedUnderLock();
+            if (heldOverflowed) {
+                // A payload was given up, and only the replay from the beginning delivers it ahead of the payloads
+                // buffered after it. Stopped before every round, not only before going live, for that replay.
+                drain.stopped = true;
+                stopDrainUnderLock(drain, List.of());
+                return true;
+            }
             if (buffer.isEmpty()) {
                 // Asked under the lock, so no payload can buffer between this answer and going live.
                 Source<T> checked = drain.checked;
                 if (checked != null && !checked.keepReplaying() && stopsDrainUnderLock(drain)) {
-                    stopDrainUnderLock(drain, List.of());
-                    return true;
-                }
-                if (heldOverflowed) {
-                    // The held payloads were given up, so going live would skip them. Stopped instead, for the
-                    // replay from the beginning that brings them back.
-                    drain.stopped = true;
                     stopDrainUnderLock(drain, List.of());
                     return true;
                 }

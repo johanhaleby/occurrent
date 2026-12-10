@@ -485,16 +485,64 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
             model.stop();
             write(store, "eX");
             model.start(true);
+            write(store, "eY");
             releaseFirstGivenUp.countDown();
             waitUntilLive(model);
 
             // Then
             assertSoftly(softly -> {
-                softly.assertThat(delivered).as("eX after the events the overflow gave up").containsSubsequence("L1", "L2", "S1", "S2", "S3", "eX");
+                softly.assertThat(delivered).as("eX, given up while the overflow replay was stopped, and eY, fed after the start, in write order after the events the overflow gave up")
+                        .containsSubsequence("L1", "L2", "S1", "S2", "S3", "eX", "eY");
                 softly.assertThat(delivered).as("eX, written while the overflow replay was stopped, delivered once").filteredOn("eX"::equals).hasSize(1);
+                softly.assertThat(delivered).as("eY, written after the start while the replay ran, delivered once").filteredOn("eY"::equals).hasSize(1);
             });
         } finally {
             releaseFirstGivenUp.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_write_to_a_paused_subscription_does_not_wait_for_a_cancel_deleting_its_checkpoint() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch inDelete = new CountDownLatch(1);
+        CountDownLatch releaseDelete = new CountDownLatch(1);
+        InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage() {
+            @Override
+            public void delete(String subscriptionId) {
+                inDelete.countDown();
+                await(releaseDelete);
+                super.delete(subscriptionId);
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
+        waitUntilLive(model);
+        write(store, "live");
+        model.pauseSubscription(ID);
+        Thread canceller = start(() -> model.cancelSubscription(ID));
+        Thread writer = null;
+        try {
+            assertThat(inDelete.await(5, TimeUnit.SECONDS)).as("cancelSubscription is deleting the checkpoint, holding the model monitor").isTrue();
+
+            // When
+            writer = start(() -> write(store, "held"));
+            Thread theWriter = writer;
+            waitUntil(() -> theWriter.getState() == Thread.State.TERMINATED || theWriter.getState() == Thread.State.BLOCKED);
+
+            // Then
+            assertThat(writer.getState()).as("a write to a paused registration returned while cancelSubscription was deleting the checkpoint")
+                    .isEqualTo(Thread.State.TERMINATED);
+        } finally {
+            releaseDelete.countDown();
+            canceller.join(5_000);
+            if (writer != null) {
+                writer.join(5_000);
+            }
             model.shutdown();
         }
     }

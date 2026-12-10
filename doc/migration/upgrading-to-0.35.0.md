@@ -6040,6 +6040,8 @@ Kafka source keeps having the broker deliver the message again. A `PushSubscript
   arrives, it gives up all of them and replays the history from the beginning when it runs again. That replay skips
   the events among the last `dedupCacheSize()` it got live, 10,000 by default, and hands the handler the rest of the
   history a second time.
+- An event fed while a stop or a pause interrupts a subscription that is still catching up isn't kept, and the
+  subscription replays the history from the beginning again before it goes live, the same way as after a full buffer.
 
 ### What to do
 
