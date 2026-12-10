@@ -385,7 +385,8 @@ public class OccurrentReactiveMongoAutoConfiguration<E> {
      * There is no free lunch: this only pays off while synchronous subscriptions are registered. It is auto-configured
      * whenever the event store is enabled, and can be replaced by defining your own {@link ReactiveTransactionExecutor}
      * bean, for example {@link ReactiveTransactionExecutor#noTransaction()} to make synchronous subscriptions
-     * best-effort instead of atomic.
+     * best-effort instead of atomic. The DCB application service refuses to dispatch synchronously with that, since it
+     * can't roll a DCB append back.
      */
     @Bean
     @ConditionalOnMissingBean(ReactiveTransactionExecutor.class)

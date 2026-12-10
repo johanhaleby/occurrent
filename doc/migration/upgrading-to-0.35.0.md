@@ -128,7 +128,12 @@ other sections compile fine and behave differently, so read them first.
   too. On a set of a primary, a secondary and an arbiter with the secondary down, an append throws after
   `markerVersionsCommitTimeout`.
 - [The default transaction executors retry on a MongoDB error label](#the-default-transaction-executors-retry-on-a-mongodb-error-label).
-  A duplicate key from a write made outside the transaction is no longer retried.
+  A duplicate key from a write made outside the transaction is no longer retried. In a Spring scope of yours with no
+  transaction, `SpringReactiveTransactionExecutor` now retries a transaction it opened, where 0.34.0 ran it once, see
+  [In a Spring scope of yours with no transaction](#in-a-spring-scope-of-yours-with-no-transaction).
+- [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
+  `execute` throws `IllegalStateException` before it reads with `noTransaction()`, a Spring executor that opens no
+  transaction or joins yours, and a transaction without read concern `snapshot`. Compiles unchanged.
 - [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
@@ -401,10 +406,10 @@ other sections compile fine and behave differently, so read them first.
 
 - [DCB snapshots resume from marker versions](#dcb-snapshots-resume-from-marker-versions). The DCB deciders and
   a `@Snapshot` DCB view save at marker versions, and ignore a snapshot 0.34.0 saved at a position. `Snapshot` gains two
-  components. **Breaks the build** if you use a record pattern over `Snapshot`. A DCB application service with
-  synchronous subscriptions on `noTransaction()` or a Spring executor no longer runs your domain function in its
-  transaction executor's transaction outside a Spring transaction scope of yours. On the blocking service that holds only
-  for a command that asks for marker versions, as a snapshot decider's does.
+  components. **Breaks the build** if you use a record pattern over `Snapshot`. Over a MongoDB store, a DCB application
+  service with synchronous subscriptions refuses a command before it reads unless its transaction executor opens the
+  transaction, in a Spring transaction scope of yours too, see
+  [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
 - [The reactive `executeAndReturnState` emits a non-null state](#the-reactive-executeandreturnstate-emits-a-non-null-state).
   The emitted state is declared non-null. Breaks the build only for a Kotlin `Mono<State?>` written by hand.
 
@@ -2588,7 +2593,7 @@ committed with it. It now commits on its own, before the append writes its event
 - Two appends in transactions of yours no longer conflict on the counter, only on a marker or a partition stream they
   share. An append that loses throws a `DataIntegrityViolationException` or a `TransientDataAccessException`, and your
   transaction has to be retried. `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry it when they
-  opened it outside a Spring transaction scope of yours.
+  opened it while no transaction of yours was open.
 - In a Spring scope of yours with no transaction, a read through the store's template can bind a MongoDB session to
   that scope. A stream `write` or a DCB append in that session no longer retries a conflict, since the conflict aborted
   the session's transaction. It fails at once, as in your transaction.
@@ -2730,8 +2735,8 @@ beyond the first of each type stay in the store, and 0.34.0 doesn't use them.
 
 ## The default transaction executors retry on a MongoDB error label
 
-The default `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry a transaction they opened outside
-a Spring transaction scope of yours when it loses a conflict. In 0.34.0 that meant any `DataIntegrityViolationException`, because Spring translates MongoDB's write
+The default `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry a transaction they opened while no
+transaction of yours was open when it loses a conflict. In 0.34.0 that meant any `DataIntegrityViolationException`, because Spring translates MongoDB's write
 conflict to it. That also matched a duplicate key and a validation failure, which no new transaction can get past, so
 the unit of work ran 15 times on the blocking executor and 16 on the reactive one before the error reached the caller. The 0.35.0 budget is 240 attempts, so the same
 predicate would have run it for two minutes.
@@ -2775,12 +2780,25 @@ rival's insert surfaces as a labelled conflict and is retried.
 
 ### In a Spring scope of yours with no transaction
 
-In a Spring transaction scope of yours that has no transaction, such as a `TransactionTemplate` on
-`PROPAGATION_SUPPORTS`, `SpringTransactionExecutor` no longer runs a unit of work again after it ran in your scope's
-synchronization. The conflict reaches you, as it already did with `SpringReactiveTransactionExecutor`. A MongoDB session
-that a read binds to your scope stays bound until your scope ends, so a second run would use the session the conflict
-aborted. With a retry policy that isn't a `RetryStrategy.Retry`, the executor runs the unit of work once whenever your
-scope is active. To get the retry back, retry around your scope, so the next attempt binds a new session.
+In a Spring transaction scope of yours that has no transaction, such as a `TransactionTemplate` or a
+`TransactionalOperator` on `PROPAGATION_SUPPORTS`, `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor`
+decide after each attempt whether to run the unit of work again. An attempt that ran in your scope's synchronization, as
+one on an executor on `PROPAGATION_SUPPORTS` does, or that joined a transaction, runs once and the conflict reaches you.
+A write through a template on `SessionSynchronization.ALWAYS` in your scope binds a MongoDB session with a transaction
+that stays bound until your scope ends, so a second run would use the transaction the conflict aborted. An executor that
+starts after that write joins the transaction. An attempt that starts a synchronization of its own and joins no
+transaction, as one on the default `PROPAGATION_REQUIRED` does while no MongoDB session is bound to your scope, is
+retried.
+
+`SpringTransactionExecutor` retried the attempt that ran in your scope's synchronization in 0.34.0. With a retry policy
+that isn't a `RetryStrategy.Retry`, it now runs the unit of work once whenever your scope's synchronization is active.
+To get the retry back, retry around your scope, so the next attempt binds a new session.
+
+`SpringReactiveTransactionExecutor` ran the unit of work once in your scope in 0.34.0, as soon as your
+`TransactionalOperator` had put its transaction context in the subscriber context. If you relied on that one run, for
+example to handle the conflict in your scope, it now runs the unit of work again after a transient conflict in a
+transaction the executor opened. To keep one run, open a transaction in your scope, or build the executor with a
+`Retry` that doesn't retry, such as `Retry.max(0)`.
 
 ## DCB snapshots resume from marker versions
 
@@ -2826,14 +2844,11 @@ after them. In 0.34.0 they saved the position of the last event and lost an appe
   snapshots. On a replica set the store reads them in that transaction. On a sharded cluster it reads them in a
   read-only transaction of its own, on a second session, and the decider's append still runs in the executor's
   transaction.
-- On a Spring executor that opens no transaction, outside a Spring transaction scope of yours, a Spring MongoDB store
-  on a replica set reads them in the session transaction its read binds. On a sharded cluster it reads them in a
-  transaction of its own and then binds a session transaction. The decider's append joins the bound transaction, so a
-  failing handler undoes the append.
-- In a Spring scope of yours with no transaction, on an executor that opens none, the service doesn't mark the read,
-  so with no session bound for the store's database factory yet, a decider there reads in a transaction of the
-  store's own, and its append runs in one too, which the store retries on a conflict and which doesn't
-  join your scope, so a failing handler doesn't undo it.
+- Over a MongoDB store, a service with synchronous subscriptions refuses an executor that doesn't open the transaction,
+  before it reads. See [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
+- In a Spring scope with synchronization and no transaction, with no session bound for the store's database factory, a
+  Spring MongoDB store runs a DCB read on a session of its own and binds nothing, whether the service marked the read
+  or not.
 - In a Spring scope of yours with no transaction and a session already bound there, a read that asks for marker
   versions, such as a snapshot decider's, reads in a transaction of the store's own until the store writes in that
   session, with an append for example. After that it reads in that session and gets no versions, and a read after
@@ -2879,6 +2894,55 @@ after them. In 0.34.0 they saved the position of the last event and lost an appe
   `var markerVersions, var highestFoldedPosition`.
 - A `SnapshotPolicy` of your own that reads `SnapshotDecision.newVersion()` gets 0 from a DCB decider, where 0.34.0 gave
   it the position of the append. Use `eventsSinceSnapshot()`.
+
+## Synchronous DCB subscriptions on MongoDB need a transaction the executor opens
+
+A DCB application service that dispatches to synchronous subscriptions over a MongoDB event store throws
+`IllegalStateException` before it reads, unless its transaction executor opens the transaction the command runs in. In
+0.34.0 such a service appended and then ran the handlers with whatever transaction there was, or none, so a handler
+that threw could leave the append stored. It applies to the blocking and the reactive `GenericDcbApplicationService`,
+and so to the snapshot deciders and to the Spring Boot starters' DCB services, over `MongoEventStore`,
+`SpringMongoEventStore` and `ReactorMongoEventStore`.
+
+### Who is affected
+
+You use a DCB application service with synchronous subscriptions over one of those stores, and the executor doesn't
+open the transaction. That's `noTransaction()`, the default, a Spring executor on `PROPAGATION_SUPPORTS`,
+`PROPAGATION_NOT_SUPPORTED` or `PROPAGATION_NEVER`, an executor that joins a transaction you opened, and a
+`NativeMongoTransactionExecutor` called with a `ClientSession` already bound. A Spring executor on
+`PROPAGATION_REQUIRES_NEW`, or on `PROPAGATION_REQUIRED` called outside your transactions, isn't affected when its
+transaction manager has the options below. A service without synchronous subscriptions, and a service over
+`InMemoryEventStore`, behave as before.
+
+### What changes
+
+- `execute` throws `IllegalStateException` before it reads, reserves a position or writes. The message says the
+  executor joined a transaction it didn't open, or runs in none, and names the executors that work.
+- It throws too when the executor opened a transaction but none is in force on the event store's database, for example
+  when the transaction manager is on another database factory than the store.
+- It throws when the transaction the executor opened doesn't read from the primary with read concern `snapshot`, and,
+  through a mongos, with write concern `majority`. The message quotes the option that's missing.
+- The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run the command
+  again.
+- On the blocking service, a refusal in a transaction of yours that the executor joins doesn't mark that transaction
+  rollback-only, so you can catch it and commit the rest of your work.
+- In a Spring scope with synchronization and no transaction, the Spring MongoDB stores no longer bind a session
+  transaction to the synchronization when they read. A DCB read, `exists` and `count` there run on a session of the
+  store's own.
+
+### What to do
+
+- Give the service an executor that opens the transaction, and call `execute` outside your own transactions. With the
+  Spring Boot starters that's the default, since their `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor`
+  run on a transaction manager with read concern `snapshot` and write concern `majority`.
+- A transaction manager of your own needs those options, for example
+  `new MongoTransactionManager(databaseFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build())`,
+  on the same database factory as the event store.
+- With `NativeMongoTransactionExecutor`, call it with no `ClientSession` bound in `ClientSessionHolder`.
+- If you call `execute` inside a transaction of yours, use `PROPAGATION_REQUIRES_NEW` on the executor so it opens a
+  transaction of its own, or move the call outside your transaction.
+- If you relied on a handler running after the append with no transaction, move that handler to an asynchronous
+  subscription, or drop `synchronousSubscriptions(..)` from the service.
 
 ## A failure after the write doesn't run the command again
 
@@ -2926,12 +2990,11 @@ subscriptions behaves as before.
 
 - If you catch nothing around `execute` because a retry used to hide a handler's failure, handle it now. What's stored
   by then depends on your executor, its propagation and the store, so read it back before you run the command again.
-  With `noTransaction()` and no transaction of yours the events are stored. With a Spring executor over the Spring
-  MongoDB stores a write to a stream often rolled back, even on `PROPAGATION_NOT_SUPPORTED`, `PROPAGATION_SUPPORTS` or
-  `PROPAGATION_NEVER`, and there a retry that used to work is gone. When `execute` runs outside every Spring transaction
-  scope of yours, a DCB append on `PROPAGATION_NOT_SUPPORTED` rolls back as a write to a stream does, and a snapshot
-  decider's does too. In a Spring scope of yours on `PROPAGATION_SUPPORTS` or `PROPAGATION_NOT_SUPPORTED`, which opens
-  no transaction, the append of a plain `execute` rolls back too when you don't catch the failure inside that scope.
+  With `noTransaction()` and no transaction of yours the events of a stream write are stored. With a Spring executor
+  over the Spring MongoDB stores a write to a stream often rolled back, even on `PROPAGATION_NOT_SUPPORTED`,
+  `PROPAGATION_SUPPORTS` or `PROPAGATION_NEVER`, and there a retry that used to work is gone. A DCB application
+  service over a MongoDB store refuses `noTransaction()` and those three propagations before it writes, see
+  [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
   [ADR 165](../architecture/decisions/0165-a-failure-after-the-write-is-retried-only-in-a-transaction-the-attempt-opened.md) has a table of the cases I ran.
 - If your executor opens a transaction, override `isTransactional()` so the retry stays. Answer for the moment of the call,
   so `false` until the transaction is open. An executor that answers a fixed `true` counts as joining one. If it can open

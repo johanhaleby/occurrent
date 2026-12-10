@@ -404,14 +404,15 @@ class NativeMongoTransactionExecutorTest {
     }
 
     @Test
-    void a_retried_conflict_thrown_by_a_handler_after_the_append_reaches_the_caller_without_running_the_command_again_in_a_session_the_caller_owns_on_a_dcb_boundary() {
+    void a_command_with_synchronous_subscriptions_in_a_session_the_caller_owns_is_refused_before_it_decides_on_a_dcb_boundary() {
         Tag tag = Tag.parse("name:caller-owned");
         DcbCriteria criteria = DcbCriteria.tags(tag);
         DcbAppendConditionNotFulfilledException conflict = new DcbAppendConditionNotFulfilledException(DcbAppendCondition.failIfEventsMatch(criteria), 1);
+        FailingOnceDispatcher dispatcher = new FailingOnceDispatcher(conflict);
         DcbApplicationService<NameDefined> applicationService = GenericDcbApplicationService.<NameDefined>builder(eventStore, converter)
                 .tagGenerator(event -> Set.of(tag))
                 .transactionExecutor(transactionExecutor)
-                .synchronousSubscriptions(new FailingOnceDispatcher(conflict))
+                .synchronousSubscriptions(dispatcher)
                 .build();
         AtomicInteger decisions = new AtomicInteger();
 
@@ -420,9 +421,11 @@ class NativeMongoTransactionExecutorTest {
             return List.of(new NameDefined(UUID.randomUUID().toString(), "caller-owned"));
         }));
 
-        assertThat(thrown).as("[exception reaching the caller]").isSameAs(conflict);
-        assertThat(decisions.get()).as("[domain function runs]").isEqualTo(1);
-        assertThat(eventStore.read(criteria).events()).as("[events in the boundary once the caller committed]").hasSize(1);
+        assertThat(thrown).as("[exception reaching the caller]").isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("needs its transaction executor to open the transaction the append runs in");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(eventStore.read(criteria).events()).as("[events in the boundary once the caller committed]").isEmpty();
+        assertThat(dispatcher.failed).as("[handler ran]").isFalse();
     }
 
     @Test

@@ -38,6 +38,7 @@ import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
+import org.occurrent.eventstore.api.dcb.internal.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.internal.PositionBackfillValidator;
 import org.occurrent.eventstore.api.internal.UpdateEventRepairValidator;
 import org.occurrent.eventstore.api.internal.StreamReadFilterToFilterMapper;
@@ -110,7 +111,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * primary that joins no session.
  */
 @NullMarked
-public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
     private static final Logger log = LoggerFactory.getLogger(MongoEventStore.class);
     private static final String ID = "_id";
     private static final String NATURAL = "$natural";
@@ -429,6 +430,17 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         }
         DcbTokenProvenance.requireReadableTransaction(bound.getTransactionOptions(), deployment);
         return DcbTokenProvenance.Generation.of(bound);
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor) {
+        requireDcbCapability();
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null && !bound.hasActiveTransaction()) {
+            // A bound session without a transaction fails every DCB read, whoever bound it
+            readableTransaction(bound);
+        }
+        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, bound == null ? null : bound.getTransactionOptions(), deployment);
     }
 
     // Also the full read a read with versions falls back to, so it reads in the bound session's transaction when there is one

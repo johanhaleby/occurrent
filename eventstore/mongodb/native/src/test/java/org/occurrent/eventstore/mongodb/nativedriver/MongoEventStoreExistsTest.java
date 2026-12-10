@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -138,7 +141,7 @@ class MongoEventStoreExistsTest {
     @Test
     void exists_inside_an_ambient_session_sees_events_its_transaction_has_not_committed() {
         try (ClientSession session = mongoClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
             ClientSessionHolder.set(session);
             try {
                 eventStore.append(List.of(taggedEvent("exists:tag")));

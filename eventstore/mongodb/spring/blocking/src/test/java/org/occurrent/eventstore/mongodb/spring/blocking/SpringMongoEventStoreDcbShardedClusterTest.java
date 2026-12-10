@@ -16,13 +16,11 @@
 
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
-import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
-import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -30,7 +28,6 @@ import com.mongodb.event.CommandStartedEvent;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
-import org.bson.BsonValue;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -103,7 +100,6 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     private MongoTransactionManager transactionManager;
     private SpringMongoEventStore transactionalStore;
     private final AtomicBoolean recordingCommands = new AtomicBoolean();
-    private final AtomicBoolean sessionsAtSnapshot = new AtomicBoolean();
     private final Queue<BsonDocument> commands = new ConcurrentLinkedQueue<>();
 
     @BeforeEach
@@ -124,14 +120,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
                 .applyConnectionString(new ConnectionString(mongos.getConnectionString()))
                 .addCommandListener(commandRecorder)
                 .build());
-        databaseFactory = new SimpleMongoClientDatabaseFactory(transactionalClient, database) {
-            @Override
-            public ClientSession getSession(ClientSessionOptions options) {
-                return super.getSession(sessionsAtSnapshot.get()
-                        ? ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build()
-                        : options);
-            }
-        };
+        databaseFactory = new SimpleMongoClientDatabaseFactory(transactionalClient, database);
         transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         transactionalStore = new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
@@ -239,7 +228,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     }
 
     @Test
-    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_and_rolls_back_an_append_in_the_scope() {
+    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_binds_nothing_and_keeps_an_append_in_the_scope_when_the_scope_throws() {
         transactionalStore.append(List.of(taggedEventWithId("before", TICKET_SOLD, CONCERT_K1)));
         AtomicReference<DcbEventStream> read = new AtomicReference<>();
         AtomicBoolean sessionBoundAfterRead = new AtomicBoolean();
@@ -252,32 +241,9 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         }));
 
         assertThat(failure).hasMessage("scope fails after the append");
-        assertThat(read.get().markerVersions()).isPresent();
-        assertThat(sessionBoundAfterRead).as("the read binds a session to the scope").isTrue();
-        assertThat(transactionalStore.read(TICKETS_OF_K1).events()).as("the append joined the session transaction the read bound, which rolled back").extracting(CloudEvent::getId).containsExactly("before");
-    }
-
-    @Test
-    void reads_the_versions_for_a_read_that_confirms_an_append_before_saving_in_a_transaction_beside_the_one_it_binds() {
-        transactionalStore.append(List.of(taggedEventWithId("before", TICKET_SOLD, CONCERT_K1)));
-
-        recordingCommands.set(true);
-        catchThrowable(() -> inScopeWithoutTransaction(() -> {
-            transactionalStore.read(TICKETS_OF_K1, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving());
-            transactionalStore.append(List.of(taggedEventWithId("own", TICKET_SOLD, CONCERT_K1)));
-            throw new IllegalStateException("scope fails after the append");
-        }));
-        recordingCommands.set(false);
-
-        // The driver pools server sessions, so the bound session can reuse the lsid of the read's closed one
-        List<BsonValue> boundTransaction = commands.stream().filter(command -> command.containsKey("abortTransaction"))
-                .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))).findFirst().orElseThrow();
-        assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
-                        && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
-                .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))))
-                .as("the read runs in a snapshot transaction beside the one it binds")
-                .isNotEmpty()
-                .anySatisfy(transaction -> assertThat(transaction).isNotEqualTo(boundTransaction));
+        assertThat(read.get().markerVersions()).as("a mongos reads the versions in a snapshot transaction of the store's own").isPresent();
+        assertThat(sessionBoundAfterRead).as("a session bound to the scope by the read").isFalse();
+        assertThat(transactionalStore.read(TICKETS_OF_K1).events()).as("the append ran in the store's own transaction, which the failing scope doesn't undo").extracting(CloudEvent::getId).containsExactly("before", "own");
     }
 
     @Test
@@ -327,12 +293,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     private void inScopeWithoutTransaction(Runnable body) {
         TransactionTemplate supports = new TransactionTemplate(transactionManager);
         supports.setPropagationBehavior(TransactionDefinition.PROPAGATION_SUPPORTS);
-        sessionsAtSnapshot.set(true);
-        try {
-            supports.executeWithoutResult(status -> body.run());
-        } finally {
-            sessionsAtSnapshot.set(false);
-        }
+        supports.executeWithoutResult(status -> body.run());
     }
 
     private static Document hello(String database) {

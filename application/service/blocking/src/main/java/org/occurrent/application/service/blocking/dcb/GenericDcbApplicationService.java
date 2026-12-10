@@ -27,6 +27,7 @@ import org.occurrent.application.service.dcb.TagGenerator;
 import org.occurrent.application.service.internal.FailureAfterWrite;
 import org.occurrent.application.service.internal.WrittenEventTypes;
 import org.occurrent.eventstore.api.dcb.*;
+import org.occurrent.eventstore.api.dcb.internal.DcbSynchronousDispatchTransaction;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.retry.RetryStrategy.Retry;
 
@@ -249,6 +250,10 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                         failureAfterWrite.keepBeforeWrite(null);
                         final Optional<Decision<E>> decision;
                         try {
+                            // Before the read, so a refusal reserves no positions
+                            if (eventStore instanceof DcbSynchronousDispatchTransaction transaction) {
+                                transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction());
+                            }
                             decision = readAndDecide.apply(scope);
                         } catch (Throwable failure) {
                             // Throwable, since a domain function in Kotlin can throw a checked exception
@@ -444,6 +449,12 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         /**
          * Set the {@link TransactionExecutor} spanning the append and synchronous subscription handlers (defaults to
          * {@link TransactionExecutor#noTransaction()}).
+         * <p>
+         * Over a MongoDB event store, an execute that dispatches to synchronous subscriptions throws
+         * {@link IllegalStateException} before it reads unless this executor opens the transaction the append runs in,
+         * on the event store's database, with {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}. So
+         * {@link TransactionExecutor#noTransaction()} and an executor that joins a transaction the caller opened are
+         * refused there, since a handler that throws couldn't roll the append back.
          */
         public Builder<E> transactionExecutor(TransactionExecutor transactionExecutor) {
             this.transactionExecutor = Objects.requireNonNull(transactionExecutor, "transactionExecutor cannot be null");

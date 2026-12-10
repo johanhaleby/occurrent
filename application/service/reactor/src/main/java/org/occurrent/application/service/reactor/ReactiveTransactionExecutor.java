@@ -30,7 +30,8 @@ import java.util.function.Supplier;
  * Storage-neutral so the reactive application service can span the event-store write and synchronous subscription
  * handlers in one transaction without depending on Spring. A Spring implementation would be backed by a
  * {@code TransactionalOperator} / {@code ReactiveMongoTransactionManager}. The default, {@link #noTransaction()},
- * runs the work with no transaction (best-effort synchronous subscriptions).
+ * runs the work with no transaction (best-effort synchronous subscriptions). A DCB application service over a MongoDB
+ * event store refuses to dispatch synchronously with it, or with any executor that doesn't open the transaction itself.
  * <p>
  * A failure after the write, in the re-read of the written events or in a handler, reaches the application service's
  * retry strategy only when {@link #inTransactionTellingIfOpened(Function)} says this attempt opened a transaction, which

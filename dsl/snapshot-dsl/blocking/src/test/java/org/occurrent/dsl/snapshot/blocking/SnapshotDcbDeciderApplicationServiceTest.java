@@ -54,6 +54,7 @@ import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.DcbSnapshotInvalidException;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.synchronous.blocking.SynchronousSubscriptionModel;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
@@ -65,6 +66,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -893,6 +895,29 @@ class SnapshotDcbDeciderApplicationServiceTest {
         assertThatThrownBy(() -> SnapshotDcbDecider.from(dcbDecider, store, options, null))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessageContaining("keyFunction");
+    }
+
+    @Test
+    void a_synchronous_subscription_over_the_in_memory_store_is_dispatched_to_with_no_transaction() {
+        SynchronousSubscriptionModel subscriptions = new SynchronousSubscriptionModel();
+        List<CloudEvent> seenBySubscription = new CopyOnWriteArrayList<>();
+        subscriptions.subscribe("names", seenBySubscription::add);
+        var dispatchingService = new SnapshotDcbDeciderApplicationService<>(GenericDcbApplicationService.builder(eventStore, converter)
+                .tagGenerator((DomainEvent event) -> Set.of(tag()))
+                .synchronousSubscriptions(subscriptions)
+                .transactionExecutor(TransactionExecutor.noTransaction())
+                .build());
+        var account = SnapshotDcbDecider.from(dcbDecider, store, SnapshotOptions.of(1, SnapshotPolicy.always()));
+        seed();
+
+        Throwable thrown = catchThrowable(() -> dispatchingService.execute(new Define("A"), account));
+
+        assertAll(
+                () -> assertThat(thrown).as("what execute threw, since only a MongoDB store needs an executor that opens a transaction").isNull(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events in the boundary, the seed and A").hasSize(2),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1),
+                () -> assertThat(store.findLatest(key)).as("the snapshot saved").hasValueSatisfying(snapshot -> assertThat(snapshot.state()).isEqualTo("A"))
+        );
     }
 
     private void seed() {

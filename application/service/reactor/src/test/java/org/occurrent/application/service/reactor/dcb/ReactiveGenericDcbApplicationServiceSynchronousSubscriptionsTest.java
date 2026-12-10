@@ -36,7 +36,13 @@ import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.DomainEventConverter;
 import org.occurrent.domain.NameDefined;
+import org.occurrent.eventstore.api.dcb.DcbAppendCondition;
+import org.occurrent.eventstore.api.dcb.DcbAppendResult;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbEventStream;
+import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
+import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -56,11 +62,14 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
@@ -78,6 +87,7 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
     OccurrentMongoFlush flush = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
     private ReactorMongoEventStore eventStore;
+    private DcbEventStore storeWithoutTheSynchronousDispatchCheck;
     private CloudEventConverter<DomainEvent> cloudEventConverter;
     private MongoClient mongoClient;
 
@@ -94,6 +104,7 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
                 .eventStoreCapabilities(STREAM, DCB)
                 .build();
         eventStore = new ReactorMongoEventStore(mongoTemplate, config);
+        storeWithoutTheSynchronousDispatchCheck = new StoreWithoutTheSynchronousDispatchCheck(eventStore);
         DomainEventConverter domainEventConverter = new DomainEventConverter(new ObjectMapper());
         cloudEventConverter = new GenericCloudEventConverter<>(domainEventConverter::convertToDomainEvent, domainEventConverter::convertToCloudEvent, Class::getName);
     }
@@ -104,9 +115,31 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
     }
 
     @Test
+    void refuses_a_command_over_a_mongodb_store_when_the_executor_opens_no_transaction_before_it_reads_decides_stores_or_dispatches() {
+        RegimeRecordingDispatcher dispatcher = new RegimeRecordingDispatcher();
+        AtomicInteger decisions = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(dispatcher)
+                .build();
+
+        Throwable thrown = catchThrowable(() -> applicationService.execute(tags(TAG), events -> {
+            decisions.incrementAndGet();
+            return List.of(nameDefined());
+        }).block());
+
+        assertAll(
+                () -> assertThat(thrown).as("exception reaching the caller").isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs its transaction executor to open the transaction the append runs in"),
+                () -> assertThat(decisions).as("domain function runs").hasValue(0),
+                () -> assertThat(eventStore.read(tags(TAG)).block().events()).as("events stored").isEmpty(),
+                () -> assertThat(dispatcher.toldTransactional).as("what the dispatcher was told").isNull());
+    }
+
+    @Test
     void tells_the_dispatcher_there_is_no_transaction_when_the_default_executor_is_used() {
         RegimeRecordingDispatcher dispatcher = new RegimeRecordingDispatcher();
-        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+        var applicationService = GenericDcbApplicationService.builder(storeWithoutTheSynchronousDispatchCheck, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
                 .synchronousSubscriptions(dispatcher)
                 .build();
@@ -148,7 +181,7 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
 
     private @Nullable Boolean toldTransactionalWith(ReactiveTransactionExecutor executor) {
         RegimeRecordingDispatcher dispatcher = new RegimeRecordingDispatcher();
-        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+        var applicationService = GenericDcbApplicationService.builder(storeWithoutTheSynchronousDispatchCheck, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
                 .synchronousSubscriptions(dispatcher)
                 .transactionExecutor(executor)
@@ -163,6 +196,25 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
 
     private static DomainEvent nameDefined() {
         return new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "Johan");
+    }
+
+    // Hides that the MongoDB store asks for a transaction the executor opened, so a joining executor reaches the dispatcher
+    private record StoreWithoutTheSynchronousDispatchCheck(DcbEventStore delegate) implements DcbEventStore {
+
+        @Override
+        public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
+            return delegate.read(criteria, options);
+        }
+
+        @Override
+        public Mono<DcbAppendResult> append(List<CloudEvent> events) {
+            return delegate.append(events);
+        }
+
+        @Override
+        public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
+            return delegate.append(events, condition);
+        }
     }
 
     // Reports a transaction throughout, as an executor does that joins one the caller already opened

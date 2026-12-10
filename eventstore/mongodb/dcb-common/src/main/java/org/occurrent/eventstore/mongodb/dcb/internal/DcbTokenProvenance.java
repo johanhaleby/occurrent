@@ -211,6 +211,36 @@ public final class DcbTokenProvenance {
     }
 
     /**
+     * Throws unless a DCB append that the application service then dispatches to synchronous subscriptions commits or
+     * rolls back with the dispatch. That takes a transaction the application service's transaction executor opened, on
+     * the store's database, that a DCB read can read in. In a transaction the executor joined, a caller that catches a
+     * failing handler can still commit the append, and with no transaction the append commits before any handler runs.
+     *
+     * @param openedByExecutor whether the transaction executor opened the transaction the call runs in
+     * @param bound            the options of the transaction bound for the store's database, {@code null} when none is in force
+     * @param deployment       the store's deployment
+     * @throws IllegalStateException if the append and the dispatch can't commit or roll back together
+     */
+    public static void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable TransactionOptions bound, MongoDeployment deployment) {
+        if (!openedByExecutor) {
+            throw new IllegalStateException("A DCB application service that dispatches to synchronous subscriptions over a MongoDB event store needs its transaction executor to open the transaction the append runs in, "
+                    + "so a handler that throws rolls the append back. This executor joined a transaction it didn't open, or runs in none. " + EXECUTOR_TO_USE);
+        }
+        if (bound == null) {
+            throw new IllegalStateException("The transaction executor opened a transaction, but none is in force on the event store's database, so the append wouldn't roll back with a synchronous handler that throws. "
+                    + EXECUTOR_TO_USE);
+        }
+        try {
+            requireReadableTransaction(bound, deployment);
+        } catch (IllegalStateException e) {
+            throw new IllegalStateException("The transaction the executor opened for a DCB append with synchronous subscriptions can't hold the DCB read. " + e.getMessage(), e);
+        }
+    }
+
+    private static final String EXECUTOR_TO_USE = "Use an executor that opens a transaction on the event store's database with ReadConcern.SNAPSHOT and WriteConcern.MAJORITY, such as a SpringTransactionExecutor "
+            + "or a SpringReactiveTransactionExecutor on a transaction manager with those options called outside any transaction, or a NativeMongoTransactionExecutor called with no ClientSession bound.";
+
+    /**
      * Throws unless a conditional append on the store with {@code namespace}, running in the transaction {@code current},
      * may use {@code token}. A token read outside any caller's transaction may be used on the same namespace in any
      * transaction. A token read in a caller's transaction may be used only in that same transaction. A store calls it

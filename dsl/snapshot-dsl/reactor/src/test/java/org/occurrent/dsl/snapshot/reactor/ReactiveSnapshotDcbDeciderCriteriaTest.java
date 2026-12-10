@@ -27,6 +27,7 @@ import org.junit.jupiter.api.DisplayNameGenerator;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
+import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.application.service.reactor.dcb.GenericDcbApplicationService;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
@@ -37,16 +38,12 @@ import org.occurrent.dsl.snapshot.DcbSnapshotKeys;
 import org.occurrent.dsl.snapshot.Snapshot;
 import org.occurrent.dsl.snapshot.SnapshotOptions;
 import org.occurrent.dsl.snapshot.SnapshotPolicy;
-import org.occurrent.eventstore.api.dcb.DcbAppendCondition;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
-import org.occurrent.eventstore.api.dcb.DcbEventStream;
-import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
-import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
-import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.synchronous.reactor.SynchronousSubscriptionModel;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 
@@ -58,6 +55,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -119,6 +117,31 @@ class ReactiveSnapshotDcbDeciderCriteriaTest {
         assertThat(store.findLatest(key).blockOptional(TIMEOUT)).hasValueSatisfying(snapshot -> assertThat(snapshot.state()).isEqualTo("inside"));
     }
 
+    @Test
+    void a_synchronous_subscription_over_the_in_memory_store_is_dispatched_to_with_no_transaction() {
+        InMemoryEventStore eventStore = new InMemoryEventStore();
+        SynchronousSubscriptionModel subscriptions = new SynchronousSubscriptionModel();
+        List<CloudEvent> seenBySubscription = new CopyOnWriteArrayList<>();
+        subscriptions.subscribe("names", event -> {
+            seenBySubscription.add(event);
+            return Mono.empty();
+        });
+        var service = new ReactiveSnapshotDcbDeciderApplicationService<>(GenericDcbApplicationService.builder(new ReactiveEventStore(eventStore), converter)
+                .tagGenerator((DomainEvent event) -> Set.of(TAG))
+                .synchronousSubscriptions(subscriptions)
+                .transactionExecutor(ReactiveTransactionExecutor.noTransaction())
+                .build());
+        var spec = ReactiveSnapshotDcbDecider.from(recordingDecider(new ArrayList<>()), store, SnapshotOptions.of(1, SnapshotPolicy.always()));
+
+        Throwable thrown = service.execute(true, spec).then(Mono.<Throwable>empty()).onErrorResume(Mono::just).block(TIMEOUT);
+
+        assertAll(
+                () -> assertThat(thrown).as("what execute threw, since only a MongoDB store needs an executor that opens a transaction").isNull(),
+                () -> assertThat(eventStore.read(criteria).events()).as("events in the boundary").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1)
+        );
+    }
+
     private ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> serviceWithSeededBoundary() {
         InMemoryEventStore eventStore = new InMemoryEventStore();
         DomainEvent seed = new NameDefined(UUID.randomUUID().toString(), time, "name", "seed");
@@ -149,27 +172,5 @@ class ReactiveSnapshotDcbDeciderCriteriaTest {
             }
         };
         return DcbDecider.from(decider, command -> criteria, event -> Set.of(TAG));
-    }
-
-    private record ReactiveEventStore(InMemoryEventStore delegate) implements DcbEventStore, DcbAppendConfirmation {
-        @Override
-        public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
-            return Mono.fromSupplier(() -> delegate.read(criteria, options));
-        }
-
-        @Override
-        public Mono<DcbAppendResult> append(List<CloudEvent> events) {
-            return Mono.fromSupplier(() -> delegate.append(events));
-        }
-
-        @Override
-        public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
-            return Mono.fromSupplier(() -> delegate.append(events, condition));
-        }
-
-        @Override
-        public Mono<Boolean> isConfirmed(DcbAppendResult result) {
-            return Mono.fromSupplier(() -> delegate.isConfirmed(result));
-        }
     }
 }

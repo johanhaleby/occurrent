@@ -29,6 +29,7 @@ import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.internal.DcbSynchronousDispatchTransaction;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
@@ -199,7 +200,9 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                     ? transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
                             // Before the read, so a run after the stand-in doesn't run the domain function again
                             ? Mono.<Result<E>>empty()
-                            : readAndDecide.apply(scope).flatMap(decision -> appendAndDispatch.apply(decision, scope.openedTransaction()))))
+                            // The store's check runs before the read, so a refusal reserves no positions
+                            : (eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction()) : Mono.<Void>empty())
+                            .then(readAndDecide.apply(scope)).flatMap(decision -> appendAndDispatch.apply(decision, scope.openedTransaction()))))
                     : readAndDecide.apply(NO_EXECUTOR).flatMap(decision -> appendAndDispatch.apply(decision, false));
             // Nothing says a transaction of this attempt undid the write, so running the command again could write the events twice. The retry must not see this.
             return attempt.onErrorResume(failureAfterWrite::isHeldAfter, failure -> Mono.empty())
@@ -378,6 +381,12 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         /**
          * Set the {@link ReactiveTransactionExecutor} spanning the append and synchronous subscription handlers
          * (defaults to {@link ReactiveTransactionExecutor#noTransaction()}).
+         * <p>
+         * Over a MongoDB event store, an execute that dispatches to synchronous subscriptions fails with
+         * {@link IllegalStateException} before it reads unless this executor opens the transaction the append runs in,
+         * on the event store's database, with {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}. So
+         * {@link ReactiveTransactionExecutor#noTransaction()} and an executor that joins a transaction the caller opened
+         * are refused there, since a handler that throws couldn't roll the append back.
          */
         public Builder<E> transactionExecutor(ReactiveTransactionExecutor transactionExecutor) {
             this.transactionExecutor = Objects.requireNonNull(transactionExecutor, "transactionExecutor cannot be null");

@@ -18,6 +18,9 @@ package org.occurrent.dsl.snapshot.blocking;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import org.bson.Document;
@@ -100,7 +103,7 @@ class SnapshotDcbDeciderOnShardedClusterTest {
         assertThat(mongoClient.getDatabase(database).runCommand(new Document("hello", 1)).get("msg"))
                 .as("The container must be a mongos, or nothing below tests the sharded case").isEqualTo("isdbgrid");
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, database);
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        transactionManager = new MongoTransactionManager(databaseFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)

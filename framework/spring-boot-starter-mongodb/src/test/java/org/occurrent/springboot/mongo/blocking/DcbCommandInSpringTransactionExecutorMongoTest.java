@@ -17,12 +17,10 @@
 package org.occurrent.springboot.mongo.blocking;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
-import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -122,12 +120,7 @@ class DcbCommandInSpringTransactionExecutorMongoTest {
     void create_event_store() {
         String databaseName = "dcb-command-in-executor-" + UUID.randomUUID();
         mongoClient = MongoClients.create(new ConnectionString(mongoDBContainer.getReplicaSetUrl()));
-        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName) {
-            @Override
-            public ClientSession getSession(ClientSessionOptions options) {
-                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
-            }
-        };
+        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
         transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         mongoTemplate = new MongoTemplate(databaseFactory);
         mongoTemplate.createCollection("domain-writes");
@@ -205,42 +198,42 @@ class DcbCommandInSpringTransactionExecutorMongoTest {
 
     @ParameterizedTest
     @ValueSource(ints = {TransactionDefinition.PROPAGATION_SUPPORTS, TransactionDefinition.PROPAGATION_NOT_SUPPORTED, TransactionDefinition.PROPAGATION_NEVER})
-    void a_write_the_domain_function_makes_before_it_throws_rolls_back_with_the_session_an_executor_that_opens_no_transaction_binds(int executorsPropagation) {
-        String domainWrite = UUID.randomUUID().toString();
-        var failure = new IllegalStateException("domain failure");
+    void a_command_on_an_executor_that_opens_no_transaction_is_refused_before_the_domain_function_runs(int executorsPropagation) {
+        var decisions = new AtomicInteger();
         var service = service(eventStore, executorsPropagation);
 
         Throwable thrown = catchThrowable(() -> service.execute(DcbCriteria.tags(tag), events -> {
-            mongoTemplate.insert(new Document("_id", domainWrite), "domain-writes");
-            throw failure;
+            decisions.incrementAndGet();
+            return List.of(new NameWasChanged(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "changed"));
         }));
 
         assertAll(
-                () -> assertThat(thrown).as("what reached the caller").isSameAs(failure),
-                () -> assertThat(mongoTemplate.count(Query.query(Criteria.where("_id").is(domainWrite)), "domain-writes"))
-                        .as("domain writes stored").isZero()
+                () -> assertThat(thrown).as("what reached the caller").isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs its transaction executor to open the transaction the append runs in"),
+                () -> assertThat(decisions).as("domain function runs").hasValue(0),
+                () -> assertThat(eventStore.read(DcbCriteria.tags(tag)).events()).as("events stored").isEmpty()
         );
     }
 
     @Test
-    void a_write_the_domain_function_makes_before_it_throws_rolls_back_on_propagation_not_supported_in_the_callers_transaction_and_the_caller_still_commits() {
-        String domainWrite = UUID.randomUUID().toString();
+    void a_command_on_propagation_not_supported_in_the_callers_transaction_is_refused_before_the_domain_function_runs_and_the_caller_still_commits() {
         String callersWrite = UUID.randomUUID().toString();
-        var failure = new IllegalStateException("domain failure");
+        var decisions = new AtomicInteger();
         var service = service(eventStore, TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
 
         Throwable thrown = new TransactionTemplate(transactionManager).execute(status -> {
             mongoTemplate.insert(new Document("_id", callersWrite), "domain-writes");
             return catchThrowable(() -> service.execute(DcbCriteria.tags(tag), events -> {
-                mongoTemplate.insert(new Document("_id", domainWrite), "domain-writes");
-                throw failure;
+                decisions.incrementAndGet();
+                return List.of(new NameWasChanged(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "changed"));
             }));
         });
 
         assertAll(
-                () -> assertThat(thrown).as("what reached the caller").isSameAs(failure),
-                () -> assertThat(mongoTemplate.count(Query.query(Criteria.where("_id").is(domainWrite)), "domain-writes"))
-                        .as("domain writes stored").isZero(),
+                () -> assertThat(thrown).as("what reached the caller").isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs its transaction executor to open the transaction the append runs in"),
+                () -> assertThat(decisions).as("domain function runs").hasValue(0),
+                () -> assertThat(eventStore.read(DcbCriteria.tags(tag)).events()).as("events stored").isEmpty(),
                 () -> assertThat(mongoTemplate.count(Query.query(Criteria.where("_id").is(callersWrite)), "domain-writes"))
                         .as("caller's writes stored").isOne()
         );

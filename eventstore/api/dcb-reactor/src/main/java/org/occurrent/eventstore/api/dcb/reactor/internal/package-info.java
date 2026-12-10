@@ -15,9 +15,9 @@
  */
 
 /**
- * Internal types a reactive DCB catch-up subscription reads the event store through. These are {@code public} only
- * because the event stores and the catch-up subscription models live in separate modules. They are not part of the
- * public API and may change or be removed at any time. End users work with
+ * Internal types a reactive DCB catch-up subscription and the reactive DCB application service use the event store
+ * through. These are {@code public} only because the event stores and the modules that use them live in separate
+ * modules. They are not part of the public API and may change or be removed at any time. End users work with
  * {@code org.occurrent.eventstore.api.dcb.reactor} and never reference this package.
  */
 @NullMarked

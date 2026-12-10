@@ -61,6 +61,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
@@ -151,6 +152,8 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".markerversions");
         mongoClient = MongoClients.create(connectionString);
         databaseName = requireNonNull(connectionString.getDatabase());
+        // A session Spring binds to a scope without a transaction starts its transaction at the session's defaults, and a
+        // DCB read in it needs read concern snapshot
         databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
             @Override
             public Mono<ClientSession> getSession(ClientSessionOptions options) {
@@ -500,18 +503,22 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_and_rolls_back_an_append_in_the_scope() {
+    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_binds_nothing_and_keeps_an_append_in_the_scope_when_the_scope_throws() {
         append("before", DEPOSITED, ACCOUNT_A);
         AtomicReference<DcbEventStream> read = new AtomicReference<>();
+        AtomicReference<List<TransactionSynchronization>> registeredAfterRead = new AtomicReference<>();
 
         Throwable failure = errorOf(inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
                 .doOnNext(read::set)
+                .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
+                .doOnNext(registeredAfterRead::set)
                 .then(eventStore.append(List.of(taggedEvent("own", DEPOSITED, ACCOUNT_A))))
                 .then(Mono.error(new IllegalStateException("scope fails after the append")))));
 
         assertThat(failure).hasMessage("scope fails after the append");
-        assertThat(read.get().markerVersions()).isPresent();
-        assertThat(eventStore.read(BOUNDARY_A).block().events()).as("the append joined the session transaction the read bound, which rolled back").extracting(CloudEvent::getId).containsExactly("before");
+        assertThat(read.get().markerVersions()).as("versions of the read").isPresent();
+        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isEmpty();
+        assertThat(eventStore.read(BOUNDARY_A).block().events()).as("the append ran in the store's own transaction, which the failing scope doesn't undo").extracting(CloudEvent::getId).containsExactly("before", "own");
     }
 
     @Test
@@ -530,12 +537,13 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reads_through_the_session_a_first_read_bound_in_a_scope_without_a_transaction_and_reports_no_marker_versions_so_a_second_append_sees_the_first() {
+    void reads_through_a_session_bound_in_a_scope_without_a_transaction_and_reports_no_marker_versions_so_a_second_append_sees_the_first() {
         append("before", DEPOSITED, ACCOUNT_A);
         AtomicReference<DcbEventStream> second = new AtomicReference<>();
         DcbReadOptions confirming = DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving();
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, confirming)
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
+                .then(eventStore.read(BOUNDARY_A, confirming))
                 .flatMap(first -> eventStore.append(List.of(taggedEvent("first", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(BOUNDARY_A, first.consistencyToken())))
                 .then(eventStore.read(BOUNDARY_A, confirming))
                 .doOnNext(second::set)
@@ -551,7 +559,8 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         append("before", DEPOSITED, ACCOUNT_A);
         AtomicReference<DcbEventStream> withoutMark = new AtomicReference<>();
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
+                .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving()))
                 .then(eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A))))
                 .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
                 .doOnNext(withoutMark::set))
@@ -565,7 +574,8 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     void appends_conditioned_on_a_versioned_read_without_the_confirmation_mark_in_a_session_already_bound_after_an_append_in_that_session() {
         append("before", DEPOSITED, ACCOUNT_A);
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
+                .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving()))
                 .then(eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A))))
                 .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
                 .flatMap(read -> eventStore.append(List.of(taggedEvent("after read", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(BOUNDARY_A, read.consistencyToken()))))
@@ -575,19 +585,19 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reports_marker_versions_for_a_read_without_the_confirmation_mark_in_a_session_a_plain_read_bound_that_the_store_has_not_written_in() {
+    void reports_marker_versions_for_a_read_without_the_confirmation_mark_in_a_session_bound_to_the_synchronization_that_the_store_has_not_written_in() {
         append("before", DEPOSITED, ACCOUNT_A);
         AtomicReference<DcbEventStream> withoutMark = new AtomicReference<>();
-        AtomicReference<Object> sessionBoundByPlainRead = new AtomicReference<>();
+        AtomicReference<Object> boundSession = new AtomicReference<>();
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A)
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
                 .then(TransactionSynchronizationManager.forCurrentTransaction().map(manager -> Optional.ofNullable(manager.getResource(databaseFactory))))
-                .doOnNext(session -> sessionBoundByPlainRead.set(session.orElse(null)))
+                .doOnNext(session -> boundSession.set(session.orElse(null)))
                 .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
                 .doOnNext(withoutMark::set))
                 .block();
 
-        assertThat(sessionBoundByPlainRead.get()).as("session bound for the store's database factory by the plain read, or this proves nothing about a bound session").isNotNull();
+        assertThat(boundSession.get()).as("session bound for the store's database factory by the template command, or this proves nothing about a bound session").isNotNull();
         assertThat(withoutMark.get().markerVersions()).as("versions of a read in a session the store never wrote in").isNotEmpty();
         assertThat(withoutMark.get().events()).extracting(CloudEvent::getId).containsExactly("before");
     }
@@ -598,7 +608,8 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         DcbMarkerVersions saved = eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()).block().markerVersions().orElseThrow();
         AtomicReference<Throwable> refusal = new AtomicReference<>();
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
+                .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving()))
                 .then(eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A))))
                 .then(errorSignalOf(eventStore.read(BOUNDARY_A, DcbReadOptions.afterVersions(saved))))
                 .doOnNext(refusal::set))
@@ -612,20 +623,20 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reports_no_marker_versions_for_a_read_with_the_confirmation_mark_in_a_session_a_plain_read_bound_that_the_store_has_not_written_in() {
+    void reports_no_marker_versions_for_a_read_with_the_confirmation_mark_in_a_session_bound_to_the_synchronization_that_the_store_has_not_written_in() {
         // Passes with or without the record of the store's writes, since a read with the mark gets no versions in any bound session
         append("before", DEPOSITED, ACCOUNT_A);
         AtomicReference<DcbEventStream> withMark = new AtomicReference<>();
-        AtomicReference<Object> sessionBoundByPlainRead = new AtomicReference<>();
+        AtomicReference<Object> boundSession = new AtomicReference<>();
 
-        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A)
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
                 .then(TransactionSynchronizationManager.forCurrentTransaction().map(manager -> Optional.ofNullable(manager.getResource(databaseFactory))))
-                .doOnNext(session -> sessionBoundByPlainRead.set(session.orElse(null)))
+                .doOnNext(session -> boundSession.set(session.orElse(null)))
                 .then(eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving()))
                 .doOnNext(withMark::set))
                 .block();
 
-        assertThat(sessionBoundByPlainRead.get()).as("session bound for the store's database factory by the plain read, or this proves nothing about a bound session").isNotNull();
+        assertThat(boundSession.get()).as("session bound for the store's database factory by the template command, or this proves nothing about a bound session").isNotNull();
         assertThat(withMark.get().markerVersions()).as("versions of a read with the mark in a bound session").isEmpty();
         assertThat(withMark.get().events()).extracting(CloudEvent::getId).containsExactly("before");
     }
@@ -771,7 +782,7 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         });
         AtomicReference<DcbEventStream> withoutMark = new AtomicReference<>();
 
-        inScopeWithoutTransaction(store.read(BOUNDARY_A)
+        inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
                 .then(store.append(List.of(taggedEvent("cancelled", DEPOSITED, ACCOUNT_A))).takeUntilOther(inserted.asMono()))
                 .then(store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
                 .doOnNext(withoutMark::set))
@@ -829,28 +840,70 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void binds_a_session_to_the_synchronization_for_a_read_with_the_confirmation_mark_when_resuming_from_marker_versions_is_turned_off() {
+    void reads_a_versioned_read_with_the_confirmation_mark_without_binding_a_session_to_the_synchronization_when_resuming_from_marker_versions_is_turned_off() {
         ReactorMongoEventStore notResuming = storeOver(config -> config.resumeFromMarkerVersions(false));
+        notResuming.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A))).block();
+        AtomicReference<DcbEventStream> withMark = new AtomicReference<>();
         AtomicReference<List<TransactionSynchronization>> registeredAfterRead = new AtomicReference<>();
 
         inScopeWithoutTransaction(notResuming.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
+                .doOnNext(withMark::set)
                 .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
                 .doOnNext(registeredAfterRead::set))
                 .block();
 
-        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isNotEmpty();
+        assertThat(withMark.get().markerVersions()).isEmpty();
+        assertThat(withMark.get().events()).extracting(CloudEvent::getId).containsExactly("before");
+        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isEmpty();
     }
 
     @Test
-    void binds_a_session_to_the_synchronization_for_a_read_with_the_confirmation_mark_for_match_all_criteria() {
+    void reads_a_versioned_read_with_the_confirmation_mark_without_binding_a_session_to_the_synchronization_for_match_all_criteria() {
+        append("before", DEPOSITED, ACCOUNT_A);
+        AtomicReference<DcbEventStream> withMark = new AtomicReference<>();
         AtomicReference<List<TransactionSynchronization>> registeredAfterRead = new AtomicReference<>();
 
         inScopeWithoutTransaction(eventStore.read(DcbCriteria.all(), DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
+                .doOnNext(withMark::set)
                 .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
                 .doOnNext(registeredAfterRead::set))
                 .block();
 
-        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isNotEmpty();
+        assertThat(withMark.get().markerVersions()).isEmpty();
+        assertThat(withMark.get().events()).extracting(CloudEvent::getId).containsExactly("before");
+        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isEmpty();
+    }
+
+    @Test
+    void runs_a_read_without_versions_exists_and_count_without_binding_a_session_to_the_synchronization() {
+        append("before", DEPOSITED, ACCOUNT_A);
+        AtomicReference<DcbEventStream> read = new AtomicReference<>();
+        AtomicReference<List<TransactionSynchronization>> registeredAfterRead = new AtomicReference<>();
+        AtomicReference<Boolean> exists = new AtomicReference<>();
+        AtomicReference<List<TransactionSynchronization>> registeredAfterExists = new AtomicReference<>();
+        AtomicReference<Long> count = new AtomicReference<>();
+        AtomicReference<List<TransactionSynchronization>> registeredAfterCount = new AtomicReference<>();
+
+        inScopeWithoutTransaction(eventStore.read(BOUNDARY_A)
+                .doOnNext(read::set)
+                .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
+                .doOnNext(registeredAfterRead::set)
+                .then(eventStore.exists(BOUNDARY_A))
+                .doOnNext(exists::set)
+                .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
+                .doOnNext(registeredAfterExists::set)
+                .then(eventStore.count(BOUNDARY_A))
+                .doOnNext(count::set)
+                .then(TransactionSynchronizationManager.forCurrentTransaction().map(TransactionSynchronizationManager::getSynchronizations))
+                .doOnNext(registeredAfterCount::set))
+                .block();
+
+        assertThat(read.get().events()).extracting(CloudEvent::getId).containsExactly("before");
+        assertThat(registeredAfterRead.get()).as("synchronizations registered for a session bound by the read").isEmpty();
+        assertThat(exists.get()).as("exists").isTrue();
+        assertThat(registeredAfterExists.get()).as("synchronizations registered for a session bound by exists").isEmpty();
+        assertThat(count.get()).as("count").isEqualTo(1);
+        assertThat(registeredAfterCount.get()).as("synchronizations registered for a session bound by count").isEmpty();
     }
 
     @Test
@@ -860,7 +913,8 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
         long startedAt = System.nanoTime();
 
         // toFuture subscribes without the scope's context, so the concurrent append runs outside the bound session
-        Throwable thrown = errorOf(inScopeWithoutTransaction(eventStore.read(BOUNDARY_A, confirming)
+        Throwable thrown = errorOf(inScopeWithoutTransaction(bindASessionThroughAPlainTemplateCommand()
+                .then(eventStore.read(BOUNDARY_A, confirming))
                 .flatMap(read -> Mono.fromFuture(() -> eventStore.append(List.of(taggedEvent("concurrent", DEPOSITED, ACCOUNT_A))).toFuture())
                         .then(eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(BOUNDARY_A, read.consistencyToken()))))));
 
@@ -1104,6 +1158,12 @@ class ReactorMongoEventStoreDcbMarkerVersionsTest {
 
     private <T> Mono<T> inScopeWithoutTransaction(Mono<T> body) {
         return TransactionalOperator.create(transactionManager, new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_SUPPORTS)).transactional(body);
+    }
+
+    private Mono<Boolean> bindASessionThroughAPlainTemplateCommand() {
+        ReactiveMongoTemplate template = new ReactiveMongoTemplate(databaseFactory);
+        template.setSessionSynchronization(SessionSynchronization.ALWAYS);
+        return template.exists(new Query(), EVENTS);
     }
 
     private <T> T inCallerTransaction(Supplier<Mono<T>> body) {

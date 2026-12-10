@@ -55,6 +55,7 @@ import org.occurrent.eventstore.api.dcb.DcbSnapshotInvalidException;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -103,6 +104,7 @@ import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 class ReactiveSnapshotDcbDeciderApplicationServiceTest {
 
     private static final String ACCOUNT = "acct";
+    private static final String EXECUTOR_MUST_OPEN = "needs its transaction executor to open the transaction the append runs in";
 
     @Container
     private static final MongoDBContainer mongoDBContainer =
@@ -112,6 +114,8 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
     private ReactorMongoEventStore eventStore;
+    // A synchronous subscription without a transaction runs only on a store that doesn't ask for one the executor opened
+    private ReactiveEventStore inMemoryEventStore;
     private CloudEventConverter<DomainEvent> converter;
     private DcbApplicationService<DomainEvent> applicationService;
     private ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service;
@@ -156,6 +160,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 .eventStoreCapabilities(STREAM, DCB)
                 .build();
         eventStore = new ReactorMongoEventStore(mongoTemplate, config);
+        inMemoryEventStore = new ReactiveEventStore(new InMemoryEventStore());
         converter = new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), URI.create("urn:test")).idMapper(DomainEvent::eventId).build();
         applicationService = new GenericDcbApplicationService<>(eventStore, converter, (DomainEvent event) -> Set.of(tag()), GenericDcbApplicationService.defaultRetry());
         service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationService);
@@ -365,14 +370,14 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 return true;
             }
         };
-        var dispatchingService = new ReactiveSnapshotDcbDeciderApplicationService<>(GenericDcbApplicationService.builder(eventStore, converter)
+        var dispatchingService = new ReactiveSnapshotDcbDeciderApplicationService<>(GenericDcbApplicationService.builder(inMemoryEventStore, converter)
                 .tagGenerator((DomainEvent event) -> Set.of(tag()))
                 .synchronousSubscriptions(refusingDispatcher)
                 .transactionExecutor(ReactiveTransactionExecutor.noTransaction())
                 .build());
         AtomicInteger decideCount = new AtomicInteger();
         var account = ReactiveSnapshotDcbDecider.from(DcbDecider.from(decideCounting(countingDecider(evolveCount, time), decideCount), command -> criteria(), event -> Set.of(tag())), store, SnapshotOptions.of(1, SnapshotPolicy.always()));
-        seed();
+        seed(inMemoryEventStore);
         dispatchingService.execute(new Define("A"), account).block(TIMEOUT);
         decideCount.set(0);
         refuseAfterAppend.set(true);
@@ -383,7 +388,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 () -> assertThat(thrown).isSameAs(refusal),
                 () -> assertThat(decideCount.get()).as("times the command was decided").isEqualTo(1),
                 // The seed, A and the one B that committed before the refusal
-                () -> assertThat(requireNonNull(eventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
+                () -> assertThat(requireNonNull(inMemoryEventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
                 // The refusal escapes before the snapshot is saved, so the one from A is left in place
                 () -> assertThat(store.findLatest(key).blockOptional().orElseThrow().state()).isEqualTo("A")
         );
@@ -392,7 +397,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
     @Test
     void a_refusal_marked_by_another_service_in_a_subscription_reaches_the_caller_and_the_command_is_not_run_a_second_time() {
         // The subscription calls a second service whose read is refused, so the refusal it lets through is marked for that service's function
-        ControlledStore refusingStore = new ControlledStore(eventStore);
+        ControlledStore refusingStore = new ControlledStore(inMemoryEventStore);
         refusingStore.refuseEveryRead = true;
         var otherService = new GenericDcbApplicationService<>(refusingStore, converter, (DomainEvent event) -> Set.of(tag()), GenericDcbApplicationService.defaultRetry());
         AtomicBoolean callOtherService = new AtomicBoolean();
@@ -414,7 +419,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 return true;
             }
         };
-        var recordingService = new FunctionRecordingService(GenericDcbApplicationService.builder(eventStore, converter)
+        var recordingService = new FunctionRecordingService(GenericDcbApplicationService.builder(inMemoryEventStore, converter)
                 .tagGenerator((DomainEvent event) -> Set.of(tag()))
                 .synchronousSubscriptions(dispatcherCallingOtherService)
                 .transactionExecutor(ReactiveTransactionExecutor.noTransaction())
@@ -422,7 +427,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
         var dispatchingService = new ReactiveSnapshotDcbDeciderApplicationService<>(recordingService);
         AtomicInteger decideCount = new AtomicInteger();
         var account = ReactiveSnapshotDcbDecider.from(DcbDecider.from(decideCounting(countingDecider(evolveCount, time), decideCount), command -> criteria(), event -> Set.of(tag())), store, SnapshotOptions.of(1, SnapshotPolicy.always()));
-        seed();
+        seed(inMemoryEventStore);
         dispatchingService.execute(new Define("A"), account).block(TIMEOUT);
         decideCount.set(0);
         callOtherService.set(true);
@@ -437,7 +442,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                         () -> assertThat(refused.isBeforeAppendOf(otherServicesFunction)).as("marked for the other service's function").isTrue())),
                 () -> assertThat(decideCount.get()).as("times the command was decided").isEqualTo(1),
                 // The seed, A and the one B that committed before the other service's refusal
-                () -> assertThat(requireNonNull(eventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
+                () -> assertThat(requireNonNull(inMemoryEventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
                 // The refusal escapes before the snapshot is saved, so the one from A is left in place
                 () -> assertThat(store.findLatest(key).blockOptional().orElseThrow().state()).isEqualTo("A")
         );
@@ -624,7 +629,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 return true;
             }
         };
-        var recordingService = new FunctionRecordingService(GenericDcbApplicationService.builder(eventStore, converter)
+        var recordingService = new FunctionRecordingService(GenericDcbApplicationService.builder(inMemoryEventStore, converter)
                 .tagGenerator((DomainEvent event) -> Set.of(tag()))
                 .synchronousSubscriptions(dispatcherWithoutEffect)
                 .transactionExecutor(raisingAfterTheAction)
@@ -632,7 +637,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
         var executorService = new ReactiveSnapshotDcbDeciderApplicationService<>(recordingService);
         AtomicInteger decideCount = new AtomicInteger();
         var account = ReactiveSnapshotDcbDecider.from(DcbDecider.from(decideCounting(countingDecider(evolveCount, time), decideCount), command -> criteria(), event -> Set.of(tag())), store, SnapshotOptions.of(1, SnapshotPolicy.always()));
-        seed();
+        seed(inMemoryEventStore);
         executorService.execute(new Define("A"), account).block(TIMEOUT);
         decideCount.set(0);
         refuseAfterTheAction.set(true);
@@ -645,9 +650,59 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
                 () -> assertThat(recordingService.given).as("functions given to the service by the execute").hasSize(1).noneMatch(refusal::isBeforeAppendOf),
                 () -> assertThat(decideCount.get()).as("times the command was decided").isEqualTo(1),
                 // The seed, A and the one B that committed before the refusal
-                () -> assertThat(requireNonNull(eventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
+                () -> assertThat(requireNonNull(inMemoryEventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary").hasSize(3),
                 // The refusal escapes before the snapshot is saved, so the one from A is left in place
                 () -> assertThat(store.findLatest(key).blockOptional().orElseThrow().state()).isEqualTo("A")
+        );
+    }
+
+    @Test
+    void a_custom_executor_that_opens_no_transaction_is_refused_before_the_command_reads_over_the_mongodb_store() {
+        AtomicInteger actionsRun = new AtomicInteger();
+        ReactiveTransactionExecutor runningTheActionWithoutATransaction = new ReactiveTransactionExecutor() {
+            @Override
+            public <T> Mono<T> inTransaction(Supplier<Mono<T>> action) {
+                return Mono.defer(() -> {
+                    actionsRun.incrementAndGet();
+                    return action.get();
+                });
+            }
+        };
+        ReactiveSynchronousEventDispatcher dispatcherWithoutEffect = new ReactiveSynchronousEventDispatcher() {
+
+            @Override
+            public WriteCheck beforeWrite() {
+                return WriteCheck.NONE;
+            }
+
+            @Override
+            public Mono<Void> dispatch(List<CloudEvent> writtenCloudEvents, boolean transactional) {
+                return Mono.empty();
+            }
+
+            @Override
+            public boolean hasSubscriptions() {
+                return true;
+            }
+        };
+        var recordingService = new FunctionRecordingService(GenericDcbApplicationService.builder(eventStore, converter)
+                .tagGenerator((DomainEvent event) -> Set.of(tag()))
+                .synchronousSubscriptions(dispatcherWithoutEffect)
+                .transactionExecutor(runningTheActionWithoutATransaction)
+                .build());
+        var executorService = new ReactiveSnapshotDcbDeciderApplicationService<>(recordingService);
+        AtomicInteger decideCount = new AtomicInteger();
+        var account = ReactiveSnapshotDcbDecider.from(DcbDecider.from(decideCounting(countingDecider(evolveCount, time), decideCount), command -> criteria(), event -> Set.of(tag())), store, SnapshotOptions.of(1, SnapshotPolicy.always()));
+        seed();
+
+        Throwable thrown = catchThrowable(() -> executorService.execute(new Define("A"), account).block(TIMEOUT));
+
+        assertAll(
+                () -> assertThat(thrown).as("what reached the caller, since the executor ran the action in no transaction of its own").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(actionsRun.get()).as("actions the executor ran, the refusal being the first thing in it").isEqualTo(1),
+                () -> assertThat(decideCount.get()).as("times the command was decided").isZero(),
+                () -> assertThat(requireNonNull(eventStore.read(criteria()).block(TIMEOUT)).events()).as("events in the boundary, only the seed").hasSize(1),
+                () -> assertThat(store.findLatest(key).blockOptional()).as("the snapshot saved").isEmpty()
         );
     }
 
@@ -934,7 +989,12 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
     }
 
     private void seed() {
-        appendOutOfBand(new NameDefined(UUID.randomUUID().toString(), time, "name", "seed"));
+        seed(eventStore);
+    }
+
+    private void seed(DcbEventStore into) {
+        List<Tag> tags = List.of(tag());
+        into.append(converter.toCloudEvents(List.of(new NameDefined(UUID.randomUUID().toString(), time, "name", "seed"))).stream().map(ce -> DcbCloudEvents.withTags(ce, tags)).toList()).block();
     }
 
     private List<String> logged(Level level) {
@@ -1108,10 +1168,12 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
         volatile boolean refuseEveryRead;
         volatile boolean reportsVersions = true;
         volatile boolean confirms = true;
-        private final ReactorMongoEventStore delegate;
+        private final DcbEventStore delegate;
+        private final DcbAppendConfirmation confirmation;
 
-        ControlledStore(ReactorMongoEventStore delegate) {
+        <S extends DcbEventStore & DcbAppendConfirmation> ControlledStore(S delegate) {
             this.delegate = delegate;
+            this.confirmation = delegate;
         }
 
         @Override
@@ -1144,7 +1206,7 @@ class ReactiveSnapshotDcbDeciderApplicationServiceTest {
 
         @Override
         public Mono<Boolean> isConfirmed(DcbAppendResult appendResult) {
-            return confirms ? delegate.isConfirmed(appendResult) : Mono.just(false);
+            return confirms ? confirmation.isConfirmed(appendResult) : Mono.just(false);
         }
     }
 }
