@@ -16,14 +16,22 @@
 
 package org.occurrent.subscription.api.blocking.internal;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.occurrent.subscription.CatchupThenLiveOptions;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -64,6 +72,30 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 @Timeout(60)
 class BlockingHandoverAskKindTest {
 
+    private final ch.qos.logback.classic.Logger handoverLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(BlockingHandover.class);
+    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private Level levelBefore;
+    private boolean additiveBefore;
+
+    // logback-test.xml turns every logger off, so the handover's is turned on here and kept off the console
+    @BeforeEach
+    void captureLog() {
+        levelBefore = handoverLog.getLevel();
+        additiveBefore = handoverLog.isAdditive();
+        handoverLog.setLevel(Level.INFO);
+        handoverLog.setAdditive(false);
+        logged.start();
+        handoverLog.addAppender(logged);
+    }
+
+    @AfterEach
+    void releaseLog() {
+        handoverLog.detachAppender(logged);
+        logged.stop();
+        handoverLog.setAdditive(additiveBefore);
+        handoverLog.setLevel(levelBefore);
+    }
+
     enum Kind {CATCH_UP, GO_LIVE}
 
     enum Askers {ONE_FOLD, TWO_FOLDS_ON_TWO_THREADS}
@@ -94,6 +126,9 @@ class BlockingHandoverAskKindTest {
     }
 
     enum Run {ASKED, DIRECT}
+
+    // Whether the replay and the recovery drain throw two exception objects or one shared cached object
+    enum Thrown {DISTINCT, ONE_SHARED}
 
     // The oracle reads the parameters, never the row
     record Batch(Kind first, Kind second, Askers askers, Stop stop, boolean lookupThrows, Start start) {
@@ -393,6 +428,45 @@ class BlockingHandoverAskKindTest {
                 () -> assertThat(fixture.t.refusesPermanently()).as("T refuses for good").isTrue());
     }
 
+    // Ended as the drain's failure, the run reports it and makes it the latest failure, which refuses an ask made before
+    // it. Ended as a stop instead, it logs that it records no failure and the ask made after the stop replays on a T
+    // that refuses for good
+    @ParameterizedTest(name = "replay and drain throw {0} exception objects")
+    @EnumSource(Thrown.class)
+    void an_asked_catch_up_whose_drain_after_a_stop_throws_ends_as_that_failure_and_refuses_an_ask_made_after_the_stop(Thrown thrown) {
+        // Given
+        RuntimeException replayThrows = new IllegalStateException("thrown by the replay");
+        RuntimeException drainThrows = thrown == Thrown.ONE_SHARED ? replayThrows : new IllegalStateException("thrown by the drain");
+        Trap drainTrap = new Trap(Point.DRAIN_DELIVERY_OF_A_BUFFERED_PAYLOAD, false, true, drainThrows);
+        Fixture fixture = new Fixture(new Trap(Point.FIRST_HAS_NEXT, false, true, replayThrows), drainTrap, Start.LIVE);
+        Gate replayStarted = new Gate();
+        fixture.history.replayStartedGate = replayStarted;
+        fixture.askFromOneFold(List.of(Kind.CATCH_UP));
+        fixture.runners.startHeld();
+        replayStarted.awaitReached();
+        assertThat(fixture.t.acceptReportingDelivery("L1")).as("L1 buffered during the asked replay").isTrue();
+        fixture.t.stopIfNotCatchingUp();
+        fixture.askFromOneFold(List.of(Kind.CATCH_UP));
+
+        // When
+        replayStarted.release();
+        fixture.runners.joinAll();
+
+        // Then
+        List<ILoggingEvent> events = List.copyOf(logged.list);
+        assertAll(
+                drainTrap::awaitReached,
+                () -> assertThat(fixture.t.refusesPermanently()).as("T refuses for good").isTrue(),
+                () -> assertThat(events).as("logged events saying a run records no failure")
+                        .noneMatch(event -> event.getFormattedMessage().contains("records no failure")),
+                () -> assertThat(events).as("ERROR events reporting a failed asked run with the drain's throw attached")
+                        .filteredOn(event -> event.getLevel() == Level.ERROR
+                                && event.getFormattedMessage().contains("failed. It ran for a call that fed a payload")
+                                && event.getThrowableProxy() instanceof ThrowableProxy proxy && proxy.getThrowable() == drainThrows)
+                        .hasSize(1),
+                () -> assertThat(fixture.history.replaysStarted.get()).as("replays started, the asked one and none for the ask made after the stop").isEqualTo(1));
+    }
+
     @Test
     void a_caller_waiting_in_the_buffer_is_answered_when_the_drain_after_a_failed_replay_records_the_failure() {
         // Given
@@ -549,11 +623,18 @@ class BlockingHandoverAskKindTest {
         private final CountDownLatch reached = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
         private final AtomicBoolean sprung = new AtomicBoolean();
+        // Null throws a new exception
+        private final RuntimeException thrown;
 
         Trap(Point point, boolean holds, boolean throwsThere) {
+            this(point, holds, throwsThere, null);
+        }
+
+        Trap(Point point, boolean holds, boolean throwsThere, RuntimeException thrown) {
             this.point = point;
             this.holds = holds;
             this.throwsThere = throwsThere;
+            this.thrown = thrown;
         }
 
         static Trap none() {
@@ -569,7 +650,7 @@ class BlockingHandoverAskKindTest {
                 awaitLatch(released);
             }
             if (throwsThere) {
-                throw new IllegalStateException("thrown at " + here);
+                throw thrown == null ? new IllegalStateException("thrown at " + here) : thrown;
             }
         }
 

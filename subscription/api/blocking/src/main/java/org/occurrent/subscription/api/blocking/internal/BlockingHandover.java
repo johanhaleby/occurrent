@@ -1435,19 +1435,23 @@ public final class BlockingHandover<T, K> {
             Throwable failure = e;
             if (endsAsStop) {
                 // No failure is recorded for the throw, and the handover ends where a stop would have left it
+                boolean drainThrew = false;
                 if (deliverBuffer) {
                     try {
                         deliverBufferAndGoLive();
                     } catch (Throwable drainFailure) {
                         // The drain recorded its failure and refused every waiting caller in the lock section that ended
-                        // it, so the run ends with that failure
+                        // it, so the run ends with that failure. A flag records that the drain threw, since a view can
+                        // throw one shared exception object from both the replay and the drain. The comparison below
+                        // only keeps addSuppressed from suppressing an exception under itself
+                        drainThrew = true;
                         failure = drainFailure;
                         if (drainFailure != e) {
                             drainFailure.addSuppressed(e);
                         }
                     }
                 }
-                if (failure == e) {
+                if (!drainThrew) {
                     logThrownAfterStop(e);
                     return CatchUpOutcome.STOPPED;
                 }
