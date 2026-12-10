@@ -163,7 +163,7 @@ public class OccurrentMongoAutoConfiguration<E> {
     @ConditionalOnMissingBean(MongoTransactionManager.class)
     @ConditionalOnProperty(name = "occurrent.event-store.enabled", havingValue = "true", matchIfMissing = true)
     public MongoTransactionManager mongoTransactionManager(MongoDatabaseFactory dbFactory) {
-        return new CommitRetryingMongoTransactionManager(dbFactory, TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(WriteConcern.MAJORITY).build());
+        return new CommitRetryingMongoTransactionManager(dbFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
     }
 
     @Bean

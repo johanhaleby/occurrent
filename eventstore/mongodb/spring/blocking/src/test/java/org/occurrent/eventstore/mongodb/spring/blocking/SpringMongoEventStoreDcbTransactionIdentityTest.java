@@ -17,9 +17,16 @@
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandSucceededEvent;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +38,7 @@ import org.occurrent.eventstore.api.EventStoreCapability;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -38,6 +46,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -80,6 +89,7 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     private static final DcbCriteria BOUNDARY_A = DcbCriteria.tags(tag(ACCOUNT_A));
     private static final DcbCriteria BOUNDARY_B = DcbCriteria.tags(tag(ACCOUNT_B));
     private static final int TIMEOUT_SECONDS = 30;
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     @Container
     private static final MongoDBContainer mongoDBContainer =
@@ -89,6 +99,8 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
     private MongoClient client;
+    private SimpleMongoClientDatabaseFactory databaseFactory;
+    private final AtomicReference<Runnable> afterThePositionsAreReserved = new AtomicReference<>();
     private TransactionTemplate callersTransaction;
     private SpringMongoEventStore store;
     private SpringMongoEventStore storeOnAnotherCollection;
@@ -96,9 +108,19 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     @BeforeEach
     void create_the_event_stores() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
-        client = MongoClients.create(connectionString);
-        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(client, connectionString.getDatabase());
-        MongoTransactionManager transactionManager = new MongoTransactionManager(databaseFactory);
+        client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+                if (event.getCommandName().equals("findAndModify")) {
+                    Runnable action = afterThePositionsAreReserved.getAndSet(null);
+                    if (action != null) {
+                        action.run();
+                    }
+                }
+            }
+        }).build());
+        databaseFactory = new SimpleMongoClientDatabaseFactory(client, connectionString.getDatabase());
+        MongoTransactionManager transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         callersTransaction = new TransactionTemplate(transactionManager);
         store = new SpringMongoEventStore(new MongoTemplate(databaseFactory), config("events", transactionManager));
         storeOnAnotherCollection = new SpringMongoEventStore(new MongoTemplate(databaseFactory), config("other-events", transactionManager));
@@ -293,6 +315,48 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
                 .anySatisfy(cause -> assertThat(cause).isInstanceOfSatisfying(MongoException.class,
                         e -> assertThat(e.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)).isTrue()));
         assertThat(idsOf(store.read(DcbCriteria.all()).events())).as("Only the event committed outside the transaction is stored").containsExactly("outside");
+    }
+
+    @Test
+    void refuses_an_append_when_the_transaction_of_the_bound_session_is_replaced_while_it_reserves_positions_and_stores_nothing() {
+        long eventsBefore = store.count(DcbCriteria.all());
+
+        aborting(() -> {
+            DcbConsistencyToken token = store.read(BOUNDARY_A).consistencyToken();
+            ClientSession session = (ClientSession) DcbTokenProvenance.sessionOfSpringResourceHolder(TransactionSynchronizationManager.getResource(databaseFactory));
+            afterThePositionsAreReserved.set(() -> {
+                session.abortTransaction();
+                session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            });
+
+            assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("replaced", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)))
+                    .as("The token was read in the transaction the session had before the reservation, and the append would write in the one it has after it")
+                    .isExactlyInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("another");
+        });
+
+        assertThat(store.count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+    }
+
+    @Test
+    void refuses_a_read_in_a_transaction_with_the_default_transaction_options_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        new TransactionTemplate(new MongoTransactionManager(databaseFactory)).executeWithoutResult(status -> {
+            read.set(catchThrowable(() -> store.read(BOUNDARY_A)));
+            exists.set(catchThrowable(() -> store.exists(BOUNDARY_A)));
+            count.set(catchThrowable(() -> store.count(BOUNDARY_A)));
+            status.setRollbackOnly();
+        });
+
+        String options = "Start the transaction with TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()";
+        assertThat(read.get()).as("Without read concern snapshot the markers, the counter and the events are not read at one point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot").hasMessageEndingWith(options);
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(store.count(DcbCriteria.all())).as("The refused reads stored nothing").isZero();
     }
 
     @Test

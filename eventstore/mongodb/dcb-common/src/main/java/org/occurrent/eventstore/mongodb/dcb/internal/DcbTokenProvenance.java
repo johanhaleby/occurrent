@@ -177,11 +177,14 @@ public final class DcbTokenProvenance {
         return stamped(stream, new InTransaction(namespace, after));
     }
 
+    private static final String OPTIONS_TO_SET = "Start the transaction with TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()";
+
     /**
      * Throws unless a DCB read can read its markers, counter and events in the caller's transaction with {@code options}.
-     * The transaction must read from the primary. Through a mongos it must also use {@code ReadConcern.SNAPSHOT}, so every
-     * shard is read at the same point in time, and {@code WriteConcern.MAJORITY}, without which MongoDB doesn't guarantee
-     * that read concern.
+     * The transaction must read from the primary and use {@code ReadConcern.SNAPSHOT}, the only read concern for which
+     * MongoDB promises that a transaction reads every collection, and through a mongos every shard, at one point in time.
+     * Through a mongos it must also use {@code WriteConcern.MAJORITY}, without which MongoDB doesn't guarantee that read
+     * concern.
      *
      * @param options    the effective options of the caller's transaction
      * @param deployment the store's deployment
@@ -192,16 +195,18 @@ public final class DcbTokenProvenance {
         if (readPreference != null && !readPreference.equals(ReadPreference.primary())) {
             throw new IllegalStateException("A DCB read in a caller's transaction needs the transaction to read from the primary, but it reads with " + readPreference);
         }
+        ReadConcernLevel level = options.getReadConcern() == null ? null : options.getReadConcern().getLevel();
+        if (level != ReadConcernLevel.SNAPSHOT) {
+            throw new IllegalStateException("A DCB read in a caller's transaction needs the transaction to have read concern snapshot, so it reads the markers, the position counter and the events at one point in time, but it has "
+                    + (level == null ? "the server default" : level.getValue()) + ". " + OPTIONS_TO_SET);
+        }
         if (deployment != MongoDeployment.MONGOS) {
             return;
         }
-        ReadConcernLevel level = options.getReadConcern() == null ? null : options.getReadConcern().getLevel();
-        if (level != ReadConcernLevel.SNAPSHOT) {
-            throw new IllegalStateException("A DCB read in a caller's transaction through a mongos needs the transaction to have read concern snapshot, so every shard is read at one point in time, but it has " + (level == null ? "the server default" : level.getValue()));
-        }
         WriteConcern writeConcern = options.getWriteConcern();
         if (writeConcern == null || !"majority".equals(writeConcern.getWObject())) {
-            throw new IllegalStateException("A DCB read in a caller's transaction through a mongos needs the transaction to have write concern majority, since read concern snapshot holds only for a transaction that commits with it, but it has " + writeConcern);
+            throw new IllegalStateException("A DCB read in a caller's transaction through a mongos needs the transaction to have write concern majority, since read concern snapshot holds only for a transaction that commits with it, but it has "
+                    + writeConcern + ". " + OPTIONS_TO_SET);
         }
     }
 

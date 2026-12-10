@@ -17,7 +17,14 @@
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandSucceededEvent;
+import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -32,6 +39,7 @@ import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -39,6 +47,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -81,6 +90,7 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     private static final DcbCriteria BOUNDARY_A = DcbCriteria.tags(tag(ACCOUNT_A));
     private static final DcbCriteria BOUNDARY_B = DcbCriteria.tags(tag(ACCOUNT_B));
     private static final int TIMEOUT_SECONDS = 30;
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final Duration TIMEOUT = Duration.ofSeconds(TIMEOUT_SECONDS);
 
     @Container
@@ -90,7 +100,9 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     @RegisterExtension
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
+    private final AtomicReference<Runnable> afterThePositionsAreReserved = new AtomicReference<>();
     private MongoClient client;
+    private SimpleReactiveMongoDatabaseFactory databaseFactory;
     private TransactionalOperator callersTransaction;
     private ReactorMongoEventStore store;
     private ReactorMongoEventStore storeOnAnotherCollection;
@@ -98,9 +110,19 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     @BeforeEach
     void create_the_event_stores() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
-        client = MongoClients.create(connectionString);
-        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(client, connectionString.getDatabase());
-        ReactiveMongoTransactionManager transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(new CommandListener() {
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+                if (event.getCommandName().equals("findAndModify")) {
+                    Runnable action = afterThePositionsAreReserved.getAndSet(null);
+                    if (action != null) {
+                        action.run();
+                    }
+                }
+            }
+        }).build());
+        databaseFactory = new SimpleReactiveMongoDatabaseFactory(client, connectionString.getDatabase());
+        ReactiveMongoTransactionManager transactionManager = new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         callersTransaction = TransactionalOperator.create(transactionManager);
         store = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config("events", transactionManager));
         storeOnAnotherCollection = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config("other-events", transactionManager));
@@ -291,6 +313,50 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
                 .anySatisfy(cause -> assertThat(cause).isInstanceOfSatisfying(MongoException.class,
                         e -> assertThat(e.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)).isTrue()));
         assertThat(idsOf(read(DcbCriteria.all()).events())).as("Only the event committed outside the transaction is stored").containsExactly("outside");
+    }
+
+    @Test
+    void refuses_an_append_when_the_transaction_of_the_bound_session_is_replaced_while_it_reserves_positions_and_stores_nothing() {
+        long eventsBefore = count(DcbCriteria.all());
+
+        assertThatThrownBy(() -> aborting(() -> store.read(BOUNDARY_A)
+                .flatMap(stream -> TransactionSynchronizationManager.forCurrentTransaction()
+                        .map(synchronization -> (ClientSession) DcbTokenProvenance.sessionOfSpringResourceHolder(synchronization.getResource(databaseFactory)))
+                        .flatMap(session -> {
+                            afterThePositionsAreReserved.set(() -> {
+                                // The listener runs on a driver thread before the reservation is emitted, so the abort has completed by the time the append continues
+                                Mono.from(session.abortTransaction()).block(TIMEOUT);
+                                session.startTransaction(SNAPSHOT_AND_MAJORITY);
+                            });
+                            return store.append(List.of(taggedEventWithId("replaced", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(stream.consistencyToken()));
+                        }))))
+                .as("The token was read in the transaction the session had before the reservation, and the append would write in the one it has after it")
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("another");
+
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+    }
+
+    @Test
+    void refuses_a_read_in_a_transaction_with_the_default_transaction_options_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        TransactionalOperator.create(new ReactiveMongoTransactionManager(databaseFactory)).execute(status -> {
+            status.setRollbackOnly();
+            return store.read(BOUNDARY_A).doOnError(read::set).onErrorResume(e -> Mono.empty())
+                    .then(store.exists(BOUNDARY_A, DcbReadOptions.fromBeginning()).doOnError(exists::set).onErrorResume(e -> Mono.empty()))
+                    .then(store.count(BOUNDARY_A, DcbReadOptions.fromBeginning()).doOnError(count::set).onErrorResume(e -> Mono.empty()))
+                    .then();
+        }).then().block(TIMEOUT);
+
+        String options = "Start the transaction with TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()";
+        assertThat(read.get()).as("Without read concern snapshot the markers, the counter and the events are not read at one point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot").hasMessageEndingWith(options);
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count(DcbCriteria.all())).as("The refused reads stored nothing").isZero();
     }
 
     @Test

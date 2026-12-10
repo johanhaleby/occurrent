@@ -17,8 +17,13 @@
 package org.occurrent.application.service.spring;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -106,6 +111,8 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     @RegisterExtension
     OccurrentMongoFlush flush = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
+
     private MongoClient mongoClient;
     private MongoTemplate mongoTemplate;
     private MongoTransactionManager transactionManager;
@@ -119,8 +126,13 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     void initialize() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".springexecutorovermongo");
         mongoClient = MongoClients.create(connectionString);
-        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase()));
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())) {
+            @Override
+            public ClientSession getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        };
+        transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         mongoTemplate = new MongoTemplate(databaseFactory);
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
@@ -421,7 +433,7 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     }
 
     private TransactionTemplate anotherTransactionTemplate() {
-        return new TransactionTemplate(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "another")));
+        return new TransactionTemplate(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "another"), SNAPSHOT_AND_MAJORITY));
     }
 
     private TransactionTemplate templateWith(int propagationBehavior) {

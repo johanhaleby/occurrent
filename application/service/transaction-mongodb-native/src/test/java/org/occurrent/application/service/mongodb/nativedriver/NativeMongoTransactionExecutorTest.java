@@ -17,6 +17,9 @@
 package org.occurrent.application.service.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -208,6 +211,38 @@ class NativeMongoTransactionExecutorTest {
 
         assertThat(eventStore.read(criteria).events()).extracting(CloudEvent::getType).containsExactly("NameDefined");
         assertThat(sideEffectCollection.countDocuments(new Document("name", "dcb-ok"))).isEqualTo(1);
+    }
+
+    @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_with_its_default_options_returns_the_stored_events() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:default-options"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "default-options")));
+
+        List<String> types = new NativeMongoTransactionExecutor(mongoClient).inTransaction(() -> eventStore.read(criteria).events().stream().map(CloudEvent::getType).toList());
+
+        assertThat(types).containsExactly("NameDefined");
+    }
+
+    @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_still_has_read_concern_snapshot_when_only_the_write_concern_is_supplied() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:write-concern-only"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "write-concern-only")));
+        TransactionOptions writeConcernOnly = TransactionOptions.builder().writeConcern(WriteConcern.MAJORITY).build();
+
+        List<String> types = new NativeMongoTransactionExecutor(mongoClient, writeConcernOnly).inTransaction(() -> eventStore.read(criteria).events().stream().map(CloudEvent::getType).toList());
+
+        assertThat(types).containsExactly("NameDefined");
+    }
+
+    @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_with_read_concern_local_is_refused() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:read-concern-local"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "read-concern-local")));
+        TransactionOptions local = TransactionOptions.builder().readConcern(ReadConcern.LOCAL).build();
+
+        Throwable failure = catchThrowable(() -> new NativeMongoTransactionExecutor(mongoClient, local).inTransaction(() -> eventStore.read(criteria)));
+
+        assertThat(failure).isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot").hasMessageContaining("local");
     }
 
     @Test
@@ -428,7 +463,7 @@ class NativeMongoTransactionExecutorTest {
         try (ClientSession session = mongoClient.startSession()) {
             ClientSessionHolder.set(session);
             try {
-                session.startTransaction();
+                session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
                 Throwable thrown = catchThrowable(command::run);
                 session.commitTransaction();
                 return thrown;

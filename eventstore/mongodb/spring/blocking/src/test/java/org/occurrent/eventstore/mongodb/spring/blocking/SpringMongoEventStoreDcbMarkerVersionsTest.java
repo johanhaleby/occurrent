@@ -19,6 +19,9 @@ package org.occurrent.eventstore.mongodb.spring.blocking;
 import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -110,6 +113,7 @@ import static org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel.EVENT
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class SpringMongoEventStoreDcbMarkerVersionsTest {
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final URI SOURCE = URI.create("urn:test");
     private static final String EVENTS = "events";
     private static final String DEPOSITED = "Deposited";
@@ -141,8 +145,13 @@ class SpringMongoEventStoreDcbMarkerVersionsTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".markerversions");
         mongoClient = MongoClients.create(connectionString);
         database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
-        databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, database.getName());
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, database.getName()) {
+            @Override
+            public ClientSession getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        };
+        transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         callerTransactions = new TransactionTemplate(transactionManager);
         eventStore = storeOver(config -> {
         });

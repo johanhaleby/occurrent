@@ -17,8 +17,13 @@
 package org.occurrent.application.service.spring.reactor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -99,6 +104,7 @@ import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
     private static final String SIDE_EFFECT_COLLECTION = "handler_side_effects";
     private static final Tag TAG = Tag.parse("name:1");
@@ -123,8 +129,13 @@ class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
     void initialize() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".springreactiveexecutorovermongo");
         mongoClient = MongoClients.create(connectionString);
-        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase()));
-        transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())) {
+            @Override
+            public Mono<ClientSession> getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        };
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         mongoTemplate = new ReactiveMongoTemplate(databaseFactory);
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
@@ -432,7 +443,7 @@ class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
     }
 
     private TransactionalOperator anotherTransactionalOperator() {
-        return TransactionalOperator.create(new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, "another")));
+        return TransactionalOperator.create(new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, "another"), SNAPSHOT_AND_MAJORITY));
     }
 
     // Subscription a errors and b records the ids it receives

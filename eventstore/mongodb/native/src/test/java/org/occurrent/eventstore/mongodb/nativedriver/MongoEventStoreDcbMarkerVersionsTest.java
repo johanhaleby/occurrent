@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -96,6 +99,7 @@ import static org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel.EVENT
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class MongoEventStoreDcbMarkerVersionsTest {
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final URI SOURCE = URI.create("urn:test");
     private static final String EVENTS = "events";
     private static final String DEPOSITED = "Deposited";
@@ -718,7 +722,7 @@ class MongoEventStoreDcbMarkerVersionsTest {
 
     private void inCallerTransaction(Runnable body) {
         try (ClientSession session = mongoClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
             ClientSessionHolder.set(session);
             try {
                 body.run();

@@ -17,7 +17,12 @@
 package org.occurrent.springboot.mongo.blocking;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -104,6 +109,8 @@ class DcbCommandInSpringTransactionExecutorMongoTest {
         }
     };
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
+
     private MongoClient mongoClient;
     private MongoTransactionManager transactionManager;
     private MongoTemplate mongoTemplate;
@@ -115,8 +122,13 @@ class DcbCommandInSpringTransactionExecutorMongoTest {
     void create_event_store() {
         String databaseName = "dcb-command-in-executor-" + UUID.randomUUID();
         mongoClient = MongoClients.create(new ConnectionString(mongoDBContainer.getReplicaSetUrl()));
-        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName) {
+            @Override
+            public ClientSession getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        };
+        transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         mongoTemplate = new MongoTemplate(databaseFactory);
         mongoTemplate.createCollection("domain-writes");
         eventStore = new SpringMongoEventStore(mongoTemplate, new EventStoreConfig.Builder()

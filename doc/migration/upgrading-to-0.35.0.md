@@ -115,7 +115,8 @@ other sections compile fine and behave differently, so read them first.
   token value saved under 0.34.0 isn't valid. **Breaks the build** if you create a token, call
   `new DcbEventStream(events, head)` or `new DcbDomainEventStream(events, head)`, or call `value()`, which a
   `DcbEventStore` of your own usually does. On MongoDB, a token read in a transaction of yours works only in that
-  transaction, and an append anywhere else throws `IllegalStateException`.
+  transaction, and an append anywhere else throws `IllegalStateException`. A DCB read in a transaction of yours needs
+  read concern `snapshot`.
 - [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). On MongoDB, sharing a type
   with a criteria item that has tags is no longer a reason for a condition to refuse.
 - [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
@@ -2524,12 +2525,32 @@ read that pages on from that head can return them again. The explicit bounds, di
 `DcbReadOptions` still apply.
 
 On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
-has no transaction, or when its transaction doesn't read from the primary. On every MongoDB store, a read in a
-transaction of yours through a mongos throws `IllegalStateException` unless the transaction uses read concern `snapshot`
-and write concern `majority`, so every shard is read at the same point in time. Set them on the transaction options,
-for example `TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build()`.
-On a replica set the store accepts any read concern, because a transaction there reads every collection at one point in
-time.
+has no transaction.
+
+On every MongoDB store, a DCB `read`, `exists` or `count` in a transaction of yours throws `IllegalStateException` unless
+the transaction reads from the primary with read concern `snapshot`. Through a mongos it also needs write concern
+`majority`. Read concern `snapshot` is the only one for which MongoDB promises that a transaction reads every collection
+at one point in time. With the default read concern of a transaction, `local`, the markers, the counter and the events
+could come from different points in time. Start your transactions with these options:
+
+```java
+TransactionOptions options = TransactionOptions.builder()
+        .readConcern(ReadConcern.SNAPSHOT)
+        .writeConcern(WriteConcern.MAJORITY)
+        .build();
+```
+
+Where to set them:
+
+| Transactions opened by | Set the options |
+| --- | --- |
+| `NativeMongoTransactionExecutor` | Nothing to do. It uses them by default, and fills them in where the options you pass leave them unset. |
+| A `ClientSession` of your own, bound in `ClientSessionHolder` | `session.startTransaction(options)` or `session.withTransaction(body, options)` |
+| The Spring Boot starters' transaction manager | Nothing to do. The starters create it with these options. |
+| A `MongoTransactionManager` or `ReactiveMongoTransactionManager` of your own | `new MongoTransactionManager(databaseFactory, options)`, or the same on `CommitRetryingMongoTransactionManager` and the reactive managers |
+
+In 0.34.0 the starters' transaction manager used read concern `majority`, and `NativeMongoTransactionExecutor` used the
+client's defaults.
 
 ## An append on MongoDB waits for majority on its position reservation
 

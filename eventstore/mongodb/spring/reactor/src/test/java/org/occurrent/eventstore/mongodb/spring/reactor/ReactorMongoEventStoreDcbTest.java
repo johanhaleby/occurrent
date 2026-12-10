@@ -16,7 +16,12 @@
 
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -78,6 +83,7 @@ import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactorMongoEventStoreDcbTest {
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final URI SOURCE = URI.create("urn:test");
 
     @Container
@@ -98,8 +104,14 @@ class ReactorMongoEventStoreDcbTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".dcbreactor");
         mongoClient = MongoClients.create(connectionString);
         databaseName = requireNonNull(connectionString.getDatabase());
-        mongoTemplate = new ReactiveMongoTemplate(mongoClient, databaseName);
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())));
+        // The template starts the transaction of a read that is the first command of a transaction, with these options
+        mongoTemplate = new ReactiveMongoTemplate(new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
+            @Override
+            public Mono<ClientSession> getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        });
+        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())), SNAPSHOT_AND_MAJORITY);
         eventStore = storeWith(STREAM, DCB);
     }
 

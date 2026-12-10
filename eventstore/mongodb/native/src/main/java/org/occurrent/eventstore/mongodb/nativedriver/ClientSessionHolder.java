@@ -32,8 +32,8 @@ import java.util.Objects;
  * executor controls.
  * <p>
  * A DCB {@code read}, {@code exists} or {@code count} with a session bound reads the markers, the position counter and
- * the events in the session's transaction, so the session must have an active transaction, read from the primary and,
- * through a mongos, use {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}. Otherwise it throws
+ * the events in the session's transaction, so the session must have an active transaction that reads from the primary
+ * with {@code ReadConcern.SNAPSHOT}, and through a mongos commits with {@code WriteConcern.MAJORITY}. Otherwise it throws
  * {@link IllegalStateException} before it reads anything. The consistency token such a read returns can only be used
  * by a conditional append in that same transaction. An append after the transaction ended, in another transaction of
  * the same session, or with no session bound throws {@link IllegalStateException} before it reserves a position.
