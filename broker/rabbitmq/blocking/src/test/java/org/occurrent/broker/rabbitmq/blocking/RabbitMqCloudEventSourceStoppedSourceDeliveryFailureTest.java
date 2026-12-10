@@ -160,9 +160,9 @@ class RabbitMqCloudEventSourceStoppedSourceDeliveryFailureTest {
     }
 
     private void handleDeliveryOrStop() throws ReflectiveOperationException {
-        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class, long.class);
+        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class);
         method.setAccessible(true);
-        method.invoke(source, delivery(), DELIVERY_TAG);
+        method.invoke(source, delivery());
     }
 
     private List<ILoggingEvent> errorsLogged() {

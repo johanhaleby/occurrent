@@ -16,7 +16,10 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.DeliverCallback;
+import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
@@ -25,12 +28,16 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -47,13 +54,14 @@ import static java.util.Objects.requireNonNull;
  * source hands each delivery to one of these instead and returns at once, so the client's thread is free again
  * whatever the handler does.
  * <p>
- * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. The broker sends
- * no more than the source's {@code prefetchCount} unacknowledged deliveries to one consumer, the source starts a new
- * consumer only once {@link #isIdle()}, and once an automatic connection recovery starts,
- * {@link #discardOnRecovery(Channel)} makes sure no delivery from the channel that died is started. So the queue in
- * front of the thread holds about {@code prefetchCount} deliveries from the current channel, however many pauses or
- * recoveries happen while a handler is blocked. Only about, since {@link #isIdle()} counts what this worker has been
- * handed, and a delivery the client has taken but not yet handed over is not counted when a consumer starts.
+ * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. A delivery the
+ * source can't settle yet stays held at the head through {@link #submit(Delivery, Attempt)}, and every later one waits
+ * behind it, unacknowledged and unhandled, until {@link #retryHeld()} settles it. The broker sends no more than the
+ * source's {@code prefetchCount} unacknowledged deliveries to one consumer, the source starts a new consumer only once
+ * {@link #isIdle()} and the client has finished calling back the old one, and once an automatic connection recovery
+ * starts, {@link #discardOnRecovery(Channel)} makes sure no delivery from the channel that died is started. So this
+ * worker holds at most {@code prefetchCount} deliveries from the current channel, however many pauses or recoveries
+ * happen while a handler is blocked or a delivery is held.
  * <p>
  * A delivery this worker never starts, because {@link #stopAcceptingWork()} or {@link #stop(Duration)} ran first or a
  * recovery dropped it, is left unacknowledged. RabbitMQ puts every unacknowledged delivery on a closed channel back on
@@ -69,6 +77,11 @@ public final class RabbitMqDeliveryWorker {
     private volatile @Nullable Thread thread;
     private volatile boolean stopped;
     private final List<Runnable> recoveryListenerRemovals = new ArrayList<>();
+    // Deliveries from submit(Delivery, Attempt) not yet settled, in the order they were submitted. When headHeld is
+    // set, the first one was attempted and kept, and the rest wait for retryHeld(). Worker thread only.
+    private final Deque<Pending> inOrder = new ArrayDeque<>();
+    private boolean headHeld;
+    private final AtomicBoolean retryQueued = new AtomicBoolean();
 
     /**
      * @param threadName The name of the worker thread, so a thread dump shows which source a stuck handler belongs to.
@@ -189,8 +202,9 @@ public final class RabbitMqDeliveryWorker {
         discardUpToDeliveryTag.accumulateAndGet(deliveryTag, Math::max);
         int discarded = 0;
         // Removing through the queue itself, since the worker may take a task between reading it and removing it.
+        // A delivery held in order is dropped by the worker itself the next time it runs, see advanceInOrder.
         for (Runnable task : executor.getQueue().toArray(new Runnable[0])) {
-            if (((DeliveryTask) task).deliveryTag <= deliveryTag && executor.getQueue().remove(task)) {
+            if (task instanceof DeliveryTask delivery && delivery.deliveryTag <= deliveryTag && executor.getQueue().remove(task)) {
                 discarded++;
             }
         }
@@ -209,12 +223,120 @@ public final class RabbitMqDeliveryWorker {
     }
 
     /**
-     * Whether every delivery submitted so far has finished or been dropped. RabbitMQ applies {@code prefetchCount} to
-     * each consumer separately, so a source starts a new consumer only once this is true. Otherwise a consumer started
-     * after a pause would add a second window of deliveries behind a handler that is still blocked.
+     * Handles {@code delivery} with {@code attempt} on the worker thread, in the order the deliveries were submitted,
+     * and returns without waiting. Called from the RabbitMQ client's consumer callback.
+     * <p>
+     * A delivery {@code attempt} does not settle stays at the head. Every delivery submitted after it waits behind it,
+     * unacknowledged and not handed to {@code attempt}, until {@link #retryHeld()} settles the head. The worker then
+     * hands the waiting deliveries to their attempts in order, and stops again at the next one that is not settled.
+     * Nothing here acknowledges, rejects or returns a delivery to the broker. {@code attempt} does all of that.
+     * <p>
+     * A delivery from a channel a recovery has replaced is dropped, whether it is waiting or held, the same way
+     * {@link #submit(long, Runnable)} drops one. The broker has already put it back on the queue.
+     */
+    public void submit(Delivery delivery, Attempt attempt) {
+        requireNonNull(delivery, "delivery cannot be null");
+        requireNonNull(attempt, "attempt cannot be null");
+        long deliveryTag = delivery.getEnvelope().getDeliveryTag();
+        if (deliveryTag <= discardUpToDeliveryTag.get()) {
+            log.debug("Dropping delivery tag {} on queue \"{}\", it came from a channel that has been replaced. " +
+                    "RabbitMQ delivers it again on the recovered channel.", deliveryTag, queue);
+            return;
+        }
+        unfinishedDeliveries.incrementAndGet();
+        try {
+            executor.execute(new OrderedDeliveryTask(new Pending(delivery, attempt)));
+        } catch (RejectedExecutionException e) {
+            unfinishedDeliveries.decrementAndGet();
+            log.debug("Delivery tag {} on queue \"{}\" arrived after the source stopped. It stays unacknowledged, " +
+                    "and closing the channel puts it back on the queue.", deliveryTag, queue);
+        }
+    }
+
+    /**
+     * Tries the held head of {@link #submit(Delivery, Attempt)} once more on the worker thread, and returns without
+     * waiting. Settling it hands the deliveries waiting behind it to their attempts in order. Calls made while an
+     * earlier one has not started yet are one call, so the head is tried at most once per call however long an
+     * attempt takes. Does nothing when nothing is held.
+     */
+    public void retryHeld() {
+        if (stopped || isIdle() || !retryQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.execute(new RetryTask());
+        } catch (RejectedExecutionException e) {
+            retryQueued.set(false);
+        }
+    }
+
+    // Worker thread only. retry tries a held head again. Otherwise a held head keeps everything behind it waiting.
+    private void advanceInOrder(boolean retry) {
+        dropReplacedInOrder();
+        if (retry) {
+            headHeld = false;
+        }
+        Pending head;
+        while (!stopped && !headHeld && (head = inOrder.peekFirst()) != null) {
+            boolean settled;
+            try {
+                settled = head.attempt.settle(head.delivery);
+            } catch (Throwable e) {
+                headHeld = true;
+                throw e;
+            }
+            if (settled) {
+                inOrder.pollFirst();
+                unfinishedDeliveries.decrementAndGet();
+            } else {
+                headHeld = true;
+            }
+        }
+    }
+
+    // Worker thread only. The broker put every delivery from a replaced channel back on the queue
+    private void dropReplacedInOrder() {
+        long replacedUpTo = discardUpToDeliveryTag.get();
+        Pending head = inOrder.peekFirst();
+        if (head != null && head.delivery.getEnvelope().getDeliveryTag() <= replacedUpTo) {
+            headHeld = false;
+        }
+        int dropped = 0;
+        for (Iterator<Pending> pending = inOrder.iterator(); pending.hasNext(); ) {
+            if (pending.next().delivery.getEnvelope().getDeliveryTag() <= replacedUpTo) {
+                pending.remove();
+                dropped++;
+            }
+        }
+        if (dropped > 0) {
+            unfinishedDeliveries.addAndGet(-dropped);
+            log.debug("Dropped {} held deliveries on queue \"{}\" from a channel that has been replaced. RabbitMQ " +
+                    "delivers them again on the recovered channel.", dropped, queue);
+        }
+    }
+
+    /**
+     * Handles one delivery for {@link #submit(Delivery, Attempt)} on the worker thread.
+     */
+    @FunctionalInterface
+    public interface Attempt {
+        /**
+         * @return {@code true} once the delivery is acknowledged or parked, so the worker moves on to the next one, and
+         * {@code false} to keep it unacknowledged at the head, ahead of every delivery after it.
+         */
+        boolean settle(Delivery delivery);
+    }
+
+    /**
+     * Whether every delivery submitted so far has finished or been dropped. A delivery held at the head by
+     * {@link #submit(Delivery, Attempt)}, and every one waiting behind it, has not finished. RabbitMQ applies
+     * {@code prefetchCount} to each consumer separately, so a source starts a new consumer only once this is true.
+     * Otherwise a consumer started after a pause would get another {@code prefetchCount} deliveries, queued behind a
+     * handler that is still blocked or a delivery that is still held.
      * <p>
      * This counts what has been submitted. A delivery the client has taken off the socket but not yet handed over is
-     * not counted, so a consumer can start while such a delivery is still on its way here.
+     * not counted, so a source also waits for the client to finish calling back a consumer it cancelled, see
+     * {@link RabbitMqConsumerRecovery#consumer(DeliverCallback, CancelCallback)}.
      */
     public boolean isIdle() {
         return unfinishedDeliveries.get() == 0;
@@ -284,7 +406,7 @@ public final class RabbitMqDeliveryWorker {
         executor.shutdownNow();
     }
 
-    private final class DeliveryTask implements Runnable {
+    private class DeliveryTask implements Runnable {
         private final long deliveryTag;
         private final Runnable work;
 
@@ -301,5 +423,38 @@ public final class RabbitMqDeliveryWorker {
                 unfinishedDeliveries.decrementAndGet();
             }
         }
+    }
+
+    // Counted as unfinished from submit until its delivery is settled or dropped, not until the task returns
+    private final class OrderedDeliveryTask extends DeliveryTask {
+        private final Pending pending;
+
+        private OrderedDeliveryTask(Pending pending) {
+            super(pending.delivery.getEnvelope().getDeliveryTag(), () -> { });
+            this.pending = pending;
+        }
+
+        @Override
+        public void run() {
+            if (stopped) {
+                return;
+            }
+            inOrder.addLast(pending);
+            advanceInOrder(false);
+        }
+    }
+
+    private final class RetryTask implements Runnable {
+        @Override
+        public void run() {
+            retryQueued.set(false);
+            if (stopped) {
+                return;
+            }
+            advanceInOrder(true);
+        }
+    }
+
+    private record Pending(Delivery delivery, Attempt attempt) {
     }
 }

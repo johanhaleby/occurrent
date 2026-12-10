@@ -21,10 +21,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
-import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
@@ -37,6 +35,7 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
@@ -86,7 +85,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     @SuppressWarnings("unchecked")
     @BeforeEach
     void startConsuming() throws Exception {
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenAnswer(invocation -> ready.get());
@@ -94,7 +93,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
                 LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class));
         source = new RabbitMqDomainEventSource<>(feed, channel, "queue", 1, Duration.ofSeconds(1), failureAction, Duration.ofSeconds(1));
         poll();
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @BeforeEach
@@ -124,7 +123,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -137,7 +136,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -151,7 +150,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -174,7 +173,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicCancel(RECOVERED_CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -187,7 +186,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     /**
@@ -198,34 +197,38 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
      */
     @Test
     void a_consumer_the_broker_cancelled_is_cancelled_by_the_next_poll_which_then_registers_another() throws Exception {
-        ArgumentCaptor<CancelCallback> cancelCallback = ArgumentCaptor.forClass(CancelCallback.class);
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), cancelCallback.capture());
+        ArgumentCaptor<com.rabbitmq.client.Consumer> cancelCallback = ArgumentCaptor.forClass(com.rabbitmq.client.Consumer.class);
+        verify(channel).basicConsume(anyString(), anyBoolean(), cancelCallback.capture());
         // The channel no longer has a consumer the broker cancelled
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
 
-        cancelCallback.getValue().handle(new String(CONSUMER_TAG));
+        cancelCallback.getValue().handleCancel(new String(CONSUMER_TAG));
         poll();
 
         InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     /**
-     * At the default {@code prefetchCount} of one the broker sends nothing further until a held delivery is answered,
-     * so a cancel that fails on every poll must not keep the release from running.
+     * At the default {@code prefetchCount} of one the broker sends nothing further until a held delivery is settled,
+     * so a cancel that fails on every poll must not keep the poll from trying the held delivery again.
      */
     @Test
-    void a_cancel_that_keeps_failing_still_releases_a_held_delivery() throws Exception {
+    void a_cancel_that_keeps_failing_still_retries_a_held_delivery() throws Exception {
         doThrow(new IllegalStateException("thrown by a TrafficListener")).when(channel).basicCancel(CONSUMER_TAG);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        when(channel.isOpen()).thenReturn(true);
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        worker().submit(new com.rabbitmq.client.Delivery(new com.rabbitmq.client.Envelope(1L, false, "exchange", "routingKey"),
+                new com.rabbitmq.client.AMQP.BasicProperties(), new byte[0]), delivery -> attempts.incrementAndGet() > 1);
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> attempts.get() == 1);
         ready.set(false);
 
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel).basicNack(1L, false, true);
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> attempts.get() == 2);
     }
 
     @Test
@@ -262,6 +265,12 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         Method reconcileConsumption = RabbitMqDomainEventSource.class.getDeclaredMethod("reconcileConsumption");
         reconcileConsumption.setAccessible(true);
         reconcileConsumption.invoke(source);
+    }
+
+    private RabbitMqDeliveryWorker worker() throws ReflectiveOperationException {
+        Field worker = RabbitMqDomainEventSource.class.getDeclaredField("worker");
+        worker.setAccessible(true);
+        return (RabbitMqDeliveryWorker) worker.get(source);
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

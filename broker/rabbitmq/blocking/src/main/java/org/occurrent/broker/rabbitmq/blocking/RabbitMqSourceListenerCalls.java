@@ -24,8 +24,8 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Calls a {@link RabbitMqSourceListener} for one queue, logging and ignoring whatever it throws apart from a
- * {@link VirtualMachineError}, so a broken listener never fails a delivery. What {@link RabbitMqCloudEventSource}, {@code RabbitMqDomainEventSource} and
- * {@link RabbitMqDeliveryFailureAction} share. Public only because the two sources live in different packages. Not
+ * {@link VirtualMachineError}, so a broken listener never fails a delivery. What {@link RabbitMqCloudEventSource}, and {@code RabbitMqDomainEventSource}
+ * share. Public only because the two sources live in different packages. Not
  * part of the supported API.
  */
 public final class RabbitMqSourceListenerCalls {
@@ -77,10 +77,10 @@ public final class RabbitMqSourceListenerCalls {
     }
 
     /**
-     * Calls {@link RabbitMqSourceListener#redelivered(String)}.
+     * Calls {@link RabbitMqSourceListener#retained(String)}.
      */
-    public void redelivered() {
-        call("redelivered", () -> listener.redelivered(queue));
+    public void retained() {
+        call("retained", () -> listener.retained(queue));
     }
 
     // Throwable, since a listener written in Kotlin can throw a checked exception through the Java interface, and a

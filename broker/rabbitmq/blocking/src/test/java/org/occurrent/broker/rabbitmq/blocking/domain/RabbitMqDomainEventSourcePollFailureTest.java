@@ -16,10 +16,9 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.DeliverCallback;
 import org.junit.jupiter.api.Test;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 
@@ -58,7 +57,7 @@ class RabbitMqDomainEventSourcePollFailureTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
 
         DomainEventFeed<String> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
@@ -76,7 +75,7 @@ class RabbitMqDomainEventSourcePollFailureTest {
                 .build();
         try {
             // A poll the first tick's Error took down with it never gets here, however long this waits.
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         } finally {
             source.close();
         }

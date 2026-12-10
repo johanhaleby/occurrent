@@ -37,7 +37,7 @@ public final class ThrowingRabbitMqSourceListener implements RabbitMqSourceListe
     }
 
     public static ThrowingRabbitMqSourceListener fromEveryCallback(Supplier<Throwable> toThrow) {
-        return new ThrowingRabbitMqSourceListener(toThrow, "delivered", "failed", "parked", "redelivered");
+        return new ThrowingRabbitMqSourceListener(toThrow, "delivered", "failed", "parked", "retained");
     }
 
     public List<String> callbacks() {
@@ -60,8 +60,8 @@ public final class ThrowingRabbitMqSourceListener implements RabbitMqSourceListe
     }
 
     @Override
-    public void redelivered(String queue) {
-        record("redelivered");
+    public void retained(String queue) {
+        record("retained");
     }
 
     private void record(String callback) {

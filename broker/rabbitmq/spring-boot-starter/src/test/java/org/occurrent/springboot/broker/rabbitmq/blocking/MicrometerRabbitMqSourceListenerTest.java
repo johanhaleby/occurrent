@@ -57,11 +57,11 @@ class MicrometerRabbitMqSourceListenerTest {
     }
 
     @Test
-    void redelivered_counts_per_queue() {
-        listener.redelivered("orders");
+    void retained_counts_per_queue() {
+        listener.retained("orders");
 
-        assertThat(registry.get("occurrent.rabbitmq.source.redelivered").tag("queue", "orders").counter().count()).isEqualTo(1);
-        assertThat(registry.getMeters()).extracting(meter -> meter.getId().getName()).containsOnly("occurrent.rabbitmq.source.redelivered");
+        assertThat(registry.get("occurrent.rabbitmq.source.retained").tag("queue", "orders").counter().count()).isEqualTo(1);
+        assertThat(registry.getMeters()).extracting(meter -> meter.getId().getName()).containsOnly("occurrent.rabbitmq.source.retained");
     }
 
     @Test
@@ -69,7 +69,7 @@ class MicrometerRabbitMqSourceListenerTest {
         listener.delivered("orders");
         listener.failed("orders", null);
         listener.parked("orders");
-        listener.redelivered("orders");
+        listener.retained("orders");
 
         assertThat(registry.getMeters()).hasSize(4).allSatisfy(meter -> assertThat(meter.getId().getTags()).singleElement()
                 .satisfies(tag -> {

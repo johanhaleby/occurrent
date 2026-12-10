@@ -378,7 +378,8 @@ other sections compile fine and behave differently, so read them first.
 
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
-  in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+  in two cases where it kept running in 0.34.0. Two log lines of `RabbitMqDeliveryFailureAction` change their text.
+  Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
   except a Kafka source set to `latest` or `by_duration`. An annotated subscription, projection, saga or snapshot
@@ -389,6 +390,10 @@ other sections compile fine and behave differently, so read them first.
 - [A RabbitMQ build hands its retry the source whose ready was accepted](#a-rabbitmq-build-hands-its-retry-the-source-whose-ready-was-accepted).
   A retry after the accepted ready gets the same source, and a retry callback that waits for a catch-up or a delivery
   can wait forever. Compiles unchanged.
+- [A RabbitMQ source keeps a failed delivery instead of returning it to the queue](#a-rabbitmq-source-keeps-a-failed-delivery-instead-of-returning-it-to-the-queue).
+  A failed delivery stays unacknowledged, and every delivery after it waits until it succeeds or is parked. Three log
+  lines change their text. `RabbitMqDeliveryFailureAction#apply`, `redeliver` and `redeliverFailure` are deprecated.
+  Compiles unchanged.
 
 #### Kafka
 
@@ -2214,13 +2219,10 @@ Nothing in your code changes. If you restart the source after a recovery, or tur
 the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
 registered and starts no second one.
 
-A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
+A source now stops, with a line at `error`, in two cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
 
-- **A `TrafficListener` or `MetricsCollector` throws while the source sends a negative acknowledgement for a held
-  delivery.** The source can't tell whether it went out, and sending it twice makes the broker close the channel. In
-  0.34.0 the next poll sent it again.
-- **A negative acknowledgement or an acknowledgement fails with an `IOException` on a connection with automatic
+- **An acknowledgement fails with an `IOException` on a connection with automatic
   recovery, and a poll interval later the connection still hasn't dropped.** A `TrafficListener` or `MetricsCollector`
   written in Kotlin can throw one while the connection is fine. So can NIO, which throws `Frame enqueuing failed` on a
   connection a memory alarm has blocked, for example one a source shares with a sink that publishes during the alarm.
@@ -2254,7 +2256,9 @@ Two log lines of the delivery failure policy have new text, and a search or an a
 | `Redelivered delivery tag {} with requeue; nothing consumed it.` | `Sent a negative acknowledgement with requeue for delivery tag {} after it failed.` |
 
 Both are still logged at `warn`. After a recovery the client ignores an acknowledgement for a tag from before it, so the
-old text said more than the source knew.
+old text said more than the source knew. Only code that calls the deprecated `RabbitMqDeliveryFailureAction` methods
+logs them in 0.35.0, since a source no longer calls them. The lines a source logs are in
+[A RabbitMQ source keeps a failed delivery instead of returning it to the queue](#a-rabbitmq-source-keeps-a-failed-delivery-instead-of-returning-it-to-the-queue).
 
 ## The reactive `executeAndReturnState` emits a non-null state
 
@@ -6003,6 +6007,65 @@ strategy threw after that, leaves that source consuming, and `build()` gives you
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell what a retry callback
 waits for.
+
+## A RabbitMQ source keeps a failed delivery instead of returning it to the queue
+
+`RabbitMqCloudEventSource` and `RabbitMqDomainEventSource` no longer send a negative acknowledgement. In 0.34.0 a
+delivery whose handler failed under the default `DeliveryFailurePolicy.REDELIVER` went back to the queue with requeue
+once per poll interval, and so did one whose `PARK` publish failed. On a quorum queue RabbitMQ 4.x drops a message
+once it has gone back 20 times, or as many times as the queue's `x-delivery-limit` says. A handler that failed 20
+times in a row lost its event, and without a dead-letter exchange nothing kept a copy. With a `prefetchCount` above
+one, the deliveries the broker had already sent after the failed one were applied before it. The report is
+[#1648](https://github.com/johanhaleby/occurrent/issues/1648).
+
+From 0.35.0 the source keeps the failed delivery unacknowledged and tries it again itself once per `pollInterval`,
+with the bytes it arrived with. Every delivery the broker sent after it waits, unacknowledged and not handed to the
+model or feed. Once the failed one is applied or parked, the waiting ones follow in the order the broker sent them. A
+`DEFERRED` or `UNAVAILABLE` delivery is kept the same way, where 0.34.0 sent it back to the queue once per poll
+interval. A `PARK` publish that the broker refuses, returns as unroutable or doesn't confirm in time keeps the
+delivery too, and the source tries the park again on the next poll.
+
+### What to watch for
+
+- **A delivery that never succeeds holds up the queue.** Nothing after it is applied until it succeeds or is parked.
+  Each failed attempt logs a line at `warn` and calls `RabbitMqSourceListener#retained`, which the starter counts as
+  `occurrent.rabbitmq.source.retained`. Use `PARK` when a failing event must not hold up the ones after it.
+- **The broker's `consumer_timeout` still applies.** When a delivery stays unacknowledged past it, 30 minutes by
+  default, the broker closes the channel. That stops the source and hands every unacknowledged delivery back to the
+  queue, which on a quorum queue counts toward the delivery limit.
+- **A parked copy is persistent and never expires.** The source publishes it with `deliveryMode` 2 and without the
+  original's `expiration`. Bind the parking destination to a durable queue with no message TTL or length limit, since
+  a copy that queue drops is gone once the original is acknowledged.
+
+A source logs new lines at `warn`, and a search or an alert on the old text stops matching.
+
+| Before | From 0.35.0 |
+|---|---|
+| `Redelivered delivery tag {} with requeue; nothing consumed it.` | `Delivery tag {} on queue "{}" failed. Keeping it unacknowledged, ahead of every delivery after it, and trying it again on the next poll.` |
+| `Failed to park a delivery nothing consumed. Redelivering it instead of losing it.` | `Failed to park a delivery nothing consumed to exchange "{}" routing key "{}".`, followed by the line above |
+| `Parked delivery tag {} to exchange "{}" routing key "{}" and acknowledged the original; nothing consumed it.` | `Parked a copy of delivery tag {} on queue "{}" and sent the acknowledgement for the original.` |
+
+### Code that calls `RabbitMqDeliveryFailureAction`
+
+`apply`, `redeliver` and `redeliverFailure` are deprecated. They still send a negative acknowledgement with requeue,
+so code that calls them keeps the 0.34.0 behaviour and the quorum queue's limit. Neither source calls them. Keep the
+failed delivery unacknowledged and try it again instead. For `PARK`, call the new `publishToParking(properties, body)`
+and acknowledge the original once it returns `true`. It returns `false` under `REDELIVER`.
+
+```java
+// Before
+failureAction.apply(deliveryTag, properties, body);
+
+// After
+if (failureAction.publishToParking(properties, body)) {
+    failureAction.ack(deliveryTag);
+} else {
+    // Keep the delivery unacknowledged and try it again later
+}
+```
+
+`apply` also parks a persistent copy without an expiration. The code compiles unchanged, with
+deprecation warnings, and there is no OpenRewrite recipe, since the replacement needs a retry the recipe can't write.
 
 ## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
 

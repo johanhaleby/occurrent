@@ -35,14 +35,14 @@ final class MicrometerRabbitMqSourceListener implements RabbitMqSourceListener {
     static final String DELIVERED = "occurrent.rabbitmq.source.delivered";
     static final String FAILED = "occurrent.rabbitmq.source.failed";
     static final String PARKED = "occurrent.rabbitmq.source.parked";
-    static final String REDELIVERED = "occurrent.rabbitmq.source.redelivered";
+    static final String RETAINED = "occurrent.rabbitmq.source.retained";
     static final String QUEUE_TAG = "queue";
 
     private final MeterRegistry registry;
     private final Map<String, Counter> delivered = new ConcurrentHashMap<>();
     private final Map<String, Counter> failed = new ConcurrentHashMap<>();
     private final Map<String, Counter> parked = new ConcurrentHashMap<>();
-    private final Map<String, Counter> redelivered = new ConcurrentHashMap<>();
+    private final Map<String, Counter> retained = new ConcurrentHashMap<>();
 
     MicrometerRabbitMqSourceListener(MeterRegistry registry) {
         this.registry = requireNonNull(registry, MeterRegistry.class.getSimpleName() + " cannot be null");
@@ -64,8 +64,8 @@ final class MicrometerRabbitMqSourceListener implements RabbitMqSourceListener {
     }
 
     @Override
-    public void redelivered(String queue) {
-        counter(redelivered, REDELIVERED, "Failed deliveries the source handed back to the queue", queue).increment();
+    public void retained(String queue) {
+        counter(retained, RETAINED, "Failed delivery attempts the source kept unacknowledged to try again", queue).increment();
     }
 
     private Counter counter(Map<String, Counter> counters, String name, String description, String queue) {

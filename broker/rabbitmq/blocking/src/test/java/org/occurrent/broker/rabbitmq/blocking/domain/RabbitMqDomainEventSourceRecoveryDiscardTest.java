@@ -17,8 +17,8 @@
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
@@ -74,9 +74,10 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class)))
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
-                    deliverCallback.set(invocation.getArgument(2));
+                    Consumer registered = invocation.getArgument(2);
+                    deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
                     return "consumer-tag";
                 });
 
@@ -103,7 +104,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
             verify((Recoverable) channel).addRecoveryListener(recoveryListener.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
             // Mockito records the call before the stub's answer runs, so the callback is not necessarily stored yet.
             await().atMost(Duration.ofSeconds(2)).until(() -> deliverCallback.get() != null);
 
@@ -139,9 +140,10 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         // The dead channel issued tags 1 to 3, so the replacement numbers its deliveries from 4.
         when(replacement.getActiveDeliveryTagOffset()).thenReturn(3L);
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class)))
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
-                    deliverCallback.set(invocation.getArgument(2));
+                    Consumer registered = invocation.getArgument(2);
+                    deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
                     return "consumer-tag";
                 });
 
@@ -168,7 +170,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
             verify(channel).addRecoveryListener(recoveryListener.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
             // Mockito records the call before the stub's answer runs, so the callback is not necessarily stored yet.
             await().atMost(Duration.ofSeconds(2)).until(() -> deliverCallback.get() != null);
 

@@ -16,9 +16,15 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import com.rabbitmq.client.AMQP;
+import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.DeliverCallback;
+import com.rabbitmq.client.Delivery;
+import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -32,6 +38,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -78,6 +85,8 @@ public final class RabbitMqConsumerRecovery {
     private long recoveryCount;
     // Consumers the source no longer wants and has not yet seen cancelled. Under lock.
     private final Set<String> retired = new LinkedHashSet<>();
+    // Consumers the client may still call back with a delivery, see consumer(..)
+    private final Set<String> calledBack = ConcurrentHashMap.newKeySet();
     // When cancelRetired first found the channel open during the current recovery, and whether it has warned about
     // that recovery. Under lock.
     private boolean openDuringRecovery;
@@ -161,6 +170,62 @@ public final class RabbitMqConsumerRecovery {
         if (toRun != null) {
             toRun.run();
         }
+    }
+
+    /**
+     * The consumer a source registers, which hands each delivery to {@code onDelivery} and a cancel the broker sends to
+     * {@code onCancel}, and also keeps track of whether the client may still call it back with a delivery, see
+     * {@link #isCallingBack()}.
+     * <p>
+     * The client calls one channel's consumers back one at a time, in the order the frames arrived. A {@code CancelOk}
+     * follows every delivery sent to that consumer before it, so once the client has called {@code handleCancelOk},
+     * {@code handleCancel} or {@code handleShutdownSignal}, the consumer has handed over every delivery it got.
+     * {@code basicCancel} returns before that, as soon as the reply arrives.
+     */
+    public Consumer consumer(DeliverCallback onDelivery, CancelCallback onCancel) {
+        requireNonNull(onDelivery, "onDelivery cannot be null");
+        requireNonNull(onCancel, "onCancel cannot be null");
+        return new Consumer() {
+            @Override
+            public void handleConsumeOk(String consumerTag) {
+                calledBack.add(consumerTag);
+            }
+
+            @Override
+            public void handleCancelOk(String consumerTag) {
+                calledBack.remove(consumerTag);
+            }
+
+            @Override
+            public void handleCancel(String consumerTag) throws IOException {
+                calledBack.remove(consumerTag);
+                onCancel.handle(consumerTag);
+            }
+
+            @Override
+            public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
+                calledBack.remove(consumerTag);
+            }
+
+            @Override
+            public void handleRecoverOk(String consumerTag) {
+            }
+
+            @Override
+            public void handleDelivery(String consumerTag, Envelope envelope, AMQP.BasicProperties properties, byte[] body) throws IOException {
+                onDelivery.handle(consumerTag, new Delivery(envelope, properties, body));
+            }
+        };
+    }
+
+    /**
+     * Whether the client may still call back a consumer from {@link #consumer(DeliverCallback, CancelCallback)} with a
+     * delivery. A source that cancelled its consumer starts a new one only once this is {@code false}, since a delivery
+     * the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
+     * {@code prefetchCount} of its own.
+     */
+    public boolean isCallingBack() {
+        return !calledBack.isEmpty();
     }
 
     /**

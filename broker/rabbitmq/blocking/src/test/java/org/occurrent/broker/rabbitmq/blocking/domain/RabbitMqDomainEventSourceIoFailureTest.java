@@ -61,117 +61,20 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * A nack or an ack that fails with an {@code IOException} on a recovering connection. A failed socket write throws one,
+ * An ack that fails with an {@code IOException} on a recovering connection. A failed socket write throws one,
  * and so does a {@code TrafficListener} or {@code MetricsCollector} written in Kotlin, with the connection still up.
  * The source keeps running when the connection dropped after the call, because the dropped connection put the delivery
  * back on the queue. Otherwise it stops at its first poll a poll interval or more after the oldest failure, and closes
- * the channel, which puts the delivery back. It never sends a second nack.
+ * the channel, which puts the delivery back. It never sends a second acknowledgement.
  */
 class RabbitMqDomainEventSourceIoFailureTest {
 
     private static final Duration POLL_INTERVAL = Duration.ofMillis(500);
     private static final Duration SLOW_POLL_INTERVAL = Duration.ofSeconds(1);
     private static final long DELIVERY_TAG = 1L;
-    private static final long FAILED_DELIVERY_TAG = 2L;
 
     private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
     private final RabbitMqDomainEventSource<Object> source = sourceOn(channel);
-
-    @Test
-    void a_release_that_fails_with_an_io_exception_keeps_the_source_when_the_channel_closed_for_a_connection_recovery_by_the_next_poll() throws Exception {
-        doThrow(new IOException("Connection reset")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-        connectionDropped();
-        waitAPollInterval();
-        poll();
-
-        verify(channel, never()).close();
-        verify(channel, times(1)).basicNack(DELIVERY_TAG, false, true);
-    }
-
-    /**
-     * With a short {@code networkRecoveryInterval} a whole recovery can finish while the release still holds the lock,
-     * and the recovered channel is open by the next poll.
-     */
-    @Test
-    void a_release_that_fails_with_an_io_exception_keeps_the_source_when_the_connection_dropped_and_recovered_during_the_call() throws Exception {
-        AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
-        consumerRecovery().attachTo(connection, channel);
-        RecoveryListener recoveryListener = recoveryListenerOf(connection);
-        when(channel.isOpen()).thenReturn(true);
-        doAnswer(invocation -> {
-            channelShutDown(droppedConnection());
-            recoveryListener.handleRecoveryStarted(connection);
-            recoveryListener.handleRecovery(connection);
-            throw new IOException("Connection reset");
-        }).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-        waitAPollInterval();
-        poll();
-
-        verify(channel, never()).close();
-        verify(channel, times(1)).basicNack(DELIVERY_TAG, false, true);
-    }
-
-    @Test
-    void a_release_that_fails_with_an_io_exception_stops_the_source_on_the_next_poll_when_the_channel_is_still_open() throws Exception {
-        doThrow(new IOException("thrown by a MetricsCollector written in Kotlin")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        when(channel.isOpen()).thenReturn(true);
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-        verify(channel, never()).close();
-        waitAPollInterval();
-        poll();
-
-        verify(channel).close();
-        verify(channel, times(1)).basicNack(DELIVERY_TAG, false, true);
-    }
-
-    /**
-     * The broker closes a channel on its own after a channel error, such as {@code 406 PRECONDITION_FAILED}, and nothing
-     * reopens it. Closing it put the delivery back on the queue, and a source that kept retrying would log on every poll.
-     */
-    @Test
-    void a_release_on_a_channel_the_broker_closed_stops_the_source() throws Exception {
-        doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel)))
-                .when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-
-        verify(channel).close();
-    }
-
-    @Test
-    void a_release_on_a_closed_channel_of_a_connection_without_automatic_recovery_stops_the_source() throws Exception {
-        Channel plainChannel = mock(Channel.class);
-        doThrow(new AlreadyClosedException(new ShutdownSignalException(true, false, null, mock(Connection.class))))
-                .when(plainChannel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqDomainEventSource<Object> plainSource = sourceOn(plainChannel);
-        plainSource.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll(plainSource);
-
-        verify(plainChannel).close();
-    }
-
-    @Test
-    void a_release_on_a_channel_closed_by_a_dropped_connection_is_made_again_on_the_next_poll() throws Exception {
-        doThrow(new AlreadyClosedException(droppedConnection())).doNothing()
-                .when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-        poll();
-
-        verify(channel, never()).close();
-        verify(channel, times(2)).basicNack(DELIVERY_TAG, false, true);
-    }
 
     /**
      * At the default {@code prefetchCount} of one the broker sends nothing further to a consumer with an unanswered
@@ -342,29 +245,6 @@ class RabbitMqDomainEventSourceIoFailureTest {
         verify(channel).close();
     }
 
-    /**
-     * The failed delivery arrived after the drop, so the drop can't explain its failure.
-     */
-    @Test
-    void a_drop_counted_while_releasing_the_deferred_delivery_does_not_explain_a_failure_releasing_the_failed_one() throws Exception {
-        doAnswer(invocation -> {
-            channelShutDown(droppedConnection());
-            source.route(RoutingOutcome.NOT_DELIVERABLE, FAILED_DELIVERY_TAG, new BasicProperties(), new byte[0]);
-            return null;
-        }).when(channel).basicNack(eq(DELIVERY_TAG), anyBoolean(), anyBoolean());
-        doThrow(new IOException("Connection reset")).when(channel).basicNack(eq(FAILED_DELIVERY_TAG), anyBoolean(), anyBoolean());
-        when(channel.isOpen()).thenReturn(true);
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        poll();
-        verify(channel, never()).close();
-        waitAPollInterval();
-        poll();
-
-        verify(channel).close();
-        verify(channel, times(1)).basicNack(FAILED_DELIVERY_TAG, false, true);
-    }
-
     private void connectionDropped() {
         when(channel.isOpen()).thenReturn(false);
         when(channel.getCloseReason()).thenReturn(droppedConnection());
@@ -422,9 +302,9 @@ class RabbitMqDomainEventSourceIoFailureTest {
     }
 
     private static void handleDeliveryOrStop(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
-        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class, long.class);
+        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class);
         method.setAccessible(true);
-        method.invoke(source, delivery(), DELIVERY_TAG);
+        method.invoke(source, delivery());
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

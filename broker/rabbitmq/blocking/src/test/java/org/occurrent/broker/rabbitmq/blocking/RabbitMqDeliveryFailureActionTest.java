@@ -43,6 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.params.provider.Arguments.argumentSet;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -90,7 +91,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
         doThrow(new RabbitMqPublishException("publish failed"))
-                .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+                .when(parkingPublisher).publish(eq("exchange"), eq("routingKey"), any(BasicProperties.class), eq(new byte[0]));
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
@@ -190,9 +191,10 @@ class RabbitMqDeliveryFailureActionTest {
     }
 
     /**
-     * {@link DeliveryFailurePolicy#PARK} republishes the delivery's own raw {@code properties} unchanged, a
-     * caller-supplied {@code correlationId} included, rather than rebuilding them from a decoded {@code CloudEvent}
-     * and losing every AMQP field outside the CloudEvents mapping.
+     * {@link DeliveryFailurePolicy#PARK} republishes the delivery's own raw {@code properties}, a caller-supplied
+     * {@code correlationId} included, rather than rebuilding them from a decoded {@code CloudEvent} and losing every
+     * AMQP field outside the CloudEvents mapping. Only the delivery mode, which is persistent, and the expiration,
+     * which is dropped, differ from the original.
      */
     @Test
     void apply_parks_the_original_properties_unchanged_preserving_metadata_outside_the_cloudEvents_mapping() throws Exception {
@@ -206,7 +208,8 @@ class RabbitMqDeliveryFailureActionTest {
 
         action.apply(42L, originalProperties, originalBody);
 
-        verify(parkingPublisher).publish("exchange", "routingKey", originalProperties, originalBody);
+        BasicProperties expectedParked = originalProperties.builder().deliveryMode(2).expiration(null).build();
+        verify(parkingPublisher).publish("exchange", "routingKey", expectedParked, originalBody);
     }
 
     /**

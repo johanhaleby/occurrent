@@ -5,7 +5,9 @@ Date: 2026-11-11
 ## Status
 
 Accepted. Resolves [#1437](https://github.com/johanhaleby/occurrent/issues/1437). Applies to `RabbitMqCloudEventSink`,
-`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource` and the RabbitMQ Spring Boot starter.
+`RabbitMqCloudEventSource`, `RabbitMqDomainEventSource` and the RabbitMQ Spring Boot starter. Amended before release
+for [#1648](https://github.com/johanhaleby/occurrent/issues/1648): a source no longer hands a failed delivery back to
+the queue, so `redelivered` is now `retained`.
 
 ## Context
 
@@ -33,7 +35,7 @@ public interface RabbitMqSourceListener {
     default void delivered(String queue) { }
     default void failed(String queue, @Nullable Throwable failure) { }
     default void parked(String queue) { }
-    default void redelivered(String queue) { }
+    default void retained(String queue) { }
 }
 ```
 
@@ -46,7 +48,7 @@ public interface RabbitMqSourceListener {
 | `delivered` | The source handed the client the acknowledgement of a delivery its subscriber took or filtered out. |
 | `failed` (source) | A delivery went to the delivery failure policy. `failure` is `null` for a `NOT_DELIVERABLE` outcome. |
 | `parked` | The parking destination confirmed a parked copy and the source handed the client the acknowledgement of the original. |
-| `redelivered` | The source handed a failed delivery back to the queue, under `REDELIVER` or after a park that failed. |
+| `retained` | The source kept a failed delivery unacknowledged to try it again on its next poll, under `REDELIVER` or after a park that failed. Reported once per attempt. |
 
 A listener that throws is logged and ignored, so a broken metrics binding never fails a publish or a delivery. That
 includes an `Error`, such as the `LinkageError` from a listener that cannot link against its metrics library. Only a
@@ -68,7 +70,7 @@ is registered, since a source has none while what it delivers to is paused or no
   factories return. The counters are `occurrent.rabbitmq.sink.published`, `.unroutable` and `.failed`, tagged with the
   exchange, the timer `occurrent.rabbitmq.sink.publish`, also tagged with the exchange, and the counter
   `occurrent.rabbitmq.sink.unresolved` without tags, since an unresolved attempt has no exchange. The source counters
-  are `occurrent.rabbitmq.source.delivered`, `.failed`, `.parked` and `.redelivered`, tagged with the queue. The
+  are `occurrent.rabbitmq.source.delivered`, `.failed`, `.parked` and `.retained`, tagged with the queue. The
   routing key is not a tag, since a type-derived routing key has one value per event type.
 - With `spring-boot-health` on the classpath, a health contributor named `rabbitMqBroker` has one indicator per sink
   and source bean that exists. A sink is down when `isOpen()` is `false`. A source is down when its status is not

@@ -50,7 +50,6 @@ import static org.mockito.Mockito.withSettings;
 class RabbitMqCloudEventSourceShutdownStepFailureTest {
 
     private static final String CONSUMER_TAG = "consumer-tag-1";
-    private static final long HELD_DELIVERY_TAG = 42L;
     private static final long HANDLED_DELIVERY_TAG = 7L;
 
     private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
@@ -99,18 +98,16 @@ class RabbitMqCloudEventSourceShutdownStepFailureTest {
     }
 
     @Test
-    void a_permanent_stop_still_cancels_the_consumer_and_releases_a_held_delivery_when_detaching_from_connection_recoveries_throws() throws Exception {
+    void a_permanent_stop_still_cancels_the_consumer_and_closes_the_channel_when_detaching_from_connection_recoveries_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("connection closed");
         attachToConnectionWhoseRemovalThrows(removalFailure);
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
+        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]));
 
         assertThat(thrown).isSameAs(removalFailure);
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicNack(HELD_DELIVERY_TAG, false, true);
         inOrder.verify(channel).close();
     }
 

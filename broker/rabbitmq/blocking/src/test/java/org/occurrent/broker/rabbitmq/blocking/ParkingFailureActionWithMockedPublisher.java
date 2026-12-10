@@ -31,8 +31,8 @@ public final class ParkingFailureActionWithMockedPublisher {
     private ParkingFailureActionWithMockedPublisher() {
     }
 
-    public static RabbitMqDeliveryFailureAction over(Channel channel, RabbitMqSourceListenerCalls listener) {
+    public static RabbitMqDeliveryFailureAction over(Channel channel) {
         return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK, mock(RabbitMqConfirmPublisher.class),
-                RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class), listener);
+                RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class));
     }
 }
