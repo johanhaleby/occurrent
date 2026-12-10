@@ -30,6 +30,8 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -181,6 +183,59 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
                     .containsExactly("P");
         } finally {
             gate.release.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void an_event_held_after_a_resume_leaves_a_pause_made_before_its_feeder_reached_the_model_in_force() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
+        AtomicBoolean fired = new AtomicBoolean();
+        CountDownLatch aboutToHold = new CountDownLatch(1);
+        CountDownLatch releaseHold = new CountDownLatch(1);
+        model.runBeforeHoldingWhileNotRunning(() -> {
+            if (fired.compareAndSet(false, true)) {
+                aboutToHold.countDown();
+                await(releaseHold);
+            }
+        });
+        model.pauseSubscription(ID);
+        Thread feeder = start(() -> store.write("stream", List.of(event("e1"))));
+        try {
+            assertThat(aboutToHold.await(5, TimeUnit.SECONDS)).as("the live feed found the subscription paused and is about to hold e1").isTrue();
+            model.resumeSubscription(ID);
+
+            // When
+            // The feeder holds e1 and then blocks on the model monitor this thread holds, so the pause below runs
+            // after the hold and before the feeder looks for a drain to launch
+            synchronized (model) {
+                releaseHold.countDown();
+                waitUntilBlockedOnAMonitorTheCallerHolds(feeder);
+                assertThat(feeder.getState()).as("the feeder, blocked on the model monitor after holding e1").isEqualTo(Thread.State.BLOCKED);
+                model.pauseSubscription(ID);
+            }
+            feeder.join(5_000);
+            boolean pausedAfterTheFeeder = model.isPaused(ID);
+            List<String> deliveredWhilePaused = List.copyOf(delivered);
+            // The live feed refuses to resume a subscription that isn't paused, so an undone pause fails on the
+            // assertions below instead of here
+            boolean resumed = pausedAfterTheFeeder && model.resumeSubscription(ID).waitUntilStarted(Duration.ofSeconds(5));
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(pausedAfterTheFeeder).as("paused after the feeder that held e1 is done").isTrue();
+                softly.assertThat(deliveredWhilePaused).as("delivered while paused").isEmpty();
+                softly.assertThat(resumed).as("the handle the second resumeSubscription returned").isTrue();
+                softly.assertThat(delivered).as("e1 once, delivered by the drain the second resume launched").containsExactly("e1");
+            });
+        } finally {
+            releaseHold.countDown();
             model.shutdown();
         }
     }
@@ -407,6 +462,44 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
     }
 
     @Test
+    void an_event_given_up_while_an_overflow_replay_is_stopped_and_started_again_is_replayed_before_going_live() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch inFirstGivenUp = new CountDownLatch(1);
+        CountDownLatch releaseFirstGivenUp = new CountDownLatch(1);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), blockingOn("S1", delivered, inFirstGivenUp, releaseFirstGivenUp)).waitUntilStarted();
+        write(store, "L1", "L2");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            model.start(true);
+            // The overflow replay read the store when it opened its history, before eX is written below, and blocks
+            // in the handler on S1 until after the stop, the write and the start
+            assertThat(inFirstGivenUp.await(5, TimeUnit.SECONDS)).as("the overflow replay start(true) launched is delivering S1").isTrue();
+
+            // When
+            model.stop();
+            write(store, "eX");
+            model.start(true);
+            releaseFirstGivenUp.countDown();
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(delivered).as("eX after the events the overflow gave up").containsSubsequence("L1", "L2", "S1", "S2", "S3", "eX");
+                softly.assertThat(delivered).as("eX, written while the overflow replay was stopped, delivered once").filteredOn("eX"::equals).hasSize(1);
+            });
+        } finally {
+            releaseFirstGivenUp.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
     void accept_or_defer_while_stopped_answers_unavailable_and_nothing_is_delivered_for_it_after_start() {
         // Given
         PushSubscriptionModel feed = new PushSubscriptionModel();
@@ -514,6 +607,15 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
         waitUntil(() -> switch (thread.getState()) {
             case WAITING, TIMED_WAITING, TERMINATED -> true;
             default -> false;
+        });
+    }
+
+    // Blocked is the thread waiting to enter a monitor, and the owner check makes it the one the caller holds
+    private static void waitUntilBlockedOnAMonitorTheCallerHolds(Thread thread) {
+        long caller = Thread.currentThread().threadId();
+        waitUntil(() -> {
+            ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
+            return info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == caller;
         });
     }
 

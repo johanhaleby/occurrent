@@ -236,6 +236,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // put a stop exactly there, which nothing outside this model can.
     private volatile Runnable betweenPauseCheckAndPause = () -> {
     };
+    // Runs on the feeding thread when the live feed hands an event to a subscription that isn't running, before the
+    // handover holds it. Exists so a test can let a resume and a pause through exactly there, which nothing outside
+    // this model can.
+    private volatile Runnable beforeHoldingWhileNotRunning = () -> {
+    };
     // Runs inside a lifecycle call that found no marker lock for its id, before it moves the id. Exists so a test
     // can stand there, which nothing outside this model can.
     private volatile Runnable betweenMarkerLockLookupAndAction = () -> {
@@ -359,13 +364,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
             @Override
             public void holdWhileNotRunning(CloudEvent cloudEvent) {
+                beforeHoldingWhileNotRunning.run();
                 handover.holdWhileNotRunning(cloudEvent);
                 // A resume that unpaused the subscription after the live feed found it paused, and before the event
                 // was held, can have found nothing held and launched no drain. It unpauses first and looks second,
                 // and this holds first and looks second, so one of the two finds the other.
-                if (liveFeed.isRunning(subscriptionId)) {
-                    relaunchInterruptedReplay(subscriptionId);
-                }
+                drainHeldIfRunning(subscriptionId, handover);
             }
         };
 
@@ -640,9 +644,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 applyPendingPauseIfAny(subscriptionId);
                 // An event held after the handover went live, while a start(true) or a resume skipped this id because
                 // it was still replaying, is drained now
-                if (!stopped && !shuttingDown && liveFeed.isRunning(subscriptionId)) {
-                    relaunchInterruptedReplay(subscriptionId);
-                }
+                drainHeldIfRunning(subscriptionId, handover);
             });
             return true;
         });
@@ -716,10 +718,39 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // resumeSubscription, or two starts) would otherwise both see nothing replaying and put two replays on one
     // handover, and the replay path folds every event without consulting the de-dup cache, so the history would be
     // applied twice. Lifecycle calls are rare enough that the lock costs nothing.
-    //
-    // A caught-up subscription has no launcher kept, so the one its handover's held payloads call for is kept here,
-    // the drain for payloads it holds and the replay from the beginning for payloads it gave up on an overflow.
     private synchronized @Nullable Future<Boolean> relaunchInterruptedReplay(String subscriptionId) {
+        Supplier<Future<Boolean>> launch = launcherToRelaunch(subscriptionId);
+        if (launch == null) {
+            return null;
+        }
+        // Unpaused here rather than by the caller, so a caller that finds something replaying does not leave the
+        // subscription unpaused and then try to resume it a second time, which the live feed refuses. A no-op under
+        // start(true), which cleared every pause before calling this.
+        if (liveFeed.isPaused(subscriptionId)) {
+            liveFeed.resumeSubscription(subscriptionId);
+        }
+        return launch.get();
+    }
+
+    // The drain of an event held after a resume or a start(true) found nothing held, launched by the thread that fed
+    // it. Checked and launched under the monitor every stop, start, pause and resume takes, so a pause or a stop that
+    // returned before this stays in force, and this never unpauses anything. Only for the registration the handover
+    // still backs, so one a cancelSubscription(id) plus subscribe(id, ...) replaced launches nothing.
+    private synchronized void drainHeldIfRunning(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover) {
+        if (stopped || shuttingDown || handoversBySubscriptionId.get(subscriptionId) != handover || !liveFeed.isRunning(subscriptionId)) {
+            return;
+        }
+        Supplier<Future<Boolean>> launch = launcherToRelaunch(subscriptionId);
+        if (launch != null) {
+            launch.get();
+        }
+    }
+
+    // Assumes the monitor is held. The launcher relaunchInterruptedReplay and drainHeldIfRunning run, or null when
+    // something is replaying under the id already or nothing is left to launch. A caught-up subscription has no
+    // launcher kept, so the one its handover's held payloads call for is kept here, the drain for payloads it holds and
+    // the replay from the beginning for payloads it gave up.
+    private @Nullable Supplier<Future<Boolean>> launcherToRelaunch(String subscriptionId) {
         if (replayingSubscriptions.containsKey(subscriptionId)) {
             return null;
         }
@@ -733,17 +764,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 }
             }
         }
-        Supplier<Future<Boolean>> launch = interruptibleReplays.get(subscriptionId);
-        if (launch == null) {
-            return null;
-        }
-        // Unpaused here rather than by the caller, so a caller that loses the race above does not leave the
-        // subscription unpaused and then try to resume it a second time, which the live feed refuses. A no-op under
-        // start(true), which cleared every pause before calling this.
-        if (liveFeed.isPaused(subscriptionId)) {
-            liveFeed.resumeSubscription(subscriptionId);
-        }
-        return launch.get();
+        return interruptibleReplays.get(subscriptionId);
     }
 
     private enum AfterInterruptedFailure {RETRY, LEFT, GIVEN_UP}
@@ -873,6 +894,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Package-private for the test that stands where the field describes.
     void runBetweenPauseCheckAndPause(Runnable hook) {
         this.betweenPauseCheckAndPause = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the test that stands where the field describes.
+    void runBeforeHoldingWhileNotRunning(Runnable hook) {
+        this.beforeHoldingWhileNotRunning = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     private boolean isAlreadyCaughtUp(String subscriptionId) {

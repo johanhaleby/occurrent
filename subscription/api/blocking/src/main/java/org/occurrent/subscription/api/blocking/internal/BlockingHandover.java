@@ -306,10 +306,14 @@ public final class BlockingHandover<T, K> {
     // since nothing replays what a stopped one drops. Cleared by the drain that delivers them and goes live, or by
     // the overflow that gives them up.
     private boolean holdingPayloads = false;
-    // Set when holdWhileNotRunning(..) found the buffer full and gave up what it held. Only a replay from the
-    // beginning brings those payloads back, so no drain goes live while it is set, and a replay that has read the
-    // whole history clears it.
+    // Set when holdWhileNotRunning(..) found the buffer full and gave up what it held, or gave up a payload while a
+    // catch-up was past the start of its replay. Only a replay from the beginning brings those payloads back, so no
+    // drain goes live while it is set, and a replay that has read the whole history clears it, unless a payload was
+    // given up after its history was opened.
     private boolean heldOverflowed = false;
+    // How many times holdWhileNotRunning(..) has given payloads up, so a replay can tell whether one came after it
+    // opened the history it reads. Written under lock.
+    private long givenUp = 0;
     // Held by the catch-up whose replay is running, from the moment the replay starts until that catch-up returns or
     // throws, so its drain, its marker and its failure handling all finish before another replay starts. Separate from
     // replayRunning, which ends when the drain starts, since the drain, the marker and the catch block read and write
@@ -784,8 +788,9 @@ public final class BlockingHandover<T, K> {
          */
         PAYLOADS,
         /**
-         * The buffer filled up and the held payloads were given up. Only a {@link #catchUp(Source)} that replays the
-         * history from the beginning brings them back, and every drain stops short of going live until one has.
+         * The buffer filled up and the held payloads were given up, or a payload was given up while a catch-up was
+         * replaying or draining. Only a {@link #catchUp(Source)} that replays the history from the beginning brings
+         * them back, and every drain stops short of going live until one has.
          */
         OVERFLOWED
     }
@@ -795,6 +800,11 @@ public final class BlockingHandover<T, K> {
      * subscription runs again delivers it, in the order it was fed. Only for a handover that has gone live, or that
      * holds payloads already. One that has never gone live has a replay coming that reads the payload from the store,
      * so it keeps nothing.
+     * <p>
+     * A catch-up that is replaying or draining when a payload is given up here can have opened its history before the
+     * payload was stored, and it keeps replaying or draining when the subscription runs again before it saw the stop.
+     * It stops short of going live instead, and {@link #holding()} answers {@link Holding#OVERFLOWED} until a replay
+     * from the beginning that opened its history after the payload was given up has read it.
      * <p>
      * The handover isn't live while it holds payloads, so a payload fed through
      * {@link #acceptReportingDelivery(Object)} meanwhile buffers behind them, and {@link #acceptIfLive(Object)}
@@ -810,16 +820,27 @@ public final class BlockingHandover<T, K> {
     public void holdWhileNotRunning(T payload) {
         Objects.requireNonNull(payload, "payload cannot be null");
         synchronized (lock) {
-            if (catchUpFailure != null || heldOverflowed || !(live || holdingPayloads)) {
+            if (catchUpFailure != null) {
                 return;
             }
-            if (buffer.size() >= maxBufferedEvents) {
-                overflowHeldUnderLock();
+            if (!heldOverflowed && (live || holdingPayloads)) {
+                if (buffer.size() >= maxBufferedEvents) {
+                    overflowHeldUnderLock();
+                    return;
+                }
+                live = false;
+                holdingPayloads = true;
+                buffer.add(new Held<>(payload, false));
                 return;
             }
-            live = false;
-            holdingPayloads = true;
-            buffer.add(new Held<>(payload, false));
+            // Given up for the replay from the beginning that reads it from the store. A catch-up that is replaying or
+            // draining can have opened its history before the payload was stored, and a start that came before it
+            // saw the stop lets it keep replaying, so it doesn't go live, and the next catch-up replays the history
+            // again.
+            if (replayRunning || draining) {
+                heldOverflowed = true;
+                givenUp++;
+            }
         }
     }
 
@@ -829,6 +850,7 @@ public final class BlockingHandover<T, K> {
         log.warn("The live buffer of {} {} filled up with {} events while the subscription was stopped or paused, so it "
                 + "replays the whole history when it runs again.", noun, id, maxBufferedEvents);
         heldOverflowed = true;
+        givenUp++;
         holdingPayloads = false;
         live = false;
         answerAwaitedInBuffer(Answer.STOPPED, null);
@@ -1314,6 +1336,7 @@ public final class BlockingHandover<T, K> {
             // the marker
             boolean caughtUpUnderTurn = !replayForcedByOverflow() && source.isAlreadyCaughtUp();
             boolean skipsDelivered = false;
+            long givenUpBeforeHistory = 0;
             boolean stoppedUnderTurn = false;
             boolean goLiveAfterStop = false;
             synchronized (lock) {
@@ -1339,6 +1362,9 @@ public final class BlockingHandover<T, K> {
                     // A replay an overflow of held payloads forced is after the payloads the handler lost, not the
                     // ones it has, so it skips what deliveredIds still holds
                     skipsDelivered = heldOverflowed;
+                    // Read before the history is opened, so a payload given up after it may be missing from that
+                    // history
+                    givenUpBeforeHistory = givenUp;
                 }
             }
             if (stoppedUnderTurn) {
@@ -1414,8 +1440,12 @@ public final class BlockingHandover<T, K> {
             synchronized (lock) {
                 replayRunning = false;
                 draining = true;
-                // The replay read every payload an overflow gave up, since each was stored before it was fed
-                heldOverflowed = false;
+                // The replay read every payload given up before it opened the history, since each was stored before
+                // it was fed. One given up since can be missing from it, so the drain below stops short of going live
+                // and the next catch-up replays again.
+                if (givenUp == givenUpBeforeHistory) {
+                    heldOverflowed = false;
+                }
             }
             if (!deliverBufferAndGoLive(source)) {
                 // Stopped after the history was read. No marker, so the next catch-up replays the history again.
