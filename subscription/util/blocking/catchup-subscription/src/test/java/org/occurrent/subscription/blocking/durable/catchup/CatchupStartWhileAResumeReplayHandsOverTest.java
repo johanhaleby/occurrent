@@ -26,6 +26,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CheckpointWriteCondition;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -61,7 +64,7 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
     private static final long BOUND_SECONDS = 20;
 
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
-    private final HookedSubscriptionModel live = new HookedSubscriptionModel(inMemory);
+    private final HookedSubscriptionModel live = new RepositionableHookedSubscriptionModel(inMemory);
     private final InMemoryEventStore eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
     private final InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
     private final List<String> deliveredToX = new CopyOnWriteArrayList<>();
@@ -162,6 +165,18 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
             ids.add(event.getId());
         }
         return ids;
+    }
+
+    // A resume of a replay that hands over opens the subscription through the live delegate's repositioned resume, so the live delegate has to offer one
+    private static final class RepositionableHookedSubscriptionModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        RepositionableHookedSubscriptionModel(InMemorySubscriptionModel delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            return resumeSubscription(subscriptionId);
+        }
     }
 
     private static Executor daemonExecutor(String name) {

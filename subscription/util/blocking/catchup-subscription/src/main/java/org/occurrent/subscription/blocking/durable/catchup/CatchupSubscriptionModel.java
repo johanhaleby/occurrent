@@ -801,8 +801,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         anyCatchupModel().awaitTheCancelledReplay(subscriptionId, whatChanged);
         // Whether a shutdown() began while this waited for a cancelled replay, or for a handover lock above, since
-        // a shutdown() can shut the live delegate down meanwhile
-        if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore)) {
+        // a shutdown() can shut the live delegate down meanwhile. A resume a start owes resumes nothing when the
+        // handover of a replay opened the subscription meanwhile
+        if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && owed.openedByAnother(anyCatchupModel())) {
             return null;
         }
         Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);

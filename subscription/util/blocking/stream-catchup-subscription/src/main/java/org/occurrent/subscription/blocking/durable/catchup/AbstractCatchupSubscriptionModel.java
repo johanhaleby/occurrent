@@ -1384,6 +1384,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return model.owedResumes.get(subscriptionId) == this && recordKept(model);
         }
 
+        // Whether the live delegate runs the subscription already, which the handover of a replay a resume started
+        // does once the resume waited for its handover lock, so a plain resume of it would open it a second time
+        boolean openedByAnother(AbstractCatchupSubscriptionModel model) {
+            return model.getWrappedSubscriptionModel().isRunning(subscriptionId);
+        }
+
         // Whether the subscription still has the record the resume is owed for, so no cancel or new subscribe of it has
         // counted since the turn
         boolean recordKept(AbstractCatchupSubscriptionModel model) {
@@ -2012,7 +2018,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // subscription on this thread, since the claim is reentrant. And whether a shutdown() began while this
         // waited for a cancelled replay, or for the handover lock of a parked replay, since a shutdown() can
         // shut the live delegate down meanwhile
-        if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
+        if (shutDownSince(this, shutdownsBegunBefore) || owed != null && (!owed.stillOwed(this) || owed.openedByAnother(this))) {
             return null;
         }
         Subscription resumed = resumeTheLiveDelegateAsRead(read);
