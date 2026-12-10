@@ -276,7 +276,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 currentStartAt.set(readPosition);
             }, () -> {
             }).retryWhen(unboundedBackoff().filter(throwable -> !isChangeStreamHistoryLost(throwable) && shouldRestart(null, throwable, () -> {
-            }))).onErrorMap(ReactorMongoSubscriptionModel::isChangeStreamHistoryLost, throwable -> {
+            }, () -> MongoCommons.resumeTokenItOpenedAt(currentStartAt.get(), openedAt.get()), currentStartAt::set))).onErrorMap(ReactorMongoSubscriptionModel::isChangeStreamHistoryLost, throwable -> {
                 // Null only for a stream that never opened at a position, which has none to name
                 Checkpoint lostFrom = MongoCommons.lostFrom(currentStartAt.get(), openedAt.get());
                 return lostFrom == null ? throwable : new HistoryLostException(lostFrom, throwable);
@@ -300,8 +300,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
             // Only while the Flux hasn't moved off startAt, so a loss after it has read on is handled as subscribe handles it
             Predicate<Throwable> startLost = throwable -> start != null && isChangeStreamHistoryLost(throwable) && currentStartAt.get() == subscribedAt;
-            return changeStream(filter, currentStartAt, presentAt, new AtomicReference<>(), Runnable::run, currentStartAt::compareAndSet, __ -> {
-            }, readPosition -> {
+            AtomicReference<@Nullable OpenedAt> openedAt = new AtomicReference<>();
+            return changeStream(filter, currentStartAt, presentAt, new AtomicReference<>(), Runnable::run, currentStartAt::compareAndSet, openedAt::set, readPosition -> {
                 opened.set(true);
                 currentStartAt.set(readPosition);
             }, () -> {
@@ -309,7 +309,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                 presentAt.set(presentNow());
                 currentStartAt.set(StartAt.now());
-            }))).onErrorMap(startLost, throwable -> new HistoryLostException(requireNonNull(start), throwable)).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
+            }, () -> MongoCommons.resumeTokenItOpenedAt(currentStartAt.get(), openedAt.get()), currentStartAt::set))).onErrorMap(startLost, throwable -> new HistoryLostException(requireNonNull(start), throwable)).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
         });
     }
 
@@ -438,7 +438,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                     internalSubscription.presentAt.set(presentNow());
                     run.move(currentStartAt, StartAt.now());
-                }))).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
+                }, () -> MongoCommons.resumeTokenItOpenedAt(currentStartAt.get(), run.openedAt()), position -> run.move(currentStartAt, position)))).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
     }
 
     // How subscriptions with an id read before the model read the driver's cursor
@@ -757,7 +757,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // ChangeStreamHistoryLost (286) restarts from StartAt.now() only when configured to. Everything else
     // (failover, transient network error, anything the driver itself couldn't resume) restarts from the
     // tracked position. Mirrors NativeMongoSubscriptionModel and SpringMongoSubscriptionModel.
-    private boolean shouldRestart(@Nullable String subscriptionId, Throwable throwable, Runnable restartAtThePresent) {
+    // openedAtResumeToken answers the resume token the change stream that failed opened at while the subscription still
+    // holds that position, and restartAt moves the position the next opening starts at
+    private boolean shouldRestart(@Nullable String subscriptionId, Throwable throwable, Runnable restartAtThePresent, Supplier<@Nullable BsonDocument> openedAtResumeToken, Consumer<StartAt> restartAt) {
         String subscription = subscriptionId == null ? "the subscription" : "subscription " + subscriptionId;
         if (throwable instanceof NoServerClockException) {
             log.error("Cannot work out where to start {}, will not restart subscription!", subscription, throwable);
@@ -781,6 +783,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 return false;
             }
         }
+        BsonDocument refusedResumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(throwable) ? openedAtResumeToken.get() : null;
+        if (refusedResumeToken != null) {
+            // The same token is refused on every attempt, also when a function answers it, so the restart opens at the
+            // time inside the token. That replaces a dynamic position, so the function isn't asked again
+            BsonTimestamp fallBackTo = MongoCommons.clusterTimeOf(refusedResumeToken);
+            if (fallBackTo == null) {
+                log.error(MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, refusedResumeToken), throwable);
+                return false;
+            }
+            log.warn(MongoCommons.resumeTokenRefusedFallbackMessage(subscriptionId, refusedResumeToken, fallBackTo), throwable);
+            restartAt.accept(StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo)));
+            return true;
+        }
         log.warn("Error caught for change stream of {}: {} {}. Will restart!", subscription, throwable.getClass().getName(), throwable.getMessage(), throwable);
         return true;
     }
@@ -796,7 +811,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // and ChangeStreamHistoryLost (286) for a position its oplog no longer reaches. A 286 can also come after the stream
     // opened, and Spring's changeStream can't tell the two apart
     private static boolean cannotOpenAt(Throwable throwable) {
-        return hasMongoErrorCode(throwable, 9) || hasMongoErrorCode(throwable, 280) || hasMongoErrorCode(throwable, MongoCommons.CHANGE_STREAM_HISTORY_LOST_ERROR_CODE);
+        return hasMongoErrorCode(throwable, 9) || MongoCommons.isChangeStreamResumeTokenNotFound(throwable) || hasMongoErrorCode(throwable, MongoCommons.CHANGE_STREAM_HISTORY_LOST_ERROR_CODE);
     }
 
     private static boolean hasMongoErrorCode(Throwable throwable, int errorCode) {
@@ -842,7 +857,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
 
     /**
      * Opens a change stream at {@code checkpoint} and closes it again. Emits {@code false} when MongoDB refuses to
-     * open it because the oplog no longer reaches back to {@code checkpoint}. A transient failure, such as a lost
+     * open it because the oplog no longer reaches back to {@code checkpoint}. When MongoDB can't find the event of a
+     * resume token, with error 280, it opens at the time inside the token instead, as a subscription does, and fails
+     * the {@code Mono} when the token holds no time. A transient failure, such as a lost
      * connection, a timeout or a primary that stepped down, is asked again with the backoff that
      * {@link ReactorMongoSubscriptionModelConfig#backoff(Duration, Duration)} sets, until MongoDB answers or the
      * subscriber cancels, whether or not the client sets {@code timeoutMS}. Every failed attempt is logged at warn level.
@@ -863,7 +880,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                                 .map(killCursors -> mongo.executeCommand(killCursors).onErrorResume(__ -> Mono.empty()).then())
                                 .orElse(Mono.empty())
                                 .thenReturn(true))
-                        .onErrorResume(MongoCommons::isChangeStreamHistoryLost, __ -> Mono.just(false)))
+                        .onErrorResume(MongoCommons::isChangeStreamHistoryLost, __ -> Mono.just(false))
+                        // A subscription reopens at the time inside a token MongoDB refuses, so that time is what has to be in the oplog
+                        .onErrorResume(throwable -> MongoCommons.isChangeStreamResumeTokenNotFound(throwable) && MongoCommons.clusterTimeOf(checkpoint) != null,
+                                __ -> canResumeFrom(new MongoOperationTimeCheckpoint(requireNonNull(MongoCommons.clusterTimeOf(checkpoint))))))
                 .orElseGet(() -> Mono.just(true)));
     }
 

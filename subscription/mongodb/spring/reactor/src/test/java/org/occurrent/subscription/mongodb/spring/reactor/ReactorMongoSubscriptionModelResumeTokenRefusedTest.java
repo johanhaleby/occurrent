@@ -1,0 +1,411 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.mongodb.spring.reactor;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
+import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import com.mongodb.reactivestreams.client.MongoClient;
+import com.mongodb.reactivestreams.client.MongoClients;
+import com.mongodb.reactivestreams.client.MongoCollection;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
+import org.bson.Document;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
+import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
+import org.occurrent.filter.Filter;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointAwareCloudEvent;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
+import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A subscription restarted from a stored resume token that MongoDB cannot find, since the token's event no longer passes
+ * the filter or since the token belongs to another collection, answers error 280. The model must reopen at the cluster
+ * time inside the token instead of asking for the same token for ever.
+ */
+@Timeout(60)
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Testcontainers
+class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
+
+    private static final String SUBSCRIPTION_ID = "X";
+    private static final SubscriptionFilter SOMETHING_ONLY = StreamSubscriptionFilter.filter(Filter.type("Something"));
+    private static final SubscriptionFilter OTHER_ONLY = StreamSubscriptionFilter.filter(Filter.type("Other"));
+
+    @Container
+    private static final ReplicaSetReadyMongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion();
+
+    private final ListAppender<ILoggingEvent> modelLog = new ListAppender<>();
+    private ConnectionString connectionString;
+    private String databaseName;
+    private MongoClient mongoClient;
+    private MongoClient subscriberClient;
+    private CommandLog rawCommands;
+    private CommandLog commands;
+    private String eventCollection;
+    private ReactorMongoSubscriptionModel subscriptionModel;
+    private ReactorMongoEventStore eventStore;
+
+    @BeforeEach
+    void create_the_subscription_model_and_the_event_store() {
+        connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("resumetokenrefused"));
+        databaseName = requireNonNull(connectionString.getDatabase());
+        rawCommands = new CommandLog();
+        mongoClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(rawCommands).build());
+        commands = new CommandLog();
+        subscriberClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(commands).build());
+        eventCollection = "events-" + UUID.randomUUID();
+        subscriptionModel = modelOn(eventCollection);
+        eventStore = eventStoreOn(eventCollection);
+        Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        logger.setLevel(Level.INFO);
+        modelLog.start();
+        logger.addAppender(modelLog);
+    }
+
+    @AfterEach
+    void shut_down() {
+        ((Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class)).detachAppender(modelLog);
+        modelLog.stop();
+        subscriptionModel.shutdown();
+        subscriberClient.close();
+        mongoClient.close();
+    }
+
+    @Test
+    void a_restart_with_a_filter_that_excludes_the_event_of_the_stored_resume_token_delivers_what_the_new_filter_selects_without_a_retry_loop() {
+        // Given
+        Checkpoint captured = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        write(eventStore, event("b", "Other"));
+        write(eventStore, event("c", "Something"));
+        Restart restart = new Restart();
+
+        // When
+        restart.begin(OTHER_ONLY, captured);
+        restart.awaitDelivered("b");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the events delivered by the restart" + restart.observations()).containsExactly("b");
+        assertThat(restart.changeStreamsOpened()).as("the change streams opened by the restart, the refused one and the reopen at the time" + restart.observations()).hasSizeLessThanOrEqualTo(2);
+        List<String> warnings = restart.warnings();
+        assertThat(warnings).as("exactly one warning, which names the subscription and the token" + restart.observations()).hasSize(1);
+        assertThat(warnings.get(0)).contains(SUBSCRIPTION_ID).contains(tokenData(captured)).contains("280");
+    }
+
+    @Test
+    void a_resume_token_of_another_collection_reopens_at_its_time_and_delivers_the_events_written_at_or_after_it_without_a_retry_loop() {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        write(eventStore, event("before", "Something"));
+        Checkpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        write(eventStore, event("after", "Something"));
+        Restart restart = new Restart();
+
+        // When
+        restart.begin(null, tokenOfTheOtherCollection);
+        restart.awaitDelivered("after");
+        assertThat(restart.delivered).as("the first event written after the token, delivered by the restart" + restart.observations()).contains("after");
+        write(eventStore, event("later", "Something"));
+        restart.awaitDelivered("after", "later");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the events delivered by the restart" + restart.observations()).containsExactly("after", "later");
+        assertThat(restart.changeStreamsOpened()).as("the change streams opened by the restart" + restart.observations()).hasSizeLessThanOrEqualTo(2);
+    }
+
+    @Test
+    void the_events_written_at_exactly_the_time_of_a_refused_resume_token_are_delivered() {
+        // Given
+        List<ChangeStreamDocument<Document>> sameWrite;
+        Checkpoint firstOfTheWrite;
+        try (RawChanges raw = new RawChanges(eventCollection)) {
+            firstOfTheWrite = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore,
+                    List.of(event("first", "Something"), event("second", "Other"), event("third", "Other")));
+            sameWrite = raw.awaitChanges(3);
+        }
+        assertThat(sameWrite.stream().map(ChangeStreamDocument::getClusterTime).distinct().toList())
+                .as("the events of one write share a cluster time, the precondition of this test").hasSize(1);
+        assertThat(sameWrite.stream().map(ChangeStreamDocument::getResumeToken).distinct().toList()).as("and have a resume token each").hasSize(3);
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        Restart restart = new Restart();
+
+        // When
+        restart.begin(OTHER_ONLY, firstOfTheWrite);
+        restart.awaitDelivered("second", "third");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the other events of the write the token belongs to" + restart.observations()).containsExactly("second", "third");
+    }
+
+    @Test
+    void a_position_the_stream_advanced_from_does_not_fall_back_so_a_later_resume_continues_after_the_last_event_read() {
+        // Given
+        Checkpoint captured = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        write(eventStore, event("b", "Other"));
+        write(eventStore, event("c", "Something"));
+        Restart restart = new Restart();
+        restart.begin(OTHER_ONLY, captured);
+        restart.awaitDelivered("b");
+        assertThat(restart.delivered).as("the event the new filter selects, delivered by the restart" + restart.observations()).containsExactly("b");
+        write(eventStore, event("x", "Other"));
+        restart.awaitDelivered("b", "x");
+
+        // When
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        write(eventStore, event("y", "Other"));
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15));
+        restart.awaitDelivered("b", "x", "y");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the events delivered, none of them twice" + restart.observations()).containsExactly("b", "x", "y");
+        assertThat(restart.warnings()).as("the one warning of the fallback" + restart.observations()).hasSize(1);
+    }
+
+    @Test
+    void an_unreadable_resume_token_that_mongodb_refuses_stops_the_subscription_with_an_error_and_the_change_stream_is_not_opened_again() {
+        // Given a token from the server with its cluster time set to zero seconds, which the server answers 280 for and no time can be read from
+        Checkpoint real = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        BsonDocument unreadable = new BsonDocument("_data", new BsonString("82" + "0000000000000000" + tokenData(real).substring(18)));
+        int openedBefore = commands.changeStreamsOpened().size();
+
+        // When
+        Subscription restarted = subscriptionModel.subscribe(SUBSCRIPTION_ID, SOMETHING_ONLY, StartAt.checkpoint(new MongoResumeTokenCheckpoint(unreadable)), cloudEvent -> Mono.empty());
+        Throwable startFailure = catchThrowable(() -> restarted.waitUntilStarted().block(Duration.ofSeconds(10)));
+        try {
+            await().atMost(Duration.ofSeconds(10)).until(() -> !subscriptionModel.subscriptionIds().contains(SUBSCRIPTION_ID));
+        } catch (RuntimeException ignored) {
+            // Observed by the assertions
+        }
+        await().pollDelay(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5)).until(() -> true);
+
+        // Then
+        List<CommandLog.Sent> opened = commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
+        String observations = "\nwaitUntilStarted ended with: " + startFailure + "\nchange streams opened by the restart: " + opened.size()
+                + "\ngetMores the server refused: " + commands.failed("getMore").stream().map(sent -> sent.failure().toString()).toList()
+                + "\nmodel log (WARN and above): " + logLines(Level.WARN);
+        assertThat(subscriptionModel.subscriptionIds()).as("the subscription has ended and its id is free to subscribe with again" + observations).doesNotContain(SUBSCRIPTION_ID);
+        assertThat(opened).as("the change streams opened by the restart, which is the one the server refused" + observations).hasSize(1);
+        List<ILoggingEvent> errors = modelLog.list.stream().filter(entry -> entry.getLevel() == Level.ERROR).toList();
+        assertThat(errors).as("the errors logged" + observations).hasSize(2);
+        assertThat(errors.get(0).getFormattedMessage()).as("the error that names why the model stops" + observations).contains(SUBSCRIPTION_ID).contains(unreadable.getString("_data").getValue())
+                .contains("280").contains("new subscription id");
+        assertThat(errors.get(0).getThrowableProxy().getMessage()).as("the refusal of the server" + observations).contains("error 280");
+        assertThat(errors.get(1).getFormattedMessage()).as("the error that ends the subscription" + observations).contains(SUBSCRIPTION_ID).contains("terminated with an unrecoverable error");
+        assertThat(errors.get(1).getThrowableProxy().getMessage()).as("the error the subscription fails with" + observations).contains("error 280");
+    }
+
+    @Test
+    void canResumeFrom_answers_true_for_a_resume_token_of_another_collection_whose_time_the_oplog_reaches() {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        Checkpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(eventStoreOn(otherCollection), event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        write(eventStore, event("after", "Something"));
+        write(eventStore, event("later", "Something"));
+
+        // When
+        AtomicReference<Boolean> answer = new AtomicReference<>();
+        Throwable thrown = catchThrowable(() -> answer.set(subscriptionModel.canResumeFrom(tokenOfTheOtherCollection).block(Duration.ofSeconds(20))));
+
+        // Then
+        assertThat(thrown).as("what canResumeFrom failed with, with the commands the server failed " + commands.failed("aggregate")).isNull();
+        assertThat(answer.get()).as("the answer of canResumeFrom").isTrue();
+    }
+
+    // The first event a subscription delivers gives a position the tests restart from, and the subscription is left running
+    private Checkpoint deliverAndCaptureTheCheckpointOfTheFirstEvent(SubscriptionFilter filter, ReactorMongoEventStore store, List<CloudEvent> events) {
+        AtomicReference<Checkpoint> stored = new AtomicReference<>();
+        Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, filter, StartAt.subscriptionModelDefault(), cloudEvent -> {
+            stored.compareAndSet(null, CheckpointAwareCloudEvent.getCheckpointOrThrowIAE(cloudEvent));
+            return Mono.empty();
+        });
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        store.write("stream-" + UUID.randomUUID(), Flux.fromIterable(events)).block(Duration.ofSeconds(10));
+        await().atMost(Duration.ofSeconds(10)).until(() -> stored.get() != null);
+        Checkpoint captured = stored.get();
+        assertThat(captured).as("the checkpoint stored for the first event").isInstanceOf(MongoResumeTokenCheckpoint.class).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
+        return captured;
+    }
+
+    private static String tokenData(Checkpoint checkpoint) {
+        return ((MongoResumeTokenCheckpoint) checkpoint).resumeToken.getString("_data").getValue();
+    }
+
+    private ReactorMongoSubscriptionModel modelOn(String collection) {
+        return new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(subscriberClient, databaseName), collection, TimeRepresentation.RFC_3339_STRING);
+    }
+
+    private ReactorMongoEventStore eventStoreOn(String collection) {
+        EventStoreConfig config = new EventStoreConfig.Builder().eventStoreCollectionName(collection)
+                .transactionConfig(new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName)))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING).build();
+        return new ReactorMongoEventStore(new ReactiveMongoTemplate(mongoClient, databaseName), config);
+    }
+
+    private static void write(ReactorMongoEventStore store, CloudEvent event) {
+        store.write("stream-" + UUID.randomUUID(), Flux.just(event)).block(Duration.ofSeconds(10));
+    }
+
+    private List<String> logLines(Level atLeast) {
+        return modelLog.list.stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
+                .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage() + (entry.getThrowableProxy() == null ? "" : " [" + entry.getThrowableProxy().getClassName() + ": " + entry.getThrowableProxy().getMessage() + "]")).toList();
+    }
+
+    private static CloudEvent event(String id, String type) {
+        return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType(type)
+                .withDataContentType("application/json").withData("{}".getBytes(StandardCharsets.UTF_8)).build();
+    }
+
+    /**
+     * Reads the change stream of a collection with the driver, opened before the caller writes, so a test can see the
+     * cluster time and the resume token of what was written.
+     */
+    private final class RawChanges implements AutoCloseable {
+        private final List<ChangeStreamDocument<Document>> changes = new CopyOnWriteArrayList<>();
+        private final Disposable reading;
+
+        RawChanges(String collection) {
+            int openedBefore = rawCommands.changeStreamsOpened().size();
+            MongoCollection<Document> events = mongoClient.getDatabase(databaseName).getCollection(collection);
+            reading = Flux.from(events.watch()).subscribe(changes::add);
+            // The server has answered the aggregate once the stream is positioned, so a write after this is seen by it
+            await().atMost(Duration.ofSeconds(20)).until(() -> rawCommands.changeStreamsOpened().size() > openedBefore && rawCommands.changeStreamsOpened().get(openedBefore).reply() != null);
+        }
+
+        List<ChangeStreamDocument<Document>> awaitChanges(int count) {
+            await().atMost(Duration.ofSeconds(20)).until(() -> changes.size() >= count);
+            return List.copyOf(changes);
+        }
+
+        @Override
+        public void close() {
+            reading.dispose();
+        }
+    }
+
+    /**
+     * Subscribes {@link #SUBSCRIPTION_ID} from a stored checkpoint and records what happens, so an assertion that fails
+     * can say what was delivered, how many change streams were opened and what the model logged.
+     */
+    private final class Restart {
+        private final List<String> delivered = new CopyOnWriteArrayList<>();
+        private final int openedBefore = commands.changeStreamsOpened().size();
+        private final int logBefore = modelLog.list.size();
+        private String startFailure = "none";
+        private boolean started;
+
+        void begin(SubscriptionFilter filter, Checkpoint from) {
+            Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, filter, StartAt.checkpoint(from), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            try {
+                started = Boolean.TRUE.equals(subscription.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15)));
+            } catch (RuntimeException e) {
+                startFailure = e.toString();
+            }
+        }
+
+        void awaitDelivered(String... ids) {
+            try {
+                await().atMost(Duration.ofSeconds(10)).until(() -> delivered.containsAll(List.of(ids)));
+            } catch (RuntimeException ignored) {
+                // Observed by the assertions
+            }
+        }
+
+        // Gives a retry loop time to show itself
+        void letARetryLoopShowItself() {
+            await().pollDelay(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5)).until(() -> true);
+        }
+
+        List<CommandLog.Sent> changeStreamsOpened() {
+            return commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
+        }
+
+        List<String> warnings() {
+            return modelLog.list.stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN))
+                    .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage()).toList();
+        }
+
+        String observations() {
+            return "\nrestart started within 10s: " + started + " (failure: " + startFailure + ")"
+                    + "\nevents delivered by the restart: " + delivered
+                    + "\nchange streams opened by the restart: " + changeStreamsOpened().size()
+                    + "\nchange streams the server refused: " + changeStreamsOpened().stream().filter(opened -> opened.failure() != null).map(opened -> opened.failure().toString()).toList()
+                    + "\ngetMores the server refused: " + commands.failed("getMore").stream().map(sent -> sent.failure().toString()).toList()
+                    + "\nstages opened: " + changeStreamsOpened().stream().map(opened -> opened.changeStreamStage().toJson()).toList()
+                    + "\nmodel log (WARN and above): " + logLines(Level.WARN);
+        }
+    }
+}

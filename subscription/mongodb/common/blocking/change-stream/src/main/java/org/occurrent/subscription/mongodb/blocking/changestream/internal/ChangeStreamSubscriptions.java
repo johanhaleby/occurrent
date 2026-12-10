@@ -582,6 +582,8 @@ public final class ChangeStreamSubscriptions {
                 }
             }
         } catch (RuntimeException e) {
+            // Only the position the stream opened at, so a token read since is reopened as it is
+            BsonDocument refusedResumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(e) ? MongoCommons.resumeTokenItOpenedAt(currentStartAt.get(), openedAt) : null;
             if (internalSubscription.isIntentionallyClosed()) {
                 log.debug("Caught {} (message={}) for subscription {}, this might happen when a subscription is paused or cancelled.", e.getClass().getName(), e.getMessage(), subscriptionId, e);
             } else if (e instanceof CheckpointWriteConditionNotFulfilledException) {
@@ -621,6 +623,20 @@ public final class ChangeStreamSubscriptions {
                 }
             } else if (shutdown) {
                 log.debug("Subscription {} is shutting down, ignoring {}.", subscriptionId, e.getClass().getName(), e);
+            } else if (refusedResumeToken != null) {
+                // The same token is refused on every attempt, so the retry reopens at the time inside it. A token
+                // with no readable time refuses the start
+                BsonTimestamp fallBackTo = MongoCommons.clusterTimeOf(refusedResumeToken);
+                if (fallBackTo == null) {
+                    UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.checkpoint(new MongoResumeTokenCheckpoint(refusedResumeToken)),
+                            MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, refusedResumeToken));
+                    refusal.initCause(e);
+                    refuseStart(subscriptionId, internalSubscription, refusal);
+                } else {
+                    log.warn(MongoCommons.resumeTokenRefusedFallbackMessage(subscriptionId, refusedResumeToken, fallBackTo), e);
+                    internalSubscription.movedUnlessReplacedTo(StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo)));
+                    throw e;
+                }
             } else {
                 log.warn("Error caught for subscription {}: {} {}. Will restart!", subscriptionId, e.getClass().getName(), e.getMessage(), e);
                 throw e;

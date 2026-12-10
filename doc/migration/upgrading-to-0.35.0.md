@@ -3391,8 +3391,10 @@ That covers a pause and a resume, an action that throws, and a failure reading t
 event. A reactor subscription that counts the first document takes the position the function answered when its `Flux`
 was subscribed to. It gives that position back to the function only when the change stream fails before it reads a
 document with error code 9, 280 or 286, the codes the server rejects a start position with. That holds also when a
-pause or another failure opened the change stream again at that position first. After a 9 or a 280 the model opens the
-change stream again, and that opening calls the function again. After a 286 a subscription with an id first asks the
+pause or another failure opened the change stream again at that position first. After a 9 the model opens the
+change stream again, and that opening calls the function again. After a 280 for a resume token the model opens the
+change stream at the time inside that token and doesn't call the function again, as described under
+[a resume token MongoDB can't find](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time). After a 286 a subscription with an id first asks the
 listeners added with `addHistoryLossListener`, with the checkpoint the change stream opened at. One of them can take the
 subscription over. When one throws, the model logs it and opens the change stream again after its backoff, which calls
 the function again and asks the listeners again if the history is still lost. Otherwise, with
@@ -3402,17 +3404,8 @@ fails with a `HistoryLostException` that names that checkpoint, whatever the con
 before the first event, and a catch-up's checkpoint from
 that later call opened at the present and skipped the events written in between.
 
-Three cases still lose events, as they did in 0.34.0:
-
-- A resume token of another collection as the function's first answer, on the blocking models and on a reactor
-  subscription that reads through the driver's cursor. The server opens the change stream at it and rejects it only on
-  the first read after an event is written to the watched collection. The subscription keeps running and can retry at
-  that token without delivering anything.
-- An operation time ahead of the server's clock as the function's answer. The server opens the change stream at it, and
-  the events written before that time aren't delivered.
-- A position the server rejects only after an event is written, such as a resume token of another collection, on a
-  reactor subscription that counts the first document. The model calls the function again, and an answer that comes
-  after that event skips it.
+One case still loses events, as it did in 0.34.0: an operation time ahead of the server's clock as the function's
+answer. The server opens the change stream at it, and the events written before that time aren't delivered.
 
 ### Who is affected
 
@@ -3480,6 +3473,24 @@ case NativeMongoSubscription(var id, var latch, var startFailure) -> ...
 `org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35`, which `UpgradeToOccurrent_0_35` runs, adds the
 binding to a `switch` case and an `instanceof` pattern alike. Constructor calls aren't affected. The two-argument
 constructor stays, and `waitUntilStarted(..)` on an instance built with it only waits.
+
+## A resume token that MongoDB can't find reopens at its time
+
+MongoDB answers error 280 when it can't find the event of the resume token a change stream is asked to resume from.
+That happens when the subscription's filter changed so that the token's event no longer matches it, and when the token
+belongs to another collection. In 0.34.0 the three MongoDB subscription models reopened the change stream at the same
+token on every attempt and delivered nothing.
+
+When the change stream opened at a resume token and MongoDB answers 280, the model now logs one warning that names the
+subscription, the token and the time it falls back to. It then reopens at the cluster time inside the token. Every
+event the filter matches at or after that time is delivered, and the events written at exactly that time are read
+again, so an action can see them twice.
+
+A token the model can't read, because it isn't the hex string MongoDB writes or holds no cluster time, doesn't get a
+guess. The subscription stops with an error that names the subscription, the token, error 280 and the remedy, which is
+to subscribe under a new subscription id so the history is replayed. A blocking model throws an
+`UnsupportedStartAtException` from the start, and a reactor model fails the subscription and logs the error.
+`canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
 
