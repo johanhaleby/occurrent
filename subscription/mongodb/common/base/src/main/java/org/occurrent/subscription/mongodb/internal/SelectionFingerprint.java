@@ -16,14 +16,21 @@
 
 package org.occurrent.subscription.mongodb.internal;
 
+import com.mongodb.MongoClientSettings;
 import org.bson.Document;
+import org.bson.UuidRepresentation;
+import org.bson.codecs.DocumentCodec;
+import org.bson.codecs.configuration.CodecRegistries;
+import org.bson.json.JsonWriterSettings;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
@@ -46,6 +53,8 @@ public final class SelectionFingerprint {
     private static final Set<String> ALTERNATIVES = Set.of("$and", "$or", "$nor");
     private static final Set<String> VALUE_SETS = Set.of("$in", "$nin", "$all");
 
+    private static final DocumentCodec CODEC = new DocumentCodec(CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD));
+
     private SelectionFingerprint() {
     }
 
@@ -55,7 +64,7 @@ public final class SelectionFingerprint {
     public static String of(List<Document> pipeline) {
         requireNonNull(pipeline, "pipeline cannot be null");
         StringBuilder json = new StringBuilder();
-        pipeline.forEach(stage -> json.append(canonicalStage(stage).toJson()));
+        pipeline.forEach(stage -> json.append(json(canonicalStage(stage))));
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.toString().getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
@@ -110,7 +119,14 @@ public final class SelectionFingerprint {
     // Each element once, ordered by its JSON
     private static List<?> sorted(Collection<?> elements) {
         TreeMap<String, @Nullable Object> byJson = new TreeMap<>();
-        elements.forEach(element -> byJson.put(new Document("v", element).toJson(), element));
-        return List.copyOf(byJson.values());
+        elements.forEach(element -> byJson.put(json(new Document("v", element)), element));
+        // Not List.copyOf, since a BSON null is a null element
+        return Collections.unmodifiableList(new ArrayList<>(byJson.values()));
+    }
+
+    // The registry a change stream takes a pipeline with, so a type it accepts, such as Instant, does not stop the fingerprint.
+    // Document.toJson() has a registry of its own that lacks those. The UUID representation only has to be fixed, not the driver's.
+    private static String json(Document document) {
+        return document.toJson(JsonWriterSettings.builder().build(), CODEC);
     }
 }

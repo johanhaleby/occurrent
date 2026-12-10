@@ -16,13 +16,38 @@
 
 package org.occurrent.subscription.mongodb.internal;
 
+import org.bson.BsonRegularExpression;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.types.Binary;
+import org.bson.types.Code;
+import org.bson.types.CodeWithScope;
+import org.bson.types.Decimal128;
+import org.bson.types.MaxKey;
+import org.bson.types.MinKey;
+import org.bson.types.ObjectId;
+import org.bson.types.Symbol;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -71,6 +96,28 @@ class SelectionFingerprintTest {
     }
 
     @Nested
+    class A_null_among_the_values {
+
+        @Test
+        void a_null_among_the_values_of_in_does_not_stop_the_fingerprint() {
+            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+                    .matches("[0-9a-f]{64}");
+        }
+
+        @Test
+        void a_null_among_the_values_of_in_gets_the_same_digest_in_another_order() {
+            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+                    .isEqualTo(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList("abc", null)))));
+        }
+
+        @Test
+        void a_null_among_the_values_of_in_gets_another_digest_than_the_values_without_it() {
+            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+                    .isNotEqualTo(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", List.of("abc")))));
+        }
+    }
+
+    @Nested
     class Pipelines_that_select_other_events {
 
         @Test
@@ -107,6 +154,221 @@ class SelectionFingerprintTest {
     @Test
     void a_digest_is_the_lowercase_hex_of_a_sha_256() {
         assertThat(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("A"))))).matches("[0-9a-f]{64}");
+    }
+
+    @Nested
+    class Operands_of_every_bson_value_type {
+        private static final long SEED = 20260610L;
+        private static final int CASES = 20;
+        private static final String HEX = "[0-9a-f]{64}";
+
+        // Whether the order of the operand list is irrelevant to the events a pipeline selects
+        private record Shape(String name, boolean orderInsensitive, Function<List<Object>, List<Document>> pipeline) {
+        }
+
+        private static final List<Shape> SHAPES = List.of(
+                new Shape("$in", true, values -> match(field("fullDocument.f", "$in", values))),
+                new Shape("$nin", true, values -> match(field("fullDocument.f", "$nin", values))),
+                new Shape("$all", true, values -> match(field("fullDocument.f", "$all", values))),
+                new Shape("$elemMatch operators", true, values -> match(field("fullDocument.f", "$elemMatch", new Document("$in", values)))),
+                new Shape("$elemMatch query", true, values -> match(field("fullDocument.f", "$elemMatch", new Document("sub", new Document("$in", values))))),
+                new Shape("$not operators", true, values -> match(field("fullDocument.f", "$not", new Document("$in", values)))),
+                new Shape("$not query", true, values -> match(field("fullDocument.f", "$not", new Document("$elemMatch", new Document("sub", new Document("$nin", values)))))),
+                new Shape("$and", true, values -> match(new Document("$and", alternatives(values)))),
+                new Shape("$or", true, values -> match(new Document("$or", alternatives(values)))),
+                new Shape("$nor", true, values -> match(new Document("$nor", alternatives(values)))),
+                new Shape("$expr", false, values -> match(new Document("$expr", new Document("$in", Arrays.asList("$fullDocument.f", values))))));
+
+        private static final Map<String, Function<Random, Object>> TYPES = types();
+
+        @TestFactory
+        List<DynamicTest> of_never_throws_and_ignores_the_order_of_the_values_but_not_their_identity() {
+            List<DynamicTest> tests = new ArrayList<>();
+            TYPES.forEach((type, generator) -> SHAPES.forEach(shape -> tests.add(DynamicTest.dynamicTest(type + " under " + shape.name(), () -> {
+                long seed = SEED ^ (type + shape.name()).hashCode();
+                Random random = new Random(seed);
+                for (int i = 0; i < CASES; i++) {
+                    List<Object> operand = operand(generator, random);
+                    String label = "seed=" + seed + " case=" + i + " type=" + type + " shape=" + shape.name() + " operand=" + describe(operand);
+                    String digest = digest(shape.pipeline().apply(operand), label);
+                    assertThat(digest).as(label).matches(HEX);
+
+                    for (int shuffle = 0; shuffle < 5; shuffle++) {
+                        List<Object> shuffled = new ArrayList<>(operand);
+                        Collections.shuffle(shuffled, random);
+                        String shuffledLabel = label + " shuffled=" + describe(shuffled);
+                        String shuffledDigest = digest(shape.pipeline().apply(shuffled), shuffledLabel);
+                        if (shape.orderInsensitive()) {
+                            assertThat(shuffledDigest).as(shuffledLabel).isEqualTo(digest);
+                        } else if (!describe(shuffled).equals(describe(operand))) {
+                            assertThat(shuffledDigest).as(shuffledLabel).isNotEqualTo(digest);
+                        }
+                    }
+
+                    List<Object> replaced = new ArrayList<>(operand);
+                    replaced.set(random.nextInt(replaced.size()), differentFrom(operand, generator, random));
+                    String replacedLabel = label + " replaced=" + describe(replaced);
+                    assertThat(digest(shape.pipeline().apply(replaced), replacedLabel)).as(replacedLabel).isNotEqualTo(digest);
+                }
+            }))));
+            return tests;
+        }
+
+        @TestFactory
+        List<DynamicTest> swapping_two_fields_of_a_document_changes_the_digest() {
+            Map<String, Function<List<Object>, List<Document>>> original = new LinkedHashMap<>();
+            Map<String, Function<List<Object>, List<Document>>> swapped = new LinkedHashMap<>();
+            original.put("a document compared by equality", pair -> match(new Document("fullDocument.data", new Document("a", pair.get(0)).append("b", pair.get(1)))));
+            swapped.put("a document compared by equality", pair -> match(new Document("fullDocument.data", new Document("b", pair.get(1)).append("a", pair.get(0)))));
+            original.put("a document inside $expr", pair -> match(new Document("$expr", new Document("$eq", Arrays.asList("$fullDocument.data", new Document("a", pair.get(0)).append("b", pair.get(1)))))));
+            swapped.put("a document inside $expr", pair -> match(new Document("$expr", new Document("$eq", Arrays.asList("$fullDocument.data", new Document("b", pair.get(1)).append("a", pair.get(0)))))));
+            original.put("the fields of $expr", pair -> match(new Document("$expr", new Document("x", pair.get(0)).append("y", pair.get(1)))));
+            swapped.put("the fields of $expr", pair -> match(new Document("$expr", new Document("y", pair.get(1)).append("x", pair.get(0)))));
+            original.put("a document inside $in", pair -> match(field("fullDocument.f", "$in", List.of(new Document("a", pair.get(0)).append("b", pair.get(1))))));
+            swapped.put("a document inside $in", pair -> match(field("fullDocument.f", "$in", List.of(new Document("b", pair.get(1)).append("a", pair.get(0))))));
+
+            List<DynamicTest> tests = new ArrayList<>();
+            TYPES.forEach((type, generator) -> original.forEach((shape, build) -> tests.add(DynamicTest.dynamicTest(type + " in " + shape, () -> {
+                long seed = SEED ^ (type + shape).hashCode();
+                Random random = new Random(seed);
+                for (int i = 0; i < CASES; i++) {
+                    List<Object> operand = operand(generator, random);
+                    List<Object> pair = Arrays.asList(operand.get(0), operand.get(1));
+                    String label = "seed=" + seed + " case=" + i + " type=" + type + " shape=" + shape + " pair=" + describe(pair);
+                    assertThat(digest(swapped.get(shape).apply(pair), label + " swapped")).as(label).isNotEqualTo(digest(build.apply(pair), label));
+                }
+            }))));
+            return tests;
+        }
+
+        private static List<Document> alternatives(List<Object> values) {
+            return values.stream().map(value -> new Document("fullDocument.f", value)).toList();
+        }
+
+        private static String digest(List<Document> pipeline, String label) {
+            try {
+                return SelectionFingerprint.of(pipeline);
+            } catch (RuntimeException e) {
+                throw new AssertionError(label + " threw " + e, e);
+            }
+        }
+
+        // Two to five distinct values, topped up with strings for a type that has fewer
+        private static List<Object> operand(Function<Random, Object> generator, Random random) {
+            int size = 2 + random.nextInt(4);
+            List<Object> values = new ArrayList<>();
+            for (int attempt = 0; values.size() < size && attempt < 100; attempt++) {
+                Object candidate = generator.apply(random);
+                if (!clashes(values, candidate)) {
+                    values.add(candidate);
+                }
+            }
+            while (values.size() < 2) {
+                values.add("filler-" + values.size());
+            }
+            return values;
+        }
+
+        private static Object differentFrom(List<Object> values, Function<Random, Object> generator, Random random) {
+            for (int attempt = 0; attempt < 100; attempt++) {
+                Object candidate = generator.apply(random);
+                if (!clashes(values, candidate)) {
+                    return candidate;
+                }
+            }
+            return "replacement-" + random.nextInt();
+        }
+
+        // Equal, or numerically equal, to one of the values
+        private static boolean clashes(List<Object> values, Object candidate) {
+            return values.stream().anyMatch(value -> describe(value).equals(describe(candidate)) || numericallyEqual(value, candidate));
+        }
+
+        private static boolean numericallyEqual(Object first, Object second) {
+            Double a = asDouble(first);
+            Double b = asDouble(second);
+            return a != null && b != null && (a.equals(b) || a.doubleValue() == b.doubleValue());
+        }
+
+        private static Double asDouble(Object value) {
+            if (value instanceof Decimal128 decimal) {
+                if (decimal.isNaN()) {
+                    return Double.NaN;
+                } else if (decimal.isInfinite()) {
+                    return decimal.isNegative() ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY;
+                }
+                return decimal.equals(Decimal128.NEGATIVE_ZERO) ? Double.valueOf(-0.0d) : Double.valueOf(decimal.bigDecimalValue().doubleValue());
+            }
+            return value instanceof Number number ? number.doubleValue() : null;
+        }
+
+        private static String describe(Object value) {
+            try {
+                return new Document("v", value).toJson();
+            } catch (RuntimeException e) {
+                return String.valueOf(value) + " (no json: " + e + ")";
+            }
+        }
+
+        private static Map<String, Function<Random, Object>> types() {
+            Map<String, Function<Random, Object>> types = new LinkedHashMap<>();
+            types.put("null", random -> random.nextInt(3) == 0 ? null : "s" + random.nextInt(1000));
+            types.put("String", random -> "s" + random.nextInt(100_000));
+            types.put("Boolean", random -> random.nextBoolean());
+            types.put("Int32", random -> random.nextInt());
+            types.put("Int64", random -> random.nextLong());
+            types.put("Double", random -> switch (random.nextInt(10)) {
+                case 0 -> Double.NaN;
+                case 1 -> Double.POSITIVE_INFINITY;
+                case 2 -> Double.NEGATIVE_INFINITY;
+                case 3 -> -0.0d;
+                case 4 -> 0.0d;
+                default -> random.nextDouble() * 1000;
+            });
+            types.put("Decimal128", random -> switch (random.nextInt(8)) {
+                case 0 -> Decimal128.NaN;
+                case 1 -> Decimal128.POSITIVE_INFINITY;
+                case 2 -> Decimal128.NEGATIVE_INFINITY;
+                case 3 -> Decimal128.NEGATIVE_ZERO;
+                default -> new Decimal128(new BigDecimal(BigInteger.valueOf(random.nextLong()), random.nextInt(10)));
+            });
+            types.put("BigDecimal", random -> new BigDecimal(BigInteger.valueOf(random.nextLong()), random.nextInt(10)));
+            types.put("Date", random -> new Date(random.nextInt(2_000_000_000) * 1000L + random.nextInt(1000)));
+            types.put("Instant", random -> Instant.ofEpochMilli(random.nextInt(2_000_000_000) * 1000L + random.nextInt(1000)));
+            types.put("ObjectId", random -> new ObjectId(new Date(random.nextInt(2_000_000_000) * 1000L), random.nextInt(0xFFFFFF)));
+            types.put("UUID", random -> new UUID(random.nextLong(), random.nextLong()));
+            types.put("byte[]", random -> bytes(random));
+            types.put("Binary", random -> new Binary((byte) random.nextInt(3), bytes(random)));
+            types.put("Pattern", random -> Pattern.compile("p" + random.nextInt(1000), random.nextBoolean() ? Pattern.CASE_INSENSITIVE : 0));
+            types.put("BsonRegularExpression", random -> new BsonRegularExpression("p" + random.nextInt(1000), random.nextBoolean() ? "i" : "m"));
+            types.put("BsonTimestamp", random -> new BsonTimestamp(random.nextInt(Integer.MAX_VALUE), random.nextInt(1000)));
+            types.put("MinKey", random -> new MinKey());
+            types.put("MaxKey", random -> new MaxKey());
+            types.put("Symbol", random -> new Symbol("sym" + random.nextInt(100_000)));
+            types.put("Code", random -> new Code("f" + random.nextInt(100_000) + "()"));
+            types.put("CodeWithScope", random -> new CodeWithScope("f" + random.nextInt(100_000) + "()", new Document("x", random.nextInt(1000))));
+            types.put("Document", random -> new Document("a", random.nextInt(100_000)).append("b", "s" + random.nextInt(1000)));
+            types.put("Document holding null", random -> new Document("a", random.nextInt(100_000)).append("n", null));
+            types.put("List", random -> List.of("s" + random.nextInt(100_000), random.nextInt(1000), new Document("a", random.nextInt(1000))));
+            types.put("List holding null", random -> Arrays.asList("s" + random.nextInt(100_000), null, random.nextInt(1000), List.of(random.nextInt(1000))));
+            List<Function<Random, Object>> generators = new ArrayList<>(types.values());
+            types.put("mixed", random -> generators.get(random.nextInt(generators.size())).apply(random));
+            types.put("mixed list", random -> {
+                List<Object> list = new ArrayList<>();
+                int size = 1 + random.nextInt(4);
+                for (int i = 0; i < size; i++) {
+                    list.add(generators.get(random.nextInt(generators.size())).apply(random));
+                }
+                return list;
+            });
+            return types;
+        }
+
+        private static byte[] bytes(Random random) {
+            byte[] bytes = new byte[1 + random.nextInt(8)];
+            random.nextBytes(bytes);
+            return bytes;
+        }
     }
 
     private static List<Document> match(Document query) {
