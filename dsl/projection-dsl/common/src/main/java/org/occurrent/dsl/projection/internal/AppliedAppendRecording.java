@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.Optional;
@@ -87,8 +88,39 @@ public final class AppliedAppendRecording {
     // store.clear and store.recordApplied.
     //
     // It also holds the appends the replay applied an event of, since that set belongs to one catch-up and a new
-    // one has to start from nothing.
-    private record Catchup(Object episode, boolean readingHistory, RecentAppends appliedByReplay) {
+    // one has to start from nothing. And, once the history read reached the first event the model gave up, the
+    // appends applied from there, which are written once the history is read.
+    private record Catchup(Object episode, boolean readingHistory, RecentAppends appliedByReplay,
+                           @Nullable AppendsSinceGivenUp sinceGivenUp) {
+    }
+
+    // The appends applied since the history read reached the first given-up event, in the order they were applied.
+    // Bounded like appliedByReplay, and past that the oldest are forgotten, since a wait is more likely for an append
+    // written recently.
+    private static final class AppendsSinceGivenUp {
+        private final LinkedHashSet<AppendId> appends = new LinkedHashSet<>();
+        private boolean overflowed = false;
+
+        private synchronized void add(AppendId appendId) {
+            if (appends.contains(appendId)) {
+                return;
+            }
+            if (appends.size() >= MAX_APPLIED_BY_REPLAY) {
+                Iterator<AppendId> oldest = appends.iterator();
+                oldest.next();
+                oldest.remove();
+                overflowed = true;
+            }
+            appends.add(appendId);
+        }
+
+        private synchronized List<AppendId> all() {
+            return List.copyOf(appends);
+        }
+
+        private synchronized boolean overflowed() {
+            return overflowed;
+        }
     }
 
     // The appends a replay applied an event of, bounded, and ordered by when each was last used rather than by when it
@@ -303,7 +335,14 @@ public final class AppliedAppendRecording {
         } catch (IllegalArgumentException e) {
             return;
         }
-        if (appendId == null || awaitingClear.contains(appendId)) {
+        if (appendId != null) {
+            bufferUntilClear(appendId);
+        }
+    }
+
+    // Assumes clearLock is already held by the caller.
+    private void bufferUntilClear(AppendId appendId) {
+        if (awaitingClear.contains(appendId)) {
             return;
         }
         if (awaitingClear.size() >= MAX_AWAITING_CLEAR) {
@@ -332,12 +371,16 @@ public final class AppliedAppendRecording {
                     "no appendid, or a metadata-less fold).", projectionId);
             return;
         }
-        AppendId id = appendId.get();
-        if (id.equals(lastRecorded)) {
+        record(appendId.get());
+    }
+
+    // Assumes clearLock is already held by the caller.
+    private void record(AppendId appendId) {
+        if (appendId.equals(lastRecorded)) {
             return;
         }
-        store.recordApplied(projectionId, id);
-        lastRecorded = id;
+        store.recordApplied(projectionId, appendId);
+        lastRecorded = appendId;
     }
 
     /**
@@ -351,7 +394,7 @@ public final class AppliedAppendRecording {
      */
     public void catchupStarted(Object episode) {
         requireNonNull(episode, "episode cannot be null");
-        catchup.set(new Catchup(episode, true, new RecentAppends(MAX_APPLIED_BY_REPLAY)));
+        catchup.set(new Catchup(episode, true, new RecentAppends(MAX_APPLIED_BY_REPLAY), null));
     }
 
     /**
@@ -367,7 +410,7 @@ public final class AppliedAppendRecording {
         if (current != null && current.episode() == episode && current.readingHistory()) {
             // Compared and swapped rather than written, so a catch-up that started while this call was in flight is
             // not moved past a history it has not read.
-            catchup.compareAndSet(current, new Catchup(episode, false, current.appliedByReplay()));
+            catchup.compareAndSet(current, new Catchup(episode, false, current.appliedByReplay(), current.sinceGivenUp()));
         }
     }
 
@@ -380,7 +423,7 @@ public final class AppliedAppendRecording {
         requireNonNull(episode, "episode cannot be null");
         Catchup current = catchup.get();
         if (current != null && current.episode() == episode && current.readingHistory()) {
-            catchup.compareAndSet(current, new Catchup(episode, false, new RecentAppends(MAX_APPLIED_BY_REPLAY)));
+            catchup.compareAndSet(current, new Catchup(episode, false, new RecentAppends(MAX_APPLIED_BY_REPLAY), null));
         }
     }
 
@@ -398,7 +441,71 @@ public final class AppliedAppendRecording {
         AppendId appendId = appendIdOrNull(metadata);
         if (appendId != null) {
             current.appliedByReplay().add(appendId);
+            AppendsSinceGivenUp sinceGivenUp = current.sinceGivenUp();
+            if (sinceGivenUp != null) {
+                sinceGivenUp.add(appendId);
+            }
         }
+    }
+
+    /**
+     * The history read of {@code episode} is about to deliver the first event the model gave up, so every append
+     * {@link #applied(EventMetadata)} is told of from here is kept, and written by
+     * {@link #recordAppliedSinceGivenUp(Object)} once the history is read. Ignored for any other catch-up and once the
+     * history is read. A second call for the same history read starts again from nothing, since a model that replays
+     * again under the same catch-up reaches the event again. Performs no store call.
+     */
+    public void givenUpEventReached(Object episode) {
+        requireNonNull(episode, "episode cannot be null");
+        Catchup current = catchup.get();
+        if (current != null && current.episode() == episode && current.readingHistory()) {
+            catchup.compareAndSet(current, new Catchup(episode, true, current.appliedByReplay(), new AppendsSinceGivenUp()));
+        }
+    }
+
+    /**
+     * Writes the appends kept since {@link #givenUpEventReached(Object)}, once {@link #historyRead(Object)} has been
+     * sent for {@code episode}, and only once. Does nothing for any other catch-up, and nothing when none were kept, in
+     * which case it takes no lock either. The writes follow the same rules as {@link #recordIfReady(EventMetadata)}
+     * after the history, so while a clear is owed they wait for it.
+     * <p>
+     * May block on {@link AppliedAppendStore#clear(String)} or {@link AppliedAppendStore#recordApplied}, and a failure
+     * escapes, with the appends not written yet forgotten.
+     */
+    public void recordAppliedSinceGivenUp(Object episode) {
+        requireNonNull(episode, "episode cannot be null");
+        if (!holdsAppendsSinceGivenUp(catchup.get(), episode)) {
+            return;
+        }
+        clearLock.lock();
+        try {
+            Catchup current = reactToAnyNewCatchupAndReturnWhatItSaw();
+            if (!holdsAppendsSinceGivenUp(current, episode)
+                    || !catchup.compareAndSet(current, new Catchup(episode, false, current.appliedByReplay(), null))) {
+                return;
+            }
+            AppendsSinceGivenUp sinceGivenUp = requireNonNull(current.sinceGivenUp());
+            if (sinceGivenUp.overflowed()) {
+                log.warn("Projection '{}' applied more than {} appends after the first event its subscription gave up while stopped or paused, so the oldest of them are not recorded. A wait for one of those answers false until it times out.", projectionId, MAX_APPLIED_BY_REPLAY);
+            }
+            if (pendingClear) {
+                attemptClear();
+            }
+            flushAwaitingClear();
+            for (AppendId appendId : sinceGivenUp.all()) {
+                if (pendingClear) {
+                    bufferUntilClear(appendId);
+                } else {
+                    record(appendId);
+                }
+            }
+        } finally {
+            clearLock.unlock();
+        }
+    }
+
+    private static boolean holdsAppendsSinceGivenUp(@Nullable Catchup current, Object episode) {
+        return current != null && current.episode() == episode && !current.readingHistory() && current.sinceGivenUp() != null;
     }
 
     /**

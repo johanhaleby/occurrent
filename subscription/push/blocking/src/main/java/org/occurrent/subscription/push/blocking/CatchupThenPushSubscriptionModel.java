@@ -506,6 +506,22 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 CatchupListener listener = catchupListeners.get(subscriptionId);
                 if (listener != null && !heldOnly) {
                     listener.historyRead(self.get());
+                    try {
+                        listener.recordAppliedSinceGivenUp(self.get());
+                    } catch (Exception e) {
+                        // A failure here would fail the catch-up for good, while losing the records only makes a wait
+                        // for those appends time out
+                        log.warn("Subscription {} could not record the appends it applied since the first event it gave "
+                                + "up, so a wait for one of them times out.", subscriptionId, e);
+                    }
+                }
+            }
+
+            @Override
+            public void replayReachedGivenUp() {
+                CatchupListener listener = catchupListeners.get(subscriptionId);
+                if (listener != null && !heldOnly) {
+                    listener.givenUpEventReached(self.get());
                 }
             }
 

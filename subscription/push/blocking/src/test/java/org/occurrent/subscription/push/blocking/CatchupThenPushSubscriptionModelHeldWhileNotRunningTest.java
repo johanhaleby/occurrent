@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.filtermatching.DataFieldReader;
+import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
@@ -562,6 +563,69 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
     }
 
     @Test
+    void the_replacement_replay_tells_the_listener_it_reached_the_first_given_up_event_once_and_then_that_the_history_is_read() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        List<String> catchupSignals = new CopyOnWriteArrayList<>();
+        CountDownLatch inFirstGivenUp = new CountDownLatch(1);
+        CountDownLatch releaseFirstGivenUp = new CountDownLatch(1);
+        CountDownLatch inReplacementReplay = new CountDownLatch(1);
+        CountDownLatch releaseReplacementReplay = new CountDownLatch(1);
+        Consumer<CloudEvent> firstReplayHeldOnS1 = blockingOn("S1", delivered, inFirstGivenUp, releaseFirstGivenUp);
+        Consumer<CloudEvent> handler = ce -> {
+            firstReplayHeldOnS1.accept(ce);
+            if (ce.getId().equals("eX") && inReplacementReplay.getCount() > 0) {
+                inReplacementReplay.countDown();
+                await(releaseReplacementReplay);
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        model.listenForCatchup(ID, signalLog(catchupSignals, delivered));
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted();
+        write(store, "L1", "L2");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            model.start(true);
+            assertThat(inFirstGivenUp.await(5, TimeUnit.SECONDS)).as("the overflow replay start(true) launched is delivering S1").isTrue();
+            model.stop();
+            write(store, "eX");
+            model.start(true);
+            // Buffered while the first replay runs, filling the buffer of two, and given up when the replacement replay starts
+            write(store, "eY", "eZ");
+            releaseFirstGivenUp.countDown();
+            assertThat(inReplacementReplay.await(5, TimeUnit.SECONDS)).as("the replay that replaced the first one is delivering eX").isTrue();
+
+            // When
+            releaseReplacementReplay.countDown();
+            waitUntilLive(model);
+
+            // Then
+            String replacement = "catch-up " + (catchupSignals.stream().filter(signal -> signal.endsWith(" started")).count() - 1);
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(ID)).as("the subscription went live after the replacement replay").isTrue();
+                softly.assertThat(catchupSignals.stream().filter(signal -> signal.contains("reached the first given-up event")).findFirst())
+                        .as("the first replay to read the given-up events told the listener before it delivered S1, the first of them")
+                        .hasValue("catch-up 1 reached the first given-up event after [L1, L2]");
+                softly.assertThat(catchupSignals.stream().filter(signal -> signal.startsWith(replacement)).map(signal -> signal.replaceFirst(" after .*", "")).toList())
+                        .as("what the replacement replay told the listener, in order, reaching the first given-up event once")
+                        .containsExactly(replacement + " started", replacement + " reached the first given-up event",
+                                replacement + " read its history", replacement + " asked to record");
+                for (String id : List.of("eY", "eZ")) {
+                    softly.assertThat(delivered).as("%s delivered once", id).filteredOn(id::equals).hasSize(1);
+                }
+            });
+        } finally {
+            releaseFirstGivenUp.countDown();
+            releaseReplacementReplay.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
     void a_write_to_a_paused_subscription_does_not_wait_for_a_cancel_deleting_its_checkpoint() throws Exception {
         // Given
         PushSubscriptionModel feed = new PushSubscriptionModel();
@@ -691,6 +755,33 @@ class CatchupThenPushSubscriptionModelHeldWhileNotRunningTest {
             }
             return Optional.of("open");
         }
+    }
+
+    // Logs each signal with the number of the catch-up it names, in the order the catch-ups started
+    private static CatchupListener signalLog(List<String> signals, List<String> delivered) {
+        List<Object> episodes = new CopyOnWriteArrayList<>();
+        return new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                episodes.add(episode);
+                signals.add("catch-up " + episodes.indexOf(episode) + " started");
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                signals.add("catch-up " + episodes.indexOf(episode) + " read its history");
+            }
+
+            @Override
+            public void givenUpEventReached(Object episode) {
+                signals.add("catch-up " + episodes.indexOf(episode) + " reached the first given-up event after " + delivered);
+            }
+
+            @Override
+            public void recordAppliedSinceGivenUp(Object episode) {
+                signals.add("catch-up " + episodes.indexOf(episode) + " asked to record");
+            }
+        };
     }
 
     private static Consumer<CloudEvent> blockingOn(String id, List<String> delivered, CountDownLatch inHandler, CountDownLatch release) {

@@ -1,0 +1,373 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.dsl.projection.blocking;
+
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.cloudevents.EventMetadata;
+import org.occurrent.dsl.projection.AppliedAppendStore;
+import org.occurrent.dsl.projection.Projection;
+import org.occurrent.dsl.view.MaterializedView;
+import org.occurrent.dsl.view.ViewStateRepository;
+import org.occurrent.eventstore.api.AppendId;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupThenLiveOptions;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
+import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
+
+import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A recording projection learns of an append the replay applied only from the live copy of its event, which the drain
+ * reports to it (ADR 137). An event fed while the subscription is stopped, or buffered while a replay runs, is given up
+ * when too many are held, and the replay from the beginning that follows is its only delivery. That replay is the
+ * history, where a recording projection records nothing, so the model tells the projection when the replay reaches the
+ * first given-up event and the projection records what it applied from there once the history is read. Without it
+ * {@code waitUntilApplied} times out for those appends with no failure.
+ */
+@Timeout(60)
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class RecordingProjectionGivenUpHeldEventsTest {
+
+    private static final String SUBSCRIPTION_ID = "recording-projection";
+
+    @Test
+    void appends_of_events_held_while_stopped_that_overflowed_the_buffer_are_recorded_once_the_subscription_runs_again() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        subscribeRecording(model, appliedAppends, ignored -> {});
+        write(store, "L1");
+        model.stop();
+        // S3 finds the buffer of two full and gives up S1 and S2, which were held for the stopped subscription
+        write(store, "S1", "S2", "S3");
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                for (String id : List.of("S1", "S2")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id)))
+                            .as("the append of %s, held while stopped and given up by the overflow, recorded with no later traffic", id).isTrue();
+                }
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_append_that_overflowed_the_buffer_and_the_one_written_after_it_while_still_stopped_are_recorded_too() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        subscribeRecording(model, appliedAppends, ignored -> {});
+        write(store, "L1");
+        model.stop();
+        // Each in its own append. S3 finds the buffer full and is dropped with it, and S4 is fed to a handover that has stopped
+        write(store, "S1");
+        write(store, "S2");
+        write(store, "S3");
+        write(store, "S4");
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                for (String id : List.of("S1", "S2", "S3", "S4")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s recorded", id).isTrue();
+                }
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void appends_buffered_before_a_given_up_event_are_recorded_once_the_replacement_replay_goes_live() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        Gate firstGivenUp = new Gate("S1");
+        Gate replacementReplay = new Gate("eX");
+        subscribeRecording(model, appliedAppends, id -> {
+            firstGivenUp.passThrough(id);
+            replacementReplay.passThrough(id);
+        });
+        write(store, "L1", "L2");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            model.start(true);
+            assertThat(firstGivenUp.in.await(5, TimeUnit.SECONDS)).as("the overflow replay start(true) launched is delivering S1").isTrue();
+            model.stop();
+            write(store, "eX");
+            model.start(true);
+            // Buffered while the first replay runs, filling the buffer of two, and given up when the replacement replay starts
+            write(store, "eY", "eZ");
+            firstGivenUp.release.countDown();
+            assertThat(replacementReplay.in.await(5, TimeUnit.SECONDS)).as("the replay that replaced the first one is delivering eX").isTrue();
+
+            // When
+            replacementReplay.release.countDown();
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replacement replay").isTrue();
+                for (String id : List.of("S1", "S2", "S3", "eX", "eY", "eZ")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id)))
+                            .as("the append of %s, written after the first event given up, recorded with no later traffic", id).isTrue();
+                }
+            });
+        } finally {
+            firstGivenUp.release.countDown();
+            replacementReplay.release.countDown();
+            model.shutdown();
+        }
+    }
+
+    // The history before the first given-up event is as long as the cache of appends a replay applied (10,000), so a
+    // record that lived in that cache alone would have lost the append waited for
+    @Test
+    void an_append_given_up_after_a_history_longer_than_the_replay_cache_is_recorded_and_the_history_before_it_is_not() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        for (int i = 0; i <= 10_000; i++) {
+            write(store, "H" + i);
+        }
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        subscribeRecording(model, appliedAppends, ignored -> {});
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                for (String id : List.of("S1", "S2", "S3")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s recorded", id).isTrue();
+                }
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "H0"))).as("the first append of the history, read before the first given-up event").isFalse();
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, "H10000"))).as("the last append of the history, read before the first given-up event").isFalse();
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void repeated_stops_that_cut_a_replay_short_after_a_give_up_leave_room_in_the_buffer_and_the_final_replay_records_every_append_from_the_first_given_up_event() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        AtomicReference<Gate> gate = new AtomicReference<>();
+        subscribeRecording(model, appliedAppends, id -> {
+            Gate current = gate.get();
+            if (current != null) {
+                current.passThrough(id);
+            }
+        });
+        write(store, "L1");
+        model.stop();
+        List<String> everyGivenUp = new ArrayList<>();
+        Gate finalReplay = new Gate("F1");
+        try {
+            for (int cycle = 1; cycle <= 3; cycle++) {
+                String first = "C" + cycle + "a";
+                Gate interrupted = new Gate(first);
+                gate.set(interrupted);
+                // The third append finds the buffer of two full, so the three are given up
+                for (String id : List.of(first, "C" + cycle + "b", "C" + cycle + "c")) {
+                    write(store, id);
+                    everyGivenUp.add(id);
+                }
+                model.start(true);
+                assertThat(interrupted.in.await(5, TimeUnit.SECONDS)).as("the replay of cycle %d is delivering %s", cycle, first).isTrue();
+                model.stop();
+                interrupted.release.countDown();
+            }
+            gate.set(finalReplay);
+            write(store, "F1", "F2");
+            everyGivenUp.add("F1");
+            everyGivenUp.add("F2");
+            model.start(true);
+            assertThat(finalReplay.in.await(5, TimeUnit.SECONDS)).as("the final replay is delivering F1").isTrue();
+
+            // When
+            Throwable writesWhileTheFinalReplayRuns = catchThrowable(() -> write(store, "W1", "W2"));
+            finalReplay.release.countDown();
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(writesWhileTheFinalReplayRuns).as("the two appends written while the final replay ran, as many as the buffer holds, though each cycle gave up more than that").isNull();
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the final replay").isTrue();
+                for (String id : everyGivenUp) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s recorded", id).isTrue();
+                }
+                for (String id : List.of("W1", "W2")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, written while the final replay ran", id).isTrue();
+                }
+            });
+        } finally {
+            gate.set(null);
+            finalReplay.release.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void an_append_whose_event_the_projection_skipped_is_not_recorded_though_the_replay_delivered_it_after_the_first_given_up_event() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
+        Map<String, Integer> state = new ConcurrentHashMap<>();
+        Projection<Integer, String, String> projection = Projection.<Integer, String, String>builder(0)
+                .id(event -> event.startsWith("skip") ? null : "key")
+                .on(String.class, (count, event) -> count + 1)
+                .build();
+        MaterializedView<String> view = Projections.materializedView(projection, ViewStateRepository.create(state::get, state::put));
+        RecordingMaterializedView<String> recording = Projections.recordingAppliedAppends(view, SUBSCRIPTION_ID, appliedAppends);
+        model.listenForCatchup(SUBSCRIPTION_ID, recording);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> recording.update(EventMetadata.from(event), event.getId())).waitUntilStarted();
+        write(store, "L1");
+        model.stop();
+        // S1 and skip1 fill the buffer, S2 overflows it, and skip2 and S3 are fed to a handover that has stopped
+        write(store, "S1", "skip1", "S2", "skip2", "S3");
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(model.isReadyForLiveDelivery(SUBSCRIPTION_ID)).as("the subscription went live after the replay from the beginning").isTrue();
+                softly.assertThat(state.get("key")).as("the events the projection applied").isEqualTo(4);
+                for (String id : List.of("S1", "S2", "S3")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, applied after the first given-up event", id).isTrue();
+                }
+                for (String id : List.of("skip1", "skip2")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, which the projection skipped", id).isFalse();
+                }
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    // The point in a replay a test holds it at, and lets go of
+    private static final class Gate {
+        private final String eventId;
+        private final CountDownLatch in = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private Gate(String eventId) {
+            this.eventId = eventId;
+        }
+
+        private void passThrough(String id) {
+            if (id.equals(eventId) && in.getCount() > 0) {
+                in.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    // Records the append of every event the subscription delivers, after the given hook has seen its id
+    private static void subscribeRecording(CatchupThenPushSubscriptionModel model, AppliedAppendStore appliedAppends, Consumer<String> beforeUpdate) {
+        MaterializedView<String> view = new MaterializedView<>() {
+            @Override
+            public void update(String event) {
+                beforeUpdate.accept(event);
+            }
+        };
+        RecordingMaterializedView<String> recording = Projections.recordingAppliedAppends(view, SUBSCRIPTION_ID, appliedAppends);
+        model.listenForCatchup(SUBSCRIPTION_ID, recording);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> recording.update(EventMetadata.from(event), event.getId())).waitUntilStarted();
+    }
+
+    private static AppendId appendIdOf(InMemoryEventStore store, String id) {
+        CloudEvent stored = store.read("stream").events().filter(event -> event.getId().equals(id)).findFirst().orElseThrow();
+        return AppendId.from(EventMetadata.from(stored)).orElseThrow();
+    }
+
+    // The replay is over once the subscription is live, so everything it records is written by then
+    private static void waitUntilLive(CatchupThenPushSubscriptionModel model) {
+        await().atMost(Duration.ofSeconds(30)).until(() -> model.isReadyForLiveDelivery(SUBSCRIPTION_ID));
+    }
+
+    private static void write(InMemoryEventStore store, String... ids) {
+        for (String id : ids) {
+            store.write("stream", List.of(event(id)));
+        }
+    }
+
+    private static CloudEvent event(String id) {
+        return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:occurrent:test")).withType("Created").build();
+    }
+}
