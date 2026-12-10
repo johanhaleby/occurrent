@@ -17,20 +17,25 @@
 package org.occurrent.subscription.mongodb.internal;
 
 import com.mongodb.MongoClientSettings;
+import org.bson.BsonArray;
+import org.bson.BsonBinaryReader;
+import org.bson.BsonBinaryWriter;
+import org.bson.BsonDocument;
+import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.UuidRepresentation;
-import org.bson.codecs.DocumentCodec;
+import org.bson.codecs.BsonDocumentCodec;
+import org.bson.codecs.DecoderContext;
+import org.bson.codecs.EncoderContext;
 import org.bson.codecs.configuration.CodecRegistries;
-import org.bson.json.JsonWriterSettings;
+import org.bson.codecs.configuration.CodecRegistry;
+import org.bson.io.BasicOutputBuffer;
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
 
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
@@ -45,6 +50,11 @@ import static java.util.Objects.requireNonNull;
  * from a {@link java.util.Set} writes those into the pipeline in the set's iteration order, which can change from one
  * JVM to the next.
  * <p>
+ * The digest is taken over the BSON encoding of the pipeline, not over its JSON text, since JSON cannot tell a
+ * date from a document with the key {@code $date}. Those values and alternatives are ordered by their encoded bytes, the
+ * type byte included, and each is kept once. Two pipelines get the same digest exactly when their encodings are equal
+ * after that.
+ * <p>
  * Every other part of the pipeline counts as it is, including {@code $expr}, the value a field is compared with, and the
  * order of the fields in a document.
  */
@@ -53,7 +63,10 @@ public final class SelectionFingerprint {
     private static final Set<String> ALTERNATIVES = Set.of("$and", "$or", "$nor");
     private static final Set<String> VALUE_SETS = Set.of("$in", "$nin", "$all");
 
-    private static final DocumentCodec CODEC = new DocumentCodec(CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD));
+    // The registry a change stream takes a pipeline with, so a type it accepts, such as Instant, does not stop the fingerprint.
+    // The UUID representation only has to be fixed, not the driver's.
+    private static final CodecRegistry REGISTRY = CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD);
+    private static final BsonDocumentCodec BSON_DOCUMENT_CODEC = new BsonDocumentCodec();
 
     private SelectionFingerprint() {
     }
@@ -63,70 +76,87 @@ public final class SelectionFingerprint {
      */
     public static String of(List<Document> pipeline) {
         requireNonNull(pipeline, "pipeline cannot be null");
-        StringBuilder json = new StringBuilder();
-        pipeline.forEach(stage -> json.append(json(canonicalStage(stage))));
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.toString().getBytes(StandardCharsets.UTF_8)));
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            // An encoded stage starts with its length, so the stages cannot run together
+            pipeline.forEach(stage -> digest.update(encode(canonicalStage(toBson(stage)))));
+            return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is a mandatory algorithm for every Java implementation", e);
         }
     }
 
-    private static Document canonicalStage(Document stage) {
-        Document canonical = new Document();
-        stage.forEach((name, value) -> canonical.put(name, name.equals("$match") && value instanceof Document query ? canonicalQuery(query) : value));
+    private static BsonDocument canonicalStage(BsonDocument stage) {
+        BsonDocument canonical = new BsonDocument();
+        stage.forEach((name, value) -> canonical.put(name, name.equals("$match") && value.isDocument() ? canonicalQuery(value.asDocument()) : value));
         return canonical;
     }
 
-    private static Document canonicalQuery(Document query) {
-        Document canonical = new Document();
+    private static BsonDocument canonicalQuery(BsonDocument query) {
+        BsonDocument canonical = new BsonDocument();
         query.forEach((name, value) -> canonical.put(name, canonicalClause(name, value)));
         return canonical;
     }
 
-    private static @Nullable Object canonicalClause(String name, @Nullable Object value) {
-        if (ALTERNATIVES.contains(name) && value instanceof Collection<?> alternatives) {
-            return sorted(alternatives.stream().map(alternative -> alternative instanceof Document query ? canonicalQuery(query) : alternative).toList());
+    private static BsonValue canonicalClause(String name, BsonValue value) {
+        if (ALTERNATIVES.contains(name) && value.isArray()) {
+            BsonArray alternatives = new BsonArray();
+            value.asArray().forEach(alternative -> alternatives.add(alternative.isDocument() ? canonicalQuery(alternative.asDocument()) : alternative));
+            return sorted(alternatives);
         }
-        if (!name.startsWith("$") && value instanceof Document operators && isOperators(operators)) {
-            return canonicalOperators(operators);
+        if (!name.startsWith("$") && value.isDocument() && isOperators(value.asDocument())) {
+            return canonicalOperators(value.asDocument());
         }
         return value;
     }
 
-    private static Document canonicalOperators(Document operators) {
-        Document canonical = new Document();
+    private static BsonDocument canonicalOperators(BsonDocument operators) {
+        BsonDocument canonical = new BsonDocument();
         operators.forEach((operator, operand) -> canonical.put(operator, canonicalOperand(operator, operand)));
         return canonical;
     }
 
-    private static @Nullable Object canonicalOperand(String operator, @Nullable Object operand) {
-        if (VALUE_SETS.contains(operator) && operand instanceof Collection<?> values) {
-            return sorted(values);
-        } else if (operator.equals("$not") && operand instanceof Document operators && isOperators(operators)) {
-            return canonicalOperators(operators);
-        } else if (operator.equals("$elemMatch") && operand instanceof Document query) {
+    private static BsonValue canonicalOperand(String operator, BsonValue operand) {
+        if (VALUE_SETS.contains(operator) && operand.isArray()) {
+            return sorted(operand.asArray());
+        } else if (operator.equals("$not") && operand.isDocument() && isOperators(operand.asDocument())) {
+            return canonicalOperators(operand.asDocument());
+        } else if (operator.equals("$elemMatch") && operand.isDocument()) {
+            BsonDocument query = operand.asDocument();
             return isOperators(query) ? canonicalOperators(query) : canonicalQuery(query);
         }
         return operand;
     }
 
     // A document whose every key is an operator, such as {$in: [...]}, and not a document a field is compared with
-    private static boolean isOperators(Document document) {
+    private static boolean isOperators(BsonDocument document) {
         return !document.isEmpty() && document.keySet().stream().allMatch(key -> key.startsWith("$"));
     }
 
-    // Each element once, ordered by its JSON
-    private static List<?> sorted(Collection<?> elements) {
-        TreeMap<String, @Nullable Object> byJson = new TreeMap<>();
-        elements.forEach(element -> byJson.put(json(new Document("v", element)), element));
-        // Not List.copyOf, since a BSON null is a null element
-        return Collections.unmodifiableList(new ArrayList<>(byJson.values()));
+    // Each element once, ordered by its encoding
+    private static BsonArray sorted(BsonArray elements) {
+        TreeMap<byte[], BsonValue> byEncoding = new TreeMap<>(Arrays::compareUnsigned);
+        // A BSON value only encodes inside a document, which also puts its type byte in the bytes that are compared
+        elements.forEach(element -> byEncoding.put(encode(new BsonDocument("v", element)), element));
+        return new BsonArray(List.copyOf(byEncoding.values()));
     }
 
-    // The registry a change stream takes a pipeline with, so a type it accepts, such as Instant, does not stop the fingerprint.
-    // Document.toJson() has a registry of its own that lacks those. The UUID representation only has to be fixed, not the driver's.
-    private static String json(Document document) {
-        return document.toJson(JsonWriterSettings.builder().build(), CODEC);
+    private static BsonDocument toBson(Document document) {
+        BasicOutputBuffer buffer = new BasicOutputBuffer();
+        try (BsonBinaryWriter writer = new BsonBinaryWriter(buffer)) {
+            REGISTRY.get(Document.class).encode(writer, document, EncoderContext.builder().build());
+        }
+        // Read back into BsonValues, so nothing is left to a lazy wrapper around the Document
+        try (BsonBinaryReader reader = new BsonBinaryReader(ByteBuffer.wrap(buffer.toByteArray()))) {
+            return BSON_DOCUMENT_CODEC.decode(reader, DecoderContext.builder().build());
+        }
+    }
+
+    private static byte[] encode(BsonDocument document) {
+        BasicOutputBuffer buffer = new BasicOutputBuffer();
+        try (BsonBinaryWriter writer = new BsonBinaryWriter(buffer)) {
+            BSON_DOCUMENT_CODEC.encode(writer, document, EncoderContext.builder().build());
+        }
+        return buffer.toByteArray();
     }
 }

@@ -16,9 +16,16 @@
 
 package org.occurrent.subscription.mongodb.internal;
 
+import com.mongodb.MongoClientSettings;
+import org.bson.BsonBinaryWriter;
 import org.bson.BsonRegularExpression;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.UuidRepresentation;
+import org.bson.codecs.EncoderContext;
+import org.bson.codecs.configuration.CodecRegistries;
+import org.bson.codecs.configuration.CodecRegistry;
+import org.bson.io.BasicOutputBuffer;
 import org.bson.types.Binary;
 import org.bson.types.Code;
 import org.bson.types.CodeWithScope;
@@ -37,6 +44,7 @@ import org.junit.jupiter.api.TestFactory;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -368,6 +376,133 @@ class SelectionFingerprintTest {
             byte[] bytes = new byte[1 + random.nextInt(8)];
             random.nextBytes(bytes);
             return bytes;
+        }
+    }
+
+    @Nested
+    class Operands_that_encode_differently {
+        private static final long SEED = 20261210L;
+        private static final int PER_TYPE = 6;
+        private static final CodecRegistry REGISTRY = CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD);
+
+        @Test
+        void an_instant_and_a_document_with_the_key_date_get_three_different_digests_alone_and_together() {
+            Instant instant = Instant.parse("2025-01-01T00:00:00Z");
+            Document instantValue = new Document("t", instant);
+            Document lookalike = new Document("t", new Document("$date", "2025-01-01T00:00:00Z"));
+
+            String onlyInstant = SelectionFingerprint.of(inOf(instantValue));
+            String onlyLookalike = SelectionFingerprint.of(inOf(lookalike));
+            String both = SelectionFingerprint.of(inOf(instantValue, lookalike));
+
+            assertThat(onlyInstant).as("$in [{t: Instant}] against $in [{t: {$date: String}}]").isNotEqualTo(onlyLookalike);
+            assertThat(onlyInstant).as("$in [{t: Instant}] against $in with both").isNotEqualTo(both);
+            assertThat(onlyLookalike).as("$in [{t: {$date: String}}] against $in with both").isNotEqualTo(both);
+        }
+
+        @Test
+        void an_in_with_one_operand_gets_another_digest_than_an_in_with_any_operand_of_another_encoding() {
+            List<Object> operands = operands();
+            Map<String, Object> bySeenDigest = new LinkedHashMap<>();
+            Map<String, String> encodingOfDigest = new LinkedHashMap<>();
+            int distinctEncodings = 0;
+
+            for (Object operand : operands) {
+                String encoding = HexFormat.of().formatHex(encode(operand));
+                String digest = SelectionFingerprint.of(inOf(operand));
+                String earlierEncoding = encodingOfDigest.putIfAbsent(digest, encoding);
+                if (earlierEncoding == null) {
+                    bySeenDigest.put(digest, operand);
+                    distinctEncodings++;
+                } else {
+                    assertThat(encoding)
+                            .as("$in [%s] and $in [%s] have the same fingerprint, so a pipeline that selects one would be taken for one that selects the other, though the BSON encodings %s and %s differ",
+                                    describe(bySeenDigest.get(digest)), describe(operand), earlierEncoding, encoding)
+                            .isEqualTo(earlierEncoding);
+                }
+            }
+
+            assertThat(distinctEncodings).as("the generated operands cover many encodings").isGreaterThan(100);
+        }
+
+        @Test
+        void an_in_with_two_operands_of_another_encoding_each_gets_a_digest_unlike_the_in_with_either_alone() {
+            List<Object> lookalikes = lookalikePairs();
+            for (int i = 0; i < lookalikes.size(); i += 2) {
+                Object typed = lookalikes.get(i);
+                Object imitation = lookalikes.get(i + 1);
+                String both = SelectionFingerprint.of(inOf(typed, imitation));
+                assertThat(both)
+                        .as("$in [%s, %s] against $in [%s]", describe(typed), describe(imitation), describe(typed))
+                        .isNotEqualTo(SelectionFingerprint.of(inOf(typed)));
+                assertThat(both)
+                        .as("$in [%s, %s] against $in [%s]", describe(typed), describe(imitation), describe(imitation))
+                        .isNotEqualTo(SelectionFingerprint.of(inOf(imitation)));
+                assertThat(SelectionFingerprint.of(inOf(imitation, typed)))
+                        .as("$in [%s, %s] against the same operands in the other order", describe(imitation), describe(typed))
+                        .isEqualTo(both);
+            }
+        }
+
+        // The typed value of each extended JSON wrapper followed by the document that imitates it
+        private static List<Object> lookalikePairs() {
+            UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+            ObjectId objectId = new ObjectId("507f1f77bcf86cd799439011");
+            return List.of(
+                    Instant.parse("2025-01-01T00:00:00Z"), new Document("$date", "2025-01-01T00:00:00Z"),
+                    new Date(1735689600000L), new Document("$date", new Document("$numberLong", "1735689600000")),
+                    objectId, new Document("$oid", "507f1f77bcf86cd799439011"),
+                    123L, new Document("$numberLong", "123"),
+                    new Decimal128(new BigDecimal("1.5")), new Document("$numberDecimal", "1.5"),
+                    new Binary((byte) 0, new byte[]{1, 2, 3}), new Document("$binary", new Document("base64", "AQID").append("subType", "00")),
+                    new Binary((byte) 0, new byte[]{1, 2, 3}), new Document("$binary", "AQID").append("$type", "00"),
+                    new BsonRegularExpression("p", "i"), new Document("$regularExpression", new Document("pattern", "p").append("options", "i")),
+                    new BsonTimestamp(1, 2), new Document("$timestamp", new Document("t", 1).append("i", 2)),
+                    new MinKey(), new Document("$minKey", 1),
+                    new MaxKey(), new Document("$maxKey", 1),
+                    new Symbol("sym"), new Document("$symbol", "sym"),
+                    new Code("f()"), new Document("$code", "f()"),
+                    new CodeWithScope("f()", new Document("x", 1)), new Document("$code", "f()").append("$scope", new Document("x", 1)),
+                    uuid, new Document("$uuid", uuid.toString()),
+                    new Document("t", Instant.parse("2025-01-01T00:00:00Z")), new Document("t", new Document("$date", "2025-01-01T00:00:00Z")),
+                    new Document("t", objectId), new Document("t", new Document("$oid", "507f1f77bcf86cd799439011")),
+                    new Document("t", uuid), new Document("t", new Document("$uuid", uuid.toString())));
+        }
+
+        // Every generated type a few times, each wrapped in a document and a list as well, and the lookalikes
+        private static List<Object> operands() {
+            List<Object> operands = new ArrayList<>(lookalikePairs());
+            TYPES().forEach((type, generator) -> {
+                Random random = new Random(SEED ^ type.hashCode());
+                for (int i = 0; i < PER_TYPE; i++) {
+                    Object value = generator.apply(random);
+                    operands.add(value);
+                    operands.add(new Document("t", value));
+                    operands.add(Arrays.asList(value, value));
+                }
+            });
+            return operands;
+        }
+
+        private static Map<String, Function<Random, Object>> TYPES() {
+            return Operands_of_every_bson_value_type.types();
+        }
+
+        private static List<Document> inOf(Object... operands) {
+            return match(field("fullDocument.f", "$in", Arrays.asList(operands)));
+        }
+
+        // Independent of the class under test, so it does not share a mistake with it
+        private static byte[] encode(Object operand) {
+            BasicOutputBuffer buffer = new BasicOutputBuffer();
+            try (BsonBinaryWriter writer = new BsonBinaryWriter(buffer)) {
+                REGISTRY.get(Document.class).encode(writer, new Document("v", operand), EncoderContext.builder().build());
+            }
+            return buffer.toByteArray();
+        }
+
+        private static String describe(Object value) {
+            return String.valueOf(value) + " (" + (value == null ? "null" : value.getClass().getSimpleName()) + ")";
         }
     }
 
