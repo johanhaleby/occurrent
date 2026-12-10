@@ -33,6 +33,7 @@ import org.occurrent.subscription.api.reactor.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.GoverningCheckpoint;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -143,7 +144,7 @@ class ReactorDcbCatchupSubscriptionModel implements CheckpointAwareSubscriptionM
     ReactorDcbCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, DcbEventStore dcbEventStore, @Nullable DcbCriteria defaultCriteria, long windowSize, int handoverCacheSize, Class<?> subscriptionModelContextType) {
         this.subscriptionModel = requireNonNull(subscriptionModel, CheckpointAwareSubscriptionModel.class.getSimpleName() + " cannot be null");
         this.subscriptionModelContextType = requireNonNull(subscriptionModelContextType, "subscriptionModelContextType cannot be null");
-        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType);
+        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType, "dcb");
         this.dcbEventStore = requireNonNull(dcbEventStore, DcbEventStore.class.getSimpleName() + " cannot be null");
         this.dcbCatchupReads = CatchupScopes.requireCatchupReads(dcbEventStore, DcbCatchupReads.class);
         this.defaultCriteria = defaultCriteria;
@@ -209,14 +210,18 @@ class ReactorDcbCatchupSubscriptionModel implements CheckpointAwareSubscriptionM
         SubscriptionFilter liveFilter = DcbSubscriptionFilter.filter(criteria);
 
         StartAt resolved = startAt.get(new SubscriptionModelContext(subscriptionModelContextType));
-        if (!(resolved instanceof StartAt.StartAtCheckpoint position) || !GlobalCheckpoint.isGlobalCheckpoint(position.checkpoint)) {
-            return namedSubscriptions.subscribeStraightToLive(subscriptionId, liveFilter, livePredicate, resolved == null ? startAt : resolved, action);
+        StartAt given = resolved == null ? startAt : resolved;
+        // Decoded before routing, so the position decides the route and not the events acknowledged with it, see ADR 192
+        GoverningCheckpoint.Decoded decoded = GoverningCheckpoint.decode(given, subscriptionId);
+        if (!(decoded.startAt() instanceof StartAt.StartAtCheckpoint position) || !GlobalCheckpoint.isGlobalCheckpoint(position.checkpoint)) {
+            // Handed on as given, so the wrapped model gets the events acknowledged with a live position it was stored at
+            return namedSubscriptions.subscribeStraightToLive(subscriptionId, liveFilter, livePredicate, given, action);
         }
         if (CatchupCheckpoints.isMarkedTime(position.checkpoint)) {
             throw PositionCatchupPipeline.startsAtTime(subscriptionId, position.checkpoint);
         }
         CatchupCheckpoints.Position start = PositionCatchupPipeline.positionOf(position.checkpoint);
-        return namedSubscriptions.subscribeWithCatchup(subscriptionId, liveFilter, livePredicate, scopes(criteria), windowSize, handoverCacheSize, start, action);
+        return namedSubscriptions.subscribeWithCatchup(subscriptionId, liveFilter, livePredicate, scopes(criteria), windowSize, handoverCacheSize, start, decoded, action);
     }
 
     // --- The life cycle forwards to the wrapped model, with bookkeeping for subscriptions still replaying.

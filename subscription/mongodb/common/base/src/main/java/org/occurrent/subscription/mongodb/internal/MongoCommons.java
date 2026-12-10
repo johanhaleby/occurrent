@@ -31,6 +31,7 @@ import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
@@ -131,7 +132,11 @@ public class MongoCommons {
      */
     public static Document generateCheckpointDocument(String subscriptionId, Checkpoint checkpoint) {
         final Document document;
-        if (checkpoint instanceof MongoResumeTokenCheckpoint mongoResumeTokenCheckpoint) {
+        if (checkpoint instanceof AcknowledgedCheckpoint acknowledged) {
+            // Next to the native position, which a version that doesn't know the field reads as before, see ADR 192
+            document = generateCheckpointDocument(subscriptionId, typedLiveStart(acknowledged.cursor()));
+            document.put(AcknowledgedCheckpoint.FIELD, acknowledged.encodedEvidence());
+        } else if (checkpoint instanceof MongoResumeTokenCheckpoint mongoResumeTokenCheckpoint) {
             document = generateResumeTokenStreamPositionDocument(subscriptionId, mongoResumeTokenCheckpoint.resumeToken);
         } else if (checkpoint instanceof MongoOperationTimeCheckpoint mongoOperationTimeCheckpoint) {
             document = generateOperationTimeStreamPositionDocument(subscriptionId, mongoOperationTimeCheckpoint.operationTime);
@@ -181,10 +186,15 @@ public class MongoCommons {
     // A live start read back from a storage that keeps strings is a StringBasedCheckpoint holding the JSON a
     // MongoResumeTokenCheckpoint or a MongoOperationTimeCheckpoint writes
     private static Checkpoint typedLiveStart(Checkpoint liveFrom) {
-        if (liveFrom instanceof MongoResumeTokenCheckpoint || liveFrom instanceof MongoOperationTimeCheckpoint) {
+        if (liveFrom instanceof MongoResumeTokenCheckpoint || liveFrom instanceof MongoOperationTimeCheckpoint || liveFrom instanceof AcknowledgedCheckpoint) {
             return liveFrom;
         }
         String value = liveFrom.asString();
+        Optional<String> evidence = AcknowledgedCheckpoint.encodedEvidenceIn(value);
+        if (evidence.isPresent()) {
+            Checkpoint cursor = typedLiveStart(AcknowledgedCheckpoint.cursorOf(new StringBasedCheckpoint(value)));
+            return cursor instanceof MongoResumeTokenCheckpoint || cursor instanceof MongoOperationTimeCheckpoint ? AcknowledgedCheckpoint.stored(cursor, evidence.get()) : liveFrom;
+        }
         try {
             if (value.contains(RESUME_TOKEN)) {
                 return new MongoResumeTokenCheckpoint(BsonDocument.parse(value).getDocument(RESUME_TOKEN));
@@ -873,7 +883,8 @@ public class MongoCommons {
         }
 
         final T withStartPositionApplied;
-        Checkpoint changeStreamPosition = position.checkpoint;
+        // Opens at the native position, without the acknowledged events stored next to it, see ADR 192
+        Checkpoint changeStreamPosition = AcknowledgedCheckpoint.cursorOf(position.checkpoint);
         if (changeStreamPosition instanceof MongoResumeTokenCheckpoint mongoResumeTokenCheckpoint) {
             BsonDocument resumeToken = mongoResumeTokenCheckpoint.resumeToken;
             withStartPositionApplied = applyResumeToken.apply(t, resumeToken);
@@ -1113,10 +1124,10 @@ public class MongoCommons {
         final Checkpoint changeStreamPosition;
         if (checkpointDocument.containsKey(MongoCommons.RESUME_TOKEN)) {
             ResumeToken resumeToken = MongoCommons.extractResumeTokenFromPersistedResumeTokenDocument(checkpointDocument);
-            changeStreamPosition = new MongoResumeTokenCheckpoint(resumeToken.asBsonDocument());
+            changeStreamPosition = withAcknowledgedEvidence(new MongoResumeTokenCheckpoint(resumeToken.asBsonDocument()), checkpointDocument);
         } else if (checkpointDocument.containsKey(MongoCommons.OPERATION_TIME)) {
             BsonTimestamp lastOperationTime = MongoCommons.extractOperationTimeFromPersistedPositionDocument(checkpointDocument);
-            changeStreamPosition = new MongoOperationTimeCheckpoint(lastOperationTime);
+            changeStreamPosition = withAcknowledgedEvidence(new MongoOperationTimeCheckpoint(lastOperationTime), checkpointDocument);
         } else if (checkpointDocument.containsKey(MongoCommons.GENERIC_CHECKPOINT)) {
             String value = checkpointDocument.getString(MongoCommons.GENERIC_CHECKPOINT);
             Document liveFrom = checkpointDocument.get(CATCHUP_LIVE_FROM, Document.class);
@@ -1149,6 +1160,12 @@ public class MongoCommons {
             throw new IllegalStateException("Doesn't recognize " + checkpointDocument + " as a valid checkpoint document");
         }
         return changeStreamPosition;
+    }
+
+    // The evidence stored next to a native position, see ADR 192. A value that isn't a string is no evidence this version
+    // wrote, and is ignored like any other field it doesn't know.
+    private static Checkpoint withAcknowledgedEvidence(Checkpoint cursor, Document checkpointDocument) {
+        return checkpointDocument.get(AcknowledgedCheckpoint.FIELD) instanceof String encoded ? AcknowledgedCheckpoint.stored(cursor, encoded) : cursor;
     }
 
     public static class ResumeToken {

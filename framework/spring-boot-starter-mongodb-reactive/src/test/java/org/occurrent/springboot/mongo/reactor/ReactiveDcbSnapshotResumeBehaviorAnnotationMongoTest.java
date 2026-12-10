@@ -45,9 +45,15 @@ import org.occurrent.springboot.mongo.reactor.ApplicationRestart.Recorder;
 import org.occurrent.springboot.mongo.reactor.ApplicationRestart.RecordingSubscriber;
 import org.occurrent.springboot.mongo.reactor.ApplicationRestart.TestEvent;
 import org.occurrent.springboot.reactor.ComposedCatchupModel;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.FluxSubscriptionModel;
 import org.occurrent.subscription.api.reactor.SubscriptionModelCapability;
 import org.occurrent.subscription.api.reactor.ReplayAwareSubscriptions;
+import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
+import org.occurrent.subscription.internal.AcknowledgedEvidence;
+import org.occurrent.subscription.internal.AcknowledgedEvidence.Key;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -61,6 +67,9 @@ import org.testcontainers.mongodb.MongoDBContainer;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -68,6 +77,7 @@ import java.util.stream.Stream;
 
 import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.springboot.mongo.reactor.ApplicationRestart.FirstBootEnds.WHEN_THE_MARKER_IS_CHECKPOINTED;
@@ -88,9 +98,11 @@ import static org.occurrent.springboot.mongo.reactor.ApplicationRestart.FirstBoo
  * A snapshot's checkpoint is stored after its handler returned, so a first boot that stores one is closed once the
  * stored checkpoint is the one a {@link DeliveryWitness} beside the snapshot was delivered {@code live-1} with.
  * <p>
- * {@code BEGINNING} with {@code DEFAULT} is left out because after a restart it is delivered one event more than the
- * ones it had not folded. Its stored checkpoint has position 3 at the first boot's close, but the live start in it is
- * from before {@code live-1}.
+ * {@code BEGINNING} with {@code DEFAULT} runs in an application of its own, which holds the delivery of
+ * {@code historic-2} until {@code live-1} is written. Its catch-up then reads {@code live-1} in the reconciliation, and
+ * the live feed, opened before {@code live-1}, carries it too. The stored checkpoint holds position 3 with that live
+ * start, so it has to hold {@code live-1} as acknowledged as well, or the second boot is delivered it again, see
+ * ADR 192.
  */
 @DisplayName("Reactive DCB Snapshot startAt and resumeBehavior across an application restart")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -102,6 +114,10 @@ class ReactiveDcbSnapshotResumeBehaviorAnnotationMongoTest {
     static final MongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion();
 
     private static final ApplicationRestart APPLICATION = new ApplicationRestart(mongoDBContainer, RestartApplication.class, "dcb");
+    private static final ApplicationRestart RECONCILING = new ApplicationRestart(mongoDBContainer, ReconcilingApplication.class, "dcb");
+
+    private static final String SOURCE = "urn:occurrent:reactive-dcb-snapshot-resume-behavior";
+    private static final String BEGINNING_DEFAULT = "reactive-dcb-snapshot-beginning-default";
 
     private static final Tag TAG = Tag.parse("test:reactive-dcb-snapshot-resume-behavior");
     private static final List<String> EVERYTHING_WRITTEN = List.of("historic-1", "historic-2", "live-1", "while-down-1", "live-2");
@@ -123,6 +139,33 @@ class ReactiveDcbSnapshotResumeBehaviorAnnotationMongoTest {
     @Test
     void a_dcb_snapshot_with_beginning_and_same_as_start_at_is_delivered_the_whole_history_again_after_restart() {
         restart("reactive-dcb-snapshot-beginning-same", DcbSnapshotBeginningSameAsStartAt.class, false, 3, exactly(2L, 3L), 5, exactly(4L, 5L));
+    }
+
+    // The first boot reads historic-1 and historic-2 as history and live-1 in the reconciliation, and saves positions 2
+    // and 3, since historic-2 is folded once live-1 is written. The second boot is delivered while-down-1 and live-2, and
+    // a live-1 delivered again would be one read more.
+    @Test
+    void a_dcb_snapshot_with_beginning_and_default_resume_behavior_is_not_delivered_again_after_restart_the_event_its_reconciliation_read() {
+        RECONCILING.run(BEGINNING_DEFAULT, DcbSnapshotBeginningDefault.class, WHEN_THE_MARKER_IS_DELIVERED,
+                List.of("historic-1", "historic-2", "live-1"),
+                EVERYTHING_WRITTEN,
+                (context, marker) -> {
+                    boolean firstBoot = marker.equals("live-1");
+                    DcbSnapshotBeginningDefault snapshot = context.getBean(DcbSnapshotBeginningDefault.class);
+                    await().during(ofSeconds(1)).atMost(ofSeconds(10)).untilAsserted(() -> {
+                        assertThat(snapshot.store.reads()).isEqualTo(firstBoot ? 3 : 2);
+                        assertThat(snapshot.store.savedPositions()).containsExactly(firstBoot ? new Long[]{2L, 3L} : new Long[]{4L, 5L});
+                    });
+                    if (firstBoot) {
+                        GlobalCheckpoint stored = GlobalCheckpoint.parse(requireNonNull(context.getBean(CheckpointStorage.class).read(BEGINNING_DEFAULT).block(ofSeconds(5))));
+                        Checkpoint liveStart = stored.liveFrom().orElseThrow();
+                        assertThat(stored.position()).as("position").isEqualTo(3);
+                        assertThat(stored.replayTo()).as("head of the history").hasValue(2);
+                        assertThat(AcknowledgedCheckpoint.cursorOf(liveStart).asString()).as("live start").isEqualTo(snapshot.store.liveStartWhileTheHistoryWasRead);
+                        assertThat(AcknowledgedCheckpoint.evidenceOf(liveStart).map(AcknowledgedEvidence::keys)).as("acknowledged events")
+                                .contains(List.of(new Key(requireNonNull(snapshot.store.live1Id), SOURCE)));
+                    }
+                });
     }
 
     private static void restart(String snapshotId, Class<? extends SnapshotRecorder> recorderType,
@@ -224,6 +267,54 @@ class ReactiveDcbSnapshotResumeBehaviorAnnotationMongoTest {
         }
     }
 
+    @SpringBootApplication
+    @EnableOccurrentReactive
+    static class ReconcilingApplication {
+
+        @Bean
+        CloudEventTypeMapper<TestEvent> testEventCloudEventTypeMapper() {
+            return ReflectionCloudEventTypeMapper.qualified();
+        }
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter(CloudEventTypeMapper<TestEvent> typeMapper) {
+            return ApplicationRestart.converter(typeMapper, SOURCE);
+        }
+
+        @Bean
+        HoldingSnapshotStore dcbSnapshotBeginningDefaultStore(ReactiveMongoOperations mongoOperations, @Value("${test.after-start}") String afterStart) {
+            return new HoldingSnapshotStore(mongoOperations, BEGINNING_DEFAULT, afterStart.equals("live-1"));
+        }
+
+        @Bean
+        DcbSnapshotBeginningDefault dcbSnapshotBeginningDefault(HoldingSnapshotStore store) {
+            return new DcbSnapshotBeginningDefault(store);
+        }
+
+        // live-1 is written while the delivery of historic-2 is held, and live-2 once while-down-1 is folded, so each
+        // event is folded by the delivery the test expects
+        @Bean
+        EventWriter eventWriter(DcbEventStore dcbEventStore, CloudEventConverter<TestEvent> converter,
+                                @Value("${test.before-subscribe}") String beforeSubscribe,
+                                @Value("${test.after-start}") String afterStart,
+                                HoldingSnapshotStore store, ObjectProvider<CheckpointStorage> checkpointStorage) {
+            Runnable beforeAfterStart = () -> {
+                if (afterStart.equals("live-1")) {
+                    store.awaitHistoryHeld(checkpointStorage.getObject());
+                } else if (afterStart.equals("live-2")) {
+                    await().atMost(ofSeconds(30)).pollInterval(ofMillis(50)).untilAsserted(() -> assertThat(store.folded()).contains("while-down-1"));
+                }
+            };
+            return new EventWriter(name -> {
+                TestEvent event = new TestEvent(name);
+                append(dcbEventStore, converter, event);
+                if (name.equals("live-1")) {
+                    store.live1Written(event.eventId());
+                }
+            }, beforeSubscribe, afterStart, beforeAfterStart);
+        }
+    }
+
     private static void append(DcbEventStore dcbEventStore, CloudEventConverter<TestEvent> converter, TestEvent event) {
         List<CloudEvent> cloudEvents = converter.toCloudEvents(List.of(event))
                 .stream()
@@ -262,6 +353,71 @@ class ReactiveDcbSnapshotResumeBehaviorAnnotationMongoTest {
         @Snapshot(id = "reactive-dcb-snapshot-beginning-same", storeName = "dcbSnapshotBeginningSameAsStartAtStore", startAt = StartPosition.BEGINNING, resumeBehavior = ResumeBehavior.SAME_AS_START_AT)
         DcbSnapshotView<Folded, TestEvent> snapshot() {
             return foldingSnapshot();
+        }
+    }
+
+    static class DcbSnapshotBeginningDefault implements Recorder {
+        final HoldingSnapshotStore store;
+
+        DcbSnapshotBeginningDefault(HoldingSnapshotStore store) {
+            this.store = store;
+        }
+
+        @Snapshot(id = BEGINNING_DEFAULT, storeName = "dcbSnapshotBeginningDefaultStore", startAt = StartPosition.BEGINNING, resumeBehavior = ResumeBehavior.DEFAULT)
+        DcbSnapshotView<Folded, TestEvent> snapshot() {
+            return foldingSnapshot();
+        }
+
+        @Override
+        public List<String> names() {
+            return store.folded();
+        }
+
+        @Override
+        public @Nullable String checkpointOf(String name) {
+            return null;
+        }
+    }
+
+    // Holds the second read, the one historic-2 is folded with, until live-1 is written. Only on the boot that writes
+    // live-1, so the boot that writes the history and the second boot run unheld.
+    static class HoldingSnapshotStore extends CountingSnapshotStore {
+        private final boolean holds;
+        private final CountDownLatch secondReadHeld = new CountDownLatch(1);
+        private final CompletableFuture<Void> live1Written = new CompletableFuture<>();
+        volatile @Nullable String live1Id;
+        volatile @Nullable String liveStartWhileTheHistoryWasRead;
+
+        HoldingSnapshotStore(ReactiveMongoOperations mongoOperations, String snapshotId, boolean holds) {
+            super(mongoOperations, snapshotId);
+            this.holds = holds;
+        }
+
+        @Override
+        public Mono<org.occurrent.dsl.snapshot.Snapshot<Folded>> findLatest(String key) {
+            Mono<org.occurrent.dsl.snapshot.Snapshot<Folded>> read = super.findLatest(key);
+            if (!holds || reads() != 2) {
+                return read;
+            }
+            secondReadHeld.countDown();
+            return Mono.fromFuture(live1Written.orTimeout(30, TimeUnit.SECONDS)).then(read);
+        }
+
+        // The checkpoint stored for historic-1 holds the live start the whole catch-up goes live from
+        void awaitHistoryHeld(CheckpointStorage checkpointStorage) {
+            try {
+                assertThat(secondReadHeld.await(30, TimeUnit.SECONDS)).as("the delivery of historic-2 is held").isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            Checkpoint stored = requireNonNull(checkpointStorage.read(BEGINNING_DEFAULT).block(ofSeconds(5)));
+            liveStartWhileTheHistoryWasRead = AcknowledgedCheckpoint.cursorOf(GlobalCheckpoint.parse(stored).liveFrom().orElseThrow()).asString();
+        }
+
+        void live1Written(String eventId) {
+            live1Id = eventId;
+            live1Written.complete(null);
         }
     }
 

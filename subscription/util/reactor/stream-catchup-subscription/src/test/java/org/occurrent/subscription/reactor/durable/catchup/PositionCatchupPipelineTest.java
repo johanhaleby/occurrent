@@ -29,8 +29,10 @@ import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.reactor.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.reactor.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
-import org.occurrent.subscription.internal.BoundedIdCache;
+import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
+import org.occurrent.subscription.internal.AcknowledgedEvidence;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.CheckpointCandidate;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -116,21 +118,76 @@ class PositionCatchupPipelineTest {
     }
 
     @Test
-    void the_named_catch_up_path_keeps_the_history_ids_out_of_the_cache() {
+    void the_named_catch_up_path_never_acknowledges_a_history_event() {
         // replayApplying is what every named subscription runs through, so it is what a recording projection runs
-        // through, and the test above only covers the cold catchup(..) entry point. Cache a history id here and the
-        // live delivery of a write that was still in flight when the head was read is dropped, which is #891.
+        // through, and the test above only covers the cold catchup(..) entry point. Acknowledge a history event here
+        // and the live delivery of a write that was still in flight when the head was read is suppressed, which is
+        // #891.
         FakeReader reader = FakeReader.withEventsInRange(1, 4).headSupplier(headsOf(2, 4));
-        BoundedIdCache<CatchupEventKey> cache = new BoundedIdCache<>(1000);
+        Acknowledgements acknowledgements = noAcknowledgements();
         PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1000, 1000);
 
-        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, cache, () -> true, event -> Mono.empty(), () -> {
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, acknowledgements, () -> true, event -> Mono.empty(), () -> {
         })).verifyComplete();
 
-        assertThat(cache.contains(key("e1"))).as("read by a history window").isFalse();
-        assertThat(cache.contains(key("e2"))).as("read by a history window").isFalse();
-        assertThat(cache.contains(key("e3"))).as("read by the reconciliation window").isTrue();
-        assertThat(cache.contains(key("e4"))).as("read by the reconciliation window").isTrue();
+        assertThat(acknowledgements.contains(event("e1"))).as("read by a history window").isFalse();
+        assertThat(acknowledgements.contains(event("e2"))).as("read by a history window").isFalse();
+        assertThat(acknowledgements.contains(event("e3"))).as("read by the reconciliation window").isTrue();
+        assertThat(acknowledgements.contains(event("e4"))).as("read by the reconciliation window").isTrue();
+    }
+
+    @Test
+    void a_reconciled_event_whose_action_failed_is_not_acknowledged() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 3).headSupplier(headsOf(2, 3));
+        Acknowledgements acknowledgements = noAcknowledgements();
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1000, 1000);
+        IllegalStateException failure = new IllegalStateException("The action failed");
+
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, acknowledgements, () -> true,
+                        event -> event.getId().equals("e3") ? Mono.error(failure) : Mono.empty(), () -> {
+                        }))
+                .verifyErrorMatches(error -> error == failure);
+
+        assertThat(acknowledgements.contains(event("e3"))).as("read by the reconciliation window and failed").isFalse();
+    }
+
+    @Test
+    void a_reconciled_event_is_applied_with_the_acknowledged_events_beside_its_checkpoint_and_not_on_it() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 4).headSupplier(headsOf(2, 4)).taggedWithTheirPosition();
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1000, 1000);
+        List<String> applied = new CopyOnWriteArrayList<>();
+
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, noAcknowledgements(), () -> true,
+                event -> Mono.deferContextual(context -> {
+                    Checkpoint carried = ((CheckpointAwareCloudEvent) event).getCheckpoint();
+                    String candidate = context.<CheckpointCandidate>getOrEmpty(CheckpointCandidate.CONTEXT_KEY)
+                            .filter(it -> it.isFor(event))
+                            .flatMap(it -> AcknowledgedCheckpoint.evidenceOf(it.checkpoint()))
+                            .map(evidence -> evidence.keys().stream().map(AcknowledgedEvidence.Key::id).toList().toString())
+                            .orElse("none");
+                    applied.add(event.getId() + " carries " + AcknowledgedCheckpoint.evidenceOf(carried).isPresent() + ", stores " + candidate);
+                    return Mono.empty();
+                }), () -> {
+                })).verifyComplete();
+
+        assertThat(applied).containsExactly(
+                "e1 carries false, stores none",
+                "e2 carries false, stores none",
+                "e3 carries false, stores [e3]",
+                "e4 carries false, stores [e3, e4]");
+    }
+
+    @Test
+    void two_subscribers_to_the_same_catch_up_do_not_suppress_each_others_live_copies() {
+        // The first subscriber reads e3 in the reconciliation, so its live copy is suppressed. The second finds the head
+        // at 3, reads e3 as history and is delivered its live copy, as in the #891 test above.
+        FakeReader reader = FakeReader.withEventsInRange(1, 3).headSupplier(headsOf(2, 3));
+        FakeLiveSource live = new FakeLiveSource(events("e3"));
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1000, 1000);
+        Flux<String> catchup = pipeline.catchup(live, LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId);
+
+        StepVerifier.create(catchup).expectNext("e1", "e2", "e3").verifyComplete();
+        StepVerifier.create(catchup).expectNext("e1", "e2", "e3", "e3").verifyComplete();
     }
 
     @Test
@@ -219,8 +276,8 @@ class PositionCatchupPipelineTest {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("type").build();
     }
 
-    private static CatchupEventKey key(String id) {
-        return new CatchupEventKey(id, URI.create("urn:test"));
+    private static Acknowledgements noAcknowledgements() {
+        return new Acknowledgements(AcknowledgedEvidence.none(new AcknowledgedEvidence.Scope("subscription", "route", "", "")), null, 1000);
     }
 
     // Maps a position to an event and answers head reads from a supplier so a test can hold the head still or keep it
@@ -235,7 +292,7 @@ class PositionCatchupPipelineTest {
         AtomicInteger handled = new AtomicInteger();
         AtomicInteger handledWhenAnnounced = new AtomicInteger(-1);
 
-        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, new BoundedIdCache<>(1000), () -> true,
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, noAcknowledgements(),() -> true,
                         event -> Mono.<Void>fromRunnable(handled::incrementAndGet).subscribeOn(Schedulers.single()),
                         () -> handledWhenAnnounced.set(handled.get())))
                 .verifyComplete();
@@ -253,7 +310,7 @@ class PositionCatchupPipelineTest {
         AtomicBoolean keepReplaying = new AtomicBoolean(true);
         AtomicBoolean announced = new AtomicBoolean(false);
 
-        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, new BoundedIdCache<>(1000), keepReplaying::get,
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, noAcknowledgements(),keepReplaying::get,
                         event -> Mono.fromRunnable(() -> keepReplaying.set(false)),
                         () -> announced.set(true)))
                 .verifyComplete();
@@ -271,7 +328,7 @@ class PositionCatchupPipelineTest {
         PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1000, 1000);
         AtomicBoolean keepReplaying = new AtomicBoolean(true);
 
-        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, new BoundedIdCache<>(1000), keepReplaying::get,
+        StepVerifier.create(pipeline.replayApplying(reader, FROM_THE_BEGINNING, noAcknowledgements(),keepReplaying::get,
                         event -> Mono.fromRunnable(() -> keepReplaying.set(false)),
                         () -> {
                         }))

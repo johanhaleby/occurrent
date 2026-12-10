@@ -30,8 +30,11 @@ import org.occurrent.subscription.api.reactor.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.reactor.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.SubscriptionModelCapability;
+import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
+import org.occurrent.subscription.internal.AcknowledgedEvidence;
 import org.occurrent.subscription.internal.BoundedIdCache;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.HistoryLossMessages;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.internal.LongestReplay;
@@ -127,10 +130,11 @@ final class PositionCatchupPipeline {
         if (CatchupCheckpoints.isMarkedTime(start)) {
             return Flux.error(startsAtTime(null, start));
         }
-        CatchupCheckpoints.Position startPosition = positionOf(start);
-        BoundedIdCache<CatchupEventKey> cache = new BoundedIdCache<>(handoverCacheSize);
-        LongestReplay longestReplay = new LongestReplay();
-        return replayThenLive(subscriptionModel, liveSubscriptionFilter, livePredicate, notBefore(startPosition), scope -> resolveStart(subscriptionModel, startPosition, null, scope.liveStart()), cache, 0, longestReplay);
+        // A Flux stores no checkpoint, so it replays from the position and ignores any events acknowledged with it
+        CatchupCheckpoints.Position startPosition = positionOf(AcknowledgedCheckpoint.cursorOf(start));
+        // Per subscriber, so two subscribers to the same Flux never suppress each other's live copies
+        return Flux.defer(() -> replayThenLive(subscriptionModel, liveSubscriptionFilter, livePredicate, notBefore(startPosition), scope -> resolveStart(subscriptionModel, startPosition, null, scope.liveStart()),
+                new BoundedIdCache<>(handoverCacheSize), 0, new LongestReplay()));
     }
 
     /**
@@ -418,6 +422,21 @@ final class PositionCatchupPipeline {
             }
             return cloudEvent;
         }
+
+        // Applies action to the stamped event, with the checkpoint a durable subscription stores for it in the Reactor
+        // context when acknowledged holds events. The event carries the checkpoint without them, so the application
+        // never sees them, see ADR 192.
+        Mono<Void> applyStamped(Function<CloudEvent, Mono<Void>> action, CloudEvent cloudEvent, long head, AcknowledgedEvidence acknowledged) {
+            CloudEvent stamped = stamp(cloudEvent, head);
+            if (acknowledged.isEmpty() || !(cloudEvent instanceof CheckpointAwareCloudEvent checkpointAware) || !(checkpointAware.getCheckpoint() instanceof GlobalCheckpoint global)) {
+                return action.apply(stamped);
+            }
+            Checkpoint liveFromWithEvidence = AcknowledgedCheckpoint.of(liveFrom, acknowledged);
+            Checkpoint candidate = replayOrigin == 0 ? GlobalCheckpoint.of(global.position(), liveFromWithEvidence, replayOrigin, head)
+                    : new StringBasedCheckpoint(CatchupCheckpoints.format(global.position(), replayOrigin, head, liveFromWithEvidence));
+            CheckpointCandidate checkpointCandidate = new CheckpointCandidate(stamped, candidate);
+            return Mono.defer(() -> action.apply(stamped)).contextWrite(context -> context.put(CheckpointCandidate.CONTEXT_KEY, checkpointCandidate));
+        }
     }
 
     /**
@@ -497,12 +516,18 @@ final class PositionCatchupPipeline {
      * {@code keepReplaying} truncates each half, and the tail is skipped entirely once it answers {@code false}, so
      * a stop that lands after the history has drained costs no head read and no window read.
      */
-    Flux<Void> replayApplying(CatchupReader reader, ReplayStart start, BoundedIdCache<CatchupEventKey> cache, BooleanSupplier keepReplaying,
+    Flux<Void> replayApplying(CatchupReader reader, ReplayStart start, Acknowledgements acknowledgements, BooleanSupplier keepReplaying,
                               Function<CloudEvent, Mono<Void>> action, Runnable reconcileStarting) {
+        acknowledgements.startsFrom(start.liveFrom());
         return start.head(reader).flatMapMany(bulkHead -> {
-            Function<CloudEvent, Mono<Void>> stampedAction = cloudEvent -> action.apply(start.stamp(cloudEvent, bulkHead));
+            // A history event is stored with the events acknowledged so far, and adds none of its own
+            Function<CloudEvent, Mono<Void>> historyAction = cloudEvent -> start.applyStamped(action, cloudEvent, bulkHead, acknowledgements.current());
+            // A reconciliation event is stored with itself among them, and counts as acknowledged once the action,
+            // with the save behind it, has completed, see ADR 192
+            Function<CloudEvent, Mono<Void>> reconcileAction = cloudEvent -> start.applyStamped(action, cloudEvent, bulkHead, acknowledgements.with(cloudEvent))
+                    .then(Mono.fromRunnable(() -> acknowledgements.acknowledge(cloudEvent)));
             return Flux.concat(
-                    windows(reader, start.replayFrom(), bulkHead, null).takeWhile(ignored -> keepReplaying.getAsBoolean()).concatMap(stampedAction),
+                    windows(reader, start.replayFrom(), bulkHead, null).takeWhile(ignored -> keepReplaying.getAsBoolean()).concatMap(historyAction),
                     Mono.defer(() -> {
                         if (!keepReplaying.getAsBoolean()) {
                             return Mono.empty();
@@ -513,7 +538,7 @@ final class PositionCatchupPipeline {
                     // Called inside the defer rather than passed into it, since building the reconciliation Flux
                     // reads the head.
                     Flux.defer(() -> keepReplaying.getAsBoolean() && start.reconciles()
-                            ? reconcile(reader, bulkHead, cache).takeWhile(ignored -> keepReplaying.getAsBoolean()).concatMap(stampedAction)
+                            ? reconcile(reader, bulkHead, null).takeWhile(ignored -> keepReplaying.getAsBoolean()).concatMap(reconcileAction)
                             : Flux.empty()));
         });
     }
@@ -536,7 +561,7 @@ final class PositionCatchupPipeline {
     // Snapshot the head once and drain events up to it in position order. Re-reading a moving head would advance
     // forever under sustained writes and never hand over to live (livelock). Anything after the snapshot is
     // covered by the live change stream (resumes from the pre-bulk token), deduped by the (id, source) cache.
-    private Flux<CloudEvent> reconcile(CatchupReader reader, long cursor, BoundedIdCache<CatchupEventKey> cache) {
+    private Flux<CloudEvent> reconcile(CatchupReader reader, long cursor, @Nullable BoundedIdCache<CatchupEventKey> cache) {
         return reader.currentHead().flatMapMany(snapshotHead -> windows(reader, cursor, snapshotHead, cache));
     }
 }

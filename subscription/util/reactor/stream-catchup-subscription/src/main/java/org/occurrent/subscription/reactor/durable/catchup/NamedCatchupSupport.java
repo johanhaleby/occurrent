@@ -39,8 +39,11 @@ import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.SubscriptionModelCapability;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
-import org.occurrent.subscription.internal.BoundedIdCache;
+import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
+import org.occurrent.subscription.internal.AcknowledgedEvidence;
+import org.occurrent.subscription.internal.AcknowledgingSubscriptions;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.GoverningCheckpoint;
 import org.occurrent.subscription.internal.HistoryLossMessages;
 import org.occurrent.subscription.internal.LongestReplay;
 import reactor.core.Disposable;
@@ -183,11 +186,18 @@ final class NamedCatchupSupport {
     private final ConcurrentMap<String, Integer> cancelsUnderWay = new ConcurrentHashMap<>();
     // What each id's cancelled subscribes can still leave in the wrapped model, see Leftovers
     private final ConcurrentMap<String, Leftovers> leftovers = new ConcurrentHashMap<>();
+    // The catch-up route, which the evidence a reconciliation records is bound to, see ADR 192
+    private final String route;
+    // The wrapped model when it suppresses the live copies of acknowledged events itself and moves its position past
+    // them, and null when this class suppresses them as they arrive
+    private final @Nullable AcknowledgingSubscriptions acknowledging;
 
-    NamedCatchupSupport(CheckpointAwareSubscriptionModel wrapped, Class<?> modelClass) {
+    NamedCatchupSupport(CheckpointAwareSubscriptionModel wrapped, Class<?> modelClass, String route) {
         this.wrapped = requireNonNull(wrapped);
         this.modelClass = requireNonNull(modelClass);
+        this.route = requireNonNull(route);
         this.named = wrapped instanceof SubscriptionModel subscriptionModel ? subscriptionModel : null;
+        this.acknowledging = AcknowledgingSubscriptions.acknowledges(named) ? (AcknowledgingSubscriptions) named : null;
         this.cancellable = named instanceof CancellableRegistration registration && registration.standsInForSubscribe(registration) ? registration : null;
         HistoryLossReportingSubscriptions reporting = wrapped instanceof SubscriptionModelCapability capabilities ? HistoryLossReportingSubscriptions.findIn(capabilities).orElse(null) : null;
         RepositionableSubscriptions resumesAtPosition = wrapped instanceof SubscriptionModelCapability capabilities ? RepositionableSubscriptions.findIn(capabilities).orElse(null) : null;
@@ -277,25 +287,58 @@ final class NamedCatchupSupport {
      * started from, with a token read now, and the listener is told the catch-up started again. A catch-up whose
      * replay loses the token 4 times in a row fails like any other failed replay.
      */
+    // The evidence a subscribe of subscriptionId starts with, which is what the checkpoint a durable subscription read for it
+    // acknowledged, when it was recorded for this subscription id and route, and none otherwise. Evidence recorded for
+    // another feed or selection refuses the subscribe, since the live start may not mean the same there, see ADR 192.
+    private AcknowledgedEvidence acknowledgedFrom(String subscriptionId, @Nullable SubscriptionFilter liveSubscriptionFilter, GoverningCheckpoint.Decoded decoded) {
+        if (decoded.unreadableEvidence()) {
+            log.warn("Catch-up subscription {} starts without the events acknowledged with its checkpoint, since they can't be read. A live copy of an event its reconciliation delivered before it stored the checkpoint can be delivered again.", subscriptionId);
+        }
+        @Nullable AcknowledgedEvidence restored = decoded.evidence();
+        AcknowledgedEvidence.Scope scope = acknowledging == null ? new AcknowledgedEvidence.Scope(subscriptionId, route, "", "")
+                : acknowledging.acknowledgementScope(subscriptionId, route, liveSubscriptionFilter);
+        if (restored == null || restored.isEmpty()) {
+            return AcknowledgedEvidence.none(scope);
+        }
+        if (!restored.scope().sameSubscriptionAndRoute(scope)) {
+            log.warn("Catch-up subscription {} starts without the events acknowledged with its checkpoint, since they were stored for subscription {} on route {}, not {}. A live copy of one of them can be delivered again.",
+                    subscriptionId, restored.scope().subscriptionId(), restored.scope().route(), route);
+            return AcknowledgedEvidence.none(scope);
+        }
+        if (restored.scope().feedOrSelectionDiffers(scope)) {
+            throw new IllegalArgumentException("Catch-up subscription " + subscriptionId + " cannot start from its stored checkpoint, since the checkpoint was stored for the change stream of "
+                    + restored.scope().feed() + " with another filter than it has now. Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
+        }
+        AcknowledgedEvidence acknowledged = AcknowledgedEvidence.none(scope);
+        for (AcknowledgedEvidence.Key key : restored.keys()) {
+            acknowledged = acknowledged.with(key, Integer.MAX_VALUE);
+        }
+        return acknowledged;
+    }
+
     Subscription subscribeWithCatchup(String subscriptionId, @Nullable SubscriptionFilter liveSubscriptionFilter, Predicate<CloudEvent> livePredicate,
                                       CatchupScopes scopes, long windowSize, int handoverCacheSize, CatchupCheckpoints.Position start,
-                                      Function<CloudEvent, Mono<Void>> action) {
+                                      GoverningCheckpoint.Decoded decoded, Function<CloudEvent, Mono<Void>> action) {
         SubscriptionModel delegate = requireNamed();
         requireNotShutdown(SubscriptionModelShutdownException::new);
-        BoundedIdCache<CatchupEventKey> cache = new BoundedIdCache<>(handoverCacheSize);
+        Acknowledgements acknowledgements = new Acknowledgements(acknowledgedFrom(subscriptionId, liveSubscriptionFilter, decoded), start.liveFrom(), handoverCacheSize);
         PositionCatchupPipeline pipeline = new PositionCatchupPipeline(scopes, windowSize, handoverCacheSize);
         CatchupState state = new CatchupState(null);
 
         LiveGate live = new LiveGate();
+        // A wrapped model that acknowledges gets the evidence with the live start and suppresses the live copies itself,
+        // moving its position past each, see handOver. For any other, the live copy of an event whose action completed
+        // in this line of delivery is dropped here, which moves no position.
+        boolean suppressesHere = acknowledging == null;
         Function<CloudEvent, Mono<Void>> liveAction = cloudEvent -> live.apply(() ->
-                livePredicate.test(cloudEvent) && !cache.contains(CatchupEventKey.of(cloudEvent)) ? action.apply(cloudEvent) : Mono.empty());
+                livePredicate.test(cloudEvent) && !(suppressesHere && acknowledgements.contains(cloudEvent)) ? action.apply(cloudEvent) : Mono.empty());
 
         // The replay is relaunchable. stop() aborts and parks it, and start(true) or a resume runs this again from the
-        // same start position and resolves its live token again. Re-adding ids to the cache is a no-op, and
-        // delivering replayed events again is at-least-once.
+        // same start position and resolves its live token again. The events acknowledged so far stay acknowledged while
+        // the live token is the same, and delivering replayed events again is at-least-once.
         // Made before the launcher, whose error callback removes it
         Owned record = new Owned();
-        Replay replay = new Replay(subscriptionId, delegate, pipeline, cache, action, liveSubscriptionFilter, liveAction, live, new LongestReplay(), record);
+        Replay replay = new Replay(subscriptionId, delegate, pipeline, acknowledgements, action, liveSubscriptionFilter, liveAction, live, new LongestReplay(), record);
         state.launcher = launcher(replay, state, PositionCatchupPipeline.notBefore(start), scope -> pipeline.resolveStart(wrapped, start, subscriptionId, scope.liveStart()), 0, null);
         // Read before the put, since once the replay is held a resume gives the state a sink of its own, which this
         // subscribe's handle must not wait for
@@ -404,7 +447,7 @@ final class NamedCatchupSupport {
     // What a replay needs to run, and to run again after the wrapped model lost the live start it handed over.
     // longestReplay is the longest any of its runs took from reading the live start to checking it, which the failure
     // once the live start was lost each time names. owned is the record the subscribe that made it put.
-    private record Replay(String subscriptionId, SubscriptionModel delegate, PositionCatchupPipeline pipeline, BoundedIdCache<CatchupEventKey> cache,
+    private record Replay(String subscriptionId, SubscriptionModel delegate, PositionCatchupPipeline pipeline, Acknowledgements acknowledgements,
                           Function<CloudEvent, Mono<Void>> action, @Nullable SubscriptionFilter liveSubscriptionFilter,
                           Function<CloudEvent, Mono<Void>> liveAction, LiveGate live, LongestReplay longestReplay, Owned owned) {
     }
@@ -515,7 +558,7 @@ final class NamedCatchupSupport {
         Function<CloudEvent, Mono<Void>> action = cloudEvent -> keepReplaying.getAsBoolean() ? replay.action().apply(cloudEvent) : Mono.empty();
         return Flux.defer(() -> {
             AtomicReference<PositionCatchupPipeline.ReplayStart> resolved = new AtomicReference<>();
-            return pipeline.<Void>inScope(notBefore, firstStart, (replayStart, reader) -> pipeline.replayApplying(reader, replayStart, replay.cache(), keepReplaying, action,
+            return pipeline.<Void>inScope(notBefore, firstStart, (replayStart, reader) -> pipeline.replayApplying(reader, replayStart, replay.acknowledgements(), keepReplaying, action,
                             () -> {
                                 CatchupListener boundaryListener = catchupListeners.get(subscriptionId);
                                 if (boundaryListener != null) {
@@ -839,7 +882,11 @@ final class NamedCatchupSupport {
     private void handOver(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
         String subscriptionId = replay.subscriptionId();
         SubscriptionModel delegate = replay.delegate();
-        StartAt liveStartAt = StartAt.checkpoint(replayStart.liveFrom());
+        // A wrapped model that acknowledges gets the events this line of delivery acknowledged with the live start, as
+        // handed over within it, and suppresses their live copies, see ADR 192
+        AcknowledgedEvidence acknowledged = replay.acknowledgements().current();
+        StartAt liveStartAt = acknowledging == null || acknowledged.isEmpty() ? StartAt.checkpoint(replayStart.liveFrom())
+                : GoverningCheckpoint.governing(StartAt.checkpoint(AcknowledgedCheckpoint.of(replayStart.liveFrom(), acknowledged)), subscriptionId);
         Subscription delegated;
         boolean handing = false;
         try {

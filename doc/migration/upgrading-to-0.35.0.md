@@ -276,6 +276,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking `PushObserver` is told `DELIVERED` when a handler throws a checked exception](#a-blocking-pushobserver-is-told-delivered-when-a-handler-throws-a-checked-exception).
   A `PushObserver` that 0.34.0 told nothing for a handler's undeclared checked exception is told `DELIVERED`.
   Compiles unchanged.
+- [A named reactor catch-up over MongoDB stores the events its reconciliation delivered](#a-named-reactor-catch-up-over-mongodb-stores-the-events-its-reconciliation-delivered).
+  A restart no longer delivers those events again. A checkpoint holding them, stored for another collection or filter, fails the
+  subscribe with `IllegalArgumentException`. Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -6009,6 +6012,35 @@ started or the node took its lease, so in 0.34.0 the application could start wit
 
 Run the DCB subscription on a subscription model without a `CatchupThenPushSubscriptionModel` in it. The code compiles
 unchanged, and there is no OpenRewrite recipe, since the fix is in which subscription model you configure.
+
+## A named reactor catch-up over MongoDB stores the events its reconciliation delivered
+
+This applies to a named subscription on `ReactorStreamCatchupSubscriptionModel`, `ReactorDcbCatchupSubscriptionModel`
+or `ReactorCatchupSubscriptionModel`, wrapped by `ReactorDurableSubscriptionModel` over `ReactorMongoSubscriptionModel`.
+The reactive MongoDB Spring Boot starter builds that stack.
+
+The reconciliation of a catch-up delivers the events written while it read the event store. In 0.34.0 the change
+stream delivered the same events again after a restart. Now the checkpoint stored for such an event holds the id and
+source of every event the reconciliation has delivered so far, and the change stream skips them after a restart. See
+[ADR 192](../architecture/decisions/0192-a-named-reactor-catch-up-stores-the-events-its-reconciliation-delivered.md).
+
+Four things change for code that runs on this stack:
+
+1. **A longer checkpoint.** The events are stored in a field named `occurrentAcknowledged`, next to the change stream
+   position. A `CheckpointStorage` of your own gets a `Checkpoint` whose `asString()` holds that field as one more JSON
+   member, and has to store and read back the whole string.
+2. **A changed filter or collection.** A subscription that starts from a checkpoint holding such events, stored for
+   another event collection or with another filter, fails with an `IllegalArgumentException`. To change either, cancel the
+   subscription and subscribe it again from a position that is safe to start from, such as the beginning.
+3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the
+   subscription id reads its checkpoint and writes a new one only once the checkpoint writes of the earlier run have
+   ended. A `CheckpointStorage` whose save never answers now holds up the next run of that id.
+4. **A downgrade.** 0.34.0 reads a checkpoint 0.35.0 wrote as the change stream position alone, and delivers the
+   stored events again. Check that the change stream can still resume from that position before you downgrade.
+
+A `StartAt` you pass yourself, and an unnamed `Flux` from `subscribe(filter, startAt)`, start from the position and
+ignore the stored events. The code compiles unchanged, and there is no OpenRewrite recipe, since nothing in your code
+changes.
 
 ## DcbDecider holds a DecisionBoundary
 
