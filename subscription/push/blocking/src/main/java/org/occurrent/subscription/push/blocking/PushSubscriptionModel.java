@@ -79,8 +79,10 @@ import java.util.function.Consumer;
  * stopping this model while the push feed keeps running loses them for good. A subscription made on this model
  * directly gets only what its feeder hands over, so with a RabbitMQ source built after the subscription, an event
  * published before the source bound its queue never reaches the subscription. For catch-up from the event store
- * before attaching the push feed, wrap it in the replay-then-push catch-up model. The shared register-and-route
- * machinery lives in {@link RegisteringSubscribable}.
+ * before attaching the push feed, wrap it in {@link CatchupThenPushSubscriptionModel}, which also keeps the events
+ * fed to {@link #accept(CloudEvent)} while it's stopped or a subscription is paused, as
+ * {@link CatchupThenPushSubscriptionModel#stop()} describes. The shared register-and-route machinery lives in
+ * {@link RegisteringSubscribable}.
  */
 @NullMarked
 public class PushSubscriptionModel extends RegisteringSubscribable implements Pushable {

@@ -57,7 +57,8 @@ import java.util.function.Predicate;
  * {@link #route(CloudEvent)}. Read that as <i>dropped, not deferred</i>: nothing is holding the events back, so an
  * event fed in while a subscription is paused never reaches that handler, and resuming does not replay it. This is
  * how {@code InMemorySubscriptionModel} already behaves for events fed to it while stopped, and it is what lets a
- * test stop everything and opt back in per subscription.
+ * test stop everything and opt back in per subscription. A subclass whose action can keep such an event until the
+ * subscription runs again gets it through {@link RoutingAction#holdWhileNotRunning(CloudEvent)} instead.
  * <p>
  * Subclasses expose their own ingestion API (for example a synchronous at-write-time {@code dispatch(List)} or an
  * externally driven {@code accept(CloudEvent)}) and delegate to {@link #route(CloudEvent)} to deliver each event.
@@ -90,7 +91,9 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
         MANY
     }
 
-    private record Registration(String id, Predicate<CloudEvent> matcher, RoutingAction action) {
+    // holdsWhileNotRunning is false for a plain Consumer, whose action can't hold anything, so its filter isn't asked
+    // about an event it would only drop
+    private record Registration(String id, Predicate<CloudEvent> matcher, RoutingAction action, boolean holdsWhileNotRunning) {
     }
 
     /**
@@ -127,6 +130,24 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
          *                 behind it failed.
          */
         boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive);
+
+        /**
+         * Called with a matched event instead of {@link #route(CloudEvent, boolean)} while the model is stopped or
+         * this registration is paused, so an action that can keep the event until the registration runs again gets
+         * the chance to. The default does nothing, which drops the event for this registration.
+         * <p>
+         * Only {@link #route(CloudEvent)} and {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} with
+         * {@code bufferIfNotLive} set call it, and only for an action registered through
+         * {@link #subscribeReportingDelivery(String, SubscriptionFilter, StartAt, RoutingAction)}. The redeliverable
+         * path doesn't, since its caller keeps the event and offers it again. The reported outcome stays
+         * {@link RoutingOutcome#UNAVAILABLE} either way.
+         * <p>
+         * Runs on the thread that fed the event, so it must return promptly, and it must not throw.
+         *
+         * @param cloudEvent The matched event, fed in while this registration doesn't run.
+         */
+        default void holdWhileNotRunning(CloudEvent cloudEvent) {
+        }
 
         /**
          * Thrown by {@link #route(CloudEvent, boolean)} to report a refusal decided before any dispatch was
@@ -227,7 +248,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
     @Override
     public final Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(action, "action cannot be null");
-        return doSubscribe(subscriptionId, filter, startAt, deliveringTo(action), false);
+        return doSubscribe(subscriptionId, filter, startAt, deliveringTo(action), false, false);
     }
 
     /**
@@ -237,7 +258,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
     @Override
     public final Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(action, "action cannot be null");
-        return doSubscribe(subscriptionId, filter, startAt, deliveringTo(action), true);
+        return doSubscribe(subscriptionId, filter, startAt, deliveringTo(action), true, false);
     }
 
     private static RoutingAction deliveringTo(Consumer<CloudEvent> action) {
@@ -255,7 +276,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)} itself already enforces at routing time.
      */
     protected final Subscription subscribeReportingDelivery(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, RoutingAction action) {
-        return doSubscribe(subscriptionId, filter, startAt, action, false);
+        return doSubscribe(subscriptionId, filter, startAt, action, false, true);
     }
 
     /**
@@ -263,10 +284,11 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * when {@code holdPaused} is set, as {@link #subscribePaused} registers it.
      */
     protected final Subscription subscribeReportingDelivery(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, RoutingAction action, boolean holdPaused) {
-        return doSubscribe(subscriptionId, filter, startAt, action, holdPaused);
+        return doSubscribe(subscriptionId, filter, startAt, action, holdPaused, true);
     }
 
-    private Subscription doSubscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, RoutingAction action, boolean holdPaused) {
+    private Subscription doSubscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, RoutingAction action, boolean holdPaused,
+                                     boolean holdsWhileNotRunning) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(startAt, "startAt cannot be null");
         Objects.requireNonNull(action, "action cannot be null");
@@ -282,7 +304,7 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                 throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                         getClass().getSimpleName(), "subscription", String.valueOf(soleSubscriptionId.get()), subscriptionId));
             }
-            registrations.add(new Registration(subscriptionId, matcher, action));
+            registrations.add(new Registration(subscriptionId, matcher, action, holdsWhileNotRunning));
             // Registering on a stopped model yields a paused subscription, so a caller that stopped the model before
             // wiring its handlers can resume them one at a time.
             if (!running || holdPaused) {
@@ -579,7 +601,10 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * concurrent {@code stop()}, {@code pauseSubscription} or {@code resumeSubscription} runs between that decision
      * and the report. Nothing registered, the model not running and the sole subscription being paused all
      * report {@link RoutingOutcome#UNAVAILABLE} and throw nothing, the same three states
-     * {@link #route(CloudEvent)} already skips for dispatch. A filter that declines the event reports
+     * {@link #route(CloudEvent)} already skips for dispatch. The one exception is a registration whose action keeps
+     * events while it doesn't run, see {@link RoutingAction#holdWhileNotRunning(CloudEvent)}. With
+     * {@code bufferIfNotLive} set its filter is asked, and a filter that throws there is reported and propagates as
+     * described next. A filter that declines the event reports
      * {@link RoutingOutcome#FILTERED}. The matcher itself throwing a {@link RuntimeException} or an
      * {@link AssertionError} reports {@link RoutingOutcome#NOT_DELIVERABLE}, never
      * {@link RoutingOutcome#FILTERED}, since a filter that failed to answer did not decline the event, and that
@@ -653,78 +678,87 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
         if (consumers != Consumers.ONE) {
             throw new IllegalStateException(getClass().getSimpleName() + " must declare Consumers.ONE to call routeReportingMatch(..)");
         }
-        if (running) {
-            for (Registration registration : registrations) {
-                // Paused is a lifecycle state, not a filter answer, so it is checked before the matcher runs at all.
-                // Reporting FILTERED here would tell the caller the event was this subscription's and it declined
-                // it, when in truth the filter was never asked.
-                if (pausedSubscriptions.contains(registration.id())) {
-                    matchObserver.accept(cloudEvent, RoutingOutcome.UNAVAILABLE);
-                    return;
-                }
-                boolean eligible;
-                try {
-                    eligible = registration.matcher().test(cloudEvent);
-                } catch (RuntimeException | AssertionError e) {
-                    try {
-                        matchObserver.accept(cloudEvent, RoutingOutcome.NOT_DELIVERABLE);
-                    } catch (Throwable observerFailure) {
-                        // Skip the instance itself. A shared exception object thrown by both the matcher and the
-                        // observer would otherwise hit addSuppressed's self-suppression guard, an
-                        // IllegalArgumentException that would replace the matcher failure this is here to protect.
-                        // Same hazard HandlerFailures.combined(..) already guards against.
-                        if (observerFailure != e) {
-                            e.addSuppressed(observerFailure);
-                        }
-                    }
-                    throw e;
-                }
-                if (!eligible) {
-                    matchObserver.accept(cloudEvent, RoutingOutcome.FILTERED);
-                    return;
-                }
-                boolean landed;
-                try {
-                    landed = registration.action().route(cloudEvent, bufferIfNotLive);
-                } catch (RoutingAction.Refusal refusal) {
-                    // Decided before any dispatch was attempted, or after it. Never DELIVERED. The
-                    // action's own promise about whether refusing is permanent picks REFUSED or NOT_DELIVERABLE.
-                    // The wrapped cause is what the caller sees, unchanged, unless the caller takes the outcome instead.
-                    if (!throwRefusal) {
-                        // The outcome does not say why, so the cause is logged here instead
-                        log.debug("Subscription \"{}\" refused event {}, reported as {}.",
-                                registration.id(), cloudEvent.getId(), refusal.outcome(), refusal.unwrap());
-                        matchObserver.accept(cloudEvent, refusal.outcome());
-                        return;
-                    }
-                    RuntimeException cause = refusal.unwrap();
-                    try {
-                        matchObserver.accept(cloudEvent, refusal.outcome());
-                    } catch (Throwable observerFailure) {
-                        // Same self-suppression guard as the matcher-throw branch above: skip the instance itself.
-                        if (observerFailure != cause) {
-                            cause.addSuppressed(observerFailure);
-                        }
-                    }
-                    throw cause;
-                } catch (Exception | AssertionError e) {
-                    // The action was invoked, which is what DELIVERED has always meant; whether the eventual fold
-                    // succeeds or throws is a separate signal (RoutingOutcome's own javadoc says so). AssertionError
-                    // is caught here for the same reason the matcher-throw branch above catches it: a matched
-                    // handler is observed regardless of how it fails. Exception rather than RuntimeException, since a
-                    // handler written in Kotlin can throw a checked exception it does not declare, rethrown unchanged.
-                    try {
-                        matchObserver.accept(cloudEvent, RoutingOutcome.DELIVERED);
-                    } catch (Throwable observerFailure) {
-                        if (observerFailure != e) {
-                            e.addSuppressed(observerFailure);
-                        }
-                    }
-                    throw e;
-                }
-                matchObserver.accept(cloudEvent, landed ? RoutingOutcome.DELIVERED : RoutingOutcome.DEFERRED);
+        boolean running = this.running;
+        for (Registration registration : registrations) {
+            // Stopped and paused are lifecycle states, not filter answers, so they are checked before the matcher
+            // runs at all. Reporting FILTERED here would tell the caller the event was this subscription's and it
+            // declined it, when in truth the filter was never asked. A registration that holds events meanwhile
+            // is asked, and still reported UNAVAILABLE.
+            boolean notRunning = !running || pausedSubscriptions.contains(registration.id());
+            boolean holds = notRunning && bufferIfNotLive && registration.holdsWhileNotRunning();
+            if (notRunning && !holds) {
+                matchObserver.accept(cloudEvent, RoutingOutcome.UNAVAILABLE);
                 return;
             }
+            boolean eligible;
+            try {
+                eligible = registration.matcher().test(cloudEvent);
+            } catch (RuntimeException | AssertionError e) {
+                try {
+                    matchObserver.accept(cloudEvent, RoutingOutcome.NOT_DELIVERABLE);
+                } catch (Throwable observerFailure) {
+                    // Skip the instance itself. A shared exception object thrown by both the matcher and the
+                    // observer would otherwise hit addSuppressed's self-suppression guard, an
+                    // IllegalArgumentException that would replace the matcher failure this is here to protect.
+                    // Same hazard HandlerFailures.combined(..) already guards against.
+                    if (observerFailure != e) {
+                        e.addSuppressed(observerFailure);
+                    }
+                }
+                throw e;
+            }
+            if (holds) {
+                if (eligible) {
+                    registration.action().holdWhileNotRunning(cloudEvent);
+                }
+                matchObserver.accept(cloudEvent, RoutingOutcome.UNAVAILABLE);
+                return;
+            }
+            if (!eligible) {
+                matchObserver.accept(cloudEvent, RoutingOutcome.FILTERED);
+                return;
+            }
+            boolean landed;
+            try {
+                landed = registration.action().route(cloudEvent, bufferIfNotLive);
+            } catch (RoutingAction.Refusal refusal) {
+                // Decided before any dispatch was attempted, or after it. Never DELIVERED. The
+                // action's own promise about whether refusing is permanent picks REFUSED or NOT_DELIVERABLE.
+                // The wrapped cause is what the caller sees, unchanged, unless the caller takes the outcome instead.
+                if (!throwRefusal) {
+                    // The outcome does not say why, so the cause is logged here instead
+                    log.debug("Subscription \"{}\" refused event {}, reported as {}.",
+                            registration.id(), cloudEvent.getId(), refusal.outcome(), refusal.unwrap());
+                    matchObserver.accept(cloudEvent, refusal.outcome());
+                    return;
+                }
+                RuntimeException cause = refusal.unwrap();
+                try {
+                    matchObserver.accept(cloudEvent, refusal.outcome());
+                } catch (Throwable observerFailure) {
+                    // Same self-suppression guard as the matcher-throw branch above: skip the instance itself.
+                    if (observerFailure != cause) {
+                        cause.addSuppressed(observerFailure);
+                    }
+                }
+                throw cause;
+            } catch (Exception | AssertionError e) {
+                // The action was invoked, which is what DELIVERED has always meant; whether the eventual fold
+                // succeeds or throws is a separate signal (RoutingOutcome's own javadoc says so). AssertionError
+                // is caught here for the same reason the matcher-throw branch above catches it: a matched
+                // handler is observed regardless of how it fails. Exception rather than RuntimeException, since a
+                // handler written in Kotlin can throw a checked exception it does not declare, rethrown unchanged.
+                try {
+                    matchObserver.accept(cloudEvent, RoutingOutcome.DELIVERED);
+                } catch (Throwable observerFailure) {
+                    if (observerFailure != e) {
+                        e.addSuppressed(observerFailure);
+                    }
+                }
+                throw e;
+            }
+            matchObserver.accept(cloudEvent, landed ? RoutingOutcome.DELIVERED : RoutingOutcome.DEFERRED);
+            return;
         }
         matchObserver.accept(cloudEvent, RoutingOutcome.UNAVAILABLE);
     }
@@ -736,18 +770,21 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
      * {@link #routeReportingMatch(CloudEvent, boolean, BiConsumer)}, which can act on it before rethrowing the same
      * unwrapped cause, and a caller here gets that cause directly since this path has no observer to tell first.
      * <p>
-     * A stopped model routes nothing, and a paused subscription is skipped. The event is dropped for that handler
-     * rather than held, so resuming later does not deliver it.
+     * A stopped model routes nothing, and a paused subscription is skipped. The event is dropped for that handler,
+     * so resuming later does not deliver it, unless its action keeps it, see
+     * {@link RoutingAction#holdWhileNotRunning(CloudEvent)}.
      *
      * @param cloudEvent The event to dispatch.
      */
     protected final void route(CloudEvent cloudEvent) {
         Objects.requireNonNull(cloudEvent, "cloudEvent cannot be null");
-        if (!running) {
-            return;
-        }
+        boolean running = this.running;
         for (Registration registration : registrations) {
-            if (!pausedSubscriptions.contains(registration.id()) && registration.matcher().test(cloudEvent)) {
+            if (!running || pausedSubscriptions.contains(registration.id())) {
+                if (registration.holdsWhileNotRunning() && registration.matcher().test(cloudEvent)) {
+                    registration.action().holdWhileNotRunning(cloudEvent);
+                }
+            } else if (registration.matcher().test(cloudEvent)) {
                 try {
                     registration.action().route(cloudEvent, true);
                 } catch (RoutingAction.Refusal refusal) {

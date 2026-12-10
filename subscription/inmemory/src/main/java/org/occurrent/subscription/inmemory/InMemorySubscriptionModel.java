@@ -50,7 +50,11 @@ import java.util.function.Supplier;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
- * An in-memory subscription model
+ * An in-memory subscription model, fed the events an {@code InMemoryEventStore} writes through {@link #accept(List)}.
+ * <p>
+ * A subscription gets an event only while this model runs and the subscription isn't paused. An event written while
+ * the model is stopped, or while the subscription is paused, is never delivered to it, and neither
+ * {@link #start(boolean)} nor {@link #resumeSubscription(String)} brings it back.
  */
 @NullMarked
 public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, Consumer<List<CloudEvent>> {

@@ -963,24 +963,23 @@ class CatchupThenPushSubscriptionModelTest {
     }
 
     @Test
-    void a_paused_subscription_withholds_live_events_and_resuming_brings_it_back() {
+    void a_paused_subscription_holds_a_live_event_and_resuming_delivers_it_once_before_the_next_one() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
         feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
-        List<String> delivered = new ArrayList<>();
+        List<String> delivered = new CopyOnWriteArrayList<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
 
         model.pauseSubscription("proj");
         assertThat(model.isPaused("proj")).isTrue();
         feed.accept(cloudEvent("1", "Created"));
-        assertThat(delivered).isEmpty();
+        assertThat(delivered).as("nothing reaches a paused subscription").isEmpty();
 
-        model.resumeSubscription("proj");
+        assertThat(model.resumeSubscription("proj").waitUntilStarted(Duration.ofSeconds(5))).isTrue();
         feed.accept(cloudEvent("2", "Updated"));
 
-        // Dropped, not deferred: "1" arrived while paused and is gone, which is the documented contract (ADR 85).
-        assertThat(delivered).containsExactly("2");
+        assertThat(delivered).as("the event held while paused, then the one fed after resuming, each once").containsExactly("1", "2");
     }
 
     @Test

@@ -211,6 +211,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // back. Without this a stop during a replay was permanent, because the replay is the only thing that reaches the
     // handover (ADR 104).
     private final ConcurrentMap<String, Supplier<Future<Boolean>>> interruptibleReplays = new ConcurrentHashMap<>();
+    // Both launchers of each subscription id registered here, from subscribe until cancel or shutdown, so
+    // relaunchInterruptedReplay can keep the one the handover's held events call for once the catch-up is over.
+    private final ConcurrentMap<String, Launchers> launchersBySubscriptionId = new ConcurrentHashMap<>();
+
+    private record Launchers(Supplier<Future<Boolean>> replay, Supplier<Future<Boolean>> drain) {
+    }
     // The handover backing each subscription id currently registered here, so isReadyForLiveDelivery(String) can ask
     // the one component that actually owns the buffer rather than track readiness separately. Populated once, in
     // subscribe(), and kept for the id's whole lifetime (a stop-then-relaunch reuses the same handover), removed only
@@ -324,26 +330,44 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // routeReportingMatch unwrap the Refusal, so accept(..) throws what the call threw, whether or not a
         // PushObserver is configured. acceptOrDefer(..) goes through routeRedeliverable, which returns the refusal's
         // outcome instead.
-        RoutingSubscribeAction routingAction = (cloudEvent, bufferIfNotLive) -> {
-                    try {
-                        return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
-                    } catch (RuntimeException e) {
-                        if (handover.refusesPermanently()) {
-                            // The catch-up failed for good, before or while the handler ran, so any RuntimeException
-                            // is a refusal. REFUSED stops a source, so it's reported only while this handover is still
-                            // registered for the id, not after a cancel, a shutdown or a new subscribe
-                            boolean stillRegistered = handoversBySubscriptionId.get(subscriptionId) == handover;
-                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, stillRegistered);
-                        }
-                        if (e instanceof BlockingHandover.PreDispatchRefusalException refusal && refusal.refusedCallTo(handover)) {
-                            // Refused before the handler ran, so the event can be offered again
-                            throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
-                        }
-                        // The handler's own failure, reported DELIVERED, whether or not the subscription was cancelled
-                        // while it ran
-                        throw e;
+        //
+        // An event fed through accept(..) while the subscription is stopped or paused goes to the handover too, which
+        // holds it for the drain start(true) or resumeSubscription(id) runs. acceptOrDefer(..) never gets that far,
+        // since its caller can offer the event again.
+        RoutingSubscribeAction routingAction = new RoutingSubscribeAction() {
+            @Override
+            public boolean route(CloudEvent cloudEvent, boolean bufferIfNotLive) {
+                try {
+                    return bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent);
+                } catch (RuntimeException e) {
+                    if (handover.refusesPermanently()) {
+                        // The catch-up failed for good, before or while the handler ran, so any RuntimeException
+                        // is a refusal. REFUSED stops a source, so it's reported only while this handover is still
+                        // registered for the id, not after a cancel, a shutdown or a new subscribe
+                        boolean stillRegistered = handoversBySubscriptionId.get(subscriptionId) == handover;
+                        throw new RegisteringSubscribable.RoutingAction.Refusal(e, stillRegistered);
                     }
-                };
+                    if (e instanceof BlockingHandover.PreDispatchRefusalException refusal && refusal.refusedCallTo(handover)) {
+                        // Refused before the handler ran, so the event can be offered again
+                        throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
+                    }
+                    // The handler's own failure, reported DELIVERED, whether or not the subscription was cancelled
+                    // while it ran
+                    throw e;
+                }
+            }
+
+            @Override
+            public void holdWhileNotRunning(CloudEvent cloudEvent) {
+                handover.holdWhileNotRunning(cloudEvent);
+                // A resume that unpaused the subscription after the live feed found it paused, and before the event
+                // was held, can have found nothing held and launched no drain. It unpauses first and looks second,
+                // and this holds first and looks second, so one of the two finds the other.
+                if (liveFeed.isRunning(subscriptionId)) {
+                    relaunchInterruptedReplay(subscriptionId);
+                }
+            }
+        };
 
         // Kept rather than launched once, so a replay a stop interrupts can be launched again over the same handover.
         // The handover has to be the same one: it holds the live buffer and the de-dup cache, so a second one would
@@ -355,8 +379,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // evict the new subscription's launcher out from under it, silently leaving that subscription un-relaunchable
         // by a later stop() plus start(true).
         AtomicReference<Supplier<Future<Boolean>>> ownLaunch = new AtomicReference<>();
-        Supplier<Future<Boolean>> launch = () -> launchReplay(subscriptionId, handover, replayFilter, ownLaunch);
+        Supplier<Future<Boolean>> launch = () -> launchReplay(subscriptionId, handover, replayFilter, ownLaunch, false);
         ownLaunch.set(launch);
+        // The same kind of launcher for the drain of what the handover held while the subscription was stopped or
+        // paused, kept the same way while it runs, so a stop that interrupts it is resumed like an interrupted replay
+        AtomicReference<Supplier<Future<Boolean>>> ownDrain = new AtomicReference<>();
+        Supplier<Future<Boolean>> drain = () -> launchReplay(subscriptionId, handover, replayFilter, ownDrain, true);
+        ownDrain.set(drain);
         final Future<Boolean> replay;
         // Held across the live-feed registration and everything this subscribe installs, so a cancelSubscription
         // running at the same time sees either all of it or none of it. Without it a cancel landing in the middle
@@ -366,6 +395,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         synchronized (this) {
             liveFeed.subscribeCatchupThenPush(subscriptionId, filter, StartAt.subscriptionModelDefault(), routingAction, holdPaused);
             handoversBySubscriptionId.put(subscriptionId, handover);
+            launchersBySubscriptionId.put(subscriptionId, new Launchers(launch, drain));
             interruptibleReplays.put(subscriptionId, launch);
             // A launcher with nothing replaying is what relaunchInterruptedReplay runs, so a replay held back here
             // runs on a resume or a start(true) as an interrupted one does
@@ -414,8 +444,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Starts one replay for subscriptionId and returns its handle. Called by subscribe, and again by start(true) or
     // resumeSubscription for a replay that a stop interrupted or that was given up after failing on an interrupt.
+    // With heldOnly it delivers only what the handover held, as a catch-up with nothing to replay, and tells the
+    // catch-up listener nothing, since no history is read and a recording projection keeps what it has recorded. A
+    // handover whose held payloads overflowed replays anyway, see BlockingHandover.holdWhileNotRunning.
     private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,
-                                          AtomicReference<Supplier<Future<Boolean>>> ownLaunch) {
+                                          AtomicReference<Supplier<Future<Boolean>>> ownLaunch, boolean heldOnly) {
         // The task needs to name itself to forget(), so the entry it removes is its own rather than whatever holds
         // the id by then. Without that, a cancel followed by a re-subscribe of the same id lets this replay keep
         // going against the new subscription's entry and then delete it, silently killing the new subscription.
@@ -430,7 +463,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         BlockingHandover.Source<CloudEvent> source = new BlockingHandover.Source<>() {
             @Override
             public boolean isAlreadyCaughtUp() {
-                return CatchupThenPushSubscriptionModel.this.isAlreadyCaughtUp(subscriptionId);
+                return heldOnly || CatchupThenPushSubscriptionModel.this.isAlreadyCaughtUp(subscriptionId);
             }
 
             @Override
@@ -463,7 +496,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 // The replay itself is the episode, so a listener a later attempt for this id has since started
                 // ignores this and no lock is needed to keep this attempt from speaking for that one.
                 CatchupListener listener = catchupListeners.get(subscriptionId);
-                if (listener != null) {
+                if (listener != null && !heldOnly) {
                     listener.historyRead(self.get());
                 }
             }
@@ -605,6 +638,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 // then read its own history as if it were past it.
                 forget(subscriptionId, self.get());
                 applyPendingPauseIfAny(subscriptionId);
+                // An event held after the handover went live, while a start(true) or a resume skipped this id because
+                // it was still replaying, is drained now
+                if (!stopped && !shuttingDown && liveFeed.isRunning(subscriptionId)) {
+                    relaunchInterruptedReplay(subscriptionId);
+                }
             });
             return true;
         });
@@ -624,7 +662,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // Sent where the id is taken and before the replay below runs, so it always precedes anything this
             // attempt delivers. The replay itself is the episode, so a later attempt for the same id starts its own.
             CatchupListener startListener = catchupListeners.get(subscriptionId);
-            if (startListener != null) {
+            if (startListener != null && !heldOnly) {
                 startListener.catchupStarted(replay);
             }
         }
@@ -678,9 +716,25 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // resumeSubscription, or two starts) would otherwise both see nothing replaying and put two replays on one
     // handover, and the replay path folds every event without consulting the de-dup cache, so the history would be
     // applied twice. Lifecycle calls are rare enough that the lock costs nothing.
+    //
+    // A caught-up subscription has no launcher kept, so the one its handover's held payloads call for is kept here,
+    // the drain for payloads it holds and the replay from the beginning for payloads it gave up on an overflow.
     private synchronized @Nullable Future<Boolean> relaunchInterruptedReplay(String subscriptionId) {
+        if (replayingSubscriptions.containsKey(subscriptionId)) {
+            return null;
+        }
+        BlockingHandover<CloudEvent, CloudEventKey> handover = handoversBySubscriptionId.get(subscriptionId);
+        Launchers launchers = launchersBySubscriptionId.get(subscriptionId);
+        if (handover != null && launchers != null) {
+            switch (handover.holding()) {
+                case OVERFLOWED -> interruptibleReplays.put(subscriptionId, launchers.replay());
+                case PAYLOADS -> interruptibleReplays.putIfAbsent(subscriptionId, launchers.drain());
+                case NOTHING -> {
+                }
+            }
+        }
         Supplier<Future<Boolean>> launch = interruptibleReplays.get(subscriptionId);
-        if (launch == null || replayingSubscriptions.containsKey(subscriptionId)) {
+        if (launch == null) {
             return null;
         }
         // Unpaused here rather than by the caller, so a caller that loses the race above does not leave the
@@ -887,9 +941,17 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * before a replay this stop reached has given up its subscription id overtakes the stop, and the subscription
      * replays from the beginning without a {@link #resumeSubscription(String)}.
      * <p>
-     * Live events fed while stopped are dropped rather than refused, the dropped-not-deferred contract every stopped
-     * subscription model has (ADR 85). That is bounded here only because the stop is reversible: the window closes at
-     * {@code start(..)}.
+     * An event fed to {@link PushSubscriptionModel#accept(CloudEvent)} or {@link PushSubscriptionModel#accept(Iterable)}
+     * while stopped is kept for a subscription that has caught up, and {@code start(true)} or
+     * {@link #resumeSubscription(String)} delivers it before any event fed after it. A subscription still catching up
+     * keeps nothing, since its replay from the beginning reads the event from the store.
+     * {@link PushSubscriptionModel#acceptOrDefer(CloudEvent)} keeps nothing either and answers
+     * {@link RoutingOutcome#UNAVAILABLE}, so a broker redelivers the event.
+     * <p>
+     * A subscription keeps at most {@link CatchupThenLiveOptions#maxBufferedEvents()} events. When one more arrives,
+     * it gives up all of them and replays the history from the beginning when it runs again. That replay skips events
+     * among the last {@link CatchupThenLiveOptions#dedupCacheSize()} the subscription got live, and hands the handler
+     * the rest of the history a second time.
      */
     @Override
     public synchronized void stop() {
@@ -899,7 +961,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     /**
      * Starts the live feed and, when {@code resumeSubscriptionsAutomatically}, replays the history again for every
-     * subscription whose catch-up {@link #stop()} interrupted.
+     * subscription whose catch-up {@link #stop()} interrupted. It also delivers the events each caught-up subscription
+     * kept while stopped, as {@link #stop()} describes. Under {@code start(false)} they wait for
+     * {@link #resumeSubscription(String)}.
      * <p>
      * A replay that a {@link #stop()} reached and that hasn't given up its subscription id yet is overtaken by this
      * call, {@code start(false)} included, and replays again, once {@link PushSubscriptionModel#liveFeedReady()} has
@@ -917,8 +981,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         liveFeed.start(resumeSubscriptionsAutomatically);
         if (resumeSubscriptionsAutomatically) {
             // Skips an id already replaying, so a start() while a replay is in flight does not put a second replay on
-            // the same handover.
-            interruptibleReplays.keySet().forEach(this::relaunchInterruptedReplay);
+            // the same handover. After the live feed unpaused every subscription, so an event held after it found one
+            // paused is drained here or by the hold itself.
+            handoversBySubscriptionId.keySet().forEach(this::relaunchInterruptedReplay);
         }
     }
 
@@ -968,6 +1033,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * Pauses {@code subscriptionId}, or records that a pause was asked for when its replay is still running, since
      * a replay does not go through the live feed and pausing there would report a subscription paused while its
      * history keeps being handled. A recorded pause is applied at the handover.
+     * <p>
+     * The events fed while it's paused are kept the way {@link #stop()} describes, and
+     * {@link #resumeSubscription(String)} delivers them.
      */
     @Override
     public synchronized void pauseSubscription(String subscriptionId) {
@@ -1003,10 +1071,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // apply the pause first is a race. Resume only if it actually landed, since the live feed refuses to
             // resume a subscription it never paused.
             return liveFeed.isPaused(subscriptionId)
-                    ? liveFeed.resumeSubscription(subscriptionId)
+                    ? resumeLiveFeed(subscriptionId)
                     : new CatchingUpSubscription(subscriptionId, CompletableFuture.completedFuture(true));
         }
-        return liveFeed.resumeSubscription(subscriptionId);
+        return resumeLiveFeed(subscriptionId);
+    }
+
+    // Unpauses first and looks for held events second, so an event held after the live feed found the subscription
+    // paused is drained by this call or by the hold itself. Called holding the monitor.
+    private Subscription resumeLiveFeed(String subscriptionId) {
+        Subscription resumed = liveFeed.resumeSubscription(subscriptionId);
+        Future<Boolean> drain = relaunchInterruptedReplay(subscriptionId);
+        return drain == null ? resumed : new CatchingUpSubscription(subscriptionId, drain);
     }
 
     @Override
@@ -1031,6 +1107,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // A cancel is not a stop, so nothing is kept to launch again. This is also the recovery from a failed
             // catch-up, freeing the id and releasing the registration that was refusing (ADR 104).
             interruptibleReplays.remove(subscriptionId);
+            launchersBySubscriptionId.remove(subscriptionId);
             handoversBySubscriptionId.remove(subscriptionId);
             liveFeed.cancelSubscription(subscriptionId);
         });
@@ -1053,6 +1130,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         pauseRequestedDuringReplay.clear();
         // Unlike stop(), a shutdown keeps nothing to launch again: it drops the registrations too.
         interruptibleReplays.clear();
+        launchersBySubscriptionId.clear();
         handoversBySubscriptionId.clear();
         // markerLocks is deliberately not cleared. A replay that outlived the wait above may still hold one, and
         // dropping the map would not release it, it would only hand the next caller for that id a different lock

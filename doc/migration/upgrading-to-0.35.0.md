@@ -272,6 +272,9 @@ other sections compile fine and behave differently, so read them first.
 - [A catch-up asked for from a feed's code runs after that code returns](#a-catch-up-asked-for-from-a-feeds-code-runs-after-that-code-returns).
   A `catchUp()` or `goLive()` called from a view's fold returns before it has run, where 0.34.0 could take the feed
   live first or wait. Compiles unchanged.
+- [A blocking catch-up keeps the events fed while it's stopped or paused](#a-blocking-catch-up-keeps-the-events-fed-while-its-stopped-or-paused).
+  A caught-up subscription on the blocking `CatchupThenPushSubscriptionModel` gets an event fed while the model was
+  stopped, or the subscription paused, once it runs again, where 0.34.0 dropped it. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -6011,6 +6014,37 @@ catch-up failed, check `refusesPermanently()`.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
 fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+
+## A blocking catch-up keeps the events fed while it's stopped or paused
+
+An event fed to `PushSubscriptionModel.accept(..)` while the blocking `CatchupThenPushSubscriptionModel` is stopped,
+or while the subscription is paused, is kept for a subscription that has caught up. `start(true)` or
+`resumeSubscription(id)` delivers the kept events, in the order they were fed, before any event fed after them.
+
+In 0.34.0 the event was dropped. A subscription fed by an `InMemoryEventStore` then never got an event written while it
+was stopped or paused, even though the store had it.
+
+### Who is affected
+
+- Code that stops the model, or pauses a catch-up subscription, so that its handler skips the events written meanwhile.
+- Tests that assert a stopped or paused catch-up subscription never gets those events.
+
+`acceptOrDefer(..)` still answers `UNAVAILABLE` while the model is stopped or the subscription paused, so a RabbitMQ or
+Kafka source keeps having the broker deliver the message again. A `PushSubscriptionModel` used on its own and the
+`InMemorySubscriptionModel` still drop the events.
+
+### What changes
+
+- The handle `resumeSubscription(id)` returns reports started once the kept events are delivered.
+- A subscription keeps at most `CatchupThenLiveOptions.maxBufferedEvents()` events, 100,000 by default. When one more
+  arrives, it gives up all of them and replays the history from the beginning when it runs again. That replay skips
+  the events among the last `dedupCacheSize()` it got live, 10,000 by default, and hands the handler the rest of the
+  history a second time.
+
+### What to do
+
+Nothing, unless a handler relied on the drop. A handler that has to skip the events written while its subscription
+doesn't run needs a check of its own, since the model delivers them.
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 
