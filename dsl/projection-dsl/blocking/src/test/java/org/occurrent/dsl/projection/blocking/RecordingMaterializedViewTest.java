@@ -151,6 +151,7 @@ class RecordingMaterializedViewTest {
         store.clearShouldFail = false;
         AppendId second = AppendId.mint();
         recording.update(metadataWithAppendId(second), "event-after-successful-clear");
+        recording.pollForClear();
 
         assertThat(store.hasApplied(PROJECTION_ID, second)).isTrue();
     }

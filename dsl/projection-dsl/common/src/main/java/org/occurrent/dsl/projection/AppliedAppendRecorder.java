@@ -86,7 +86,8 @@ public interface AppliedAppendRecorder extends CatchupListener {
      * which are what a poller is normally given. Both block. Each waits for its own lock, which a delivery that is
      * recording holds across its store call, and then calls {@link AppliedAppendStore#clear(String)} for a clear
      * that is owed and {@link AppliedAppendStore#recordApplied} once for every kept append, in the order they were
-     * applied, until one fails. So schedule one on a thread reserved for blocking work. On the reactor stack that
+     * applied, until one fails. It releases the lock between two store calls, so a delivery waits for at most one of
+     * them. So schedule one on a thread reserved for blocking work. On the reactor stack that
      * means {@code Schedulers.boundedElastic()} or another such thread, and never an event loop.
      */
     default boolean pollForClear() {

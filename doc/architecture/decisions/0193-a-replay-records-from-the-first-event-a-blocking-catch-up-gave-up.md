@@ -93,6 +93,13 @@ These rules cover every append a recording projection applies, live or replayed,
 - After a failed write, a delivery makes no store call for the kept appends, so a store that is down costs no call per
   event. The recording poll (`AppliedAppendRecorder.pollForClear()`) writes them, in the order they were applied, once
   no clear is owed.
+- A delivery writes at most the oldest kept append, so it makes at most one write. The poll writes the rest one append
+  at a time and releases the recorder's lock between two writes, so a delivery waits for at most one store call the poll
+  makes. After a write that succeeded the poll makes the next one at once, and after one that failed it stops and waits
+  for its next tick.
+- A new catch-up forgets which append the recorder wrote last. The store still holds that record until the clear
+  succeeds, and the clear can fail, so an append applied meanwhile is kept even when it is that one, because the clear
+  deletes the record afterwards.
 - The set holds at most 10,000 appends per projection, the same number as
   `AppliedAppendStore.DEFAULT_IN_MEMORY_MAX_RECORDED_APPENDS_PER_PROJECTION`. When one more is applied, the oldest is
   dropped, and a wait for it times out. The first drop logs a warning, and the drops after it log at debug until the

@@ -69,7 +69,8 @@ public final class AppliedAppendRecording {
     // that also declares it, on the same thread. A ReentrantLock rather than a monitor so cannotPossiblyRecord can
     // tryLock from any thread, including one it must never block, instead of risking a wait for a lock this same
     // class holds across a store call.
-    private final ReentrantLock clearLock = new ReentrantLock();
+    // Fair, so a delivery waiting for it gets the lock before the poll takes it again for its next write.
+    private final ReentrantLock clearLock = new ReentrantLock(true);
     private volatile boolean pendingClear = false;
     // Tracks whether the current run of clear failures has already logged once at ERROR, so a clear stuck failing
     // for a while logs loudly exactly once and DEBUG on every retry after that, per ADR 132 decision 7.
@@ -130,8 +131,8 @@ public final class AppliedAppendRecording {
     private @Nullable Object reactedTo = null;
     // The appends the view applied that aren't written yet, in the order they were applied, because the clear was
     // still owed or a write failed. Recording one while a clear is owed would only give the clear something more to
-    // delete, and after a failed write a delivery adds to this rather than calling a store that just failed. The poll
-    // writes them in order. The next catch-up drops them, since it rebuilds the read model they describe.
+    // delete, and after a failed write a delivery adds to this rather than calling a store that just failed. A delivery
+    // writes at most the oldest of them, and the poll writes the rest one at a time in order. The next catch-up drops them, since it rebuilds the read model they describe.
     //
     // Bounded, because a store that stays down has no other limit and this lives in the application's heap. An
     // append dropped from here is never recorded, so a wait for it times out, the answer it gets for a record the
@@ -221,7 +222,9 @@ public final class AppliedAppendRecording {
      * Never throws for a failed store call. An append that can't be written yet is kept in memory, in the order it was
      * applied, and {@link #pollForClear()} writes it. That's an append applied while the clear is still owed, since
      * writing it then would only give the clear something more to delete, and every append applied from a failed
-     * write on, since a delivery makes no store call for them until the poll has written them all. Up to
+     * write on, since a delivery makes no store call for them until the poll has written one. A delivery writes at most
+     * the oldest of them and the poll writes the rest one at a time, so no call holds the lock across more than one
+     * store call. Up to
      * {@value #MAX_NOT_WRITTEN} appends are kept, and past that the oldest are dropped with a warning. A new catch-up
      * drops them all. An append with no identifier (it predates this feature, or arrived through a push feed whose
      * producer supplied none), a malformed one, or a repeat of the one just recorded for this instance, is skipped
@@ -280,6 +283,9 @@ public final class AppliedAppendRecording {
         if (current.episode() != reactedTo) {
             reactedTo = current.episode();
             pendingClear = true;
+            // The store still holds what the last record wrote until the clear succeeds, and that clear can fail. An
+            // append applied meanwhile has to be kept even when it is that one, since the clear deletes it afterwards.
+            lastRecorded = null;
             // What a previous catch-up was holding describes a read model this one is rebuilding.
             notWritten.clear();
             notWrittenOverflowLogged = false;
@@ -320,43 +326,51 @@ public final class AppliedAppendRecording {
     }
 
     // Assumes clearLock is already held by the caller. Makes no store call once a write failed, so a delivery never
-    // waits on a store that just failed, and the poll is the one that retries.
+    // waits on a store that just failed, and the poll is the one that retries. Writes at most the oldest kept append,
+    // so a delivery never drains a backlog while it holds the lock.
     private void writeNotWrittenOnDelivery() {
         if (!writeFailed) {
-            writeNotWritten();
+            writeOldestNotWritten();
         }
     }
 
-    // Assumes clearLock is already held by the caller. Writes in the order the appends were applied and removes each
-    // once it's written, so after a failure the failed one and the rest stay for the next call. Logs a failure rather
-    // than throwing it, so neither a delivery nor a poll tick fails for it.
-    private void writeNotWritten() {
+    // Assumes clearLock is already held by the caller. Writes the oldest kept append, which keeps the order they were
+    // applied in, and removes it once it's written. Makes at most one store call, so the lock is never held across more
+    // than one. Logs a failure rather than throwing it, so neither a delivery nor a poll tick fails for it, and keeps
+    // the failed append and the rest for the next call. Answers whether a write succeeded and more appends wait.
+    private boolean writeOldestNotWritten() {
         if (pendingClear) {
-            return;
+            return false;
         }
         Iterator<AppendId> waiting = notWritten.iterator();
         while (waiting.hasNext()) {
             AppendId appendId = waiting.next();
-            if (!appendId.equals(lastRecorded)) {
-                try {
-                    store.recordApplied(projectionId, appendId);
-                } catch (Exception e) {
-                    // Exception rather than RuntimeException, for the reason attemptClear gives
-                    writeFailed = true;
-                    if (writeFailureLogged) {
-                        log.debug("Projection '{}' still can't record the appends it applied.", projectionId, e);
-                    } else {
-                        log.warn("Projection '{}' couldn't record an append it applied. It keeps that append and the ones applied after it, and its recording poll writes them once the store answers. A wait for one of them answers true once it's written.", projectionId, e);
-                        writeFailureLogged = true;
-                    }
-                    return;
-                }
-                lastRecorded = appendId;
+            if (appendId.equals(lastRecorded)) {
+                waiting.remove();
+                continue;
             }
+            try {
+                store.recordApplied(projectionId, appendId);
+            } catch (Exception e) {
+                // Exception rather than RuntimeException, for the reason attemptClear gives
+                writeFailed = true;
+                if (writeFailureLogged) {
+                    log.debug("Projection '{}' still can't record the appends it applied.", projectionId, e);
+                } else {
+                    log.warn("Projection '{}' couldn't record an append it applied. It keeps that append and the ones applied after it, and its recording poll writes them once the store answers. A wait for one of them answers true once it's written.", projectionId, e);
+                    writeFailureLogged = true;
+                }
+                return false;
+            }
+            lastRecorded = appendId;
             waiting.remove();
+            writeFailed = false;
+            writeFailureLogged = false;
+            return !notWritten.isEmpty();
         }
         writeFailed = false;
         writeFailureLogged = false;
+        return false;
     }
 
     /**
@@ -478,7 +492,7 @@ public final class AppliedAppendRecording {
      * having moved on is not the same as the clear it owed having succeeded.
      * <p>
      * Writes nothing that is waiting for that clear even when it succeeds here. {@link #pollForClear()} writes them,
-     * and so does the next delivery unless a write has failed since.
+     * and a delivery writes the oldest of them unless a write has failed since.
      */
     public void retryPendingClear() {
         clearLock.lock();
@@ -502,22 +516,37 @@ public final class AppliedAppendRecording {
      * record again. It's also the only call that retries a failed write, since a delivery makes no store call for
      * the kept appends once one has failed. A failure is logged and not thrown.
      * <p>
+     * Takes the lock once per store call and releases it between two, so a delivery waits for at most one call the poll
+     * makes. After a write that succeeded it makes the next one at once, and after one that failed it stops.
+     * <p>
      * Answers {@code false} while kept appends wait only on a failed write, so a store that keeps failing is retried
      * at the poll's slowest pace rather than its fastest.
      */
     public boolean pollForClear() {
-        clearLock.lock();
-        try {
-            reactToAnyNewCatchup();
-            if (pendingClear) {
-                attemptClear();
+        while (true) {
+            clearLock.lock();
+            try {
+                reactToAnyNewCatchup();
+                boolean again;
+                if (pendingClear) {
+                    attemptClear();
+                    if (pendingClear) {
+                        return true;
+                    }
+                    again = !notWritten.isEmpty();
+                } else {
+                    again = writeOldestNotWritten();
+                }
+                if (!again) {
+                    // Not true for appends a failed write left behind, so a store that keeps failing is retried at the
+                    // poll's slowest pace rather than its fastest
+                    return pendingClear;
+                }
+            } finally {
+                clearLock.unlock();
             }
-            writeNotWritten();
-            // Not true for appends a failed write left behind, so a store that keeps failing is retried at the poll's
-            // slowest pace rather than its fastest
-            return pendingClear;
-        } finally {
-            clearLock.unlock();
+            // Released between two store calls, so a delivery waits for at most one of them. The next call is made at
+            // once after a success, and a failure ends the tick above.
         }
     }
 

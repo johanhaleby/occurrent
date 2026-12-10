@@ -192,6 +192,7 @@ class RecordingReactiveUpdateTest {
         store.clearShouldFail = false;
         AppendId second = AppendId.mint();
         StepVerifier.create(recording.apply(metadataWithAppendId(second), "event-after-successful-clear")).verifyComplete();
+        recording.pollForClear();
 
         assertThat(store.hasApplied(PROJECTION_ID, second)).isTrue();
     }
