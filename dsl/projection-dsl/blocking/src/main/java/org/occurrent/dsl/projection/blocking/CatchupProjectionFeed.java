@@ -440,7 +440,8 @@ public final class CatchupProjectionFeed<E> {
      * started for it, and that call returns without waiting for it. A call from another thread joins that replay when
      * the code that made it has returned before the replay starts, and can return before it has run. A view
      * that hands the call to another thread and waits for it is not recognized, and waits for a replay that cannot
-     * start while it waits.
+     * start while it waits. A {@link #goLive()} asked for this way after the call runs once this catch-up has ended,
+     * so the history is replayed before this feed goes live.
      * <p>
      * The catch-up ends without replaying or writing a marker when a {@link #stopCatchUp()} is called after the call
      * that asked for it and before its replay starts, or when another catch-up on this feed fails before the replay
@@ -452,6 +453,8 @@ public final class CatchupProjectionFeed<E> {
      * the catch-up fails, this feed refuses every later event, the same as after any other failed catch-up, unless it
      * failed on an interrupted thread. A {@code catchUp()} or {@link #goLive()} that runs it throws the failure, and
      * every other call that runs it, and the virtual thread started for it, logs the failure instead of throwing it.
+     * A failure that comes after a {@link #stopCatchUp()} called after every call the catch-up runs for ends it the
+     * way that stop does, and is logged instead of recorded.
      * <p>
      * An interrupt keeps the thread that runs such a replay from waiting. When that thread is interrupted where the
      * replay would wait for another fold or replay, it gives up the calls made on it and logs a warning. When the
@@ -626,29 +629,15 @@ public final class CatchupProjectionFeed<E> {
      * of another feed's view. This feed goes live later, at the time {@link #catchUp()} describes,
      * so {@link #acceptOrDefer(Object)} can still return {@link RoutingOutcome#DEFERRED} right after the call, and a
      * failure of a catch-up on this feed is not thrown to it. A {@link #stopCatchUp()} called after the call and
-     * before this feed goes live keeps the call from taking this feed live.
+     * before this feed goes live keeps the call from taking this feed live. When a {@link #catchUp()} was asked for
+     * this way before the call, this feed goes live only once that catch-up has ended.
      * <p>
      * Delivery is still at-least-once here, so the view has to tolerate the same event arriving twice. A redelivery
      * of an event this feed already delivered to the view is skipped only while its id is among the latest
      * {@link CatchupThenLiveOptions#dedupCacheSize()} ids this feed remembers.
      */
     public void goLive() {
-        handover.catchUp(new BlockingHandover.Source<>() {
-            @Override
-            public boolean isAlreadyCaughtUp() {
-                return true;
-            }
-
-            @Override
-            public Stream<Delivered<E>> replay() {
-                throw new AssertionError("isAlreadyCaughtUp() is true, so this must never be called.");
-            }
-
-            @Override
-            public void markCaughtUp() {
-                throw new AssertionError("isAlreadyCaughtUp() is true, so nothing here was caught up to mark.");
-            }
-        });
+        handover.goLive();
     }
 
     /**

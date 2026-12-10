@@ -6009,6 +6009,10 @@ A call from code outside every feed, such as the startup code that runs `catchUp
 - A failure of the catch-up is recorded on the target, so it refuses later events as after any other failed catch-up,
   and it is logged at `ERROR`. It is not thrown to the fold that asked. A `catchUp()` or `goLive()` that runs the
   catch-up on its own thread throws it.
+- A failure that comes after a `stopCatchUp()` on the target, called after every call the catch-up runs for, ends the
+  catch-up the way that stop does. It is logged at `INFO` and not recorded.
+- A `goLive()` asked for after a `catchUp()` on the same target runs once that catch-up has ended, so the history is
+  replayed before the target goes live.
 
 ### What to do
 
