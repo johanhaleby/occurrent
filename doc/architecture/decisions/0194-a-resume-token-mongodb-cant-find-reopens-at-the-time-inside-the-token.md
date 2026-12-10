@@ -31,12 +31,19 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    bytes are the seconds and the increment, big-endian. A token that isn't that, or has zero seconds, gets no time.
 4. A token with no readable time stops the subscription with an error that names the subscription, the token, error 280
    and the remedy of subscribing under a new subscription id, which replays the history. A blocking model refuses the
-   start with an `UnsupportedStartAtException` through the path a refused catch-up position takes. A reactor model logs
-   the error and fails the subscription.
-5. On the reactor, the fallback to the time comes after the give-back of a dynamic position that error 280 already
-   triggers, and replaces the position with the fixed time. A start function that answers the same token every time, as
-   a durable subscription's does, is therefore asked once and doesn't loop.
+   start with an `UnsupportedStartAtException` through the path a refused catch-up position takes. A reactor model
+   refuses it with an `UnsupportedStartAtException` too, the way it refuses a start position it can't open. A `Flux`
+   fails with it, and a subscription with an id logs it as an error and stops.
+5. On the reactor, a 280 for the token a dynamic position answered doesn't give that position back to its function. The
+   model replaces it with the fixed time under the run's lock, in the same step that gives the position back after error
+   9 or 286 before the first document. A pause therefore never finds the function's position back in place, and a
+   start function that answers the same token every time, as a durable subscription's does, is asked once and doesn't
+   loop.
 6. `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, and still throws when it can't read one.
+7. `subscribeFailingIfStartLost` treats a lost history as a lost start until its `Flux` has read a document, and no
+   longer by whether the position is still the one it subscribed at. The fallback moves the position to the time before
+   any document is read, so a 286 at that time still fails with a `HistoryLostException` naming the checkpoint the
+   caller subscribed at.
 
 ## Consequences
 

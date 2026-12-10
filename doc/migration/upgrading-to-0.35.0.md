@@ -3390,10 +3390,11 @@ Once a change stream has opened, the model opens it again at the same position a
 That covers a pause and a resume, an action that throws, and a failure reading the change stream before the first
 event. A reactor subscription that counts the first document takes the position the function answered when its `Flux`
 was subscribed to. It gives that position back to the function only when the change stream fails before it reads a
-document with error code 9, 280 or 286, the codes the server rejects a start position with. That holds also when a
-pause or another failure opened the change stream again at that position first. After a 9 the model opens the
-change stream again, and that opening calls the function again. After a 280 for a resume token the model opens the
-change stream at the time inside that token and doesn't call the function again, as described under
+document with error code 9 or 286. That holds also when a pause or another failure opened the change stream again at
+that position first. After a 9 the model opens the change stream again, and that opening calls the function again. A
+280 for the resume token the change stream opened at doesn't give the position back. In the same step the model
+replaces the position with the time inside that token, so the next opening, a resume after a pause included, starts at
+that time without calling the function, as described under
 [a resume token MongoDB can't find](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time). After a 286 a subscription with an id first asks the
 listeners added with `addHistoryLossListener`, with the checkpoint the change stream opened at. One of them can take the
 subscription over. When one throws, the model logs it and opens the change stream again after its backoff, which calls
@@ -3489,7 +3490,9 @@ again, so an action can see them twice.
 A token the model can't read, because it isn't the hex string MongoDB writes or holds no cluster time, doesn't get a
 guess. The subscription stops with an error that names the subscription, the token, error 280 and the remedy, which is
 to subscribe under a new subscription id so the history is replayed. A blocking model throws an
-`UnsupportedStartAtException` from the start, and a reactor model fails the subscription and logs the error.
+`UnsupportedStartAtException` from the start. A reactor model refuses the token with an `UnsupportedStartAtException`
+the way it refuses a start position it can't open, so a `Flux` fails with it, and a subscription with an id logs it as
+an error and stops.
 `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
 ## A subscription whose resume token is gone stops instead of restarting from now

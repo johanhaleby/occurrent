@@ -19,6 +19,8 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.AppenderBase;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
@@ -95,6 +97,7 @@ import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -104,6 +107,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.filter.Filter.type;
 import static org.occurrent.functional.CheckedFunction.unchecked;
@@ -122,6 +126,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     private static final String SUBSCRIBER_APPLICATION_NAME = "driver-cursor-subscriber";
     private static final SubscriptionFilter NAME_DEFINED_ONLY = AgnosticSubscriptionFilter.filter(type(NameDefined.class.getName()));
     private static final String QUIET_POSITIONS_NOT_READ_WARNING = "can't read the resume token";
+    private static final String FALL_BACK_WARNING = "MongoDB refused to resume";
 
     @Container
     private static final MongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion()
@@ -384,7 +389,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_first_answer_the_server_cannot_find_is_asked_again_when_the_model_reads_through_the_change_stream_of_spring() {
+    void a_first_answer_the_server_cannot_find_reopens_at_the_time_inside_it_without_asking_again_when_the_model_reads_through_the_change_stream_of_spring() {
         // Given a model that has fallen back to the change stream of Spring, and a dynamic position whose first answer is a
         // token of another collection, which the server accepts as the stream opens and can't find once it reads an event
         useTheChangeStreamOfSpring();
@@ -399,14 +404,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined written = nameDefined();
         write(written);
 
-        // Then the position is asked again, the second answer opens the stream and the event is delivered
-        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).containsExactly(written.eventId()));
-        assertThat(answers).hasValue(2);
+        // Then the stream reopens at the time inside the token, so the event written after it is delivered without asking the position again
+        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered after reopening at the time inside the token").containsExactly(written.eventId()));
+        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
         assertThat(subscriptionModel.isRunning("not-found")).isTrue();
     }
 
     @Test
-    void a_first_answer_the_server_cannot_find_is_asked_again_after_a_pause_opened_the_change_stream_of_spring_at_it_again() {
+    void a_first_answer_the_server_cannot_find_reopens_at_the_time_inside_it_without_asking_again_after_a_pause_opened_the_change_stream_of_spring_at_it_again() {
         // Given a model that has fallen back to the change stream of Spring, and a dynamic position whose first answer is a
         // token of another collection, which the server accepts as the stream opens and can't find once it reads an event
         useTheChangeStreamOfSpring();
@@ -423,14 +428,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined written = nameDefined();
         write(written);
 
-        // Then the position is asked again, the second answer opens the stream and the event is delivered
-        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).containsExactly(written.eventId()));
-        assertThat(answers).hasValue(2);
+        // Then the stream reopens at the time inside the token, so the event written after it is delivered without asking the position again
+        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered after reopening at the time inside the token").containsExactly(written.eventId()));
+        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
         assertThat(subscriptionModel.isRunning("not-found-after-a-pause")).isTrue();
     }
 
     @Test
-    void a_run_that_was_paused_while_its_dynamic_position_answered_leaves_the_resumed_run_to_ask_again_when_the_server_cannot_find_its_answer() throws InterruptedException {
+    void a_run_that_was_paused_while_its_dynamic_position_answered_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_answer_the_server_cannot_find() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring
         useTheChangeStreamOfSpring();
 
@@ -439,32 +444,32 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> {
         });
 
-        // Then the resumed run asks the position again once the server can't find the token, and the event is delivered
-        assertThat(paused.answers()).hasValue(3);
-        assertThat(paused.delivered()).containsExactly(paused.written().eventId());
+        // Then the resumed run reopens at the time inside the token once the server can't find it, and the event is
+        // delivered with the position asked only by the paused run and the resumed run
+        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
     }
 
     @Test
-    void a_run_a_pause_closed_before_its_change_stream_failed_leaves_the_opening_the_resumed_run_recorded_to_be_given_back() throws InterruptedException {
+    void a_run_a_pause_closed_before_its_change_stream_failed_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_token_the_server_cannot_find() throws InterruptedException {
         // Given a run a pause closes while its dynamic position answers, whose change stream then fails with code 280 as
         // it opens, before the subscribe that started the run has returned
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
         useTheChangeStreamOfSpring(nextChangeStream);
 
         // When the resumed run has opened at a token the server can't find once it reads an event
-        Flux<ChangeStreamEvent<Document>> failing = Flux.error(new MongoCommandException(
-                new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(280)).append("errmsg", new BsonString("cannot open")), new ServerAddress()));
+        Flux<ChangeStreamEvent<Document>> failing = Flux.error(mongoCommandException(280, "cannot open"));
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(failing));
         assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
 
-        // Then the resumed run gives its opening back once the server can't find the token, asks the position again, and
-        // the event is delivered
-        assertThat(paused.answers()).hasValue(3);
-        assertThat(paused.delivered()).containsExactly(paused.written().eventId());
+        // Then the failure of the paused run doesn't move the resumed run's position, so the resumed run reopens at the
+        // time inside the token once the server can't find it, and the event is delivered without asking the position again
+        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
     }
 
     @Test
-    void a_run_a_pause_closed_before_its_change_stream_read_a_document_leaves_the_opening_the_resumed_run_recorded_to_be_given_back() throws InterruptedException {
+    void a_run_a_pause_closed_before_its_change_stream_read_a_document_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_token_the_server_cannot_find() throws InterruptedException {
         // Given a run a pause closes while its dynamic position answers, whose change stream then reads a document as it
         // opens, before the subscribe that started the run has returned
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
@@ -478,10 +483,10 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(Flux.concat(Flux.just(read), Flux.never())));
         assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
 
-        // Then the resumed run gives its opening back once the server can't find the token, asks the position again, and
-        // the event is delivered
-        assertThat(paused.answers()).hasValue(3);
-        assertThat(paused.delivered()).containsExactly(paused.written().eventId());
+        // Then the document the paused run read doesn't move the resumed run's position, so the resumed run reopens at the
+        // time inside the token once the server can't find it, and the event is delivered without asking the position again
+        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
     }
 
     @Test
@@ -532,7 +537,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void the_flux_asks_its_dynamic_position_again_when_the_server_cannot_read_the_first_answer_after_a_failed_read_opened_it_again() {
+    void the_flux_reopens_at_the_time_inside_a_first_answer_the_server_cannot_find_without_asking_its_dynamic_position_again_after_a_failed_read_opened_it_again() {
         // Given a dynamic position whose first answer is a token of another collection, which the server accepts as the stream opens and can't find once it reads an event, and a live checkpoint after, and a first read of the change stream that fails
         Checkpoint live = liveCheckpoint();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
@@ -548,11 +553,12 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                     write(written);
                 })
 
-                // Then the position is asked again once the server can't read the first answer, the second answer opens the stream and the event is delivered
+                // Then the flux reopens at the time inside the token once the server can't find it, and the event written after it is delivered
                 .expectNextMatches(cloudEvent -> cloudEvent.getId().equals(written.eventId()))
                 .thenCancel()
                 .verify(Duration.ofSeconds(15));
-        assertThat(answers).hasValue(2);
+        // And the position wasn't asked again
+        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
     }
 
     @Test
@@ -572,6 +578,64 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 // Then the flux fails with the position its dynamic answer opened at
                 .expectErrorSatisfies(error -> assertThat(error).isInstanceOfSatisfying(HistoryLostException.class, lost -> assertThat(lost.lostFrom()).isEqualTo(live)))
                 .verify(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void the_flux_failing_if_its_start_is_lost_names_its_resume_token_when_the_history_is_lost_at_the_time_inside_the_token_the_server_cannot_find() {
+        // Given a model configured to restart on history loss, whose change stream answers 280 for the resume token it opens
+        // at and then 286 at the time inside the token, before a document is read
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        subscriptionModel.shutdown();
+        subscriptionModel = modelOver(templateWithoutBatchCursors(nextChangeStream), configuration().restartSubscriptionsOnChangeStreamHistoryLost(true));
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        Flux<ChangeStreamEvent<Document>> historyLost = Flux.error(mongoCommandException(286, "history lost"));
+        nextChangeStream.set(Flux.defer(() -> {
+            nextChangeStream.set(historyLost);
+            return Flux.error(mongoCommandException(280, "cannot find the resume token"));
+        }));
+
+        // When it subscribes to a flux that fails if its start is lost
+        Throwable failure = catchThrowable(() -> subscriptionModel.subscribeFailingIfStartLost(null, StartAt.checkpoint(ofAnotherCollection)).blockLast(Duration.ofSeconds(10)));
+
+        // Then it fails with the resume token it was subscribed at, rather than restarting at the present
+        assertThat(nextChangeStream).as("the change stream reopened at the time inside the token, and lost its history").hasNullValue();
+        assertThat(failure).as("the error of the flux, a HistoryLostException naming the resume token it was subscribed at, and not a timeout from a flux that restarted at the present")
+                .isInstanceOfSatisfying(HistoryLostException.class, lost -> assertThat(lost.lostFrom()).as("where the history was lost from").isEqualTo(ofAnotherCollection));
+    }
+
+    @Test
+    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_open_at_the_time_inside_it() throws InterruptedException {
+        // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
+        // another collection, and a dynamic position that answers that token first and a position after the event when asked again
+        useTheChangeStreamOfSpring();
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        NameDefined written = nameDefined();
+        write(written);
+        Checkpoint afterTheEvent = liveCheckpoint();
+        AtomicInteger answers = new AtomicInteger();
+        StartAt startAt = StartAt.dynamic(ctx -> answers.incrementAndGet() == 1 ? StartAt.checkpoint(ofAnotherCollection) : StartAt.checkpoint(afterTheEvent));
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch fallBackLogged = new CountDownLatch(1);
+        CountDownLatch letTheFallBackGo = new CountDownLatch(1);
+        Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        Appender<ILoggingEvent> holdingTheFallBack = holdingTheFirst(FALL_BACK_WARNING, fallBackLogged, letTheFallBackGo);
+        logger.addAppender(holdingTheFallBack);
+        try {
+            subscriptionModel.subscribe("paused-at-the-fall-back", startAt, event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+            assertThat(fallBackLogged.await(15, SECONDS)).as("the model logged that it falls back from the token the server cannot find").isTrue();
+
+            // When it is paused while the model logs the fall back, and resumed once the log has been let go
+            subscriptionModel.pauseSubscription("paused-at-the-fall-back");
+            letTheFallBackGo.countDown();
+            waitUntilStarted(subscriptionModel.resumeSubscription("paused-at-the-fall-back"));
+        } finally {
+            letTheFallBackGo.countDown();
+            logger.detachAppender(holdingTheFallBack);
+        }
+
+        // Then the resumed run opens at the time inside the token without asking the position again, and the event is delivered
+        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered by the resumed run, which opens at the time inside the token").containsExactly(written.eventId()));
+        assertThat(answers).as("times the dynamic position was asked, only by the run the pause closed").hasValue(1);
     }
 
     @Test
@@ -719,6 +783,31 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
     private static BsonDocument resumeTokenOf(Checkpoint checkpoint) {
         return ((MongoResumeTokenCheckpoint) checkpoint).resumeToken;
+    }
+
+    private static MongoCommandException mongoCommandException(int code, String message) {
+        return new MongoCommandException(new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(code)).append("errmsg", new BsonString(message)), new ServerAddress());
+    }
+
+    // Holds the thread that logs the first warning starting with prefix until letGo, so a test can act while the model is there
+    private static Appender<ILoggingEvent> holdingTheFirst(String prefix, CountDownLatch logged, CountDownLatch letGo) {
+        AtomicBoolean held = new AtomicBoolean();
+        AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent event) {
+                if (event.getLevel() == Level.WARN && event.getFormattedMessage().startsWith(prefix) && held.compareAndSet(false, true)) {
+                    logged.countDown();
+                    try {
+                        // Bounded, so a test that fails before it lets go doesn't leave the reading thread blocked
+                        letGo.await(30, SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        };
+        appender.start();
+        return appender;
     }
 
     private static ReactorMongoSubscriptionModelConfig configuration() {

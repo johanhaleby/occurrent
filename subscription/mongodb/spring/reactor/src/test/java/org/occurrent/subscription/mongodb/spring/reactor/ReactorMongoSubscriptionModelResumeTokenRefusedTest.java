@@ -19,6 +19,7 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
 import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
@@ -46,9 +47,11 @@ import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
@@ -65,6 +68,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -228,7 +232,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
-    void an_unreadable_resume_token_that_mongodb_refuses_stops_the_subscription_with_an_error_and_the_change_stream_is_not_opened_again() {
+    void an_unreadable_resume_token_that_mongodb_refuses_stops_the_subscription_with_an_unsupported_start_position_and_the_change_stream_is_not_opened_again() {
         // Given a token from the server with its cluster time set to zero seconds, which the server answers 280 for and no time can be read from
         Checkpoint real = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
         subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
@@ -252,13 +256,37 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
                 + "\nmodel log (WARN and above): " + logLines(Level.WARN);
         assertThat(subscriptionModel.subscriptionIds()).as("the subscription has ended and its id is free to subscribe with again" + observations).doesNotContain(SUBSCRIPTION_ID);
         assertThat(opened).as("the change streams opened by the restart, which is the one the server refused" + observations).hasSize(1);
-        List<ILoggingEvent> errors = modelLog.list.stream().filter(entry -> entry.getLevel() == Level.ERROR).toList();
+        List<ILoggingEvent> errors = modelLog.list.stream().filter(entry -> entry.getLevel() == Level.ERROR && namesTheSubscription(entry)).toList();
         assertThat(errors).as("the errors logged" + observations).hasSize(2);
-        assertThat(errors.get(0).getFormattedMessage()).as("the error that names why the model stops" + observations).contains(SUBSCRIPTION_ID).contains(unreadable.getString("_data").getValue())
-                .contains("280").contains("new subscription id");
-        assertThat(errors.get(0).getThrowableProxy().getMessage()).as("the refusal of the server" + observations).contains("error 280");
+        assertThat(errors.get(0).getFormattedMessage()).as("the error that says the model stops at a start position it can't open" + observations)
+                .contains(SUBSCRIPTION_ID).contains("at its start position, will not restart subscription");
+        assertThat(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable()).as("the refusal logged with the error that stops the model, naming the subscription, the token, 280 and a new subscription id, caused by the 280" + observations)
+                .isInstanceOfSatisfying(UnsupportedStartAtException.class, refusal -> assertUnreadableTokenRefusal(refusal, SUBSCRIPTION_ID, unreadable));
         assertThat(errors.get(1).getFormattedMessage()).as("the error that ends the subscription" + observations).contains(SUBSCRIPTION_ID).contains("terminated with an unrecoverable error");
-        assertThat(errors.get(1).getThrowableProxy().getMessage()).as("the error the subscription fails with" + observations).contains("error 280");
+        assertThat(((ThrowableProxy) errors.get(1).getThrowableProxy()).getThrowable()).as("the error the subscription fails with, the refusal logged before it" + observations)
+                .isSameAs(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable());
+    }
+
+    @Test
+    void an_unnamed_subscription_at_an_unreadable_resume_token_that_mongodb_refuses_fails_with_an_unsupported_start_position() {
+        // Given a token from the server with its cluster time set to zero seconds, which the server answers 280 for and no time can be read from
+        Checkpoint real = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        BsonDocument unreadable = new BsonDocument("_data", new BsonString("82" + "0000000000000000" + tokenData(real).substring(18)));
+
+        // When
+        Throwable failure = catchThrowable(() -> subscriptionModel.subscribe(SOMETHING_ONLY, StartAt.checkpoint(new MongoResumeTokenCheckpoint(unreadable))).blockLast(Duration.ofSeconds(15)));
+
+        // Then
+        assertThat(failure).as("the error the flux fails with, the start position the server refused, caused by the 280, and not a timeout or the 280 itself\nmodel log (WARN and above): " + logLines(Level.WARN))
+                .isInstanceOfSatisfying(UnsupportedStartAtException.class, refusal -> assertUnreadableTokenRefusal(refusal, null, unreadable));
+    }
+
+    private static void assertUnreadableTokenRefusal(UnsupportedStartAtException refusal, String subscriptionId, BsonDocument unreadable) {
+        assertThat(refusal.getMessage()).as("the message of the refusal").isEqualTo(MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, unreadable));
+        assertThat(refusal.startAt()).as("the start position refused").isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class,
+                refused -> assertThat(refused.checkpoint).isEqualTo(new MongoResumeTokenCheckpoint(unreadable)));
+        assertThat(MongoCommons.isChangeStreamResumeTokenNotFound(requireNonNull(refusal.getCause(), "the cause of the refusal"))).as("the cause of the refusal is the 280 of the server: " + refusal.getCause()).isTrue();
     }
 
     @Test
@@ -315,6 +343,14 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     private static void write(ReactorMongoEventStore store, CloudEvent event) {
         store.write("stream-" + UUID.randomUUID(), Flux.just(event)).block(Duration.ofSeconds(10));
     }
+
+    // The model's logger is static, so a model another test class left retrying logs here too. Every line the model
+    // logs for a subscription with an id names it, the lines of its retries included
+    private static boolean namesTheSubscription(ILoggingEvent entry) {
+        return SUBSCRIPTION_NAMED.matcher(entry.getFormattedMessage()).find();
+    }
+
+    private static final Pattern SUBSCRIPTION_NAMED = Pattern.compile("\\b[Ss]ubscription " + Pattern.quote(SUBSCRIPTION_ID) + "\\b");
 
     private List<String> logLines(Level atLeast) {
         return modelLog.list.stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
@@ -394,7 +430,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         }
 
         List<String> warnings() {
-            return modelLog.list.stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN))
+            return modelLog.list.stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN) && namesTheSubscription(entry))
                     .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage()).toList();
         }
 
