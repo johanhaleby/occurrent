@@ -48,13 +48,19 @@ change stream position they are copies after.
    0.34.0 refuses.
 3. **Who trusts it.** Only a checkpoint `ReactorDurableSubscriptionModel` read from its storage for the subscription, or
    a live start the catch-up hands to `ReactorMongoSubscriptionModel` within one run. The events are bound to the
-   subscription id, the route (stream or DCB), the event collection and the change stream filter. A different id or
-   route starts without them and logs a warning. A different collection or filter refuses the subscribe with
-   `IllegalArgumentException`, since the stored position may not mean the same thing there. A `StartAt` the application
-   passes in, and an unnamed `Flux`, start from the position and ignore the stored events. The filter is compared by a
-   SHA-256 digest of the change stream pipeline it makes. Inside a `$match` stage the digest ignores the order of the
-   values of `$in`, `$nin` and `$all` and of the alternatives of `$and`, `$or` and `$nor`, since a filter built from a
-   `Set` writes them into the pipeline in the set's iteration order, which can change from one JVM to the next. The pipeline is encoded with the codec registry of the event collection, which is the one the driver encodes it with. A filter that holds a `UUID` gets another digest when the client changes its UUID representation, since MongoDB then matches the value as another binary subtype, and a restart from a checkpoint that holds events, stored before the change, is refused like any other changed filter.
+   subscription id, the route (stream or DCB) and the event collection. A different id or route starts without them and
+   logs a warning. A different collection refuses the subscribe with `IllegalArgumentException`, since the stored
+   position may not mean the same thing there. A `StartAt` the application passes in, and an unnamed `Flux`, start from
+   the position and ignore the stored events.
+
+   The filter isn't compared. The change stream skips an event only when its id and source equal those of a stored
+   event, and the MongoDB event store keeps id and source unique in the event collection. So whatever filter the
+   subscription restarts with, a skipped event is a copy of one the subscription id already handled, and the restart
+   delivers what the same restart without the stored events would, minus those copies. A restart with another filter
+   misses the events before the stored position that only the new filter matches, with or without the stored events.
+   [ADR 179](0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md) says so too, and that a
+   new subscription id is how to rebuild. A stored event the new filter doesn't match never arrives on the change
+   stream, so it stays in every checkpoint the subscription stores, within the 64 KiB of item 5.
 4. **What the change stream does with it.** `ReactorMongoSubscriptionModel` decides inside the step that delivers an
    event. A copy of a stored event is not delivered, the position moves past it, and the event is removed from the set.
    Any other event is stored with the set as it was before its action ran, and so is a quiet position. Once the set is

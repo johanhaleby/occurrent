@@ -25,7 +25,6 @@ import jakarta.annotation.PreDestroy;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
-import org.bson.codecs.configuration.CodecRegistry;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -55,7 +54,6 @@ import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCloudEventsToJsonDeserializer;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.subscription.mongodb.internal.MongoCommons.OpenedAt;
-import org.occurrent.subscription.mongodb.internal.SelectionFingerprint;
 import org.occurrent.subscription.mongodb.spring.internal.ApplyFilterToChangeStreamOptionsBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,7 +83,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -166,9 +163,14 @@ import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFin
  * doesn't deliver those events again, and moves its position past each of them. Until it has passed them all, the
  * checkpoint of every other event, and every quiet position, still holds the ones left, in a field named
  * {@code occurrentAcknowledged} next to the resume token. The checkpoint {@link CheckpointAwareCloudEvent} gives your
- * action holds the resume token alone. Such a checkpoint stored for another event collection or another filter makes
- * the subscribe fail with {@link IllegalArgumentException}. An unnamed {@code Flux}, and a {@link StartAt} you pass
- * yourself, start from the resume token and ignore the events.
+ * action holds the resume token alone. Such a checkpoint stored for another event collection makes the subscribe fail
+ * with {@link IllegalArgumentException}. An unnamed {@code Flux}, and a {@link StartAt} you pass yourself, start from
+ * the resume token and ignore the events.
+ * <p>
+ * A subscription id subscribed again with another filter resumes from its stored position, so it misses the events
+ * written before that position that only the new filter matches. The stored events skip only copies of events the
+ * subscription id already handled. To build the subscription again from the beginning, subscribe it under a new
+ * subscription id.
  */
 @NullMarked
 public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, QuietPositionReportingSubscriptions,
@@ -357,35 +359,20 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     /**
-     * Internal, not part of the public API, see {@link AcknowledgingSubscriptions#acknowledgementScope(String, String, SubscriptionFilter)}.
-     * The feed is the event collection, and the selection a digest of the change stream pipeline {@code filter} makes,
-     * see {@link SelectionFingerprint}.
+     * Internal, not part of the public API, see {@link AcknowledgingSubscriptions#acknowledgementScope(String, String)}.
+     * The feed is the event collection.
      */
     @Override
-    public AcknowledgedEvidence.Scope acknowledgementScope(String subscriptionId, String route, @Nullable SubscriptionFilter filter) {
-        return new AcknowledgedEvidence.Scope(subscriptionId, route, eventCollection, selectionOf(filter));
+    public AcknowledgedEvidence.Scope acknowledgementScope(String subscriptionId, String route) {
+        return new AcknowledgedEvidence.Scope(subscriptionId, route, eventCollection);
     }
 
-    private String selectionOf(@Nullable SubscriptionFilter filter) {
-        return SelectionFingerprint.of(ApplyFilterToChangeStreamOptionsBuilder.changeStreamPipeline(timeRepresentation, filter, filterContext()), eventCollectionCodecRegistry());
-    }
-
-    // The registry the driver encodes the pipeline with when it watches the event collection. Read without blocking, since the caller can be on a reactor thread.
-    private CodecRegistry eventCollectionCodecRegistry() {
-        CompletableFuture<CodecRegistry> registry = mongo.getCollection(eventCollection).map(collection -> collection.getCodecRegistry()).toFuture();
-        if (!registry.isDone()) {
-            registry.cancel(true);
-            throw new IllegalStateException("Cannot read the codec registry of collection " + eventCollection + " from " + mongo.getClass().getName()
-                    + " without waiting for it, and the filter's selection depends on that registry.");
-        }
-        return registry.join();
-    }
-
-    // The events the evidence decoded holds for subscriptionId on this model with filter, or null when it holds none.
-    // Evidence for another subscription id, or that can't be read, is ignored with a warning, since resuming from the
-    // native position without it delivers again at most what it acknowledged. Evidence for another feed or selection
-    // refuses the start, since the position may not mean the same there.
-    private @Nullable AcknowledgedEvents acknowledgedFor(String subscriptionId, @Nullable SubscriptionFilter filter, GoverningCheckpoint.Decoded decoded) {
+    // The events the evidence decoded holds for subscriptionId on this model, or null when it holds none. Evidence for
+    // another subscription id, or that can't be read, is ignored with a warning, since resuming from the native position
+    // without it delivers again at most what it acknowledged. Evidence for another feed refuses the start, since the
+    // position may not mean the same there. The filter isn't compared, since a key suppresses only the copy of an event
+    // this subscription id already handled, whatever the filter, see ADR 192.
+    private @Nullable AcknowledgedEvents acknowledgedFor(String subscriptionId, GoverningCheckpoint.Decoded decoded) {
         if (decoded.unreadableEvidence()) {
             log.warn("Subscription {} starts without the acknowledged events stored with its checkpoint, since they can't be read. A live copy of an event its catch-up delivered before it stored the checkpoint can be delivered again.", subscriptionId);
         }
@@ -393,14 +380,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         if (evidence == null || evidence.isEmpty()) {
             return null;
         }
-        AcknowledgedEvidence.Scope current = new AcknowledgedEvidence.Scope(subscriptionId, evidence.scope().route(), eventCollection, selectionOf(filter));
         if (!evidence.scope().subscriptionId().equals(subscriptionId)) {
             log.warn("Subscription {} starts without the acknowledged events stored with its checkpoint, since they were stored for subscription {}. A live copy of one of them can be delivered again.", subscriptionId, evidence.scope().subscriptionId());
             return null;
         }
-        if (evidence.scope().feedOrSelectionDiffers(current)) {
+        if (evidence.scope().feedDiffers(acknowledgementScope(subscriptionId, evidence.scope().route()))) {
             throw new IllegalArgumentException("Subscription " + subscriptionId + " cannot start from its stored checkpoint, since the checkpoint was stored for the change stream of collection "
-                    + evidence.scope().feed() + " with another filter than it has now. Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
+                    + evidence.scope().feed() + ", not " + eventCollection + ". Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
         }
         return AcknowledgedEvents.of(evidence);
     }
@@ -416,9 +402,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
         requireNonNull(cancelled, "cancelled cannot be null");
         // Opens at the native position. The events acknowledged with it count only when a durable subscription read it
-        // from its storage, or a catch-up handed it over, for this subscription, feed and selection, see ADR 192
+        // from its storage, or a catch-up handed it over, for this subscription and feed, see ADR 192
         GoverningCheckpoint.Decoded decoded = GoverningCheckpoint.decode(startAt, subscriptionId);
-        @Nullable AcknowledgedEvents acknowledged = acknowledgedFor(subscriptionId, filter, decoded);
+        @Nullable AcknowledgedEvents acknowledged = acknowledgedFor(subscriptionId, decoded);
         startAt = decoded.startAt();
 
         RunStart runStart;
@@ -1163,7 +1149,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
                 InternalSubscription repositioned = new InternalSubscription(subscriptionId, paused.filter, new AtomicReference<>(repositioned(subscriptionId, startAt, paused, presentAt)), presentAt, paused.opened, paused.action);
                 // The evidence the new position came with, and none for a position a caller chose, see ADR 192
-                repositioned.acknowledged.set(acknowledgedFor(subscriptionId, paused.filter, decoded));
+                repositioned.acknowledged.set(acknowledgedFor(subscriptionId, decoded));
                 runStart = startRun(repositioned);
             }
         }

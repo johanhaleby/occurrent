@@ -277,7 +277,7 @@ class PositionCatchupPipelineTest {
     }
 
     private static Acknowledgements noAcknowledgements() {
-        return new Acknowledgements(AcknowledgedEvidence.none(new AcknowledgedEvidence.Scope("subscription", "route", "", "")), null, 1000);
+        return new Acknowledgements(AcknowledgedEvidence.none(new AcknowledgedEvidence.Scope("subscription", "route", "")), null, 1000);
     }
 
     // Maps a position to an event and answers head reads from a supplier so a test can hold the head still or keep it

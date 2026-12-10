@@ -108,6 +108,10 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  * Either way the start position is resolved from storage when the caller asks for the subscription-model default, and
  * the position is persisted after each event per {@link ReactorDurableSubscriptionModelConfig}.
  * <p>
+ * The stored position is kept for the subscription id alone. A subscription id subscribed again with
+ * another filter resumes from that position, so it misses the events written before it that only the new filter
+ * matches. To build the subscription again from the beginning, subscribe it under a new subscription id.
+ * <p>
  * The first position recorded for a subscription id is written with
  * {@link org.occurrent.subscription.CheckpointWriteCondition#ifAbsent() ifAbsent()}, so a registration that found
  * nothing stored, read its position and then lost that write is refused with

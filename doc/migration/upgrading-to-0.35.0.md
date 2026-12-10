@@ -6029,11 +6029,11 @@ Four things change for code that runs on this stack:
 1. **A longer checkpoint.** The events are stored in a field named `occurrentAcknowledged`, next to the change stream
    position. A `CheckpointStorage` of your own gets a `Checkpoint` whose `asString()` holds that field as one more JSON
    member, and has to store and read back the whole string.
-2. **A changed filter or collection.** A subscription that starts from a checkpoint holding such events, stored for
-   another event collection or with another filter, fails with an `IllegalArgumentException`. To change either, cancel the
-   subscription and subscribe it again from a position that is safe to start from, such as the beginning. Changing the UUID
-   representation of your MongoDB client counts as changing the filter when the filter holds a `UUID`, since the client then sends
-   it as another binary subtype.
+2. **A changed collection.** A subscription that starts from a checkpoint holding such events, stored for another event
+   collection, fails with an `IllegalArgumentException`. To change the collection, cancel the subscription and subscribe it
+   again from a position that is safe to start from, such as the beginning. A subscription restarted with another filter
+   starts as before, from the stored position. It misses the events before that position that only the new filter
+   matches, as in 0.34.0, so subscribe under a new subscription id when you need them.
 3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the subscription id
    writes a checkpoint only once the checkpoint writes of the earlier run have ended. A `CheckpointStorage` whose save
    never answers now holds up the next run of that id. A next run that reads its checkpoint while such a write is

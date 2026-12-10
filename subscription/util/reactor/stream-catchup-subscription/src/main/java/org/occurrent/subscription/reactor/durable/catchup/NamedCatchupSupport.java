@@ -289,14 +289,14 @@ final class NamedCatchupSupport {
      */
     // The evidence a subscribe of subscriptionId starts with, which is what the checkpoint a durable subscription read for it
     // acknowledged, when it was recorded for this subscription id and route, and none otherwise. Evidence recorded for
-    // another feed or selection refuses the subscribe, since the live start may not mean the same there, see ADR 192.
-    private AcknowledgedEvidence acknowledgedFrom(String subscriptionId, @Nullable SubscriptionFilter liveSubscriptionFilter, GoverningCheckpoint.Decoded decoded) {
+    // another feed refuses the subscribe, since the live start may not mean the same there, see ADR 192.
+    private AcknowledgedEvidence acknowledgedFrom(String subscriptionId, GoverningCheckpoint.Decoded decoded) {
         if (decoded.unreadableEvidence()) {
             log.warn("Catch-up subscription {} starts without the events acknowledged with its checkpoint, since they can't be read. A live copy of an event its reconciliation delivered before it stored the checkpoint can be delivered again.", subscriptionId);
         }
         @Nullable AcknowledgedEvidence restored = decoded.evidence();
-        AcknowledgedEvidence.Scope scope = acknowledging == null ? new AcknowledgedEvidence.Scope(subscriptionId, route, "", "")
-                : acknowledging.acknowledgementScope(subscriptionId, route, liveSubscriptionFilter);
+        AcknowledgedEvidence.Scope scope = acknowledging == null ? new AcknowledgedEvidence.Scope(subscriptionId, route, "")
+                : acknowledging.acknowledgementScope(subscriptionId, route);
         if (restored == null || restored.isEmpty()) {
             return AcknowledgedEvidence.none(scope);
         }
@@ -305,9 +305,9 @@ final class NamedCatchupSupport {
                     subscriptionId, restored.scope().subscriptionId(), restored.scope().route(), route);
             return AcknowledgedEvidence.none(scope);
         }
-        if (restored.scope().feedOrSelectionDiffers(scope)) {
+        if (restored.scope().feedDiffers(scope)) {
             throw new IllegalArgumentException("Catch-up subscription " + subscriptionId + " cannot start from its stored checkpoint, since the checkpoint was stored for the change stream of "
-                    + restored.scope().feed() + " with another filter than it has now. Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
+                    + restored.scope().feed() + ", not " + scope.feed() + ". Cancel the subscription and subscribe it again from a position it is safe to start from, such as the beginning.");
         }
         return AcknowledgedEvidence.of(scope, restored.keys());
     }
@@ -317,7 +317,7 @@ final class NamedCatchupSupport {
                                       GoverningCheckpoint.Decoded decoded, Function<CloudEvent, Mono<Void>> action) {
         SubscriptionModel delegate = requireNamed();
         requireNotShutdown(SubscriptionModelShutdownException::new);
-        Acknowledgements acknowledgements = new Acknowledgements(acknowledgedFrom(subscriptionId, liveSubscriptionFilter, decoded), start.liveFrom(), handoverCacheSize);
+        Acknowledgements acknowledgements = new Acknowledgements(acknowledgedFrom(subscriptionId, decoded), start.liveFrom(), handoverCacheSize);
         PositionCatchupPipeline pipeline = new PositionCatchupPipeline(scopes, windowSize, handoverCacheSize);
         CatchupState state = new CatchupState(null);
 

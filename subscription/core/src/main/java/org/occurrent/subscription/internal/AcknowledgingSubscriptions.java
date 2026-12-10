@@ -18,7 +18,6 @@ package org.occurrent.subscription.internal;
 
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import org.occurrent.subscription.SubscriptionFilter;
 
 /**
  * Internal, not part of the public API. A subscription model whose named subscribe takes a {@link GoverningCheckpoint}
@@ -36,10 +35,10 @@ public interface AcknowledgingSubscriptions {
     boolean acknowledgesFor(Object asSeenByCaller);
 
     /**
-     * The scope evidence recorded for a named subscribe of {@code subscriptionId} with {@code filter} on this model is
-     * bound to. {@code route} names the catch-up route that records it.
+     * The scope evidence recorded for a named subscribe of {@code subscriptionId} on this model is bound to.
+     * {@code route} names the catch-up route that records it.
      */
-    AcknowledgedEvidence.Scope acknowledgementScope(String subscriptionId, String route, @Nullable SubscriptionFilter filter);
+    AcknowledgedEvidence.Scope acknowledgementScope(String subscriptionId, String route);
 
     /**
      * Whether {@code model} takes evidence, as seen by the caller holding it.

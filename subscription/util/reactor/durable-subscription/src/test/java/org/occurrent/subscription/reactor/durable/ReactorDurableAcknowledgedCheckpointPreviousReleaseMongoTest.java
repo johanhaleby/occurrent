@@ -98,7 +98,7 @@ class ReactorDurableAcknowledgedCheckpointPreviousReleaseMongoTest {
         String checkpointCollectionName = "checkpoints-" + UUID.randomUUID();
         ReactorCheckpointStorage storage = new ReactorCheckpointStorage(new ReactiveMongoTemplate(mongoClient, databaseName), checkpointCollectionName);
         MongoResumeTokenCheckpoint resumeToken = new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString("82ABCDEF")));
-        AcknowledgedEvidence evidence = AcknowledgedEvidence.none(new Scope("sub", "stream", "events", "")).with(new Key("1", "urn:test"), 10);
+        AcknowledgedEvidence evidence = AcknowledgedEvidence.none(new Scope("sub", "stream", "events")).with(new Key("1", "urn:test"), 10);
         storage.save("sub", AcknowledgedCheckpoint.of(resumeToken, evidence)).block(TIMEOUT);
 
         // When

@@ -46,7 +46,7 @@ class MongoCommonsAcknowledgedCheckpointTest {
 
     private static final MongoResumeTokenCheckpoint RESUME_TOKEN = new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString("82ABCDEF")));
     private static final MongoOperationTimeCheckpoint OPERATION_TIME = new MongoOperationTimeCheckpoint(new BsonTimestamp(1735689600, 1));
-    private static final AcknowledgedEvidence EVIDENCE = AcknowledgedEvidence.none(new Scope("subscription-1", "stream", "events", "selection"))
+    private static final AcknowledgedEvidence EVIDENCE = AcknowledgedEvidence.none(new Scope("subscription-1", "stream", "events"))
             .with(new Key("1", "https://EXAMPLE.test/a"), 10);
 
     @Nested

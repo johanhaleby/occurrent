@@ -46,8 +46,8 @@ import static java.util.Objects.requireNonNull;
  * An event is identified by its id and the exact text of its source, as the event store wrote it. Two sources that
  * differ only in case or in some other way a {@link java.net.URI} compares as equal are two events.
  * <p>
- * The evidence is bound to the subscription id, the catch-up route, the live feed and the selection on that feed it
- * was recorded for. It holds at most as many identities as a caller allows, dropping the oldest first. Its encoded form
+ * The evidence is bound to the subscription id, the catch-up route and the live feed it was recorded for. The filter
+ * isn't part of it, since a copy of an event the subscription id already handled is the only event it suppresses. It holds at most as many identities as a caller allows, dropping the oldest first. Its encoded form
  * holds the newest identities that fit in {@link #MAX_ENCODED_LENGTH} characters.
  */
 @NullMarked
@@ -135,7 +135,7 @@ public final class AcknowledgedEvidence {
      * {@link #MAX_ENCODED_LENGTH} encoded characters. It reads only the keys that fit, newest first.
      */
     public static AcknowledgedEvidence fitted(Scope scope, SequencedCollection<Key> keys) {
-        int length = (1 + stringBytes(scope.subscriptionId()) + stringBytes(scope.route()) + stringBytes(scope.feed()) + stringBytes(scope.selection()) + 4) * 2;
+        int length = (1 + stringBytes(scope.subscriptionId()) + stringBytes(scope.route()) + stringBytes(scope.feed()) + 4) * 2;
         ArrayList<Key> newestFirst = new ArrayList<>();
         for (Key key : keys.reversed()) {
             length += encodedLength(key);
@@ -159,7 +159,6 @@ public final class AcknowledgedEvidence {
             writeString(out, scope.subscriptionId());
             writeString(out, scope.route());
             writeString(out, scope.feed());
-            writeString(out, scope.selection());
             out.writeInt(fitting.size());
             for (Key key : fitting) {
                 writeString(out, key.id());
@@ -184,7 +183,7 @@ public final class AcknowledgedEvidence {
             if (in.readByte() != VERSION) {
                 return Optional.empty();
             }
-            Scope scope = new Scope(readString(in), readString(in), readString(in), readString(in));
+            Scope scope = new Scope(readString(in), readString(in), readString(in));
             int count = in.readInt();
             if (count < 0) {
                 return Optional.empty();
@@ -216,7 +215,7 @@ public final class AcknowledgedEvidence {
         return new String(in.readNBytes(length), StandardCharsets.UTF_8);
     }
 
-    // Hex doubles every byte. The version byte, four length-prefixed scope strings and the count come before the keys.
+    // Hex doubles every byte. The version byte, three length-prefixed scope strings and the count come before the keys.
     private static int encodedLength(Key key) {
         return (stringBytes(key.id()) + stringBytes(key.source())) * 2;
     }
@@ -260,15 +259,14 @@ public final class AcknowledgedEvidence {
     }
 
     /**
-     * The subscription id, the catch-up route, the live feed and the selection on it that evidence was recorded for.
-     * An empty feed or selection is one the recording side couldn't name, and matches any.
+     * The subscription id, the catch-up route and the live feed that evidence was recorded for. An empty feed is one the
+     * recording side couldn't name, and matches any.
      */
-    public record Scope(String subscriptionId, String route, String feed, String selection) {
+    public record Scope(String subscriptionId, String route, String feed) {
         public Scope {
             requireNonNull(subscriptionId, "subscriptionId cannot be null");
             requireNonNull(route, "route cannot be null");
             requireNonNull(feed, "feed cannot be null");
-            requireNonNull(selection, "selection cannot be null");
         }
 
         /**
@@ -279,14 +277,10 @@ public final class AcknowledgedEvidence {
         }
 
         /**
-         * Whether the feed or the selection differs from {@code current}'s, where both sides name it.
+         * Whether the feed differs from {@code current}'s, where both sides name it.
          */
-        public boolean feedOrSelectionDiffers(Scope current) {
-            return differs(feed, current.feed) || differs(selection, current.selection);
-        }
-
-        private static boolean differs(String recorded, String current) {
-            return !recorded.isEmpty() && !current.isEmpty() && !recorded.equals(current);
+        public boolean feedDiffers(Scope current) {
+            return !feed.isEmpty() && !current.feed.isEmpty() && !feed.equals(current.feed);
         }
     }
 }

@@ -33,7 +33,7 @@ import static org.occurrent.subscription.internal.AcknowledgedEvidence.MAX_ENCOD
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class AcknowledgedEvidenceTest {
 
-    private static final Scope SCOPE = new Scope("subscription", "route", "feed", "selection");
+    private static final Scope SCOPE = new Scope("subscription", "route", "feed");
 
     @Nested
     class Identity {
