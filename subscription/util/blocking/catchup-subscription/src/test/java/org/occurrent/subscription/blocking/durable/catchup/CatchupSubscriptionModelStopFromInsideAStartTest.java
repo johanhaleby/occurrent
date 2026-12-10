@@ -218,7 +218,7 @@ class CatchupSubscriptionModelStopFromInsideAStartTest {
         model = new CatchupSubscriptionModel(wrapped, new InMemoryEventStore(inMemory), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
         AtomicBoolean armed = new AtomicBoolean();
         for (String id : List.of("first", "second")) {
-            // A non-null position and a stored one make the start resume this subscription itself, one at a time, after the wrapped start
+            // A non-null position and a stored one make the start resume this subscription itself, until the wrapped start has run
             model.subscribe(id, null, StartAt.dynamic(() -> armed.get() && wrapped.starts.get() == 0 ? StartAtTime.beginningOfTime() : null), event -> {
             });
             model.pauseSubscription(id);
@@ -226,8 +226,11 @@ class CatchupSubscriptionModelStopFromInsideAStartTest {
         }
         model.stop();
         armed.set(true);
+        AtomicReference<@Nullable Integer> wrappedStartsWhenTheStopWasCalled = new AtomicReference<>();
+        // Installed after the setup calls, so only the start's own listing reaches it
         wrapped.beforeIsPaused = () -> {
-            if (wrapped.starts.get() > 0 && acted.compareAndSet(false, true)) {
+            if (acted.compareAndSet(false, true)) {
+                wrappedStartsWhenTheStopWasCalled.set(wrapped.starts.get());
                 runCatching(model::stop);
             }
         };
@@ -236,7 +239,9 @@ class CatchupSubscriptionModelStopFromInsideAStartTest {
         start();
 
         // Then
-        assertThat(acted).as("whether the start asked the wrapped model about a paused subscription after its start, which called the catch-up model's stop").isTrue();
+        assertThat(acted).as("whether the start asked the wrapped model about a paused subscription, which called the catch-up model's stop").isTrue();
+        assertThat(wrappedStartsWhenTheStopWasCalled.get()).as("the starts the wrapped model had got when the stop was called while the start listed the paused subscriptions").isEqualTo(0);
+        assertThat(wrapped.starts.get()).as("the starts the wrapped model got, which a stop made while the start lists the paused subscriptions must leave at none").isEqualTo(0);
         assertThat(actionThrew.get()).as("what the stop called while the start listed the paused subscriptions threw").isNull();
         assertThat(wrapped.isRunning()).as("whether the wrapped model runs exactly when the children are not stopped, stopped being %s", stoppedOfEachChild()).isEqualTo(!allChildrenStopped());
         assertThat(stoppedOfEachChild()).as("whether each child is stopped once the start returned").containsOnly(true);

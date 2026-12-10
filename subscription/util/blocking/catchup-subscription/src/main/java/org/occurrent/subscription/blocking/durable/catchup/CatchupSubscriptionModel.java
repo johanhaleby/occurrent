@@ -495,6 +495,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
+        if (resumeSubscriptionsAutomatically) {
+            AbstractCatchupSubscriptionModel.owePausedBeforeTheGate(startResumes, attempts, gate);
+        }
         anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
             AbstractCatchupSubscriptionModel.GateStart gateStart = anyCatchupModel().startTheGate(this, gate, shutdownsBegunBefore);
             Throwable gateFailure = gateStart.failure();
@@ -510,25 +513,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 gateStart.throwIfFailed();
                 return;
             }
-            AbstractCatchupSubscriptionModel.GateStart outcome = gateStart;
-            try {
-                if (resumeSubscriptionsAutomatically) {
-                    // A parked replay runs again from its own resume after the turn too, so its CatchupListener holds
-                    // up no other subscription
-                    presentCatchupModels().forEach(model -> {
-                        model.beginRelaunches();
-                        // Before those held paused, see subscriptionsOpeningUnderTheClaimAlone
-                        startResumes.oweAfterTheTurn(model.subscriptionsOpeningUnderTheClaimAlone());
-                        startResumes.oweAfterTheTurn(model.subscriptionsHeldPausedBeneath());
-                        startResumes.oweAfterTheTurn(model.parkedReplayIds());
-                    });
-                }
-            } catch (Throwable e) {
-                outcome = gateStart.withLaterFailure(e);
-            } finally {
-                startResumes.turnEnds(call, shutdownsBegunBefore);
+            if (resumeSubscriptionsAutomatically) {
+                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweTheParkedReplays(startResumes, model));
             }
-            outcome.throwIfFailed();
+            startResumes.turnEnds(call, shutdownsBegunBefore);
+            gateStart.throwIfFailed();
         });
         return true;
     }

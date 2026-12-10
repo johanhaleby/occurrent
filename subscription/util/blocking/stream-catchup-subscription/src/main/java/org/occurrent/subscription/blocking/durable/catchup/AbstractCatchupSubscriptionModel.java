@@ -1247,6 +1247,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return false;
         }
         LifecycleCall call = attempt.call();
+        if (resumeSubscriptionsAutomatically) {
+            owePausedBeforeTheGate(startResumes, Map.of(this, attempt), gate);
+        }
         startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
             GateStart gateStart = startTheGate(this, gate, shutdownsBegunBefore);
             if (gateStart.failure() != null) {
@@ -1260,25 +1263,43 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 gateStart.throwIfFailed();
                 return;
             }
-            GateStart outcome = gateStart;
-            try {
-                if (resumeSubscriptionsAutomatically) {
-                    // A parked replay runs again from its own resume after the turn too, so its CatchupListener holds
-                    // up no other subscription
-                    beginRelaunches();
-                    // Before those held paused, see subscriptionsOpeningUnderTheClaimAlone
-                    startResumes.oweAfterTheTurn(subscriptionsOpeningUnderTheClaimAlone());
-                    startResumes.oweAfterTheTurn(subscriptionsHeldPausedBeneath());
-                    startResumes.oweAfterTheTurn(parkedReplayIds());
-                }
-            } catch (Throwable e) {
-                outcome = gateStart.withLaterFailure(e);
-            } finally {
-                startResumes.turnEnds(call, shutdownsBegunBefore);
+            if (resumeSubscriptionsAutomatically) {
+                oweTheParkedReplays(startResumes, this);
             }
-            outcome.throwIfFailed();
+            startResumes.turnEnds(call, shutdownsBegunBefore);
+            gateStart.throwIfFailed();
         });
         return true;
+    }
+
+    /**
+     * Lists, before the live delegate's gate starts, each subscription one of the models made that a resume opens under
+     * its claim alone or that the live delegate holds paused. The in-memory and both blocking MongoDB live models hold
+     * every subscription they know paused while stopped, and their gate resumes none, so for those subscriptions the
+     * list is the same as once the gate runs. When the listing throws, each model that was stopped stops again, and the
+     * start doesn't start the gate.
+     */
+    static void owePausedBeforeTheGate(StartResumes startResumes, Map<AbstractCatchupSubscriptionModel, StartAttempt> attempts, GateOnlyStartSubscriptions gate) {
+        try {
+            attempts.keySet().forEach(model -> {
+                // Before those held paused, see subscriptionsOpeningUnderTheClaimAlone
+                startResumes.oweAfterTheTurn(model.subscriptionsOpeningUnderTheClaimAlone());
+                startResumes.oweAfterTheTurn(model.subscriptionsHeldPausedBeneath());
+            });
+        } catch (Throwable e) {
+            // Throwable, since a live model written in Kotlin can throw a checked exception
+            boolean gateRuns = attempts.values().stream().anyMatch(StartAttempt::wasStopped) && gateRuns(gate, e);
+            attempts.forEach((model, attempt) -> model.undoStart(attempt, gateRuns, e));
+            throw e;
+        }
+    }
+
+    // Called once the gate runs, since beginRelaunches lets a replay that a stop left owing a park go on, and that replay
+    // hands over to the live delegate. A parked replay runs again from its own resume after the turn, so its
+    // CatchupListener holds up no other subscription
+    static void oweTheParkedReplays(StartResumes startResumes, AbstractCatchupSubscriptionModel model) {
+        model.beginRelaunches();
+        startResumes.oweAfterTheTurn(model.parkedReplayIds());
     }
 
     /**
@@ -1288,15 +1309,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * a call that threw on a running gate, or whose gate couldn't be read, gives nothing new to resume.
      */
     record GateStart(boolean runsAfter, boolean tookEffect, @Nullable Throwable failure) {
-        // The gate's own failure stays the one thrown, with a later one added to it unless it is the same throwable
-        GateStart withLaterFailure(Throwable later) {
-            if (failure == null) {
-                return new GateStart(runsAfter, tookEffect, later);
-            }
-            addSuppressed(failure, later);
-            return this;
-        }
-
         void throwIfFailed() {
             if (failure != null) {
                 throw AbstractCatchupSubscriptionModel.<RuntimeException>thrownAsItIs(failure);
@@ -1511,9 +1523,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.stopsBegunAtTheTurn = stopsBegun.get();
             this.handedShutdownsReturnedAtTheTurn = handedShutdownsReturned.get();
             for (String subscriptionId : afterTheTurn) {
-                OwedResume owedResume = new OwedResume(subscriptionId, subscribed.get(subscriptionId), models, stopsBegunAtTheTurn);
+                OwedResume owedResume;
+                // Under the monitor a cancel that threw keeps its record under, so the cancel either moves this resume
+                // to the kept record or this resume is made for it
+                synchronized (subscribed) {
+                    owedResume = new OwedResume(subscriptionId, subscribed.get(subscriptionId), models, stopsBegunAtTheTurn);
+                    owedResumes.put(subscriptionId, owedResume);
+                }
                 owed.put(subscriptionId, owedResume);
-                owedResumes.put(subscriptionId, owedResume);
             }
         }
 
@@ -5456,13 +5473,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // a cancel the live delegate's cancel made for the same id on this thread went through.
                 Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls());
                 Subscribed now;
+                @Nullable OwedResume owedSince;
                 synchronized (subscribed) {
                     now = subscribed.compute(subscriptionId, (id, was) -> was == null || was == made ? kept : was);
+                    // The resume a start(true) owes when its turn ended while the cancel ran, made for the record the
+                    // cancel began with. Read under the monitor turnEnds puts it under, so that resume is either found
+                    // here or made for the kept record
+                    owedSince = owedResumes.get(subscriptionId);
                 }
                 if (now == kept) {
                     current.kept = kept;
                     if (owed != null) {
                         owed.keptAs(made, kept);
+                    }
+                    if (owedSince != null && owedSince != owed) {
+                        owedSince.keptAs(made, kept);
                     }
                 }
             }
