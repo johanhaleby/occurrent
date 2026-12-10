@@ -54,7 +54,10 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    A model names the token after a pause too, when the resume, at a fixed or a dynamic position, opens the change
    stream at that time again, as a resume at a catch-up's position does. The model compares the position it would
    report with the time by the operation time the change stream opens at, since a resume opens at a `StartAt` of its own
-   and can hold the time as a string instead of a `MongoOperationTimeCheckpoint`. It drops the record once a document
+   and can hold the time as a string instead of a `MongoOperationTimeCheckpoint`. Decoding a custom `Checkpoint` calls
+   its `asString()`, which is application code that can wait on a lock a pausing thread holds. So the model decodes the
+   position while it prepares the change stream, before it takes the lock of the run, and compares two operation times
+   under the lock. It drops the record once a document
    or a position no document matched moves the subscription on, once a restart after a loss of history moves it to the
    present, and once the change stream opens at any other position.
 

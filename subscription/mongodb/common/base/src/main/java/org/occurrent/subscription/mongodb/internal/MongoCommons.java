@@ -1185,8 +1185,16 @@ public class MongoCommons {
      * opened, as {@code tracked}, before {@link MongoCommons#recordWhereItOpened(OpenedAt, BiPredicate)} replaced a
      * dynamic one. A model keeps one for each opening, so a loss of history can tell whether the
      * position it lost is the one the stream opened at.
+     * <p>
+     * {@code openingTime} is the operation time the change stream opens at, or {@code null} when it opens at a resume
+     * token, at the present, or at a position that doesn't decode. Building an {@code OpenedAt} decodes it, which for a
+     * custom {@link Checkpoint} calls the caller's {@code asString()}. So a model builds it where it prepares the
+     * change stream, before it takes the lock that {@link #openedWhereItFellBack(FellBack, OpenedAt)} runs under.
      */
-    public record OpenedAt(StartAt openingPosition, StartAt tracked) {
+    public record OpenedAt(StartAt openingPosition, StartAt tracked, @Nullable BsonTimestamp openingTime) {
+        public OpenedAt(StartAt openingPosition, StartAt tracked) {
+            this(openingPosition, tracked, operationTimeOf(openingPosition));
+        }
     }
 
     /**
@@ -1227,9 +1235,12 @@ public class MongoCommons {
      * Whether the change stream that opened as {@code openedAt} records opened at the time a resume token MongoDB refused
      * moved the subscription to, as {@code fellBack} records. A model drops {@code fellBack} when it did not, since a
      * loss of history from then on is the loss of the position the stream opened at.
+     * <p>
+     * Compares two operation times that were decoded before this call, so it runs none of the caller's code and a
+     * model can call it under a lock.
      */
     public static boolean openedWhereItFellBack(FellBack fellBack, OpenedAt openedAt) {
-        return openedAt.openingPosition() instanceof StartAtCheckpoint position && fellBack.isAt(position.checkpoint);
+        return fellBack.toTime() != null && fellBack.toTime().equals(openedAt.openingTime());
     }
 
     /**
@@ -1239,19 +1250,20 @@ public class MongoCommons {
      * token, see {@link #resumeTokenItOpenedAt(StartAt, OpenedAt)}.
      */
     public static FellBack fellBack(StartAt current, OpenedAt openedAt, StartAt to) {
-        return new FellBack(to, requireNonNull(lostFrom(current, openedAt), "A position that holds a resume token is a checkpoint"));
+        return new FellBack(to, requireNonNull(lostFrom(current, openedAt), "A position that holds a resume token is a checkpoint"), operationTimeOf(to));
     }
 
     /**
      * The time {@code to} a subscription moved to after MongoDB refused the resume token it opened at, and the checkpoint
-     * {@code from} it opened at, see {@link #lostFrom(StartAt, OpenedAt, FellBack)}.
+     * {@code from} it opened at, see {@link #lostFrom(StartAt, OpenedAt, FellBack)}. {@code toTime} is the operation
+     * time {@code to} opens a change stream at, decoded when the record is made.
      */
-    public record FellBack(StartAt to, Checkpoint from) {
+    public record FellBack(StartAt to, Checkpoint from, @Nullable BsonTimestamp toTime) {
         // By the operation time a change stream opens at, since a resume opens at a position of its own, and the same
-        // time can be a MongoOperationTimeCheckpoint or a string
+        // time can be a MongoOperationTimeCheckpoint or a string. Decodes position, which for a custom checkpoint is
+        // the caller's code, so not under a lock
         private boolean isAt(@Nullable Checkpoint position) {
-            BsonTimestamp fellBackTime = operationTimeOf(to);
-            return fellBackTime != null && position != null && fellBackTime.equals(operationTimeOf(StartAt.checkpoint(position)));
+            return toTime != null && position != null && toTime.equals(operationTimeOf(StartAt.checkpoint(position)));
         }
     }
 

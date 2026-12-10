@@ -99,6 +99,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -751,6 +752,78 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
+    }
+
+    @Test
+    void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        // Given a started subscription at a token of another collection, and a checkpoint that holds the time inside the token
+        // and, like application code that waits on a lock, waits on a latch the test holds when a thread that holds the run lock asks it for its string
+        String subscriptionId = "paused-while-a-resume-compares-a-checkpoint-that-waits";
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        CountDownLatch theLockTheApplicationWaitsOn = new CountDownLatch(1);
+        CheckpointThatWaitsOnALock timeThatWaits = new CheckpointThatWaitsOnALock(OperationTimeLiveStart.format(requireNonNull(MongoCommons.clusterTimeOf(ofAnotherCollection))), theLockTheApplicationWaitsOn);
+        assertThat(timeThatWaits).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
+        waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
+        // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
+        // An error that is neither 280 nor 286, so the reopens fail before they read anything and the position stays the time inside the token
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
+        // The server cannot find the token, so the subscription falls back to the time inside it, and a pause keeps that fall back
+        write(nameDefined());
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(commands.failed("aggregate")).as("reopens at the time inside the token the server failed").isNotEmpty()
+                .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
+        subscriptionModel.pauseSubscription(subscriptionId);
+        FailPoint.off(mongoClient);
+        timeThatWaits.waitOnTheLockFromNowOn();
+        try {
+            // When the subscription is resumed at the checkpoint, and is paused again while the reopen compares it with the time it fell back to
+            Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeThatWaits));
+            CompletableFuture<Boolean> reopened = CompletableFuture.supplyAsync(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)).block());
+            // Until the checkpoint is asked for its string by the thread that holds the run lock, or the reopen is over without it
+            await().atMost(15, SECONDS).until(() -> timeThatWaits.askedWhileTheRunLockWasHeld() || reopened.isDone());
+            CompletableFuture<Void> paused = CompletableFuture.runAsync(() -> subscriptionModel.pauseSubscription(subscriptionId));
+
+            // Then the pause returns, and no thread that holds the run lock asked the checkpoint for its string
+            assertAll(
+                    () -> assertThat(paused).as("the pause returns while the resume's reopen compares the checkpoint with the time the subscription fell back to").succeedsWithin(Duration.ofSeconds(5)),
+                    () -> assertThat(timeThatWaits.askedWhileTheRunLockWasHeld()).as("the checkpoint was asked for its string by a thread that holds the run lock").isFalse());
+        } finally {
+            theLockTheApplicationWaitsOn.countDown();
+        }
+    }
+
+    // Application code that waits on a lock when a thread that holds the run lock of a subscription asks it for its string
+    private static final class CheckpointThatWaitsOnALock implements Checkpoint {
+        private final String time;
+        private final CountDownLatch theLockItWaitsOn;
+        private volatile boolean waitingOnTheLock;
+        private volatile boolean askedWhileTheRunLockWasHeld;
+
+        CheckpointThatWaitsOnALock(String time, CountDownLatch theLockItWaitsOn) {
+            this.time = time;
+            this.theLockItWaitsOn = theLockItWaitsOn;
+        }
+
+        void waitOnTheLockFromNowOn() {
+            waitingOnTheLock = true;
+        }
+
+        boolean askedWhileTheRunLockWasHeld() {
+            return askedWhileTheRunLockWasHeld;
+        }
+
+        @Override
+        public String asString() {
+            if (waitingOnTheLock && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().endsWith("$InternalSubscription") && frame.getMethodName().equals("changeStreamOpened")))) {
+                askedWhileTheRunLockWasHeld = true;
+                try {
+                    theLockItWaitsOn.await(30, SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return time;
+        }
     }
 
     @Test
