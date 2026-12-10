@@ -85,7 +85,8 @@ catch-up in the replay came after the last stop. A `goLive()` asked for from a f
 The handover runs the asks in the order they were made, from any thread, so a `goLive()` asked after a `catchUp()`
 runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. An ask whose
 fold has not returned holds up the asks behind it for up to 10 seconds, the same bound as `LIFECYCLE_WAIT`, and then
-the ones whose folds have returned are given up and logged. A `catchUp()` on another thread waits for the replay before it to
+the ones whose folds have returned are given up and logged. A stop or a failure that refuses such an ask takes it off
+the queue at once, so it holds up nothing. A `catchUp()` on another thread waits for the replay before it to
 end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
 own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up

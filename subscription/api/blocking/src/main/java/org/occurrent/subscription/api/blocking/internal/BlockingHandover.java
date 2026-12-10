@@ -381,6 +381,13 @@ public final class BlockingHandover<T, K> {
     // or a failure came after is refused there. Once taken off, a stop reaches the run the way keepReplaying() does,
     // see StopBound, and a throw after a stop that came after every ask the run answers records no failure, see the
     // catch block of catchUpNow(..) and endsAsStopUnderLock(..).
+    //
+    // Three rules hold for the queue. A throw, a stop and a caught-up answer are decided only for the asks the last
+    // marker lookup ran for, so an ask made ready during that lookup waits for a lookup of its own. A replay still
+    // takes the asks made ready before it starts, since it reads their history from the newest source. A refused ask is
+    // removed from the queue wherever it is, ready or not, unless a run already chose it, so a refused ask whose fold
+    // still runs holds up nothing behind it. Whatever refuses an ask wakes the runner, so a runner waiting for the
+    // front ask looks again at once.
     private @Nullable AskedCatchUp<T> askedByOwnCode = null;
     // The failure a catch-up decided on and records once the drain after it ends. Written in the lock section that
     // decides it, so an ask made during that drain is made against it, see failureGenerationUnderLock().
@@ -816,6 +823,8 @@ public final class BlockingHandover<T, K> {
             if (!live && catchUpsInProgress == 0) {
                 stopUnderLock();
             }
+            // Refuses every ask made before it, so a runner waiting for the front ask looks again
+            lock.notifyAll();
         }
     }
 
@@ -898,14 +907,17 @@ public final class BlockingHandover<T, K> {
      * {@link #goLive()}, or the first call whose code has not returned. So a call on another thread can return before
      * the replay has run. That replay keeps replaying while the {@link Source} of any call it stands for answers
      * {@link Source#keepReplaying()} with {@code true} and no {@link #stopIfNotCatchingUp()} came after that call, and
-     * makes every other call on the source of the last call it answers.
+     * makes every other call on the source of the last call it answers. A run that finds the history caught up answers
+     * only the calls it read the marker for, and a call whose code returned during that read waits for a read of its
+     * own.
      * <p>
      * A call whose code has not returned holds up every call made after it on this handover, and no other handover. The
      * virtual thread started for those calls waits up to 10 seconds for that code to return. Then it gives up every
      * call behind it whose code has returned and logs an error. None of those calls runs and no failure is recorded,
      * so a later {@code catchUp} or {@link #goLive()} asks again. So a fold that makes a call and then waits for a call
      * made after it on another thread waits 10 seconds, and that other call is then given up without running. The call whose code
-     * had not returned runs once that code returns.
+     * had not returned runs once that code returns. A refused call, as described below, holds up nothing, even while its
+     * code has not returned.
      * <p>
      * A call is refused when a {@link #stopIfNotCatchingUp()} comes after the call and before its replay starts, when a
      * failed catch-up on this handover comes after the call and before its replay takes its turn, or, when the history
@@ -1161,7 +1173,9 @@ public final class BlockingHandover<T, K> {
                             failedWhileWaiting = latestFailure.cause();
                         }
                     }
-                    if (asked != null && (source = answerEligibleAsksUnderLock(asked, kind)) == null) {
+                    // Only the asks the marker was read for, so an ask made ready during that read is not answered as
+                    // caught up before its own marker is read
+                    if (asked != null && (source = answerEligibleAsksUnderLock(asked, kind, false)) == null) {
                         // Refused without a report, the same as a replay whose every ask was refused. Taken off in the
                         // lock section that claims the drain, so no stop or failure falls between the two.
                         return CatchUpOutcome.STOPPED;
@@ -1245,7 +1259,7 @@ public final class BlockingHandover<T, K> {
                     // caller was told to stop using. A caller that asks for a catch-up on a handover that had already
                     // failed still gets one, which is what it asked for.
                     alreadyFailed = catchUpFailure;
-                } else if (asked != null && (answering = answerEligibleAsksUnderLock(asked, kind)) == null) {
+                } else if (asked != null && (answering = answerEligibleAsksUnderLock(asked, kind, true)) == null) {
                     // Refused without a report, the same as before this call started.
                     everyAskRefused = true;
                     if (catchUpFailure != null) {
@@ -1260,8 +1274,9 @@ public final class BlockingHandover<T, K> {
                     }
                 } else {
                     if (answering != null) {
-                        // The source the marker is read again with. The asks stay on the queue until that read has
-                        // returned, see the lock section after it
+                        // The source the marker is read again with, and the asks it is read for, the ones made ready
+                        // since the first read included. They stay on the queue until that read has returned, see the
+                        // lock section after it
                         asked.answered = 0;
                         source = answering;
                     }
@@ -1307,8 +1322,9 @@ public final class BlockingHandover<T, K> {
             boolean everyAskRefusedUnderTurn = false;
             boolean goLiveAfterRefusal = false;
             synchronized (lock) {
-                // The asks are taken off the queue here, so a stop or a failure up to this point refuses them
-                Source<T> taken = asked == null ? source : answerEligibleAsksUnderLock(asked, kind);
+                // The asks are taken off the queue here, so a stop or a failure up to this point refuses them. A
+                // replay also takes an ask made ready since the marker was read, and a caught-up answer does not
+                Source<T> taken = asked == null ? source : answerEligibleAsksUnderLock(asked, kind, !caughtUpUnderTurn);
                 if (taken == null) {
                     // Refused while the marker was read again. Ends the way a stopped replay ends, without starting
                     // one. A handover that was not live is stopped by the last catch-up to return.
@@ -1455,18 +1471,22 @@ public final class BlockingHandover<T, K> {
             boolean endsAsStop = false;
             synchronized (lock) {
                 if (asked != null && !failedOnInterrupt && drain == null) {
-                    // A run that threw before it took its asks off the queue, in its marker lookup say, takes them off
-                    // here, so they are decided now. Once taken off, only a stop after every one of them makes the
-                    // throw a stop. A drain that throws has decided this already, in the lock section that ended it
+                    // A run that threw before it took its asks off the queue, in its marker lookup say, takes off the
+                    // ones it chose that are still eligible, so the throw ends as a stop when none is left, and an ask
+                    // made ready during the lookup waits for a lookup of its own. Once taken off, only a stop after
+                    // every one of them makes the throw a stop. A drain that throws has decided this already, in the
+                    // lock section that ended it
                     if (asked.answered == 0) {
-                        answerEligibleAsksUnderLock(asked, kind);
+                        answerEligibleAsksUnderLock(asked, kind, false);
                     }
                     endsAsStop = everyAnsweredAskStoppedUnderLock(asked);
                 }
                 if (!failedOnInterrupt && !endsAsStop && !refusedForAnotherFailure && !failureRecorded) {
                     // Decided here, though recorded once the drain below ends, so an ask made meanwhile is decided
-                    // against this failure rather than refused for it
+                    // against this failure rather than refused for it. Refuses every ask made before it, so a runner
+                    // waiting for the front ask looks again
                     failureDecided = new RecordedFailure(e);
+                    lock.notifyAll();
                 }
                 // Only the call holding the replay turn owns the replay state. One that failed before taking it, its
                 // marker lookup say, would otherwise drain or clear the state of a replay another call is running.
@@ -1897,9 +1917,9 @@ public final class BlockingHandover<T, K> {
                 if (front != null) {
                     // The marker is read with the source the replay and the marker write use, the one of the last ask
                     // the run answers, rather than the front ask's own. That read can ask again, and an ask made by
-                    // the front ask's source would replay a second time. The asks stay on the queue until the run
-                    // takes the replay turn or claims the drain
-                    answering = answerEligibleAsksUnderLock(asked, front.kind());
+                    // the front ask's source would replay a second time. The asks stay on the queue until the run takes
+                    // the replay turn or claims the drain
+                    answering = answerEligibleAsksUnderLock(asked, front.kind(), true);
                     asked.answered = 0;
                 }
             }
@@ -1949,10 +1969,9 @@ public final class BlockingHandover<T, K> {
     private @Nullable Ask<T> awaitReadyFrontUnderLock(AskedCatchUp<T> asked, boolean mayWait) {
         long deadline = System.nanoTime() + ASK_WAIT.toNanos();
         while (true) {
-            // Refused asks are dropped before they reach the run, see everyAskRefusedUnderLock(..)
-            while (!asked.asks.isEmpty() && !asked.notReady.contains(asked.asks.get(0)) && !eligibleUnderLock(asked.asks.get(0))) {
-                asked.asks.remove(0);
-            }
+            // Refused asks are dropped before they reach the run, ready or not, so the counts below are of asks still
+            // to run, see everyAskRefusedUnderLock(..)
+            dropRefusedAsksUnderLock(asked);
             if (asked.asks.isEmpty()) {
                 askedByOwnCode = null;
                 return null;
@@ -1994,38 +2013,54 @@ public final class BlockingHandover<T, K> {
         }
     }
 
-    // Assumes lock is held. Drops the refused asks at the front and answers whether no ask of the kind is left to take,
+    // Assumes lock is held. Drops the refused asks the run chose and answers whether no ask of the kind is left to take,
     // without taking any, so the run ends before it takes live away or the replay turn. Dropping an ask before it is
     // taken off changes no answer, because a refusal is final. stopsAsked only grows, and the failure generation is
     // a new RecordedFailure for each failure and never goes back to an earlier one, so an ask a stop or a failure came
     // after is refused at every later moment too.
     private boolean everyAskRefusedUnderLock(AskedCatchUp<T> asked, AskKind kind) {
-        boolean refused = answerEligibleAsksUnderLock(asked, kind) == null;
+        boolean refused = answerEligibleAsksUnderLock(asked, kind, false) == null;
         asked.answered = 0;
         return refused;
+    }
+
+    // Assumes lock is held. Drops every refused ask after the ones a run chose, ready or not, since a refusal is final
+    // and a refused ask never runs, whether its code has returned or not. Only after them, since chosen and answered
+    // count asks from the first.
+    private void dropRefusedAsksUnderLock(AskedCatchUp<T> asked) {
+        Iterator<Ask<T>> waiting = asked.asks.subList(asked.chosen, asked.asks.size()).iterator();
+        while (waiting.hasNext()) {
+            Ask<T> ask = waiting.next();
+            if (!eligibleUnderLock(ask)) {
+                waiting.remove();
+                asked.notReady.remove(ask);
+            }
+        }
     }
 
     // Where an ask is decided against the stops and the failure generation, as it is taken off the queue. Drops
     // every refused ask from the front on, answers the eligible asks of the kind up to the first one of another kind or
     // the first one not ready, and returns one source for all of them. Null when none is left. A go-live, the drain
-    // after a marker found, the replay and its drain all act through that source.
-    private @Nullable Source<T> answerEligibleAsksUnderLock(AskedCatchUp<T> asked, AskKind kind) {
+    // after a marker found, the replay and its drain all act through that source. With takeReady it looks at every
+    // ask, otherwise only at the chosen ones, and the asks it answers are the chosen ones after it.
+    private @Nullable Source<T> answerEligibleAsksUnderLock(AskedCatchUp<T> asked, AskKind kind, boolean takeReady) {
         asked.answered = 0;
+        int end = takeReady ? asked.asks.size() : asked.chosen;
         List<Source<T>> sources = new ArrayList<>();
-        while (asked.answered < asked.asks.size()) {
+        while (asked.answered < end) {
             Ask<T> ask = asked.asks.get(asked.answered);
-            if (asked.notReady.contains(ask)) {
-                break;
-            }
             if (!eligibleUnderLock(ask)) {
                 asked.asks.remove(asked.answered);
-            } else if (ask.kind() == kind) {
+                asked.notReady.remove(ask);
+                end--;
+            } else if (!asked.notReady.contains(ask) && ask.kind() == kind) {
                 sources.add(new StopBound(ask));
                 asked.answered++;
             } else {
                 break;
             }
         }
+        asked.chosen = asked.answered;
         if (sources.isEmpty()) {
             return null;
         }
@@ -2080,6 +2115,7 @@ public final class BlockingHandover<T, K> {
                 asked.asks.subList(0, Math.min(asked.answered, asked.asks.size())).clear();
             }
             asked.answered = 0;
+            asked.chosen = 0;
             if (askedByOwnCode == asked && asked.asks.isEmpty()) {
                 askedByOwnCode = null;
             }
@@ -2687,6 +2723,9 @@ public final class BlockingHandover<T, K> {
         private final Set<Ask<T>> notReady = Collections.newSetFromMap(new IdentityHashMap<>());
         // Guarded by lock. How many asks, from the first, the run on askedOn answers.
         private int answered;
+        // Guarded by lock. How many asks, from the first, the last marker lookup of the run on askedOn ran for, the
+        // only ones a throw, a stop or a caught-up answer decides for. Never fewer than answered.
+        private int chosen;
         // Guarded by lock. Set by the run on askedOn when an interrupt keeps it from waiting, for the front ask or before
         // its replay takes its turn, and cleared by that run once it has given up its asks.
         private boolean gaveUp;

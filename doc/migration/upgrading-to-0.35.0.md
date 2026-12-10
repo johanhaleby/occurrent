@@ -6017,7 +6017,8 @@ A call from code outside every feed, such as the startup code that runs `catchUp
   target goes live.
 - A call whose fold has not returned holds up the calls made after it on that target, and on no other feed, for up to
   10 seconds. Then the calls behind it whose folds have returned are given up without running and logged at `ERROR`.
-  The call whose fold had not returned runs once that fold returns.
+  The call whose fold had not returned runs once that fold returns. A call that a `stopCatchUp()` or a failed catch-up
+  has ended holds up nothing, even while its fold runs.
 
 ### What to do
 
@@ -6026,7 +6027,8 @@ know when the target is live, check `isReadyForLiveDelivery()` on its `DomainEve
 catch-up failed, check `refusesPermanently()`.
 
 Don't wait in a fold for a catch-up that a fold on another thread asked for on the same target. When your fold asked
-for one on that target earlier, the other call runs only after your fold returns, and it is given up after 10 seconds.
+for one on that target earlier, the other call runs only after your fold returns, or once a `stopCatchUp()` made
+between the two calls has ended your fold's call. Otherwise it is given up after 10 seconds.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
 fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
