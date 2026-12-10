@@ -272,7 +272,24 @@ public final class DcbTokenProvenance {
         }
     }
 
-    private static final String EXECUTOR_TO_USE = "Use an executor that opens a transaction on the event store's database with ReadConcern.SNAPSHOT and WriteConcern.MAJORITY, such as a SpringTransactionExecutor "
+    /**
+     * Throws unless the Spring template of the store runs its commands in the transaction a synchronous dispatch runs in.
+     * A synchronous handler may write a projection through that template, and on {@code SessionSynchronization.NEVER} the
+     * write runs in no session, so it stays when the handler or a later one throws and the append rolls back. The store's
+     * own commands run in the transaction either way.
+     *
+     * @param templateRunsInTransaction whether a command through the store's template runs in the session of the
+     *                                  transaction in force on the store's database
+     * @throws IllegalStateException if it doesn't
+     */
+    public static void requireTemplateInTransactionForSynchronousDispatch(boolean templateRunsInTransaction) {
+        if (!templateRunsInTransaction) {
+            throw new IllegalStateException("The event store's template runs its commands in no session, as on SessionSynchronization.NEVER, so a synchronous handler that writes through it would write outside the append's transaction "
+                    + "and its write would stay when the append rolls back. The store sets its template to SessionSynchronization.ALWAYS when it's created, so leave it there.");
+        }
+    }
+
+    private static final String EXECUTOR_TO_USE ="Use an executor that opens a transaction on the event store's database with ReadConcern.SNAPSHOT and WriteConcern.MAJORITY, such as a SpringTransactionExecutor "
             + "or a SpringReactiveTransactionExecutor on a transaction manager with those options called outside any transaction, or a NativeMongoTransactionExecutor called with no ClientSession bound.";
 
     /**

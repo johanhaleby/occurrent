@@ -55,6 +55,7 @@ import org.occurrent.subscription.synchronous.blocking.SynchronousSubscriptionMo
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -482,12 +483,13 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     }
 
     @Test
-    void a_failing_synchronous_handler_rolls_the_append_back_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
+    void a_command_is_refused_before_anything_is_written_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
         AtomicInteger handlerRuns = new AtomicInteger();
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
                 .synchronousSubscriptions(new Reacts(() -> {
                     handlerRuns.incrementAndGet();
+                    mongoTemplate.getCollection(SIDE_EFFECT_COLLECTION).insertOne(new Document("projected", true));
                     throw new IllegalArgumentException("handler failed");
                 }))
                 .transactionExecutor(new SpringTransactionExecutor(transactionManager))
@@ -501,9 +503,65 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
             mongoTemplate.setSessionSynchronization(SessionSynchronization.ALWAYS);
         }
 
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+        assertThat(sideEffects()).as("[projection documents]").isZero();
+    }
+
+    @Test
+    void a_command_is_refused_before_anything_is_written_when_the_stores_template_is_a_class_proxy_of_a_template_set_to_session_synchronization_never_after_the_store_is_created_on_a_dcb_boundary() {
+        MongoTemplate target = new MongoTemplate(transactionManager.getDatabaseFactory());
+        ProxyFactory proxyFactory = new ProxyFactory(target);
+        proxyFactory.setProxyTargetClass(true);
+        MongoTemplate proxy = (MongoTemplate) proxyFactory.getProxy();
+        SpringMongoEventStore storeOnProxy = new SpringMongoEventStore(proxy, new EventStoreConfig.Builder()
+                .eventStoreCollectionName("events")
+                .transactionConfig(transactionManager)
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM, DCB)
+                .build());
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(storeOnProxy, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    proxy.getCollection(SIDE_EFFECT_COLLECTION).insertOne(new Document("projected", true));
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+        target.setSessionSynchronization(SessionSynchronization.NEVER);
+
+        Throwable thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
+
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+        assertThat(sideEffects()).as("[projection documents]").isZero();
+    }
+
+    @Test
+    void a_failing_synchronous_handler_rolls_back_both_the_append_and_the_projection_it_wrote_through_the_shared_template_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    mongoTemplate.getCollection(SIDE_EFFECT_COLLECTION).insertOne(new Document("projected", true));
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+
+        Throwable thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
+
         assertThat(thrown).as("[exception reaching the caller]").hasStackTraceContaining("handler failed");
         assertThat(handlerRuns.get()).as("[handler runs]").isEqualTo(1);
         assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+        assertThat(sideEffects()).as("[projection documents]").isZero();
     }
 
     // A distinct factory instance over the same client and database as the store's

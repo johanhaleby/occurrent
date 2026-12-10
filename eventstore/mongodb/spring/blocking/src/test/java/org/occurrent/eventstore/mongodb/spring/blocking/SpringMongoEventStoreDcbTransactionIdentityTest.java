@@ -27,7 +27,9 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandSucceededEvent;
+import com.mongodb.client.MongoCollection;
 import io.cloudevents.CloudEvent;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -40,14 +42,17 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.tck.ConformanceEvents;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.data.mapping.callback.EntityCallbacks;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.mapping.event.BeforeSaveCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -64,6 +69,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -449,6 +455,30 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
         assertThat(idsOf(store.read(DcbCriteria.all()).events())).containsExactly("accepted");
     }
 
+    @Test
+    void a_before_save_callback_registered_on_the_stores_template_adds_its_field_to_the_event_a_dcb_append_stores_and_to_the_one_a_stream_write_stores() {
+        SpringMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FieldAddingCallback()));
+
+        storeOnCallbackTemplate.write("stream", List.of(ConformanceEvents.event("written", DEPOSITED)));
+        storeOnCallbackTemplate.append(List.of(taggedEventWithId("unconditional", DEPOSITED, ACCOUNT_A)));
+        DcbConsistencyToken token = storeOnCallbackTemplate.read(BOUNDARY_B).consistencyToken();
+        storeOnCallbackTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_B)), failIfEventsMatch(token));
+
+        assertThat(storedEvent("written").get(FieldAddingCallback.FIELD)).as("The callback fires on the stream write path, so it is wired and matches the document type").isEqualTo(FieldAddingCallback.VALUE);
+        assertThat(storedEvent("unconditional").get(FieldAddingCallback.FIELD)).as("An unconditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
+        assertThat(storedEvent("conditional").get(FieldAddingCallback.FIELD)).as("A conditional DCB append runs the callback").isEqualTo(FieldAddingCallback.VALUE);
+    }
+
+    @Test
+    void a_dcb_append_fails_with_the_exception_of_a_before_save_callback_that_throws_and_stores_no_event() {
+        SpringMongoEventStore storeOnCallbackTemplate = storeOn(templateWith(new FailingCallback()));
+
+        Throwable thrown = catchThrowable(() -> storeOnCallbackTemplate.append(List.of(taggedEventWithId("refused", DEPOSITED, ACCOUNT_A))));
+
+        assertThat(thrown).as("The callback's failure reaches the caller").hasStackTraceContaining("callback failed");
+        assertThat(eventsCollection().countDocuments()).as("A failed append stores nothing").isZero();
+    }
+
     private void committing(Runnable body) {
         callersTransaction.executeWithoutResult(status -> body.run());
     }
@@ -458,6 +488,42 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
             status.setRollbackOnly();
             body.run();
         });
+    }
+
+    private MongoTemplate templateWith(BeforeSaveCallback<Document> callback) {
+        MongoTemplate template = new MongoTemplate(databaseFactory);
+        template.setEntityCallbacks(EntityCallbacks.create(callback));
+        return template;
+    }
+
+    private SpringMongoEventStore storeOn(MongoTemplate template) {
+        return new SpringMongoEventStore(template, config("events", new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+    }
+
+    private MongoCollection<Document> eventsCollection() {
+        return databaseFactory.getMongoDatabase().getCollection("events");
+    }
+
+    private Document storedEvent(String id) {
+        return requireNonNull(eventsCollection().find(new Document("id", id)).first());
+    }
+
+    private static final class FieldAddingCallback implements BeforeSaveCallback<Document> {
+        static final String FIELD = "addedByCallback";
+        static final String VALUE = "yes";
+
+        @Override
+        public Document onBeforeSave(Document entity, Document document, String collection) {
+            document.put(FIELD, VALUE);
+            return entity;
+        }
+    }
+
+    private static final class FailingCallback implements BeforeSaveCallback<Document> {
+        @Override
+        public Document onBeforeSave(Document entity, Document document, String collection) {
+            throw new IllegalStateException("callback failed");
+        }
     }
 
     private long counter() {
