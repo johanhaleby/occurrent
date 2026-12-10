@@ -60,18 +60,21 @@ change stream position they are copies after.
    Evidence that can't be read is ignored with a warning, and the subscription resumes from the position.
 6. **Lost history.** A replay from position 0 whose live start left the change stream history replays again with a new
    live start and no stored events, since everything is replayed. A replay above 0 is refused as before, see ADR 155.
-7. **Writes of an earlier run.** `ReactorDurableSubscriptionModel` starts a checkpoint write, and reads the stored
-   checkpoint before a subscription of the id starts, only once the writes an earlier run of that id started have
-   ended. That covers a pause, a stop, a resume and a hand-over, so a late write of the old run can't replace the
-   checkpoint, and the stored events, the new run wrote.
+7. **Writes of an earlier run.** `ReactorDurableSubscriptionModel` starts a checkpoint write only once the writes an
+   earlier run of that id started have ended. That covers a pause, a stop, a resume and a hand-over, so a late write of
+   the old run can't replace the checkpoint, and the stored events, the new run wrote. Reading the stored checkpoint
+   doesn't wait for those writes. A new run that reads while one is still under way starts from the checkpoint before
+   it, and can deliver the events after that checkpoint again, which the at-least-once delivery of
+   [ADR 59](0059-projection-annotation.md) allows. No event is lost, and the stored checkpoint doesn't move back.
 
 ## Consequences
 
 * A restart of a named reactor catch-up over MongoDB no longer delivers the reconciled events again, as long as the
   checkpoint holds them. An event dropped by the count or size limit, a checkpoint 0.34.0 wrote, a checkpoint 0.34.0
-  wrote over after a downgrade, and a replay after lost history can still deliver an event twice, which ADR 84 allows.
+  wrote over after a downgrade, a replay after lost history, and a new run that read its checkpoint while a write of
+  the earlier run was under way can still deliver an event twice, which the at-least-once delivery of ADR 59 allows.
 * A checkpoint can be longer than in 0.34.0. A storage of your own stores `asString()` as before.
-* A new run of a subscription waits for a checkpoint write of the earlier run that doesn't end, where 0.34.0 started
-  and the late write could later move the checkpoint back.
+* The checkpoint writes of a new run of a subscription wait for a checkpoint write of the earlier run that doesn't end,
+  where in 0.34.0 the late write could later move the checkpoint back.
 * Before a downgrade to 0.34.0, check that the stored change stream position can still be resumed, since 0.34.0 starts
   from it without the stored events.

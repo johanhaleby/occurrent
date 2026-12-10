@@ -6032,9 +6032,12 @@ Four things change for code that runs on this stack:
 2. **A changed filter or collection.** A subscription that starts from a checkpoint holding such events, stored for
    another event collection or with another filter, fails with an `IllegalArgumentException`. To change either, cancel the
    subscription and subscribe it again from a position that is safe to start from, such as the beginning.
-3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the
-   subscription id reads its checkpoint and writes a new one only once the checkpoint writes of the earlier run have
-   ended. A `CheckpointStorage` whose save never answers now holds up the next run of that id.
+3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the subscription id
+   writes a checkpoint only once the checkpoint writes of the earlier run have ended. A `CheckpointStorage` whose save
+   never answers now holds up the next run of that id. A next run that reads its checkpoint while such a write is
+   under way starts from the checkpoint before it, and can deliver the events after that checkpoint again. Delivery is
+   at-least-once, see [ADR 59](../architecture/decisions/0059-projection-annotation.md), so handle an event you
+   already handled without harm.
 4. **A downgrade.** 0.34.0 reads a checkpoint 0.35.0 wrote as the change stream position alone, and delivers the
    stored events again. Check that the change stream can still resume from that position before you downgrade.
 

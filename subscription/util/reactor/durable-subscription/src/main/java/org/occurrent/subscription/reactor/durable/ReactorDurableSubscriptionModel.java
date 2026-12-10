@@ -643,7 +643,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             positionNow = null;
         } else if (running) {
             takenOverAtTheCall = takeOverPositionDelete(subscriptionId);
-            Mono<Checkpoint> read = writesOfOtherWritersEnded(subscriptionId, null).then(readStoredPosition(subscriptionId, takenOverAtTheCall)).cache();
+            Mono<Checkpoint> read = readStoredPosition(subscriptionId, takenOverAtTheCall).cache();
             storedAtTheCall = new StoredAtTheCall(read, takenOverAtTheCall);
             positionNow = capturePositionUnlessStored(subscriptionId, read, readsAbandoned);
         } else {
@@ -1797,7 +1797,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // twice, so the subscription keeps going.
     private Mono<StartAt> startAtTheCall(String subscriptionId, StartAt startAt, PositionWriter writer, Mono<Checkpoint> seed) {
         TakeOver takeOver = writer.takeOver;
-        Mono<Checkpoint> stored = writesOfOtherWritersEnded(subscriptionId, writer).then(readStoredPosition(subscriptionId, takeOver)).cache();
+        Mono<Checkpoint> stored = readStoredPosition(subscriptionId, takeOver).cache();
         Mono<Checkpoint> wrappedModelAt = seed.cache();
         Mono<Checkpoint> handedOver = stored.switchIfEmpty(wrappedModelAt);
         Mono<Optional<Checkpoint>> startsAgainFrom = stored
@@ -2389,7 +2389,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // checkpoint written back, before the subscription starts, and before resolveFirstCheckpointRace for a
             // registration with positionAtRegistration.
             TakeOver readAfter = storedAtTheCall != null ? storedAtTheCall.takeOver() : writer.takeOver;
-            Mono<Checkpoint> stored = storedAtTheCall != null ? storedAtTheCall.read() : writesOfOtherWritersEnded(subscriptionId, writer).then(readStoredPosition(subscriptionId, readAfter));
+            Mono<Checkpoint> stored = storedAtTheCall != null ? storedAtTheCall.read() : readStoredPosition(subscriptionId, readAfter);
             Mono<Checkpoint> held = readAfter.writtenBack == null ? stored
                     : stored.flatMap(checkpoint -> holdStartPosition(subscriptionId, checkpoint, readAfter, writer));
             final Mono<Checkpoint> startsFrom;
@@ -2617,7 +2617,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 // A write an earlier generation of the id started can still reach the store after this write, and
                 // replace it with an older position or with events this generation has passed. So this write starts
                 // once those have ended, and checks again, since a writer that isn't retired yet can start another,
-                // see ADR 192.
+                // see ADR 192. Reading the stored position doesn't wait for them, so a generation that read while one
+                // was held starts from the older position and can deliver the events after it again, as ADR 59 allows.
                 @Nullable Mono<Void> earlier = writesOfOtherWriters(subscriptionId, writer);
                 if (earlier != null) {
                     return earlier.onErrorComplete().then(reservePositionWrite(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten));
@@ -2654,27 +2655,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // Called under positionLock. When the position writes in flight for the id that writer did not start have all
-    // ended, or null when there are none. A null writer stands for a subscribe that has none yet, for which every one
-    // is another's.
-    private @Nullable Mono<Void> writesOfOtherWriters(String subscriptionId, @Nullable PositionWriter writer) {
+    // ended, or null when there are none
+    private @Nullable Mono<Void> writesOfOtherWriters(String subscriptionId, PositionWriter writer) {
         @Nullable SequencedMap<Mono<Void>, WriteInFlight> inFlight = positionWritesInFlight.get(subscriptionId);
         if (inFlight == null) {
             return null;
         }
         List<Mono<Void>> others = inFlight.entrySet().stream().filter(write -> write.getValue().writer() != writer).map(Map.Entry::getKey).toList();
         return others.isEmpty() ? null : Mono.when(others);
-    }
-
-    // Before storage is asked where a subscription of the id starts, the position writes an earlier generation of it
-    // started have ended, so the read answers what they wrote and none of them replaces it later, see ADR 192
-    private Mono<Void> writesOfOtherWritersEnded(String subscriptionId, @Nullable PositionWriter writer) {
-        return Mono.defer(() -> {
-            @Nullable Mono<Void> earlier;
-            synchronized (positionLock) {
-                earlier = writesOfOtherWriters(subscriptionId, writer);
-            }
-            return earlier == null ? Mono.<Void>empty() : earlier.onErrorComplete();
-        });
     }
 
     // A position write in flight, with the checkpoint it writes, and the writer that started it
