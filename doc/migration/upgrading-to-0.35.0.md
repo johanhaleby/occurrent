@@ -5677,6 +5677,12 @@ For a converter that gives instances of one class different types, give each cla
 stream application service. Events already stored under the class's other types keep those types, so a criterion that
 should read them names them itself, for example with `DcbCriteria.types(..)`.
 
+Changing the type a class is written under needs a rollout order. A criterion built from a class reads only the one type `getCloudEventType` returns for it, and a subscription delivers only the types its criteria or filter name. Say the converter wrote `ClinicianAdded` and the class is now written as `ClinicianRegistered`. A node still on 0.34.0 that names only `ClinicianAdded` doesn't see a `ClinicianRegistered` event in its decision or in its append condition, and a subscription naming only `ClinicianAdded` isn't delivered it.
+
+1. Make every node read both types, in each decider's criteria, for example `DcbCriteria.types("ClinicianAdded", "ClinicianRegistered")`, and in each subscription's filter. Run that version on every node before any node writes the new type.
+2. Switch the writer to the new type.
+3. Drop the old type from the readers once nothing writes it and no query over the history needs it. Events already stored under it keep that type.
+
 A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
 id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
 finds the position it stored under the old id. The fix does not replay the events that subscription missed while its
