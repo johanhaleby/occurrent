@@ -5546,6 +5546,152 @@ class BlockingHandoverTest {
         });
     }
 
+    // A payload nobody waits on that a give-up takes out of the buffer has no other delivery than the replay from the
+    // beginning that follows, which reads it from the store, where a recording source writes nothing down. So the replay
+    // tells its source once, right before it folds the first payload given up, and the source records from there.
+
+    @Test
+    void the_replay_from_the_beginning_tells_its_source_once_before_folding_the_first_payload_held_while_not_running_when_a_payload_fed_without_waiting_overflows_the_buffer() {
+        // Given
+        List<String> delivered = new ArrayList<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(
+                delivered::add, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN);
+        handover.catchUp(source(List.of(), false));
+        handover.holdWhileNotRunning("H1");
+        handover.holdWhileNotRunning("H2");
+        boolean fed = handover.acceptReportingDelivery("F3");
+        FakeSource replaying = source(List.of("E0", "H1", "H2", "F3"), false);
+        List<List<String>> deliveredWhenTold = new ArrayList<>();
+        replaying.onReplayReachedGivenUp = () -> deliveredWhenTold.add(new ArrayList<>(delivered));
+
+        // When
+        boolean caughtUp = handover.catchUp(replaying);
+
+        // Then
+        assertSoftly(softly -> {
+            softly.assertThat(fed).as("whether F3, fed to the full buffer of held payloads, was reported handled").isFalse();
+            softly.assertThat(caughtUp).as("the replay from the beginning that followed the overflow").isTrue();
+            softly.assertThat(handover.isReadyForLiveDelivery()).as("live after that replay").isTrue();
+            softly.assertThat(delivered).as("every payload once, by the replay").containsExactly("E0", "H1", "H2", "F3");
+            softly.assertThat(deliveredWhenTold).as("what had been delivered each time the source was told the replay reached the first payload given up, H1").containsExactly(List.of("E0"));
+        });
+    }
+
+    @Test
+    void a_replay_with_no_payload_given_up_never_tells_its_source_it_reached_one() {
+        // Given
+        List<String> delivered = new ArrayList<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(
+                delivered::add, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN);
+        handover.acceptReportingDelivery("L1");
+        handover.acceptReportingDelivery("L2");
+        FakeSource replaying = source(List.of("E0", "L1", "L2"), false);
+
+        // When
+        boolean caughtUp = handover.catchUp(replaying);
+
+        // Then
+        assertSoftly(softly -> {
+            softly.assertThat(caughtUp).as("the replay whose buffer did not overflow").isTrue();
+            softly.assertThat(delivered).as("delivered").containsExactly("E0", "L1", "L2");
+            softly.assertThat(replaying.replayReachedGivenUpCallCount).as("times the source was told the replay reached a given-up payload").isZero();
+        });
+    }
+
+    @Test
+    void a_payload_held_while_a_replay_runs_with_an_empty_buffer_is_the_one_the_replay_that_follows_tells_its_source_it_reached() throws Exception {
+        // Given
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch foldingR1 = new CountDownLatch(1);
+        CountDownLatch releaseR1 = new CountDownLatch(1);
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            delivered.add(payload);
+            if (payload.equals("R1") && foldingR1.getCount() > 0) {
+                foldingR1.countDown();
+                awaitLatch(releaseR1);
+            }
+        }, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN);
+        FakeSource first = source(List.of("R1"), false);
+        List<List<String>> deliveredWhenTold = new CopyOnWriteArrayList<>();
+        FakeSource second = source(List.of("G1", "G2"), false);
+        second.onReplayReachedGivenUp = () -> deliveredWhenTold.add(new ArrayList<>(delivered));
+        ExecutorService catchUps = Executors.newSingleThreadExecutor(daemonThreads("replaying-catch-up"));
+        try {
+            Future<Boolean> firstCatchUp = catchUps.submit(() -> handover.catchUp(first));
+            awaitLatch(foldingR1);
+            // Nothing is buffered while the replay runs, so G1 is given up alone, and G2 after it
+            handover.holdWhileNotRunning("G1");
+            handover.holdWhileNotRunning("G2");
+            releaseR1.countDown();
+            firstCatchUp.get(5, TimeUnit.SECONDS);
+
+            // When
+            boolean caughtUp = handover.catchUp(second);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(caughtUp).as("the replay from the beginning that followed").isTrue();
+                softly.assertThat(first.replayReachedGivenUpCallCount).as("times the replay that G1 and G2 were held during was told it reached a given-up payload").isZero();
+                softly.assertThat(deliveredWhenTold).as("what had been delivered when the replay that followed was told it reached G1, the first payload given up").containsExactly(List.of("R1"));
+                softly.assertThat(delivered).as("every payload once").containsExactly("R1", "G1", "G2");
+            });
+        } finally {
+            releaseR1.countDown();
+            catchUps.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_held_payload_a_drain_stopped_short_after_a_give_up_did_not_get_to_is_the_first_one_the_replay_after_it_tells_its_source_it_reached() throws Exception {
+        // Given
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveringH1 = new CountDownLatch(1);
+        CountDownLatch releaseH1 = new CountDownLatch(1);
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            delivered.add(payload);
+            if (payload.equals("H1") && deliveringH1.getCount() > 0) {
+                deliveringH1.countDown();
+                awaitLatch(releaseH1);
+            }
+        }, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 2), NOUN);
+        handover.catchUp(source(List.of(), false));
+        handover.holdWhileNotRunning("H1");
+        handover.holdWhileNotRunning("H2");
+        AtomicBoolean keepDraining = new AtomicBoolean(true);
+        FakeSource draining = source(List.of(), false);
+        draining.keepReplayingWhen = keepDraining::get;
+        ExecutorService catchUps = Executors.newSingleThreadExecutor(daemonThreads("draining-catch-up"));
+        try {
+            Future<Boolean> drained = catchUps.submit(() -> handover.catchUp(draining));
+            awaitLatch(deliveringH1);
+            // H3 and H4 fill the buffer the drain emptied, and H5 gives them up, so the stop below cuts the drain short
+            // before H2 after a give-up
+            handover.holdWhileNotRunning("H3");
+            handover.holdWhileNotRunning("H4");
+            handover.holdWhileNotRunning("H5");
+            keepDraining.set(false);
+            releaseH1.countDown();
+            assertThat(drained).as("the drain stopped short after H1").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(false);
+            FakeSource replaying = source(List.of("H1", "H2", "H3", "H4", "H5"), false);
+            List<List<String>> deliveredWhenTold = new ArrayList<>();
+            replaying.onReplayReachedGivenUp = () -> deliveredWhenTold.add(new ArrayList<>(delivered));
+
+            // When
+            boolean caughtUp = handover.catchUp(replaying);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(caughtUp).as("the replay from the beginning that followed").isTrue();
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live after that replay").isTrue();
+                softly.assertThat(deliveredWhenTold).as("what had been delivered when the source was told, once, the replay reached H2, the first payload given up that was fed").containsExactly(List.of("H1"));
+                softly.assertThat(delivered).as("H2 delivered once, by the replay").filteredOn("H2"::equals).hasSize(1);
+            });
+        } finally {
+            releaseH1.countDown();
+            catchUps.shutdownNow();
+        }
+    }
+
     @Test
     void a_waiting_accept_that_finds_the_buffer_full_before_any_replay_is_refused_alone_and_the_replay_that_follows_goes_live() {
         List<String> delivered = new ArrayList<>();
@@ -6011,6 +6157,7 @@ class BlockingHandoverTest {
         private Runnable onReplayAbandoned;
         private Runnable onAlreadyDeliveredByReplay;
         private Runnable onHistoryDone;
+        private Runnable onReplayReachedGivenUp;
         private Runnable onIsAlreadyCaughtUp;
         // Throws on every store read while the thread is interrupted, the way the Mongo driver does.
         private boolean failWhenInterrupted;
@@ -6023,6 +6170,7 @@ class BlockingHandoverTest {
         private int replayStartedCallCount = 0;
         private int replayCompletedCallCount = 0;
         private int replayAbandonedCallCount = 0;
+        private int replayReachedGivenUpCallCount = 0;
         private final List<String> alreadyDeliveredByReplay = new ArrayList<>();
 
         @Override
@@ -6109,6 +6257,14 @@ class BlockingHandoverTest {
             replayCompletedCallCount++;
             if (onReplayCompleted != null) {
                 onReplayCompleted.run();
+            }
+        }
+
+        @Override
+        public void replayReachedGivenUp() {
+            replayReachedGivenUpCallCount++;
+            if (onReplayReachedGivenUp != null) {
+                onReplayReachedGivenUp.run();
             }
         }
 

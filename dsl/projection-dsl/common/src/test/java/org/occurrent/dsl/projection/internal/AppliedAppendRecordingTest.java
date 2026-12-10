@@ -590,6 +590,200 @@ class AppliedAppendRecordingTest {
                 .as("the questions about the other appends did not make this one the oldest").isTrue();
     }
 
+    // The appends a replay applied from the first event the model gave up are the ones it applied as a live delivery
+    // would have, since nothing delivers a given-up event again. The history read records nothing, so they are kept,
+    // and written once it is read.
+    @Test
+    void the_appends_applied_from_the_first_given_up_event_on_are_written_once_the_history_is_read_and_not_before() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId beforeTheGivenUpEvent = AppendId.mint();
+        AppendId firstGivenUp = AppendId.mint();
+        AppendId afterIt = AppendId.mint();
+
+        recording.catchupStarted(episode);
+        recording.applied(metadataWithAppendId(beforeTheGivenUpEvent));
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(firstGivenUp));
+        recording.applied(metadataWithAppendId(afterIt));
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(store.hasApplied(PROJECTION_ID, firstGivenUp)).as("written while the history is still being read").isFalse();
+        assertThat(store.hasApplied(PROJECTION_ID, afterIt)).as("written while the history is still being read").isFalse();
+
+        recording.historyRead(episode);
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(store.hasApplied(PROJECTION_ID, firstGivenUp)).as("the first given-up event's append, once the history is read").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, afterIt)).as("an append applied after it, once the history is read").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, beforeTheGivenUpEvent)).as("an append applied before the first given-up event, which the history read does not record").isFalse();
+    }
+
+    @Test
+    void the_appends_applied_since_the_first_given_up_event_are_written_once() {
+        List<String> writes = new ArrayList<>();
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                writes.add(appendId.toString());
+                delegate.recordApplied(projectionId, appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        });
+        Object episode = new Object();
+        AppendId givenUp = AppendId.mint();
+        AppendId afterIt = AppendId.mint();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(givenUp));
+        recording.applied(metadataWithAppendId(afterIt));
+        recording.historyRead(episode);
+
+        recording.recordAppliedSinceGivenUp(episode);
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(writes).as("writes, in order, of the appends applied since the first given-up event").containsExactly(givenUp.toString(), afterIt.toString());
+    }
+
+    @Test
+    void the_clear_a_catch_up_owes_runs_before_the_appends_applied_since_the_first_given_up_event_are_written() {
+        List<String> clears = new ArrayList<>();
+        AppliedAppendStore store = clearCountingStore(clears, new AtomicBoolean(false));
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId givenUp = AppendId.mint();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(givenUp));
+        recording.historyRead(episode);
+
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(clears).as("clears of the projection's records").hasSize(1);
+        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append of the given-up event, written after that clear rather than wiped by it").isTrue();
+    }
+
+    @Test
+    void a_catch_up_whose_history_never_reached_a_given_up_event_records_nothing_when_asked_to() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object withoutGivenUp = new Object();
+        AppendId history = AppendId.mint();
+        recording.catchupStarted(withoutGivenUp);
+        recording.applied(metadataWithAppendId(history));
+        recording.historyRead(withoutGivenUp);
+
+        recording.recordAppliedSinceGivenUp(withoutGivenUp);
+
+        assertThat(store.hasApplied(PROJECTION_ID, history)).as("an append only the history applied").isFalse();
+        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
+    }
+
+    @Test
+    void a_catch_up_abandoned_after_it_reached_a_given_up_event_writes_nothing() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object abandoned = new Object();
+        AppendId givenUp = AppendId.mint();
+        recording.catchupStarted(abandoned);
+        recording.givenUpEventReached(abandoned);
+        recording.applied(metadataWithAppendId(givenUp));
+
+        recording.historyAbandoned(abandoned);
+        recording.recordAppliedSinceGivenUp(abandoned);
+
+        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append the abandoned history read applied").isFalse();
+        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
+    }
+
+    @Test
+    void a_catch_up_replaced_after_it_reached_a_given_up_event_writes_nothing_for_the_one_that_replaced_it() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object replaced = new Object();
+        Object replacement = new Object();
+        AppendId appliedByTheReplaced = AppendId.mint();
+        recording.catchupStarted(replaced);
+        recording.givenUpEventReached(replaced);
+        recording.applied(metadataWithAppendId(appliedByTheReplaced));
+        recording.catchupStarted(replacement);
+
+        recording.historyRead(replaced);
+        recording.recordAppliedSinceGivenUp(replaced);
+        recording.historyRead(replacement);
+        recording.recordAppliedSinceGivenUp(replacement);
+
+        assertThat(store.hasApplied(PROJECTION_ID, appliedByTheReplaced)).as("an append the replaced catch-up applied after it reached a given-up event").isFalse();
+        assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(recording, store);
+    }
+
+    @Test
+    void a_history_read_that_reaches_the_first_given_up_event_again_keeps_only_what_it_applied_since() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId appliedBeforeItReachedItAgain = AppendId.mint();
+        AppendId appliedSince = AppendId.mint();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(appliedBeforeItReachedItAgain));
+        recording.givenUpEventReached(episode);
+        recording.applied(metadataWithAppendId(appliedSince));
+        recording.historyRead(episode);
+
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(store.hasApplied(PROJECTION_ID, appliedSince)).as("an append applied since the history read reached the event the second time").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, appliedBeforeItReachedItAgain)).as("an append applied before the history read reached the event the second time").isFalse();
+    }
+
+    // Bounded like the appends a replay applied an event of, and the oldest are the ones forgotten, since a wait is more
+    // likely for an append written recently.
+    @Test
+    void more_appends_than_the_bound_applied_since_the_first_given_up_event_forget_the_oldest() {
+        AppliedAppendStore store = AppliedAppendStore.inMemory();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+        List<AppendId> applied = new ArrayList<>();
+        for (int i = 0; i <= CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE; i++) {
+            AppendId appendId = AppendId.mint();
+            applied.add(appendId);
+            recording.applied(metadataWithAppendId(appendId));
+        }
+        recording.historyRead(episode);
+
+        recording.recordAppliedSinceGivenUp(episode);
+
+        assertThat(store.hasApplied(PROJECTION_ID, applied.getFirst())).as("the oldest of %d appends applied since the first given-up event", applied.size()).isFalse();
+        assertThat(applied.subList(1, applied.size())).as("the newest %d of them", applied.size() - 1)
+                .allSatisfy(appendId -> assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue());
+    }
+
+    // Written for a fresh catch-up of the recording that must not have been disturbed by the one before it
+    private static void assertThatTheNextCatchUpThatReachesAGivenUpEventRecordsIt(AppliedAppendRecording recording, AppliedAppendStore store) {
+        Object next = new Object();
+        AppendId givenUp = AppendId.mint();
+        recording.catchupStarted(next);
+        recording.givenUpEventReached(next);
+        recording.applied(metadataWithAppendId(givenUp));
+        recording.historyRead(next);
+        recording.recordAppliedSinceGivenUp(next);
+        assertThat(store.hasApplied(PROJECTION_ID, givenUp)).as("the append of a given-up event the next catch-up reached").isTrue();
+    }
+
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
         return new EventMetadata(Map.of(OccurrentCloudEventExtension.APPEND_ID, appendId.toString()));
     }

@@ -98,6 +98,16 @@ public final class RecordingMaterializedView<E> implements MaterializedView<E>, 
         recording.historyRead(episode);
     }
 
+    @Override
+    public void givenUpEventReached(Object episode) {
+        recording.givenUpEventReached(episode);
+    }
+
+    @Override
+    public void recordAppliedSinceGivenUp(Object episode) {
+        recording.recordAppliedSinceGivenUp(episode);
+    }
+
     // The two overloads are the same fact reaching this view from the two compositions that can produce it. A
     // subscription model holds this as a CatchupListener and has a CloudEvent, a pull feed holds it as a
     // MaterializedView and has whatever metadata the live copy carried (ADR 137). Both record only an append the
