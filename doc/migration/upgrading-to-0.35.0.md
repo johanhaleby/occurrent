@@ -5679,11 +5679,9 @@ should read them names them itself, for example with `DcbCriteria.types(..)`.
 
 Changing the type a class is written under needs a rollout order. A criterion or filter built from a class matches only the types that class maps to today, and a subscription delivers only the types its criteria or filter name. Say the converter wrote `ClinicianAdded` and the class is now written as `ClinicianRegistered`. A node still on 0.34.0 that names only `ClinicianAdded` doesn't see a `ClinicianRegistered` event in its decision or in its append condition, and a subscription naming only `ClinicianAdded` isn't delivered it.
 
-From before any node writes the new type, and for as long as any node can still write the old type or any event of it is stored, every reader adds the new type and keeps matching everything it matched before. It removes nothing. A reader here is a decider's criteria, a subscription's filter or the converter:
+Every decider, subscription and converter reads both types on every node before any node writes the new type, and keeps reading both for as long as any node can still write the old type or any event of it is stored.
 
-- A decider's criteria and a subscription's filter also match the new type.
-- A criterion or filter derived from a class matches only what that class maps to today. Replace it with an explicit one that matches everything the derived one matched, plus the new type, through the same API it uses now, and keep a subscription's current id.
-- The converter turns both types back into a class, since `toDomainEvent` resolves the class from the stored type, with `Class.forName` for a `ReflectionCloudEventTypeMapper.qualified()` mapper.
+Check that each reader can name both types before you rely on this. A Spring `@Subscription`, `@StreamSubscription`, `@SynchronousSubscription` or `@DcbSubscription` can't, since its `eventTypes` take classes and the registrar derives each CloudEvent type from the converter.
 
 Run that on every node, and only then switch the writer to the new type. Decider criteria, subscription filters and the converter keep reading the old type for as long as any node can still write it or any event is stored under it, because a decision, an append condition or a replay reads those events. Once any node has written the new type, roll back only to a release that still matches and decodes both types, since a release that reads only the old type skips the events stored under the new one.
 
