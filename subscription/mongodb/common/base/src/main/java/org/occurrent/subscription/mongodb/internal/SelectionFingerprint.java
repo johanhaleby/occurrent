@@ -16,18 +16,15 @@
 
 package org.occurrent.subscription.mongodb.internal;
 
-import com.mongodb.MongoClientSettings;
 import org.bson.BsonArray;
 import org.bson.BsonBinaryReader;
 import org.bson.BsonBinaryWriter;
 import org.bson.BsonDocument;
 import org.bson.BsonValue;
 import org.bson.Document;
-import org.bson.UuidRepresentation;
 import org.bson.codecs.BsonDocumentCodec;
 import org.bson.codecs.DecoderContext;
 import org.bson.codecs.EncoderContext;
-import org.bson.codecs.configuration.CodecRegistries;
 import org.bson.codecs.configuration.CodecRegistry;
 import org.bson.io.BasicOutputBuffer;
 import org.jspecify.annotations.NullMarked;
@@ -53,7 +50,8 @@ import static java.util.Objects.requireNonNull;
  * The digest is taken over the BSON encoding of the pipeline, not over its JSON text, since JSON cannot tell a
  * date from a document with the key {@code $date}. Those values and alternatives are ordered by their encoded bytes, the
  * type byte included, and each is kept once. Two pipelines get the same digest exactly when their encodings are equal
- * after that.
+ * after that, and the encoding is the one the collection's codec registry gives, so changing how a client represents a
+ * UUID changes the digest of a pipeline that holds one.
  * <p>
  * Every other part of the pipeline counts as it is, including {@code $expr}, the value a field is compared with, and the
  * order of the fields in a document.
@@ -63,23 +61,22 @@ public final class SelectionFingerprint {
     private static final Set<String> ALTERNATIVES = Set.of("$and", "$or", "$nor");
     private static final Set<String> VALUE_SETS = Set.of("$in", "$nin", "$all");
 
-    // The registry a change stream takes a pipeline with, so a type it accepts, such as Instant, does not stop the fingerprint.
-    // The UUID representation only has to be fixed, not the driver's.
-    private static final CodecRegistry REGISTRY = CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD);
     private static final BsonDocumentCodec BSON_DOCUMENT_CODEC = new BsonDocumentCodec();
 
     private SelectionFingerprint() {
     }
 
     /**
-     * The digest of {@code pipeline} as lowercase hex.
+     * The digest of {@code pipeline} as lowercase hex. {@code registry} is the codec registry of the collection the
+     * change stream watches, which is the one the driver encodes the pipeline with.
      */
-    public static String of(List<Document> pipeline) {
+    public static String of(List<Document> pipeline, CodecRegistry registry) {
         requireNonNull(pipeline, "pipeline cannot be null");
+        requireNonNull(registry, "registry cannot be null");
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             // An encoded stage starts with its length, so the stages cannot run together
-            pipeline.forEach(stage -> digest.update(encode(canonicalStage(toBson(stage)))));
+            pipeline.forEach(stage -> digest.update(encode(canonicalStage(toBson(stage, registry)))));
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is a mandatory algorithm for every Java implementation", e);
@@ -141,10 +138,10 @@ public final class SelectionFingerprint {
         return new BsonArray(List.copyOf(byEncoding.values()));
     }
 
-    private static BsonDocument toBson(Document document) {
+    private static BsonDocument toBson(Document document, CodecRegistry registry) {
         BasicOutputBuffer buffer = new BasicOutputBuffer();
         try (BsonBinaryWriter writer = new BsonBinaryWriter(buffer)) {
-            REGISTRY.get(Document.class).encode(writer, document, EncoderContext.builder().build());
+            registry.get(Document.class).encode(writer, document, EncoderContext.builder().build());
         }
         // Read back into BsonValues, so nothing is left to a lazy wrapper around the Document
         try (BsonBinaryReader reader = new BsonBinaryReader(ByteBuffer.wrap(buffer.toByteArray()))) {

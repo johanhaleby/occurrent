@@ -6031,7 +6031,9 @@ Four things change for code that runs on this stack:
    member, and has to store and read back the whole string.
 2. **A changed filter or collection.** A subscription that starts from a checkpoint holding such events, stored for
    another event collection or with another filter, fails with an `IllegalArgumentException`. To change either, cancel the
-   subscription and subscribe it again from a position that is safe to start from, such as the beginning.
+   subscription and subscribe it again from a position that is safe to start from, such as the beginning. Changing the UUID
+   representation of your MongoDB client counts as changing the filter when the filter holds a `UUID`, since the client then sends
+   it as another binary subtype.
 3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the subscription id
    writes a checkpoint only once the checkpoint writes of the earlier run have ended. A `CheckpointStorage` whose save
    never answers now holds up the next run of that id. A next run that reads its checkpoint while such a write is

@@ -17,10 +17,14 @@
 package org.occurrent.subscription.mongodb.spring.reactor;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.BsonBinarySubType;
+import org.bson.UuidRepresentation;
+import org.bson.types.Binary;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -64,6 +68,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -76,6 +81,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -259,6 +265,38 @@ class ReactorMongoSubscriptionModelAcknowledgedEventsTest {
             assertThat(delivered).as("the events delivered").containsExactly("first", "last");
             assertThat(storedEvidenceLengths.getFirst()).as("the encoded evidence stored for the first event").isPositive().isLessThanOrEqualTo(AcknowledgedEvidence.MAX_ENCODED_LENGTH);
             assertThat(storedEvidenceLengths.getLast()).as("the encoded evidence stored for the last event").isZero();
+        }
+    }
+
+    @Nested
+    class A_filter_with_a_uuid_operand_on_a_java_legacy_client {
+
+        @Test
+        void is_refused_from_the_checkpoint_stored_with_it_when_it_restarts_with_the_same_uuid_as_a_subtype_4_binary() {
+            // Given
+            ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
+            MongoClient legacyClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).uuidRepresentation(UuidRepresentation.JAVA_LEGACY).build());
+            ReactorMongoSubscriptionModel legacyModel = new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(legacyClient, requireNonNull(connectionString.getDatabase())),
+                    "events-" + UUID.randomUUID(), TimeRepresentation.RFC_3339_STRING);
+            try {
+                UUID uuid = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+                ByteBuffer standardOrder = ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
+                SubscriptionFilter storedWith = StreamSubscriptionFilter.filter(Filter.filter("data.id", Condition.in(List.of(uuid))));
+                SubscriptionFilter restartedWith = StreamSubscriptionFilter.filter(Filter.filter("data.id", Condition.in(List.of(new Binary(BsonBinarySubType.UUID_STANDARD, standardOrder.array())))));
+                Checkpoint beforeTheEvents = requireNonNull(legacyModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+                AcknowledgedEvidence evidence = AcknowledgedEvidence.none(legacyModel.acknowledgementScope(SUBSCRIPTION_ID, "stream", storedWith)).with(Key.of(event("b")), 10);
+                StartAt readByADurableSubscription = GoverningCheckpoint.governing(StartAt.checkpoint(AcknowledgedCheckpoint.of(beforeTheEvents, evidence)), SUBSCRIPTION_ID);
+
+                // When
+                assertThatThrownBy(() -> legacyModel.subscribe(SUBSCRIPTION_ID, restartedWith, readByADurableSubscription, cloudEvent -> Mono.<Void>empty()).waitUntilStarted(Duration.ofSeconds(10)).block())
+                        // Then
+                        .as("a restart whose filter holds the UUID as a subtype 4 Binary, which a JAVA_LEGACY client sends unlike the UUID it was stored with")
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("another filter");
+            } finally {
+                legacyModel.shutdown();
+                legacyClient.close();
+            }
         }
     }
 

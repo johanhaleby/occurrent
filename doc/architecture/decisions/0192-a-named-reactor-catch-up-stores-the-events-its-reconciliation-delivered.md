@@ -54,7 +54,7 @@ change stream position they are copies after.
    passes in, and an unnamed `Flux`, start from the position and ignore the stored events. The filter is compared by a
    SHA-256 digest of the change stream pipeline it makes. Inside a `$match` stage the digest ignores the order of the
    values of `$in`, `$nin` and `$all` and of the alternatives of `$and`, `$or` and `$nor`, since a filter built from a
-   `Set` writes them into the pipeline in the set's iteration order, which can change from one JVM to the next.
+   `Set` writes them into the pipeline in the set's iteration order, which can change from one JVM to the next. The pipeline is encoded with the codec registry of the event collection, which is the one the driver encodes it with. A filter that holds a `UUID` gets another digest when the client changes its UUID representation, since MongoDB then matches the value as another binary subtype, and a restart from a checkpoint that holds events, stored before the change, is refused like any other changed filter.
 4. **What the change stream does with it.** `ReactorMongoSubscriptionModel` decides inside the step that delivers an
    event. A copy of a stored event is not delivered, the position moves past it, and the event is removed from the set.
    Any other event is stored with the set as it was before its action ran, and so is a quiet position. Once the set is

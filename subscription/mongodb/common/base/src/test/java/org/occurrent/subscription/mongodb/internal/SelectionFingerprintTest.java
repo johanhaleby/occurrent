@@ -17,6 +17,7 @@
 package org.occurrent.subscription.mongodb.internal;
 
 import com.mongodb.MongoClientSettings;
+import org.bson.BsonBinarySubType;
 import org.bson.BsonBinaryWriter;
 import org.bson.BsonRegularExpression;
 import org.bson.BsonTimestamp;
@@ -43,6 +44,7 @@ import org.junit.jupiter.api.TestFactory;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.ArrayList;
@@ -67,20 +69,20 @@ class SelectionFingerprintTest {
 
         @Test
         void get_the_same_digest_when_the_values_of_in_come_in_another_order() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("A", "B", "C")))))
-                    .isEqualTo(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("C", "A", "B")))));
+            assertThat(fingerprint(match(field("fullDocument.type", "$in", List.of("A", "B", "C")))))
+                    .isEqualTo(fingerprint(match(field("fullDocument.type", "$in", List.of("C", "A", "B")))));
         }
 
         @Test
         void get_the_same_digest_when_the_values_of_nin_come_in_another_order() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.type", "$nin", List.of("A", "B", "C")))))
-                    .isEqualTo(SelectionFingerprint.of(match(field("fullDocument.type", "$nin", List.of("C", "B", "A")))));
+            assertThat(fingerprint(match(field("fullDocument.type", "$nin", List.of("A", "B", "C")))))
+                    .isEqualTo(fingerprint(match(field("fullDocument.type", "$nin", List.of("C", "B", "A")))));
         }
 
         @Test
         void get_the_same_digest_when_the_values_of_all_come_in_another_order() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.tags", "$all", List.of("A", "B", "C")))))
-                    .isEqualTo(SelectionFingerprint.of(match(field("fullDocument.tags", "$all", List.of("B", "C", "A")))));
+            assertThat(fingerprint(match(field("fullDocument.tags", "$all", List.of("A", "B", "C")))))
+                    .isEqualTo(fingerprint(match(field("fullDocument.tags", "$all", List.of("B", "C", "A")))));
         }
 
         @Test
@@ -88,8 +90,8 @@ class SelectionFingerprintTest {
             Document first = field("fullDocument.type", "$eq", "A");
             Document second = field("fullDocument.source", "$in", List.of("urn:a", "urn:b"));
 
-            assertThat(SelectionFingerprint.of(match(new Document("$or", List.of(first, second)))))
-                    .isEqualTo(SelectionFingerprint.of(match(new Document("$or", List.of(second, first)))));
+            assertThat(fingerprint(match(new Document("$or", List.of(first, second)))))
+                    .isEqualTo(fingerprint(match(new Document("$or", List.of(second, first)))));
         }
 
         @Test
@@ -98,8 +100,8 @@ class SelectionFingerprintTest {
             Document reorderedType = field("fullDocument.type", "$in", List.of("B", "A"));
             Document subject = field("fullDocument.subject", "$eq", "s");
 
-            assertThat(SelectionFingerprint.of(match(new Document("$or", List.of(type, subject)))))
-                    .isEqualTo(SelectionFingerprint.of(match(new Document("$or", List.of(subject, reorderedType)))));
+            assertThat(fingerprint(match(new Document("$or", List.of(type, subject)))))
+                    .isEqualTo(fingerprint(match(new Document("$or", List.of(subject, reorderedType)))));
         }
     }
 
@@ -108,20 +110,20 @@ class SelectionFingerprintTest {
 
         @Test
         void a_null_among_the_values_of_in_does_not_stop_the_fingerprint() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+            assertThat(fingerprint(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
                     .matches("[0-9a-f]{64}");
         }
 
         @Test
         void a_null_among_the_values_of_in_gets_the_same_digest_in_another_order() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
-                    .isEqualTo(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList("abc", null)))));
+            assertThat(fingerprint(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+                    .isEqualTo(fingerprint(match(field("fullDocument.subject", "$in", Arrays.asList("abc", null)))));
         }
 
         @Test
         void a_null_among_the_values_of_in_gets_another_digest_than_the_values_without_it() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
-                    .isNotEqualTo(SelectionFingerprint.of(match(field("fullDocument.subject", "$in", List.of("abc")))));
+            assertThat(fingerprint(match(field("fullDocument.subject", "$in", Arrays.asList(null, "abc")))))
+                    .isNotEqualTo(fingerprint(match(field("fullDocument.subject", "$in", List.of("abc")))));
         }
     }
 
@@ -130,8 +132,8 @@ class SelectionFingerprintTest {
 
         @Test
         void get_another_digest_when_the_values_of_in_differ() {
-            assertThat(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("A", "B")))))
-                    .isNotEqualTo(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("A", "C")))));
+            assertThat(fingerprint(match(field("fullDocument.type", "$in", List.of("A", "B")))))
+                    .isNotEqualTo(fingerprint(match(field("fullDocument.type", "$in", List.of("A", "C")))));
         }
 
         @Test
@@ -139,7 +141,7 @@ class SelectionFingerprintTest {
             Document expression = new Document("$expr", new Document("$in", List.of("$fullDocument.type", List.of("A", "B"))));
             Document reordered = new Document("$expr", new Document("$in", List.of("$fullDocument.type", List.of("B", "A"))));
 
-            assertThat(SelectionFingerprint.of(match(expression))).isNotEqualTo(SelectionFingerprint.of(match(reordered)));
+            assertThat(fingerprint(match(expression))).isNotEqualTo(fingerprint(match(reordered)));
         }
 
         @Test
@@ -147,7 +149,7 @@ class SelectionFingerprintTest {
             Document first = new Document("fullDocument.data", new Document("x", 1).append("y", 2));
             Document second = new Document("fullDocument.data", new Document("y", 2).append("x", 1));
 
-            assertThat(SelectionFingerprint.of(match(first))).isNotEqualTo(SelectionFingerprint.of(match(second)));
+            assertThat(fingerprint(match(first))).isNotEqualTo(fingerprint(match(second)));
         }
 
         @Test
@@ -155,13 +157,13 @@ class SelectionFingerprintTest {
             Document first = new Document("fullDocument.tags", List.of("A", "B"));
             Document second = new Document("fullDocument.tags", List.of("B", "A"));
 
-            assertThat(SelectionFingerprint.of(match(first))).isNotEqualTo(SelectionFingerprint.of(match(second)));
+            assertThat(fingerprint(match(first))).isNotEqualTo(fingerprint(match(second)));
         }
     }
 
     @Test
     void a_digest_is_the_lowercase_hex_of_a_sha_256() {
-        assertThat(SelectionFingerprint.of(match(field("fullDocument.type", "$in", List.of("A"))))).matches("[0-9a-f]{64}");
+        assertThat(fingerprint(match(field("fullDocument.type", "$in", List.of("A"))))).matches("[0-9a-f]{64}");
     }
 
     @Nested
@@ -255,7 +257,7 @@ class SelectionFingerprintTest {
 
         private static String digest(List<Document> pipeline, String label) {
             try {
-                return SelectionFingerprint.of(pipeline);
+                return fingerprint(pipeline);
             } catch (RuntimeException e) {
                 throw new AssertionError(label + " threw " + e, e);
             }
@@ -391,9 +393,9 @@ class SelectionFingerprintTest {
             Document instantValue = new Document("t", instant);
             Document lookalike = new Document("t", new Document("$date", "2025-01-01T00:00:00Z"));
 
-            String onlyInstant = SelectionFingerprint.of(inOf(instantValue));
-            String onlyLookalike = SelectionFingerprint.of(inOf(lookalike));
-            String both = SelectionFingerprint.of(inOf(instantValue, lookalike));
+            String onlyInstant = fingerprint(inOf(instantValue));
+            String onlyLookalike = fingerprint(inOf(lookalike));
+            String both = fingerprint(inOf(instantValue, lookalike));
 
             assertThat(onlyInstant).as("$in [{t: Instant}] against $in [{t: {$date: String}}]").isNotEqualTo(onlyLookalike);
             assertThat(onlyInstant).as("$in [{t: Instant}] against $in with both").isNotEqualTo(both);
@@ -409,7 +411,7 @@ class SelectionFingerprintTest {
 
             for (Object operand : operands) {
                 String encoding = HexFormat.of().formatHex(encode(operand));
-                String digest = SelectionFingerprint.of(inOf(operand));
+                String digest = fingerprint(inOf(operand));
                 String earlierEncoding = encodingOfDigest.putIfAbsent(digest, encoding);
                 if (earlierEncoding == null) {
                     bySeenDigest.put(digest, operand);
@@ -431,14 +433,14 @@ class SelectionFingerprintTest {
             for (int i = 0; i < lookalikes.size(); i += 2) {
                 Object typed = lookalikes.get(i);
                 Object imitation = lookalikes.get(i + 1);
-                String both = SelectionFingerprint.of(inOf(typed, imitation));
+                String both = fingerprint(inOf(typed, imitation));
                 assertThat(both)
                         .as("$in [%s, %s] against $in [%s]", describe(typed), describe(imitation), describe(typed))
-                        .isNotEqualTo(SelectionFingerprint.of(inOf(typed)));
+                        .isNotEqualTo(fingerprint(inOf(typed)));
                 assertThat(both)
                         .as("$in [%s, %s] against $in [%s]", describe(typed), describe(imitation), describe(imitation))
-                        .isNotEqualTo(SelectionFingerprint.of(inOf(imitation)));
-                assertThat(SelectionFingerprint.of(inOf(imitation, typed)))
+                        .isNotEqualTo(fingerprint(inOf(imitation)));
+                assertThat(fingerprint(inOf(imitation, typed)))
                         .as("$in [%s, %s] against the same operands in the other order", describe(imitation), describe(typed))
                         .isEqualTo(both);
             }
@@ -504,6 +506,43 @@ class SelectionFingerprintTest {
         private static String describe(Object value) {
             return String.valueOf(value) + " (" + (value == null ? "null" : value.getClass().getSimpleName()) + ")";
         }
+    }
+
+    private static final CodecRegistry STANDARD = CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.STANDARD);
+    private static final CodecRegistry JAVA_LEGACY = CodecRegistries.withUuidRepresentation(MongoClientSettings.getDefaultCodecRegistry(), UuidRepresentation.JAVA_LEGACY);
+
+    private static String fingerprint(List<Document> pipeline) {
+        return SelectionFingerprint.of(pipeline, STANDARD);
+    }
+
+    private static List<Document> inUuid(Object operand) {
+        return match(field("fullDocument.id", "$in", List.of(operand)));
+    }
+
+    private static Binary standardSubtype4(UUID uuid) {
+        ByteBuffer bytes = ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
+        return new Binary(BsonBinarySubType.UUID_STANDARD, bytes.array());
+    }
+
+    @Test
+    void a_uuid_and_the_same_uuid_as_a_subtype_4_binary_get_different_digests_under_a_java_legacy_registry() {
+        UUID uuid = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+
+        String asUuid = SelectionFingerprint.of(inUuid(uuid), JAVA_LEGACY);
+        String asBinary = SelectionFingerprint.of(inUuid(standardSubtype4(uuid)), JAVA_LEGACY);
+
+        assertThat(asUuid)
+                .as("$in [UUID %s] against $in [the same UUID as a subtype 4 Binary] under a JAVA_LEGACY registry, which sends the UUID as subtype 3 and the Binary as subtype 4, so MongoDB matches different documents", uuid)
+                .isNotEqualTo(asBinary);
+    }
+
+    @Test
+    void the_same_two_pipelines_get_the_same_digest_under_a_standard_registry() {
+        UUID uuid = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+
+        assertThat(SelectionFingerprint.of(inUuid(uuid), STANDARD))
+                .as("$in [UUID %s] against $in [the same UUID as a subtype 4 Binary] under a STANDARD registry, which sends both as subtype 4", uuid)
+                .isEqualTo(SelectionFingerprint.of(inUuid(standardSubtype4(uuid)), STANDARD));
     }
 
     private static List<Document> match(Document query) {

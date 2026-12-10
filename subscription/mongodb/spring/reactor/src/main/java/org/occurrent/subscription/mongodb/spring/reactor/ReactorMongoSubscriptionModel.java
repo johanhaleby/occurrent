@@ -25,6 +25,7 @@ import jakarta.annotation.PreDestroy;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.codecs.configuration.CodecRegistry;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -84,6 +85,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -365,7 +367,18 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     private String selectionOf(@Nullable SubscriptionFilter filter) {
-        return SelectionFingerprint.of(ApplyFilterToChangeStreamOptionsBuilder.changeStreamPipeline(timeRepresentation, filter, filterContext()));
+        return SelectionFingerprint.of(ApplyFilterToChangeStreamOptionsBuilder.changeStreamPipeline(timeRepresentation, filter, filterContext()), eventCollectionCodecRegistry());
+    }
+
+    // The registry the driver encodes the pipeline with when it watches the event collection. Read without blocking, since the caller can be on a reactor thread.
+    private CodecRegistry eventCollectionCodecRegistry() {
+        CompletableFuture<CodecRegistry> registry = mongo.getCollection(eventCollection).map(collection -> collection.getCodecRegistry()).toFuture();
+        if (!registry.isDone()) {
+            registry.cancel(true);
+            throw new IllegalStateException("Cannot read the codec registry of collection " + eventCollection + " from " + mongo.getClass().getName()
+                    + " without waiting for it, and the filter's selection depends on that registry.");
+        }
+        return registry.join();
     }
 
     // The events the evidence decoded holds for subscriptionId on this model with filter, or null when it holds none.
