@@ -61,7 +61,9 @@ import static java.util.Objects.requireNonNull;
  * {@link #pollForClear()} are the {@link AppliedAppendRecorder} hooks a poller drives, and
  * {@link #alreadyDeliveredByReplay(CloudEvent)} is the one a subscription model calls with the event its replay
  * already delivered. Each of the three can touch {@code store}, and none of them always does, since the two hooks
- * do nothing when no clear is owed and the replay callback skips an event it has no append id for. All three run on
+ * do nothing when no clear is owed and no append is kept, and the replay callback skips an event it has no append id
+ * for. None of them, and no {@code Mono} this class returns, fails for a store call that failed, since a write that
+ * fails keeps its append for {@link #pollForClear()} to write. All three run on
  * whichever thread invokes them, so that thread has to be {@link Schedulers#boundedElastic()} or another reserved
  * for blocking work, because the caller cannot tell in advance which invocation is the one that blocks. Occurrent's own
  * catch-up model already calls the third from one, and a composition of your own owns that choice for all three.

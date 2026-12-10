@@ -64,8 +64,8 @@ public final class PolledCatchupSignals implements BooleanSupplier {
     }
 
     /**
-     * Reads whether a catch-up is running, sends whichever signal that reading has turned into, and retries a clear
-     * still owed.
+     * Reads whether a catch-up is running, sends whichever signal that reading has turned into, retries a clear
+     * still owed, and writes the appends kept after a failed write.
      *
      * @return {@code true} while a catch-up is running or a clear is still owed, which keeps the poll at its fast
      * interval so the end of the catch-up is seen soon after it happens rather than up to a full backed-off interval
@@ -82,8 +82,8 @@ public final class PolledCatchupSignals implements BooleanSupplier {
             recorder.historyRead(episode);
             episode = null;
         }
-        // After the signals above, so a clear this tick owes is attempted on this tick and writes held for one that
-        // has just ended are flushed on it.
+        // After the signals above, so a clear this tick owes is attempted on this tick and the appends kept for it are
+        // written on it.
         return recorder.pollForClear() || catchingUpNow;
     }
 }

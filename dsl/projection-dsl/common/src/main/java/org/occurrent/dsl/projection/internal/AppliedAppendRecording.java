@@ -30,7 +30,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -129,24 +128,25 @@ public final class AppliedAppendRecording {
     // The catch-up whose clear and buffer drop have already been done. Read and written only under clearLock, which
     // is what lets the signals stay off that lock: they announce, and the next locked call reacts.
     private @Nullable Object reactedTo = null;
-    // Appends handled during a reconciliation while a clear was owed. Recording them then would be pointless, since
-    // the pending clear deletes every record for this projection, so they wait here and are written once it lands.
-    // Bounded because a reconciliation under a clear that keeps failing has no other limit, and an append evicted
-    // from here is never recorded, unlike an id evicted from a delivery dedup cache.
-    private final LinkedHashSet<AppendId> awaitingClear = new LinkedHashSet<>();
-    private boolean awaitingClearOverflowLogged = false;
-    // The appends applied from the first given-up event on that aren't written yet, in the order they were applied,
-    // because the clear was still owed or a write failed. Not bounded, since nothing else would ever write them. The
-    // next catch-up drops them, since it rebuilds the read model they describe.
-    private final LinkedHashSet<AppendId> givenUpNotWritten = new LinkedHashSet<>();
-    // Set when a write of one of those failed, so a delivery adds to them without writing and only the poll retries,
-    // instead of every replayed event making its own store call while the store is down.
-    private boolean givenUpWriteFailed = false;
-    private boolean givenUpWriteFailureLogged = false;
+    // The appends the view applied that aren't written yet, in the order they were applied, because the clear was
+    // still owed or a write failed. Recording one while a clear is owed would only give the clear something more to
+    // delete, and after a failed write a delivery adds to this rather than calling a store that just failed. The poll
+    // writes them in order. The next catch-up drops them, since it rebuilds the read model they describe.
+    //
+    // Bounded, because a store that stays down has no other limit and this lives in the application's heap. An
+    // append dropped from here is never recorded, so a wait for it times out, the answer it gets for a record the
+    // store has expired.
+    private final LinkedHashSet<AppendId> notWritten = new LinkedHashSet<>();
+    private boolean notWrittenOverflowLogged = false;
+    // Set when a write failed, so a delivery adds to notWritten without writing and only the poll retries, instead of
+    // every delivered event making its own store call while the store is down.
+    private boolean writeFailed = false;
+    private boolean writeFailureLogged = false;
 
-    // Holds one append id per append, so a reconciliation of a hundred thousand events costs far fewer entries than
-    // that. Chosen to be large enough that reaching it means a clear has been failing for a long time.
-    private static final int MAX_AWAITING_CLEAR = 1000;
+    // One append id per append, so a reconciliation of a hundred thousand events costs far fewer entries than that.
+    // The number of recorded appends the in-memory store keeps per projection, so the appends dropped from here are
+    // ones that store would have evicted anyway.
+    static final int MAX_NOT_WRITTEN = AppliedAppendStore.DEFAULT_IN_MEMORY_MAX_RECORDED_APPENDS_PER_PROJECTION;
 
     public AppliedAppendRecording(String projectionId, AppliedAppendStore store) {
         this.projectionId = requireNonNull(projectionId, "projectionId cannot be null");
@@ -188,7 +188,7 @@ public final class AppliedAppendRecording {
             boolean wouldSkip;
             if (seen != null && seen.readingHistory()) {
                 wouldSkip = !pendingClear && !seen.pastGivenUp();
-            } else if (pendingClear || !awaitingClear.isEmpty() || !givenUpNotWritten.isEmpty()) {
+            } else if (pendingClear || !notWritten.isEmpty()) {
                 wouldSkip = false;
             } else {
                 AppendId appendId;
@@ -216,15 +216,16 @@ public final class AppliedAppendRecording {
      * because a catch-up delivering events written since it started is the only delivery some of them get.
      * <p>
      * The one exception during the history is {@link #givenUpEventReached(Object)}. From there on each append is
-     * recorded as the replay applies it, once the clear the catch-up owes has succeeded. Until then, and after a
-     * write of one of these appends failed, they're kept in memory and {@link #pollForClear()} writes them. A failed
-     * write of one of them is logged and never thrown from here.
+     * recorded as the replay applies it, once the clear the catch-up owes has succeeded.
      * <p>
-     * An append handled during a reconciliation while a clear is still owed waits until that clear lands, since
-     * recording it any earlier would only give the pending clear something more to delete. Up to a thousand such
-     * appends wait, and past that the oldest are dropped with a warning. An append with no identifier (it predates
-     * this feature, or arrived through a push feed whose producer supplied none), a malformed one, or a repeat of the
-     * one just recorded for this instance, is skipped quietly in every phase.
+     * Never throws for a failed store call. An append that can't be written yet is kept in memory, in the order it was
+     * applied, and {@link #pollForClear()} writes it. That's an append applied while the clear is still owed, since
+     * writing it then would only give the clear something more to delete, and every append applied from a failed
+     * write on, since a delivery makes no store call for them until the poll has written them all. Up to
+     * {@value #MAX_NOT_WRITTEN} appends are kept, and past that the oldest are dropped with a warning. A new catch-up
+     * drops them all. An append with no identifier (it predates this feature, or arrived through a push feed whose
+     * producer supplied none), a malformed one, or a repeat of the one just recorded for this instance, is skipped
+     * quietly in every phase.
      * <p>
      * May block on {@link AppliedAppendStore#clear(String)} or {@link AppliedAppendStore#recordApplied}, so a
      * reactive caller must already be off the event loop.
@@ -241,42 +242,19 @@ public final class AppliedAppendRecording {
                     attemptClear();
                 }
                 if (seen.pastGivenUp()) {
-                    keepGivenUp(metadata);
-                    writeGivenUpNotWrittenOnDelivery();
+                    keep(metadata);
+                    writeNotWrittenOnDelivery();
                 }
                 return;
             }
             if (pendingClear) {
                 attemptClear();
             }
-            flushAwaitingClear();
-            writeGivenUpNotWrittenOnDelivery();
-            if (pendingClear) {
-                bufferUntilClear(metadata);
-                return;
-            }
-            doRecord(metadata);
+            keep(metadata);
+            writeNotWrittenOnDelivery();
         } finally {
             clearLock.unlock();
         }
-    }
-
-    /**
-     * Writes what the pending clear held back, gated on the buffer rather than on whichever call happened to run the
-     * clear that succeeded. A clear can succeed inside the history branch of a poll tick, which flushes nothing, and
-     * a flush placed inside a {@code pendingClear} guard would then never run again because no clear is owed any
-     * more. Runs under the same lock acquisition as the delivery it precedes, so nothing interleaves between the
-     * clear and these writes.
-     */
-    private void flushAwaitingClear() {
-        if (pendingClear || awaitingClear.isEmpty()) {
-            return;
-        }
-        for (AppendId appendId : awaitingClear) {
-            store.recordApplied(projectionId, appendId);
-            lastRecorded = appendId;
-        }
-        dropAwaitingClear();
     }
 
     /**
@@ -303,101 +281,82 @@ public final class AppliedAppendRecording {
             reactedTo = current.episode();
             pendingClear = true;
             // What a previous catch-up was holding describes a read model this one is rebuilding.
-            dropAwaitingClear();
-            givenUpNotWritten.clear();
-            givenUpWriteFailed = false;
-            givenUpWriteFailureLogged = false;
+            notWritten.clear();
+            notWrittenOverflowLogged = false;
+            writeFailed = false;
+            writeFailureLogged = false;
         }
         return current;
     }
 
-    // Assumes clearLock is already held by the caller.
-    private void dropAwaitingClear() {
-        awaitingClear.clear();
-        awaitingClearOverflowLogged = false;
-    }
-
-    // Assumes clearLock is already held by the caller. Only reached when a clear is owed and the history is not
-    // being read, so what is held here is always an append this projection applied and would otherwise lose: the
-    // pending clear would delete it if it were written now, and nothing would write it again afterwards.
-    private void bufferUntilClear(EventMetadata metadata) {
+    // Assumes clearLock is already held by the caller. Kept first and written after, so the writes keep the order the
+    // appends were applied in, behind any append that is still waiting.
+    private void keep(EventMetadata metadata) {
         AppendId appendId;
         try {
             appendId = AppendId.from(metadata).orElse(null);
         } catch (IllegalArgumentException e) {
-            return;
-        }
-        if (appendId == null || awaitingClear.contains(appendId)) {
-            return;
-        }
-        if (awaitingClear.size() >= MAX_AWAITING_CLEAR) {
-            if (!awaitingClearOverflowLogged) {
-                log.warn("Projection '{}' has {} appends waiting for a clear that keeps failing, so the oldest are being dropped. A wait for a dropped append answers false until it times out.", projectionId, MAX_AWAITING_CLEAR);
-                awaitingClearOverflowLogged = true;
-            }
-            Iterator<AppendId> oldest = awaitingClear.iterator();
-            oldest.next();
-            oldest.remove();
-        }
-        awaitingClear.add(appendId);
-    }
-
-    // Assumes clearLock is already held by the caller. Kept first and written after, so the write keeps the order the
-    // appends were applied in.
-    private void keepGivenUp(EventMetadata metadata) {
-        AppendId appendId = appendIdOrNull(metadata);
-        if (appendId != null && !appendId.equals(lastRecorded)) {
-            givenUpNotWritten.add(appendId);
-        }
-    }
-
-    // Assumes clearLock is already held by the caller. Writes only appends that were never tried, so once a write
-    // failed the poll is the one that retries.
-    private void writeGivenUpNotWrittenOnDelivery() {
-        if (!givenUpWriteFailed) {
-            writeGivenUpNotWrittenOrKeep();
-        }
-    }
-
-    // Assumes clearLock is already held by the caller.
-    private void writeGivenUpNotWrittenOrKeep() {
-        try {
-            writeGivenUpNotWritten();
-        } catch (Exception e) {
-            givenUpWriteFailed = true;
-            if (givenUpWriteFailureLogged) {
-                log.debug("Projection '{}' could not record an append it applied after the first event its subscription gave up.", projectionId, e);
-            } else {
-                log.warn("Projection '{}' could not record an append it applied after the first event its subscription gave up while stopped or paused. It keeps that append and the ones applied after it, and the recording poll writes them. A wait for one of them answers true once it's written.", projectionId, e);
-                givenUpWriteFailureLogged = true;
-            }
-        }
-    }
-
-    private void doRecord(EventMetadata metadata) {
-        Optional<AppendId> appendId;
-        try {
-            appendId = AppendId.from(metadata);
-        } catch (IllegalArgumentException e) {
             log.debug("Projection '{}' handled an event whose appendid extension is not a valid UUID, skipping recording for it.", projectionId, e);
             return;
         }
-        if (appendId.isEmpty()) {
+        if (appendId == null) {
             log.debug("Projection '{}' handled an event with no appendid extension, skipping recording for it. Either the event " +
                     "predates this feature, or it arrived on a path that never stamped one (a push feed whose producer supplied " +
                     "no appendid, or a metadata-less fold).", projectionId);
             return;
         }
-        record(appendId.get());
-    }
-
-    // Assumes clearLock is already held by the caller.
-    private void record(AppendId appendId) {
-        if (appendId.equals(lastRecorded)) {
+        if (appendId.equals(lastRecorded) || !notWritten.add(appendId) || notWritten.size() <= MAX_NOT_WRITTEN) {
             return;
         }
-        store.recordApplied(projectionId, appendId);
-        lastRecorded = appendId;
+        Iterator<AppendId> oldest = notWritten.iterator();
+        oldest.next();
+        oldest.remove();
+        if (notWrittenOverflowLogged) {
+            log.debug("Projection '{}' dropped the oldest of the {} appends it applied and hasn't recorded yet.", projectionId, MAX_NOT_WRITTEN);
+        } else {
+            log.warn("Projection '{}' has {} appends it applied and hasn't recorded yet, because its applied-append store keeps failing, so the oldest are being dropped. A wait for a dropped append times out.", projectionId, MAX_NOT_WRITTEN);
+            notWrittenOverflowLogged = true;
+        }
+    }
+
+    // Assumes clearLock is already held by the caller. Makes no store call once a write failed, so a delivery never
+    // waits on a store that just failed, and the poll is the one that retries.
+    private void writeNotWrittenOnDelivery() {
+        if (!writeFailed) {
+            writeNotWritten();
+        }
+    }
+
+    // Assumes clearLock is already held by the caller. Writes in the order the appends were applied and removes each
+    // once it's written, so after a failure the failed one and the rest stay for the next call. Logs a failure rather
+    // than throwing it, so neither a delivery nor a poll tick fails for it.
+    private void writeNotWritten() {
+        if (pendingClear) {
+            return;
+        }
+        Iterator<AppendId> waiting = notWritten.iterator();
+        while (waiting.hasNext()) {
+            AppendId appendId = waiting.next();
+            if (!appendId.equals(lastRecorded)) {
+                try {
+                    store.recordApplied(projectionId, appendId);
+                } catch (Exception e) {
+                    // Exception rather than RuntimeException, for the reason attemptClear gives
+                    writeFailed = true;
+                    if (writeFailureLogged) {
+                        log.debug("Projection '{}' still can't record the appends it applied.", projectionId, e);
+                    } else {
+                        log.warn("Projection '{}' couldn't record an append it applied. It keeps that append and the ones applied after it, and its recording poll writes them once the store answers. A wait for one of them answers true once it's written.", projectionId, e);
+                        writeFailureLogged = true;
+                    }
+                    return;
+                }
+                lastRecorded = appendId;
+            }
+            waiting.remove();
+        }
+        writeFailed = false;
+        writeFailureLogged = false;
     }
 
     /**
@@ -475,18 +434,18 @@ public final class AppliedAppendRecording {
         }
     }
 
-    // Assumes clearLock is already held by the caller. Removes each append once it's written, so after a failure the
-    // failed one and the rest stay for the next call.
-    private void writeGivenUpNotWritten() {
-        if (pendingClear) {
-            return;
+    /**
+     * The history read of {@code episode} failed and is read again from the beginning. The new read records nothing
+     * until it reaches the first given-up event again, since the events before it had a delivery of their own. Keeps
+     * what the failed read applied and kept, since the view applied it. Ignored for any other catch-up and once the
+     * history is read. Performs no store call.
+     */
+    public void historyReadRetried(Object episode) {
+        requireNonNull(episode, "episode cannot be null");
+        Catchup current = catchup.get();
+        if (current != null && current.episode() == episode && current.readingHistory() && current.pastGivenUp()) {
+            catchup.compareAndSet(current, new Catchup(episode, true, current.appliedByReplay(), false));
         }
-        Iterator<AppendId> notWritten = givenUpNotWritten.iterator();
-        while (notWritten.hasNext()) {
-            record(notWritten.next());
-            notWritten.remove();
-        }
-        givenUpWriteFailed = false;
     }
 
     /**
@@ -518,9 +477,8 @@ public final class AppliedAppendRecording {
      * owed, and does nothing if none is. Lets a poll tick retry a clear a catch-up left failing, since a catch-up
      * having moved on is not the same as the clear it owed having succeeded.
      * <p>
-     * Writes nothing that is waiting for that clear even when it succeeds here. This hook is not told which catch-up
-     * the projection is in, so it cannot tell a wait that belongs to the current one from a wait a lost signal left
-     * behind. {@link #recordIfReady(EventMetadata)} and {@link #pollForClear()} both know, and write them.
+     * Writes nothing that is waiting for that clear even when it succeeds here. {@link #pollForClear()} writes them,
+     * and so does the next delivery unless a write has failed since.
      */
     public void retryPendingClear() {
         clearLock.lock();
@@ -535,16 +493,17 @@ public final class AppliedAppendRecording {
     }
 
     /**
-     * The one hook {@code AppliedAppendRecorder.pollForClear()} forwards to: retry an owed clear, write whatever was
-     * waiting for it, and report whether one is still owed so the poll can pace on that.
+     * What {@code AppliedAppendRecorder.pollForClear()} forwards to. Retries an owed clear, writes the appends kept
+     * because the clear was owed or a write failed, in the order they were applied, and reports whether a clear is
+     * still owed so the poll can pace on that.
      * <p>
      * This is what keeps a clear moving for a projection that has gone quiet. Without it, a clear that failed while
      * a catch-up ran would only be retried by the next delivery, and a projection that receives none would never
-     * record again.
+     * record again. It's also the only call that retries a failed write, since a delivery makes no store call for
+     * the kept appends once one has failed. A failure is logged and not thrown.
      * <p>
-     * It also writes the appends applied since {@link #givenUpEventReached(Object)} that a delivery kept, because the
-     * clear was still owed or a write failed, and answers {@code true} while some are still not written. It's the
-     * only call that retries a failed write of them. A failure is logged and not thrown.
+     * Answers {@code false} while kept appends wait only on a failed write, so a store that keeps failing is retried
+     * at the poll's slowest pace rather than its fastest.
      */
     public boolean pollForClear() {
         clearLock.lock();
@@ -553,11 +512,10 @@ public final class AppliedAppendRecording {
             if (pendingClear) {
                 attemptClear();
             }
-            // Nothing waits for the clear while the history is being read, since a catch-up start drops what the
-            // previous one held and a delivery during the history read buffers nothing there.
-            flushAwaitingClear();
-            writeGivenUpNotWrittenOrKeep();
-            return pendingClear || !givenUpNotWritten.isEmpty();
+            writeNotWritten();
+            // Not true for appends a failed write left behind, so a store that keeps failing is retried at the poll's
+            // slowest pace rather than its fastest
+            return pendingClear;
         } finally {
             clearLock.unlock();
         }

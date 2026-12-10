@@ -29,6 +29,9 @@ import org.occurrent.dsl.projection.Projection;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.dsl.view.ViewStateRepository;
 import org.occurrent.eventstore.api.AppendId;
+import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
+import org.occurrent.filter.Filter;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.StartAt;
@@ -51,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -303,6 +307,121 @@ class RecordingProjectionGivenUpHeldEventsTest {
             firstGivenUp.release.countDown();
             model.shutdown();
         }
+    }
+
+    // The append of an event that arrives live while the replay runs is recorded by the drain that delivers it, which is
+    // the one delivery of it. A store that fails that write must neither fail the catch-up nor stop the subscription going
+    // live, and the poll records the append once the store is back.
+    @Test
+    void the_write_of_a_drained_live_events_append_that_fails_does_not_fail_the_catch_up_and_a_poll_records_it_once_the_store_is_back() throws Exception {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null, new CatchupThenLiveOptions(100, 2));
+        FailableAppliedAppendStore appliedAppends = new FailableAppliedAppendStore();
+        Gate midReplay = new Gate("S1");
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        RecordingMaterializedView<String> recording = subscribeRecording(model, appliedAppends, id -> {
+            delivered.add(id);
+            midReplay.passThrough(id);
+        });
+        write(store, "L1");
+        model.stop();
+        write(store, "S1", "S2", "S3");
+        try {
+            model.start(true);
+            assertThat(midReplay.in.await(5, TimeUnit.SECONDS)).as("the replay start(true) launched is delivering S1").isTrue();
+            // Buffered while the replay runs, and delivered by the handover drain, where its write fails
+            write(store, "W1");
+            AppendId w1 = appendIdOf(store, "W1");
+            appliedAppends.failWritesOf(w1);
+
+            // When
+            midReplay.release.countDown();
+            boolean live = reachedLive(model);
+            boolean w1RecordedWhileTheStoreIsDown = appliedAppends.hasApplied(SUBSCRIPTION_ID, w1);
+            appliedAppends.recover();
+            recording.pollForClear();
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(live).as("the subscription went live though the drain's write of W1's append failed").isTrue();
+                softly.assertThat(delivered).as("W1 delivered once").filteredOn("W1"::equals).hasSize(1);
+                softly.assertThat(w1RecordedWhileTheStoreIsDown).as("W1's append while the store is down").isFalse();
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, w1)).as("W1's append once the store is back and a poll ran").isTrue();
+            });
+        } finally {
+            midReplay.release.countDown();
+            model.shutdown();
+        }
+    }
+
+    // The handler interrupts its own thread after the replay crossed the first given-up event and the store then fails the
+    // next read, as a driver does. The model retries the history from its first event, which holds an event before the
+    // boundary, and that event had a delivery of its own, so the retry must not record its append.
+    @Test
+    void a_history_retried_after_an_interrupt_past_the_first_given_up_event_records_nothing_before_it() {
+        // Given
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        // History written before the projection existed, which the subscription's first catch-up reads without recording
+        write(store, "H1");
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failsWhenInterrupted(store), feed, null, new CatchupThenLiveOptions(100, 2));
+        FailableAppliedAppendStore appliedAppends = new FailableAppliedAppendStore();
+        AtomicInteger s2Applied = new AtomicInteger();
+        subscribeRecording(model, appliedAppends, id -> {
+            if (id.equals("S2") && s2Applied.incrementAndGet() == 1) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        model.stop();
+        // S3 finds the buffer of two full and gives up S1 and S2. The replay from the beginning applies H1 before them
+        write(store, "S1", "S2", "S3");
+        AppendId h1 = appendIdOf(store, "H1");
+        try {
+            // When
+            model.start(true);
+            waitUntilLive(model);
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(s2Applied.get()).as("S2 applied by the replay and again by the retry").isEqualTo(2);
+                softly.assertThat(appliedAppends.attemptsOf(h1)).as("writes attempted for H1's append, which precedes the first given-up event and which the retried read applied again").isZero();
+                softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, h1)).as("H1's append recorded").isFalse();
+                for (String id : List.of("S1", "S2", "S3")) {
+                    softly.assertThat(appliedAppends.hasApplied(SUBSCRIPTION_ID, appendIdOf(store, id))).as("the append of %s, from the first given-up event on", id).isTrue();
+                }
+            });
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    // Fails the next read on a thread that was interrupted, which is what a driver does
+    private static PositionOrderedReader failsWhenInterrupted(InMemoryEventStore store) {
+        return new PositionOrderedReader() {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return store.readInPositionOrder(filter, range).map(cloudEvent -> {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IllegalStateException("read on an interrupted thread");
+                    }
+                    return cloudEvent;
+                });
+            }
+
+            @Override
+            public long currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return store.writesPosition();
+            }
+        };
     }
 
     @Test

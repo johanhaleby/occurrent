@@ -523,14 +523,15 @@ class ProjectionAnnotationRegistrar {
             return materializedView;
         }
         warnIfRecordingNeverResets(id, true, verifiedNeverReplays(annotation));
-        return wrapForRecording(annotation, id, materializedView, ReplayAwareSubscriptions.findIn(capability).orElse(null), true);
+        return wrapForRecording(annotation, id, materializedView, ReplayAwareSubscriptions.findIn(capability).orElse(null));
     }
 
     // Wraps materializedView in the applied-append recorder when the annotation asks for it, listening to
     // catchupModel for the catch-up boundaries. A null catchupModel is a composition whose catch-ups nothing can
-    // learn about, which is also every composition that never has any. Returns materializedView unchanged when
-    // recording is off.
-    private <E> MaterializedView<E> wrapForRecording(org.occurrent.annotation.Projection annotation, String id, MaterializedView<E> materializedView, @Nullable ReplayAwareSubscriptions catchupModel, boolean hasCatchups) {
+    // learn about, which is also every composition that never has any. Every recording projection gets the poll,
+    // since it's what writes an append whose record write failed. Returns materializedView unchanged when recording
+    // is off.
+    private <E> MaterializedView<E> wrapForRecording(org.occurrent.annotation.Projection annotation, String id, MaterializedView<E> materializedView, @Nullable ReplayAwareSubscriptions catchupModel) {
         if (!annotation.recordAppliedAppends()) {
             return materializedView;
         }
@@ -544,13 +545,13 @@ class ProjectionAnnotationRegistrar {
             } else {
                 recordingRegistry().register(id, new PolledCatchupSignals(recordingView, () -> catchupModel.isCatchingUp(id)));
             }
-            scheduleRecordingPoll(id);
-        } else if (hasCatchups) {
-            // A pull feed drives its own replay and needs no watching, but the clear that replay owes can still fail,
-            // and a feed that then goes quiet has nothing left to retry it. The poll does.
+        } else {
+            // A pull feed drives its own replay and needs no watching, and a live-only projection has no catch-up at
+            // all. Both still need the poll, since nothing else retries a clear a replay left owed or writes the
+            // appends a failed write kept once the projection goes quiet.
             recordingRegistry().register(id, recordingView);
-            scheduleRecordingPoll(id);
         }
+        scheduleRecordingPoll(id);
         return recordingView;
     }
 
@@ -805,7 +806,7 @@ class ProjectionAnnotationRegistrar {
         }
         // Listens for catch-ups only when catchesUp, since catchup = NONE has none to hear about.
         warnIfRecordingNeverResets(id, annotation.recordAppliedAppends(), !catchesUp);
-        MaterializedView<E> materializedView = wrapForRecording(annotation, id, resolvedView, catchupModel, catchesUp);
+        MaterializedView<E> materializedView = wrapForRecording(annotation, id, resolvedView, catchupModel);
         boolean stream = annotation.capability() == org.occurrent.annotation.Capability.STREAM;
         ProjectionRunner<E> runner = stream ? ProjectionRunner.stream(subscribable, converter) : ProjectionRunner.agnostic(subscribable, converter);
         // No catchesUp guard needed: with catchup = NONE, validatePushDescriptor already rejected any startupMode but
@@ -897,7 +898,7 @@ class ProjectionAnnotationRegistrar {
         // Listens to no model: a domain feed's own ReplayAware lifecycle (forwarded to the recording wrapper
         // through CatchupProjectionFeed's instanceof probe) is this composition's only replay signal, and there is
         // no subscription model behind it to hear the same catch-up from twice (ADR 132 decisions 8 and 12).
-        MaterializedView<E> materializedView = wrapForRecording(annotation, id, resolveStoreView(annotation, method, implementation, projection, id), null, catchesUp);
+        MaterializedView<E> materializedView = wrapForRecording(annotation, id, resolveStoreView(annotation, method, implementation, projection, id), null);
         DomainEventFeed<E> feed = (DomainEventFeed<E>) feedBean;
         Filter eventFilter = ProjectionFilters.filterFor(converter, (Projection<?, E, ?>) projection);
         // Only read below where catchesUp is true, where a goLive() branch runs instead.

@@ -697,9 +697,10 @@ class AppliedAppendRecordingTest {
         assertThat(store.written).as("the %d appends applied since the first given-up event, oldest first", applied.size()).containsExactlyElementsOf(applied);
     }
 
-    // A failing retry of the kept append must not throw out of the delivery before the delivered append is recorded.
+    // A delivery neither throws for the failed write nor calls the store that just failed. It keeps its own append
+    // behind the failed one, and the poll writes both in the order they were applied.
     @Test
-    void a_delivery_after_a_failed_write_of_a_kept_append_records_its_own_append_and_leaves_the_kept_one_to_the_poll() {
+    void a_delivery_after_a_failed_write_keeps_its_own_append_behind_the_failed_one_and_the_poll_writes_both_in_order() {
         ScriptedStore store = new ScriptedStore();
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
         Object episode = new Object();
@@ -717,10 +718,10 @@ class AppliedAppendRecordingTest {
         boolean owedAfterRecovery = recording.pollForClear();
 
         assertThat(thrown).as("what the delivery threw while the write of the kept append was failing").isNull();
-        assertThat(store.attempts).as("the writes attempted, where the delivery made none for the kept append").containsExactly(kept, delivered, kept, kept);
-        assertThat(owedWhileStillFailing).as("whether the poll whose write failed again says some are still not written").isTrue();
-        assertThat(owedAfterRecovery).as("whether the poll that wrote the kept append says some are still not written").isFalse();
-        assertThat(store.written).as("what was written, in order").containsExactly(delivered, kept);
+        assertThat(store.attempts).as("the writes attempted, where the delivery made none").containsExactly(kept, kept, kept, delivered);
+        assertThat(owedWhileStillFailing).as("whether the poll whose write failed again says a clear is owed, which the failed write alone does not").isFalse();
+        assertThat(owedAfterRecovery).as("whether the poll that wrote both says a clear is owed").isFalse();
+        assertThat(store.written).as("what was written, in the order the appends were applied").containsExactly(kept, delivered);
     }
 
     @Test
@@ -746,8 +747,8 @@ class AppliedAppendRecordingTest {
         boolean owedAfterRecovery = recording.pollForClear();
 
         assertThat(thrown).as("what the replay's deliveries threw for the failing write").isNull();
-        assertThat(owedWhileFailing).as("whether the poll whose write failed again says some are still not written").isTrue();
-        assertThat(owedAfterRecovery).as("whether the poll that wrote the rest says some are still not written").isFalse();
+        assertThat(owedWhileFailing).as("whether the poll whose write failed again says a clear is owed, which the failed write alone does not").isFalse();
+        assertThat(owedAfterRecovery).as("whether the poll that wrote the rest says a clear is owed").isFalse();
         assertThat(store.written).as("what was written, in the order the appends were applied").containsExactly(first, failing, last);
     }
 
@@ -811,14 +812,15 @@ class AppliedAppendRecordingTest {
         recording.catchupStarted(replaced);
         recording.givenUpEventReached(replaced);
         applyDuringHistory(recording, kept);
-        boolean owedBeforeTheReplacement = recording.pollForClear();
+        recording.pollForClear();
         store.failWrites.set(false);
+        List<AppendId> attemptedBeforeTheReplacement = List.copyOf(store.attempts);
 
         recording.catchupStarted(new Object());
         boolean owedAfterTheReplacement = recording.pollForClear();
         applyDuringHistory(recording, AppendId.mint());
 
-        assertThat(owedBeforeTheReplacement).as("whether the append was kept before the catch-up was replaced").isTrue();
+        assertThat(attemptedBeforeTheReplacement).as("the append was kept, and retried by the poll, until the catch-up was replaced").containsExactly(kept, kept);
         assertThat(owedAfterTheReplacement).as("whether anything is owed once the replacement has cleared").isFalse();
         assertThat(store.hasApplied(PROJECTION_ID, kept)).as("the append a replaced catch-up could not write, which the replacement rebuilds").isFalse();
         assertThat(store.written).as("what was written after the replacement started").isEmpty();
@@ -890,6 +892,68 @@ class AppliedAppendRecordingTest {
         assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
         assertThat(owedAfterThePoll).as("whether the poll that cleared says something is still owed").isFalse();
         assertThat(store.written).as("what was written once the clear succeeded, in order").containsExactly(first, second);
+    }
+
+    // 0.34.0 threw a live write failure into the delivery, which made the subscription redeliver an event the view had
+    // already applied.
+    @Test
+    void a_live_delivery_whose_write_fails_returns_normally_and_the_poll_writes_it_once_the_store_is_back() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId live = AppendId.mint();
+        store.failWrites.set(true);
+
+        Throwable thrown = catchThrowable(() -> applyAfterHistory(recording, live));
+        boolean writtenWhileTheStoreWasDown = store.hasApplied(PROJECTION_ID, live);
+        store.failWrites.set(false);
+        recording.pollForClear();
+
+        assertThat(thrown).as("what the live delivery threw for the failed write").isNull();
+        assertThat(writtenWhileTheStoreWasDown).as("whether the append was recorded while the store was down").isFalse();
+        assertThat(store.hasApplied(PROJECTION_ID, live)).as("whether the poll recorded the append once the store was back").isTrue();
+        assertThat(store.written).containsExactly(live);
+    }
+
+    // A catch-up that reached its first given-up event and then retried its history read. The retried read starts
+    // again from the first event, so what was applied before the given-up event the first time isn't recorded the
+    // second time.
+    @Test
+    void a_retried_history_read_records_nothing_before_the_given_up_event_again() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId beforeTheBoundary = AppendId.mint();
+        AppendId givenUp = AppendId.mint();
+        AppendId afterIt = AppendId.mint();
+
+        recording.catchupStarted(episode);
+        applyDuringHistory(recording, beforeTheBoundary);
+        recording.givenUpEventReached(episode);
+        applyDuringHistory(recording, givenUp);
+        recording.historyReadRetried(episode);
+        // The retried read applies the prefix again, ahead of the boundary it has not reached yet.
+        applyDuringHistory(recording, beforeTheBoundary);
+        recording.givenUpEventReached(episode);
+        applyDuringHistory(recording, afterIt);
+        recording.historyRead(episode);
+
+        assertThat(store.attempts).as("the writes attempted, where the prefix applied again is not among them").containsExactly(givenUp, afterIt);
+        assertThat(store.hasApplied(PROJECTION_ID, beforeTheBoundary)).as("whether an append before the boundary was recorded").isFalse();
+    }
+
+    @Test
+    void a_history_read_retried_for_another_catch_up_changes_nothing() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId givenUp = AppendId.mint();
+        recording.catchupStarted(episode);
+        recording.givenUpEventReached(episode);
+
+        recording.historyReadRetried(new Object());
+        applyDuringHistory(recording, givenUp);
+
+        assertThat(store.written).as("what was written for the catch-up whose history was not retried").containsExactly(givenUp);
     }
 
     // What the model does for each event the replay applies, before and after the history is read.

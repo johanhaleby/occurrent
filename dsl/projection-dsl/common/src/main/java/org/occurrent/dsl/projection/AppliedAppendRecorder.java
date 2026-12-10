@@ -29,11 +29,13 @@ import org.occurrent.subscription.CatchupListener;
  * catch-up. That is the subscription model for a projection fed by one, and the view-DSL replay lifecycle for a
  * projection fed by a pull feed.
  * <p>
- * {@link #pollForClear()} covers the one thing those two signals leave open. The clear a catch-up start owes runs
- * against a store that can be momentarily unavailable, and the catch-up it belongs to can end without ever
- * delivering anything the wrapper could retry it on, since a replay filtered out server-side delivers nothing. The
- * Spring Boot registrars call it on a schedule until the clear succeeds, on a thread of their own, because both
- * recording wrappers block in it.
+ * {@link #pollForClear()} covers what those two signals leave open. The clear a catch-up start owes runs against a
+ * store that can be momentarily unavailable, and the catch-up it belongs to can end without ever delivering anything
+ * the wrapper could retry it on, since a replay filtered out server-side delivers nothing. A write that fails doesn't
+ * fail the delivery either. The wrapper keeps that append and the ones applied after it, and only the poll writes
+ * them. The Spring Boot registrars call it on a schedule for every recording projection, on a thread of their own,
+ * because both recording wrappers block in it. A projection composed without the starter has to schedule it itself,
+ * or a wait for an append kept after a failed write times out.
  */
 @NullMarked
 public interface AppliedAppendRecorder extends CatchupListener {
@@ -71,20 +73,21 @@ public interface AppliedAppendRecorder extends CatchupListener {
     }
 
     /**
-     * Retries an owed clear, writes whatever was waiting for it, and reports whether one is still owed. What a poller
-     * calls on a schedule, and what keeps a clear moving for a projection that has gone quiet: without it, a clear
-     * that failed while a catch-up ran would only be retried by the next delivery, and a projection that receives
-     * none would never record again. The default no-op, returning {@code false}, is for a caller that never polls.
+     * Retries an owed clear, writes the appends kept because the clear was owed or a write failed, and reports
+     * whether a clear is still owed. What a poller calls on a schedule. It keeps a clear moving for a projection that
+     * has gone quiet, since without it a clear that failed while a catch-up ran would only be retried by the next
+     * delivery, and a projection that receives none would never record again. It's also the only call that retries a
+     * failed write. The default no-op, returning {@code false}, is for a caller that never polls.
      * <p>
-     * It also writes the appends applied since {@link #givenUpEventReached(Object)} that a delivery kept, because the
-     * clear was still owed or a write failed, and reports {@code true} while some of those are still not written.
+     * Reports {@code false} while kept appends wait only on a failed write, so a poller pacing on the answer retries a
+     * store that keeps failing at its slowest interval rather than its fastest.
      * <p>
      * The default here does nothing and blocks on nothing, so what follows is about the two recording wrappers,
      * which are what a poller is normally given. Both block. Each waits for its own lock, which a delivery that is
      * recording holds across its store call, and then calls {@link AppliedAppendStore#clear(String)} for a clear
-     * that is owed and {@link AppliedAppendStore#recordApplied} once for every append that was waiting on that
-     * clear. So schedule one on a thread reserved for blocking work. On the reactor stack that means
-     * {@code Schedulers.boundedElastic()} or another such thread, and never an event loop.
+     * that is owed and {@link AppliedAppendStore#recordApplied} once for every kept append, in the order they were
+     * applied, until one fails. So schedule one on a thread reserved for blocking work. On the reactor stack that
+     * means {@code Schedulers.boundedElastic()} or another such thread, and never an event loop.
      */
     default boolean pollForClear() {
         return false;

@@ -84,6 +84,20 @@ public interface CatchupListener {
     }
 
     /**
+     * The history read of {@code episode} failed and the model reads it again from the beginning, as the same
+     * catch-up. A recording projection records nothing in the new read until {@link #givenUpEventReached(Object)}
+     * comes again, since the events before that one had a delivery of their own.
+     * <p>
+     * Only the blocking {@code CatchupThenPushSubscriptionModel} sends this, before it retries a history read that
+     * failed on an interrupt. Must return promptly and must not throw, like {@link #historyRead(Object)}. The default
+     * does nothing.
+     *
+     * @param episode The catch-up whose history read is retried, as given to {@link #catchupStarted(Object)}.
+     */
+    default void historyReadRetried(Object episode) {
+    }
+
+    /**
      * A live copy arrived of an event this catch-up's history read already delivered, so the model did not deliver it
      * a second time. This is not a delivery, and nothing here should apply the event again. Where it is sent at all,
      * it is the only chance the projection gets to write down the append that event came from, since the history read
@@ -104,9 +118,10 @@ public interface CatchupListener {
      * an earlier live delivery already handled is not sent here, because that delivery wrote down what it owed. It
      * can be sent again for a further copy the source offers, so an implementation records rather than counts.
      * <p>
-     * Unlike the two calls above, a failure here is meant to escape rather than be swallowed. Where this is sent at
-     * all it is the only chance the append gets, so swallowing a failed write acknowledges an append nothing wrote
-     * down. What a thrown exception reaches is whatever the model does with a failed delivery at that moment, an
+     * Where this is sent at all it is the only chance the append gets, so a failed write can't just be swallowed. A
+     * recording projection doesn't throw for one. It keeps the append, and its recording poll writes it once the store
+     * answers. Unlike the two calls above, an implementation of your own may throw here, and what a thrown exception
+     * reaches is whatever the model does with a failed delivery at that moment, an
      * event's own failed acknowledgement or, on the reactor model, the catch-up itself, and never an acknowledgement
      * of the event. The blocking model is the exception for an event it held during its catch-up. An event store that
      * pushes its writes, such as the in-memory one, fed it that event and took it as handled when it was held, and

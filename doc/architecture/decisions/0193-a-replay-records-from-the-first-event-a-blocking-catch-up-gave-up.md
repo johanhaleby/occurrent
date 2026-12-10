@@ -10,8 +10,15 @@ blocking `CatchupThenPushSubscriptionModel`. Builds on
 [ADR 137](0137-a-live-payload-the-replay-already-delivered-still-reaches-its-source.md), decision 5, and doesn't change
 it.
 
-**Scope.** The blocking `CatchupThenPushSubscriptionModel`, its `BlockingHandover`, and the recording projection
-behind it, `RecordingMaterializedView` and `AppliedAppendRecording`. The reactor stack is not decided here.
+Also amends ADR 132, decision 7, on both stacks. The appends that wait for a clear and the appends a failed write left
+behind are one set of at most 10,000 per projection, where decision 7 kept the first at most a thousand. No delivery
+fails for a failed write, and both Spring Boot starters poll every recording projection.
+
+**Scope.** Recording from the first given-up event covers the blocking `CatchupThenPushSubscriptionModel`, its
+`BlockingHandover`, and the recording projection behind it, `RecordingMaterializedView` and `AppliedAppendRecording`.
+The rules in [What the recorder keeps when it can't write](#what-the-recorder-keeps-when-it-cant-write) and
+[Every recording projection is polled](#every-recording-projection-is-polled) cover the reactor
+`RecordingReactiveUpdate` too, since it uses the same `AppliedAppendRecording`.
 
 ## Context
 
@@ -65,19 +72,57 @@ past that position. The blocking `CatchupThenPushSubscriptionModel` passes it on
 
 **From `givenUpEventReached` on, `AppliedAppendRecording` records each append as the replay applies it.** The write goes
 through the same `recordIfReady` and `AppliedAppendStore.recordApplied` a live delivery uses (ADR 132, decision 10).
-That is what a live subscription would have recorded for the same events. The rules are:
+That is what a live subscription would have recorded for the same events. While the clear the catch-up owes hasn't
+succeeded, or after a write failed, the recorder keeps the append in memory instead, as the next section says.
 
-- Nothing is written before the clear the catch-up owes has succeeded. Until then the appends are kept in memory.
-- When a write fails, the recorder keeps that append and every append applied after it, and logs one warning per
-  catch-up. The replay goes on, since a failed write doesn't fail the delivery. A delivery makes no store call for kept
-  appends after a failed write, so a store that is down costs no call per replayed event.
-- The recording poll (`AppliedAppendRecorder.pollForClear()`) writes the kept appends in the order they were applied,
-  and keeps running while some are left. It's the only call that retries a failed write.
-- The next `catchupStarted` drops the kept appends, like everything else the recorder kept for the read model it
-  rebuilds.
+An interrupt can make the blocking `CatchupThenPushSubscriptionModel` read the history again from the beginning, in
+the same catch-up. Right before that read it calls `CatchupListener.historyReadRetried(episode)`, and the recorder
+records nothing more until the retried read reaches the first given-up event and `givenUpEventReached` comes again.
+Without it, the retried read recorded every event before that position too, which ADR 132, decision 6, keeps out of
+the records. What the interrupted read applied and kept stays kept, since the view applied it.
 
-The kept appends have no bound. They're only kept while the clear is owed or after a write failed, and a bound would
-drop appends nothing else writes.
+### What the recorder keeps when it can't write
+
+These rules cover every append a recording projection applies, live or replayed, on both stacks.
+
+- An append applied while a clear is owed, or after a write failed, is kept in memory. The recorder keeps one set of
+  them, in the order they were applied.
+- No delivery throws for a failed write, whether it's a live delivery, the delivery that writes the kept appends once
+  the clear succeeded, or a replay. The recorder keeps that append and every append applied after it. The first
+  failure logs a warning, and the ones after it log at debug until every kept append is written.
+- After a failed write, a delivery makes no store call for the kept appends, so a store that is down costs no call per
+  event. The recording poll (`AppliedAppendRecorder.pollForClear()`) writes them, in the order they were applied, once
+  no clear is owed.
+- The set holds at most 10,000 appends per projection, the same number as
+  `AppliedAppendStore.DEFAULT_IN_MEMORY_MAX_RECORDED_APPENDS_PER_PROJECTION`. When one more is applied, the oldest is
+  dropped, and a wait for it times out. The first drop logs a warning, and the drops after it log at debug until the
+  next catch-up starts.
+- The next `catchupStarted` drops the set, like everything else the recorder kept for the read model it rebuilds.
+
+The set fills only while a clear is owed or the store fails, since a working store gets each append written as it's
+applied. That's what separates it from the 10,000-append cap of the third repair under
+[Options not taken](#options-not-taken), which every history longer than the cap reached.
+
+**A failed live write no longer fails the delivery.** In 0.34.0 the live write ran in the delivery, and its exception
+failed the delivery. A subscription that stores its position didn't store it past that event, so after a restart the
+event was delivered again and its append written. Now the delivery succeeds and the append waits in memory for the
+poll. If the application stops before the poll writes it, nothing does, and a wait for that append times out.
+
+The live write follows the same rule as the replay because a throw from the write fails more than the one event
+elsewhere. A delivery of a buffered event that throws fails the catch-up for good, and a throw from the write of a live
+event the catch-up drains keeps the subscription from going live.
+
+### Every recording projection is polled
+
+Both Spring Boot starters register every `@Projection(recordAppliedAppends = true)` with the recording poll, a
+projection with `catchup = NONE` included. In 0.34.0 they polled only a projection that could catch up, since only a
+clear needed retrying. A projection that never catches up owes no clear, but after a failed write only the poll writes
+the kept appends. An application that composes its projections itself has to schedule `pollForClear()`, and the
+javadoc of `AppliedAppendRecorder` and of both `Projections.recordingAppliedAppends(..)` says so.
+
+The poll answers whether a clear is still owed, and says nothing about kept appends. So a store that keeps failing a
+write is retried at the slowest interval, 5 seconds by default, rather than every 200 ms. A failing clear still takes
+the poll back to 200 ms, as in ADR 132, decision 7.
 
 ### Why recording during the history is safe here
 
@@ -114,7 +159,8 @@ from its first event.
 The handover keeps one position and one count after any number of give-ups and stops, so it holds no more than
 `maxBufferedEvents()` events at any time.
 
-The recorder keeps appends in memory only while the clear is owed or after a write failed, as the decision above says.
+The recorder keeps at most 10,000 appends in memory per projection, and only while a clear is owed or after a write
+failed.
 
 ### Options not taken
 
@@ -130,6 +176,16 @@ The recorder keeps appends in memory only while the clear is owed or after a wri
   catch-up for good.
 - **Writing in `historyRead`.** `CatchupListener.historyRead` must return promptly and must not throw, and a write
   blocks on the store and can fail.
+- **No bound on the kept appends.** This ADR's earlier version. While the store is down, the recorder holds one id per
+  append the projection applies, so a projection that applies 1,000 events a second holds 3.6 million ids after an
+  hour.
+- **Keeping the appends that overflow somewhere durable.** It adds storage to configure and clean up, while the store
+  that failed is where the records belong, and a wait for a dropped append times out, which the caller has to handle
+  anyway.
+- **Throwing from a failed live write, as 0.34.0 did.** It gets the write retried after a restart, but the same throw
+  keeps a catch-up whose drain delivers that live event from going live, as the decision above says.
+- **Polling only a projection that can catch up.** A delivery makes no store call after a failed write, so on a
+  projection with `catchup = NONE` nothing would write the kept appends.
 
 ## Consequences
 
@@ -141,8 +197,14 @@ The recorder keeps appends in memory only while the clear is owed or after a wri
   `BlockingHandover.create(..)` gains an overload that takes the store position of a payload.
 - The reactor model never sends it, and `RecordingReactiveUpdate` doesn't forward it, so a reactor recorder records
   nothing during the history and records what it recorded before.
-- A failed write makes a wait for the kept appends answer later, not `false` for good, as long as a recording poll runs
-  before the next catch-up. In a composition that never calls `pollForClear()`, nothing writes them, and the next
-  catch-up drops them.
-- While a write keeps failing, the recorder holds one append id per append applied after the failure, until the poll
-  writes them or the next catch-up starts.
+- `CatchupListener` gains `historyReadRetried(Object)`, with a default that does nothing. Only the blocking
+  `CatchupThenPushSubscriptionModel` sends it, and only `RecordingMaterializedView` forwards it.
+- A failed write makes a wait for a kept append answer later, not `false` for good, as long as the poll writes it before
+  the next catch-up starts, and before 10,000 appends applied after it make the recorder drop it. In a composition that
+  never calls `pollForClear()`, nothing writes it, and a wait for it times out.
+- On both stacks a failed write no longer fails the delivery. An append whose write failed and that the poll hadn't
+  written when the application stopped is never recorded. In 0.34.0 a subscription that stores its position delivered
+  the event again after the restart and wrote it. The upgrade guide for 0.35.0 says so.
+- While writes keep failing, a projection holds up to 10,000 append ids in memory.
+- A projection that never starts a catch-up logs the warning about dropped appends once for as long as it runs, since
+  only a catch-up starting resets it.

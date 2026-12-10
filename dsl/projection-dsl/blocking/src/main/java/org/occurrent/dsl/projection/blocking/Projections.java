@@ -318,10 +318,11 @@ public final class Projections {
      * object when it turns false again. A view that is never signalled records straight through a replay and never
      * clears, which is the untruth this recording exists to prevent.
      * <p>
-     * The Spring Boot starter's own scheduled poll (ADR 132 decision 7) is what retries a clear that keeps failing.
-     * Calling this factory directly does not install it. Call {@link AppliedAppendRecorder#pollForClear()} on the
-     * returned view on a schedule, or accept that a clear a catch-up left owed only retries once another delivery
-     * reaches this projection. That call blocks, on the view's own lock and on the store, so give it a thread of
+     * The Spring Boot starter's own scheduled poll (ADR 132 decision 7) is what retries a clear that keeps failing
+     * and writes the appends the view kept after a failed write. Calling this factory directly does not install it,
+     * so call {@link AppliedAppendRecorder#pollForClear()} on the returned view on a schedule. A failed write doesn't
+     * fail the delivery, and nothing but that call ever writes the appends kept after it, so without the poll a wait
+     * for one of them times out. That call blocks, on the view's own lock and on the store, so give it a thread of
      * its own rather than one your application needs back.
      */
     public static <E> RecordingMaterializedView<E> recordingAppliedAppends(MaterializedView<E> view, String projectionId, AppliedAppendStore store) {

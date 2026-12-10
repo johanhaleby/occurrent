@@ -79,6 +79,31 @@ class RecordingReactiveUpdateTest {
         assertThat(store.hasApplied(PROJECTION_ID, appendId)).isFalse();
     }
 
+    // The view has applied the event by then, so an error here would make the subscription redeliver it. The record is
+    // written by the recording poll instead.
+    @Test
+    void the_update_completes_when_the_store_fails_to_record_the_append() {
+        AppendId appendId = AppendId.mint();
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                throw new IllegalStateException("the store is down");
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return false;
+            }
+
+            @Override
+            public void clear(String projectionId) {
+            }
+        };
+        RecordingReactiveUpdate<String> recording = new RecordingReactiveUpdate<>(noopDelegate(), PROJECTION_ID, store);
+
+        StepVerifier.create(recording.apply(metadataWithAppendId(appendId), "event")).verifyComplete();
+    }
+
     @Test
     void an_event_with_no_appendid_extension_is_skipped_without_erroring() {
         AppliedAppendStore store = AppliedAppendStore.inMemory();

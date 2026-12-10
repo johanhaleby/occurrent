@@ -129,6 +129,11 @@ class CatchupThenPushSubscriptionModelTest {
             signals.add("historyRead:" + indexOf(episode));
         }
 
+        @Override
+        public void historyReadRetried(Object episode) {
+            signals.add("historyReadRetried:" + indexOf(episode));
+        }
+
         List<String> signals() {
             return signals;
         }
@@ -510,6 +515,37 @@ class CatchupThenPushSubscriptionModelTest {
         assertThat(handled).containsExactly("h1", "h1", "h2", "written");
         store.write("s3", List.of(cloudEvent("live", "Created")));
         assertThat(handled).endsWith("live");
+    }
+
+    // The retry reads the history from its first event, so a listener that records the history is told before that read
+    // starts, and for the same catch-up.
+    @Test
+    void a_catch_up_retried_after_an_interrupt_tells_the_listener_its_history_read_is_retried_before_the_retry_reads() {
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(cloudEvent("h1", "Created"), cloudEvent("h2", "Created")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(
+                failsWhenInterrupted(store, new AtomicInteger(), new AtomicInteger()), feed, null);
+        EpisodeLog log = new EpisodeLog();
+        model.listenForCatchup("sub", log);
+        AtomicInteger folds = new AtomicInteger();
+        List<String> signalsSeenByTheRetryAtItsFirstEvent = new CopyOnWriteArrayList<>();
+
+        Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), cloudEvent -> {
+            int fold = folds.incrementAndGet();
+            if (fold == 1) {
+                Thread.currentThread().interrupt();
+            } else if (fold == 2) {
+                signalsSeenByTheRetryAtItsFirstEvent.addAll(log.signals());
+            }
+        });
+
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(5))).isTrue();
+        assertThat(folds).as("h1 folded, then again by the retry along with h2").hasValue(3);
+        assertThat(signalsSeenByTheRetryAtItsFirstEvent).as("what the listener had been told when the retry delivered its first event")
+                .containsExactly("started:0", "historyReadRetried:0");
+        assertThat(log.signals()).containsExactly("started:0", "historyReadRetried:0", "historyRead:0");
     }
 
     // Every read fails on an interrupt, so no attempt reads further than the one before it. After three retries the

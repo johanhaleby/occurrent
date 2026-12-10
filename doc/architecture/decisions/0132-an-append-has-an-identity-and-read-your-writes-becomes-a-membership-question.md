@@ -35,7 +35,10 @@ the id replays, where the body says a subscription model sends nothing for a cat
 Amended by [ADR 193](0193-a-replay-records-from-the-first-event-a-blocking-catch-up-gave-up.md). On the blocking
 `CatchupThenPushSubscriptionModel`, decision 6's rule ends at the first event the model gave up while a subscription
 was stopped or paused. From that event on, the recorder records each append the replay applies, once the clear the
-catch-up owes has succeeded.
+catch-up owes has succeeded. ADR 193 also amends decision 7 on both stacks. The appends that wait for a clear and the
+appends a failed write left behind are one set of at most 10,000 per projection, where decision 7 kept the first at
+most a thousand. No delivery fails for a failed write, and both Spring Boot starters poll every recording projection,
+whose poll writes the appends a failed write left behind.
 
 ## Context
 

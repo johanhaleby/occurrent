@@ -275,6 +275,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up keeps the events fed while it's stopped or paused](#a-blocking-catch-up-keeps-the-events-fed-while-its-stopped-or-paused).
   A caught-up subscription on the blocking `CatchupThenPushSubscriptionModel` gets an event fed while the model was
   stopped, or the subscription paused, once it runs again, where 0.34.0 dropped it. Compiles unchanged.
+- [A recording projection keeps an append whose write failed instead of failing the delivery](#a-recording-projection-keeps-an-append-whose-write-failed-instead-of-failing-the-delivery).
+  A failed `recordApplied` no longer fails the delivery, so when the application stops before the recording poll
+  writes the append, a wait for it times out. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -5506,6 +5509,10 @@ There is no code to change, unless an application relied on a recording failure 
 that has to stop on such a failure now sees it through the `acceptAndWait(..)` that throws, or through the warning
 on a subscription.
 
+A recording projection Occurrent builds no longer throws from that call when its store can't write the append, as
+[a recording projection keeps an append whose write failed instead of failing the delivery](#a-recording-projection-keeps-an-append-whose-write-failed-instead-of-failing-the-delivery)
+describes.
+
 ## The reactor `HistoryLossReportingSubscriptions` gains a method
 
 `HistoryLossReportingSubscriptions` in `org.occurrent.subscription.api.reactor` gains an abstract method:
@@ -6047,6 +6054,35 @@ Kafka source keeps having the broker deliver the message again. A `PushSubscript
 
 Nothing, unless a handler relied on the drop. A handler that has to skip the events written while its subscription
 doesn't run needs a check of its own, since the model delivers them.
+
+## A recording projection keeps an append whose write failed instead of failing the delivery
+
+A projection that records its applied appends, through `@Projection(recordAppliedAppends = true)` or
+`Projections.recordingAppliedAppends(..)`, no longer fails a delivery when its `AppliedAppendStore` can't write the
+append. On both stacks the delivery succeeds, and the projection keeps the append in memory until the recording poll,
+`AppliedAppendRecorder.pollForClear()`, writes it.
+
+In 0.34.0 the failed write threw from a live delivery. A subscription that stores its position didn't store it past
+that event, so after a restart it delivered the event again and wrote the append.
+
+### What changes
+
+- An append whose write failed, and that the poll hadn't written when the application stopped, is never recorded.
+  `waitUntilApplied` for it times out.
+- After a failed write, a delivery makes no store call for the kept appends. The poll writes them in the order they
+  were applied, and while the store keeps failing it tries at its slowest interval, 5 seconds by default.
+- A projection keeps at most 10,000 appends it applied and hasn't written, the ones that wait for a clear included.
+  0.34.0 kept at most 1,000 appends waiting for a clear. Past the bound the projection drops the oldest and logs a
+  warning, and a wait for a dropped append times out.
+- Both Spring Boot starters poll every recording projection, one with `catchup = NONE` included, where 0.34.0 polled
+  only one that could catch up.
+
+### What to do
+
+Nothing with the Spring Boot starters. An application that builds a recording projection itself has to call
+`pollForClear()` on a schedule, or nothing writes an append whose write failed.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since nothing in the code has to change.
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 

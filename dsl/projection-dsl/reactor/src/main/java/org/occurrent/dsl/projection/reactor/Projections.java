@@ -305,10 +305,11 @@ public final class Projections {
      * object when it turns false again. An update that is never signalled records straight through a replay and
      * never clears, which is the untruth this recording exists to prevent.
      * <p>
-     * The Spring Boot starter's own scheduled poll (ADR 132 decision 7) is what retries a clear that keeps failing.
-     * Calling this factory directly does not install it. Call {@link AppliedAppendRecorder#pollForClear()} on the
-     * returned update on a schedule, or accept that a clear a catch-up left owed only retries once another delivery
-     * reaches this projection. That call blocks, on the update's own lock and on the store, so schedule it on
+     * The Spring Boot starter's own scheduled poll (ADR 132 decision 7) is what retries a clear that keeps failing
+     * and writes the appends the update kept after a failed write. Calling this factory directly does not install
+     * it, so call {@link AppliedAppendRecorder#pollForClear()} on the returned update on a schedule. A failed write
+     * doesn't fail the update, and nothing but that call ever writes the appends kept after it, so without the poll
+     * a wait for one of them times out. That call blocks, on the update's own lock and on the store, so schedule it on
      * {@code Schedulers.boundedElastic()} or another thread reserved for blocking work, and never on an event loop.
      */
     public static <E> RecordingReactiveUpdate<E> recordingAppliedAppends(BiFunction<EventMetadata, E, Mono<Void>> update, String projectionId, AppliedAppendStore store) {

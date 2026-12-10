@@ -229,9 +229,9 @@ public interface AppliedAppendStore {
     }
 
     /**
-     * How many recorded appends {@link #inMemory()} keeps per projection, 10,000. Ten times the number of appends
-     * the recording wrapper lets wait for a clear before it drops the oldest, and far more than a wait measured in
-     * seconds can still be looking for.
+     * How many recorded appends {@link #inMemory()} keeps per projection, 10,000. Also how many appends the recording
+     * wrapper keeps in memory while it can't write them, before it drops the oldest, and far more than a wait measured
+     * in seconds can still be looking for.
      */
     int DEFAULT_IN_MEMORY_MAX_RECORDED_APPENDS_PER_PROJECTION = 10_000;
 

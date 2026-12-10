@@ -587,6 +587,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                         switch (afterInterruptedFailure(subscriptionId, self.get(), ownLaunch.get(),
                                 interruptedFailures, e)) {
                             case RETRY -> {
+                                // The retry reads the history from the beginning, so the events before the first
+                                // given-up one are not this read's to record again
+                                CatchupListener listener = catchupListeners.get(subscriptionId);
+                                if (listener != null && !heldOnly) {
+                                    listener.historyReadRetried(self.get());
+                                }
                             }
                             case LEFT -> {
                                 return false;
