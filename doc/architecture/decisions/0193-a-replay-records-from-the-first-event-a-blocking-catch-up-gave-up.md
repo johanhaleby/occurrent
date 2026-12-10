@@ -93,9 +93,10 @@ These rules cover every append a recording projection applies, live or replayed,
 - After a failed write, a delivery makes no store call for the kept appends, so a store that is down costs no call per
   event. The recording poll (`AppliedAppendRecorder.pollForClear()`) writes them, in the order they were applied, once
   no clear is owed.
-- A delivery writes at most the oldest kept append, so it makes at most one write. The poll writes the rest one append
-  at a time and releases the recorder's lock between two writes, so a delivery waits for at most one store call the poll
-  makes. After a write that succeeded the poll makes the next one at once, and after one that failed it stops and waits
+- A delivery writes the kept appends in the order they were applied, up to and including its own, one write at a time
+  and releasing the recorder's lock between two, so an append applied after a failed clear is in the store when the
+  delivery that follows the recovery returns. The poll writes the rest one append at a time and releases the lock the
+  same way, so a delivery waits for at most one store call the poll makes and the poll for at most one of the delivery's. After a write that succeeded the poll makes the next one at once, and after one that failed it stops and waits
   for its next tick.
 - A new catch-up forgets which append the recorder wrote last. The store still holds that record until the clear
   succeeds, and the clear can fail, so an append applied meanwhile is kept even when it is that one, because the clear

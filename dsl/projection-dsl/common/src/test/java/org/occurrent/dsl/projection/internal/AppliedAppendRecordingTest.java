@@ -443,7 +443,6 @@ class AppliedAppendRecordingTest {
 
         clearShouldFail.set(false);
         recording.recordIfReady(metadataWithAppendId(AppendId.mint()));
-        recording.pollForClear();
 
         assertThat(store.hasApplied(PROJECTION_ID, first)).isTrue();
         assertThat(store.hasApplied(PROJECTION_ID, second)).isTrue();
@@ -807,6 +806,30 @@ class AppliedAppendRecordingTest {
         assertThat(store.order).as("what the store was asked to do, in order").containsExactly("record " + appendA, "clear failed", "clear", "record " + appendA);
     }
 
+    // A clear that failed while an append was applied leaves that append kept. The delivery after the clear recovers
+    // must write it too, or the one that follows it would be recorded with the earlier one missing until a poll ran.
+    @Test
+    void a_delivery_writes_its_own_append_when_a_clear_that_failed_while_an_earlier_append_was_applied_succeeds() {
+        ScriptedStore store = new ScriptedStore();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        AppendId appendA = AppendId.mint();
+        AppendId appendB = AppendId.mint();
+        store.failClear.set(true);
+        recording.catchupStarted(episode);
+        recording.historyRead(episode);
+        applyAfterHistory(recording, appendA);
+        List<AppendId> writtenWhileTheClearFailed = List.copyOf(store.written);
+        store.failClear.set(false);
+
+        applyAfterHistory(recording, appendB);
+
+        assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
+        assertThat(store.written).as("what the store holds once the delivery returned, in the order written").containsExactly(appendA, appendB);
+        assertThat(store.hasApplied(PROJECTION_ID, appendA)).as("whether append A is recorded").isTrue();
+        assertThat(store.hasApplied(PROJECTION_ID, appendB)).as("whether append B is recorded").isTrue();
+    }
+
     // A poll that held the lock until it had written every kept append would stall a live delivery for as many store calls
     // as there are kept appends, which is as long as the store takes times the backlog.
     @Test
@@ -824,9 +847,14 @@ class AppliedAppendRecordingTest {
         List<AppendId> written = new CopyOnWriteArrayList<>();
         AppliedAppendStore delegate = AppliedAppendStore.inMemory();
         Thread[] poller = new Thread[1];
+        Thread[] deliverer = new Thread[1];
+        AtomicInteger pollWritesAtTheDeliverysFirstStoreCall = new AtomicInteger(-1);
         AppliedAppendStore store = new AppliedAppendStore() {
             @Override
             public void recordApplied(String projectionId, AppendId appendId) {
+                if (Thread.currentThread() == deliverer[0]) {
+                    pollWritesAtTheDeliverysFirstStoreCall.compareAndSet(-1, pollWrites.get());
+                }
                 if (Thread.currentThread() == poller[0]) {
                     pollWrites.incrementAndGet();
                     if (firstPollWrite.getAndSet(false)) {
@@ -861,13 +889,12 @@ class AppliedAppendRecordingTest {
         poller[0] = new Thread(recording::pollForClear);
         poller[0].start();
         assertThat(pollInFirstWrite.await(5, TimeUnit.SECONDS)).as("whether the poll reached its first write").isTrue();
-        AtomicInteger pollWritesWhenDeliveryReturned = new AtomicInteger(-1);
         CountDownLatch deliveryReturned = new CountDownLatch(1);
         Thread delivery = new Thread(() -> {
             applyAfterHistory(recording, live);
-            pollWritesWhenDeliveryReturned.set(pollWrites.get());
             deliveryReturned.countDown();
         });
+        deliverer[0] = delivery;
         delivery.start();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (delivery.getState() != Thread.State.WAITING && delivery.getState() != Thread.State.TERMINATED && System.nanoTime() < deadline) {
@@ -878,10 +905,9 @@ class AppliedAppendRecordingTest {
         boolean deliveryFinished = deliveryReturned.await(10, TimeUnit.SECONDS);
         poller[0].join(TimeUnit.SECONDS.toMillis(10));
         delivery.join(TimeUnit.SECONDS.toMillis(10));
-        recording.pollForClear();
 
         assertThat(deliveryFinished).as("whether the live delivery finished while the poll was still writing").isTrue();
-        assertThat(pollWritesWhenDeliveryReturned.get()).as("store calls the poll had made when the live delivery returned, where more than two means the poll held the delivery for more than one store call").isLessThanOrEqualTo(2);
+        assertThat(pollWritesAtTheDeliverysFirstStoreCall.get()).as("store calls the poll had made when the live delivery made its first store call, where more than two means the poll held the delivery for more than one store call").isBetween(1, 2);
         List<AppendId> expected = new ArrayList<>(backlog);
         expected.add(live);
         assertThat(written).as("every append, in the order it was applied").containsExactlyElementsOf(expected);
@@ -902,7 +928,6 @@ class AppliedAppendRecordingTest {
         store.failClear.set(false);
 
         applyAfterHistory(recording, delivered);
-        recording.pollForClear();
 
         assertThat(store.written).as("what was written, in order").containsExactly(keptByTheHistory, delivered);
     }
@@ -969,7 +994,6 @@ class AppliedAppendRecordingTest {
         List<AppendId> writtenWhileTheClearFailed = List.copyOf(store.written);
         store.failClear.set(false);
         applyDuringHistory(recording, third);
-        recording.pollForClear();
 
         assertThat(writtenWhileTheClearFailed).as("what was written while the clear failed").isEmpty();
         assertThat(store.written).as("what was written once the clear succeeded, in order").containsExactly(first, second, third);

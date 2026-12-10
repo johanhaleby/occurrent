@@ -6071,8 +6071,9 @@ that event, so after a restart it delivered the event again and wrote the append
   `waitUntilApplied` for it times out.
 - After a failed write, a delivery makes no store call for the kept appends. The poll writes them in the order they
   were applied, and while the store keeps failing it tries at its slowest interval, 5 seconds by default.
-- A delivery writes at most one kept append, the oldest. The poll writes the rest one at a time and lets a delivery
-  through between two writes, so a long backlog never holds a delivery for longer than one store call.
+- A delivery writes the kept appends in the order they were applied, up to and including its own, so once the store
+  answers an append is in it when its delivery returns. The poll writes the rest one at a time, and each side lets the
+  other through between two writes, so a long backlog never holds a delivery or the poll for longer than one store call.
 - A projection keeps at most 10,000 appends it applied and hasn't written, the ones that wait for a clear included.
   0.34.0 kept at most 1,000 appends waiting for a clear. Past the bound the projection drops the oldest and logs a
   warning, and a wait for a dropped append times out.

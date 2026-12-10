@@ -132,7 +132,8 @@ public final class AppliedAppendRecording {
     // The appends the view applied that aren't written yet, in the order they were applied, because the clear was
     // still owed or a write failed. Recording one while a clear is owed would only give the clear something more to
     // delete, and after a failed write a delivery adds to this rather than calling a store that just failed. A delivery
-    // writes at most the oldest of them, and the poll writes the rest one at a time in order. The next catch-up drops them, since it rebuilds the read model they describe.
+    // writes them in order up to its own, one store call per lock hold, and the poll writes the rest one at a time in
+    // order. The next catch-up drops them, since it rebuilds the read model they describe.
     //
     // Bounded, because a store that stays down has no other limit and this lives in the application's heap. An
     // append dropped from here is never recorded, so a wait for it times out, the answer it gets for a record the
@@ -222,9 +223,10 @@ public final class AppliedAppendRecording {
      * Never throws for a failed store call. An append that can't be written yet is kept in memory, in the order it was
      * applied, and {@link #pollForClear()} writes it. That's an append applied while the clear is still owed, since
      * writing it then would only give the clear something more to delete, and every append applied from a failed
-     * write on, since a delivery makes no store call for them until the poll has written one. A delivery writes at most
-     * the oldest of them and the poll writes the rest one at a time, so no call holds the lock across more than one
-     * store call. Up to
+     * write on, since a delivery makes no store call for them until the poll has written one. Once the store answers, a
+     * delivery that returns has written its own append, behind any older ones that were kept, in the order they were
+     * applied. It takes the lock afresh for each write, so a poll tick waits for at most one of them and no call holds
+     * the lock across more than one store call. Up to
      * {@value #MAX_NOT_WRITTEN} appends are kept, and past that the oldest are dropped with a warning. A new catch-up
      * drops them all. An append with no identifier (it predates this feature, or arrived through a push feed whose
      * producer supplied none), a malformed one, or a repeat of the one just recorded for this instance, is skipped
@@ -235,6 +237,17 @@ public final class AppliedAppendRecording {
      */
     public void recordIfReady(EventMetadata metadata) {
         requireNonNull(metadata, "metadata cannot be null");
+        AppendId waiting = recordOrKeep(metadata);
+        // Each pass takes the lock afresh and writes one append, so a poll tick waiting for the lock gets it between
+        // two of this delivery's writes instead of waiting for all of them.
+        while (waiting != null && writeOldestNotWrittenUnlessOwnIsGone(waiting)) {
+            // keeps writing
+        }
+    }
+
+    // The first locked section of a delivery. Answers the append this delivery still has to see written, or null when
+    // it has none or already has nothing left to wait for.
+    private @Nullable AppendId recordOrKeep(EventMetadata metadata) {
         clearLock.lock();
         try {
             Catchup seen = reactToAnyNewCatchupAndReturnWhatItSaw();
@@ -244,17 +257,32 @@ public final class AppliedAppendRecording {
                 if (pendingClear) {
                     attemptClear();
                 }
-                if (seen.pastGivenUp()) {
-                    keep(metadata);
-                    writeNotWrittenOnDelivery();
+                if (!seen.pastGivenUp()) {
+                    return null;
                 }
-                return;
-            }
-            if (pendingClear) {
+            } else if (pendingClear) {
                 attemptClear();
             }
-            keep(metadata);
+            AppendId own = keep(metadata);
             writeNotWrittenOnDelivery();
+            return own != null && notWritten.contains(own) ? own : null;
+        } finally {
+            clearLock.unlock();
+        }
+    }
+
+    // Writes the next oldest kept append, behind the lock a poll tick may be waiting for, and answers whether the
+    // delivery's own append is still kept after it and more is to be done. Stops at once when a clear is owed, a write
+    // has failed, or a catch-up moved on and dropped what was kept, since none of those is a delivery's to retry.
+    private boolean writeOldestNotWrittenUnlessOwnIsGone(AppendId own) {
+        clearLock.lock();
+        try {
+            reactToAnyNewCatchupAndReturnWhatItSaw();
+            if (pendingClear || writeFailed || !notWritten.contains(own)) {
+                return false;
+            }
+            writeOldestNotWritten();
+            return !writeFailed && notWritten.contains(own);
         } finally {
             clearLock.unlock();
         }
@@ -297,22 +325,26 @@ public final class AppliedAppendRecording {
 
     // Assumes clearLock is already held by the caller. Kept first and written after, so the writes keep the order the
     // appends were applied in, behind any append that is still waiting.
-    private void keep(EventMetadata metadata) {
+    // Answers the append that now waits to be written, or null when there is none to wait for.
+    private @Nullable AppendId keep(EventMetadata metadata) {
         AppendId appendId;
         try {
             appendId = AppendId.from(metadata).orElse(null);
         } catch (IllegalArgumentException e) {
             log.debug("Projection '{}' handled an event whose appendid extension is not a valid UUID, skipping recording for it.", projectionId, e);
-            return;
+            return null;
         }
         if (appendId == null) {
             log.debug("Projection '{}' handled an event with no appendid extension, skipping recording for it. Either the event " +
                     "predates this feature, or it arrived on a path that never stamped one (a push feed whose producer supplied " +
                     "no appendid, or a metadata-less fold).", projectionId);
-            return;
+            return null;
         }
-        if (appendId.equals(lastRecorded) || !notWritten.add(appendId) || notWritten.size() <= MAX_NOT_WRITTEN) {
-            return;
+        if (appendId.equals(lastRecorded)) {
+            return null;
+        }
+        if (!notWritten.add(appendId) || notWritten.size() <= MAX_NOT_WRITTEN) {
+            return appendId;
         }
         Iterator<AppendId> oldest = notWritten.iterator();
         oldest.next();
@@ -323,11 +355,12 @@ public final class AppliedAppendRecording {
             log.warn("Projection '{}' has {} appends it applied and hasn't recorded yet, because its applied-append store keeps failing, so the oldest are being dropped. A wait for a dropped append times out.", projectionId, MAX_NOT_WRITTEN);
             notWrittenOverflowLogged = true;
         }
+        return appendId;
     }
 
     // Assumes clearLock is already held by the caller. Makes no store call once a write failed, so a delivery never
     // waits on a store that just failed, and the poll is the one that retries. Writes at most the oldest kept append,
-    // so a delivery never drains a backlog while it holds the lock.
+    // and recordIfReady writes the rest up to its own one at a time, so no call holds the lock across more than one.
     private void writeNotWrittenOnDelivery() {
         if (!writeFailed) {
             writeOldestNotWritten();
@@ -492,7 +525,7 @@ public final class AppliedAppendRecording {
      * having moved on is not the same as the clear it owed having succeeded.
      * <p>
      * Writes nothing that is waiting for that clear even when it succeeds here. {@link #pollForClear()} writes them,
-     * and a delivery writes the oldest of them unless a write has failed since.
+     * and a delivery writes them up to its own unless a write has failed since.
      */
     public void retryPendingClear() {
         clearLock.lock();
