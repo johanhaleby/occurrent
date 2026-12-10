@@ -501,7 +501,8 @@ public final class CatchupProjectionFeed<E> {
         // marker lookup throws
         boolean refusedWhenAsked = handover.refusesPermanently();
         BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
-            // Set once the view has been told the replay started, which happens only after the wait in replayStarted()
+            // Set right before the view is told the replay started, which happens only after the wait in
+            // replayStarted(). Before the call, so a view that throws from it is told the replay was abandoned
             private boolean viewToldReplayStarted;
 
             @Override
@@ -520,10 +521,10 @@ public final class CatchupProjectionFeed<E> {
                 if (!awaitLiveFeedReady(refusedWhenAsked)) {
                     return;
                 }
+                viewToldReplayStarted = true;
                 if (view instanceof ReplayAware replayAware) {
                     replayAware.replayStarted();
                 }
-                viewToldReplayStarted = true;
             }
 
             @Override

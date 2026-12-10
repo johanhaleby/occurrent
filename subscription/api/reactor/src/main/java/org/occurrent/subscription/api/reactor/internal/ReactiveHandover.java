@@ -167,6 +167,9 @@ public final class ReactiveHandover<T, K> {
          * Before this call the engine forgets every de-dup key the replay delivered, so a later live copy of one of
          * those payloads is delivered rather than suppressed. A source that wrote the payload through receives it
          * twice, which at-least-once delivery allows, and one that discarded it receives it again.
+         * <p>
+         * Also called after a {@link #replayStarted()} that threw, which can have got part way, so this has to work
+         * whatever that call left behind.
          */
         default void replayAbandoned() {
         }
@@ -1304,9 +1307,10 @@ public final class ReactiveHandover<T, K> {
         // Read once when the catch-up is asked and reused, so the replay and the marker write agree, and the marker is
         // written only when the replay ran. Read again only on this catch-up's turn, below.
         Mono<Boolean> alreadyDone = source.isAlreadyCaughtUp().cache();
-        // Tracks whether replayStarted() ran and replayCompleted() has not yet closed it out, so the error handler
-        // below knows whether there is a replay lifecycle left open to abandon, rather than calling replayAbandoned()
-        // after a clean replayCompleted() has already told the view its batch is durable (ADR 110).
+        // Tracks whether replayStarted() was called, even if it threw, and replayCompleted() has not yet closed it out,
+        // so the error handler below knows whether there is a replay lifecycle left open to abandon, rather than
+        // calling replayAbandoned() after a clean replayCompleted() has already told the view its batch is durable
+        // (ADR 110).
         AtomicBoolean replayOpen = new AtomicBoolean(false);
         // This catch-up's own hold on live delivery, installed only when it actually replays, and the only thing it
         // ever releases.
@@ -1405,8 +1409,10 @@ public final class ReactiveHandover<T, K> {
                 replaySource.set(source);
                 replayNumber.set(replaysStarted.incrementAndGet());
                 replayRan.set(true);
-                runAsOwnCode(replayFold, source::replayStarted);
+                // Set before the call, since a view can start buffering its replay batch and then throw, and only
+                // replayAbandoned() tells it to discard that batch before live payloads reach it
                 replayOpen.set(true);
+                runAsOwnCode(replayFold, source::replayStarted);
                 return source.replay().map(this::replayedItem)
                         // Checked inside the concatMap function rather than upstream of it. An upstream takeWhile would
                         // run at emission, and concatMap prefetches, so it could race far ahead of the folds. This is

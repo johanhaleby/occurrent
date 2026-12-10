@@ -57,6 +57,9 @@ public interface ReplayAware {
      * rather than written, since the replay that would have produced a complete batch never finished and stored no
      * catch-up marker. Must not throw, since a failure here must not mask whatever the replay was already
      * unwinding from.
+     * <p>
+     * Also called after a {@link #replayStarted()} that threw, which can have got part way, so this has to work
+     * whatever that call left behind.
      */
     void replayAbandoned();
 

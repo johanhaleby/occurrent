@@ -71,6 +71,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.fail;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupProjectionFeedTest {
@@ -406,6 +407,30 @@ class CatchupProjectionFeedTest {
         feed.catchUp();
 
         assertThat(calls).containsExactly("replayStarted", "update:1", "replayAbandoned");
+    }
+
+    @Test
+    void a_replay_aware_view_whose_replay_started_throws_is_told_the_replay_was_abandoned() {
+        // Given
+        InMemoryEventStore store = new InMemoryEventStore();
+        CloudEventConverter<Counted> converter = countedConverter();
+        store.write("s", converter.toCloudEvents(List.of(new Counted("1"))));
+        List<String> calls = new CopyOnWriteArrayList<>();
+        ReplayAwareView view = new ReplayAwareView(calls);
+        view.onReplayStarted = () -> {
+            throw new IllegalStateException("replayStarted threw");
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+                "counter", view, Filter.all(), store, converter, Counted::eventId, null);
+        feed.liveFeedReady();
+
+        // When
+        Throwable thrown = catchThrowable(feed::catchUp);
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("what the catch-up threw").hasMessage("replayStarted threw"),
+                () -> assertThat(calls).as("what the view was told").containsExactly("replayStarted", "replayAbandoned"));
     }
 
     @Test
@@ -1734,6 +1759,8 @@ class CatchupProjectionFeedTest {
         private final List<String> calls;
         private Runnable onUpdate = () -> {
         };
+        private Runnable onReplayStarted = () -> {
+        };
 
         private ReplayAwareView(List<String> calls) {
             this.calls = calls;
@@ -1753,6 +1780,7 @@ class CatchupProjectionFeedTest {
         @Override
         public void replayStarted() {
             calls.add("replayStarted");
+            onReplayStarted.run();
         }
 
         @Override

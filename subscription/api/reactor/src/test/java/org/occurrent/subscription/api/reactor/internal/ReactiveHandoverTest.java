@@ -873,6 +873,25 @@ class ReactiveHandoverTest {
         assertThatAThrowingReplayAbandonedStillFailsTheCatchUp(new IllegalStateException("replayAbandoned boom"));
     }
 
+    @Test
+    void a_source_whose_replay_started_throws_is_told_the_replay_was_abandoned() {
+        // Given
+        ReactiveHandover<String, String> handover = handover(new ArrayList<>());
+        RuntimeException startFailure = new IllegalStateException("replayStarted boom");
+        FakeSource source = source(List.of("R1"), false);
+        source.onReplayStarted = () -> {
+            throw startFailure;
+        };
+
+        // When
+        StepVerifier.create(handover.catchUp(source))
+                .expectErrorSatisfies(error -> assertThat(error).isSameAs(startFailure))
+                .verify(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(source.replayAbandonedCallCount).as("replayAbandoned calls").isEqualTo(1);
+    }
+
     private static void assertThatAFoldFailureIsRecordedAndALaterLivePayloadRefused(Exception foldFailure) {
         List<String> delivered = Collections.synchronizedList(new ArrayList<>());
         ReactiveHandover<String, String> handover = ReactiveHandover.create(payload -> Mono.fromRunnable(() -> {
