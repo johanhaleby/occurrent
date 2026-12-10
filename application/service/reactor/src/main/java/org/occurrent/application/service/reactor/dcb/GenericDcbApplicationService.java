@@ -196,13 +196,15 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             // With synchronous subscriptions the read and the decision run in the executor, as in 0.34.0. Without them there's no
             // transaction executor to open, and the append keeps its prior semantics. The append's condition holds the read's
             // token, and a failed condition goes to the retry around this, which can read and decide again.
+            // Outside the executor, so the store's check can tell a transaction the executor opened from a caller's it left in force
+            Mono<Optional<Object>> storeTransactionBefore = eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.transactionInForce() : Mono.just(Optional.empty());
             Mono<Result<E>> attempt = dispatchSynchronously
-                    ? transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
+                    ? storeTransactionBefore.flatMap(before -> transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
                             // Before the read, so a run after the stand-in doesn't run the domain function again
                             ? Mono.<Result<E>>empty()
                             // The store's check runs before the read, so a refusal reserves no positions
-                            : (eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction()) : Mono.<Void>empty())
-                            .then(readAndDecide.apply(scope)).flatMap(decision -> appendAndDispatch.apply(decision, scope.openedTransaction()))))
+                            : (eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), before) : Mono.<Void>empty())
+                            .then(readAndDecide.apply(scope)).flatMap(decision -> appendAndDispatch.apply(decision, scope.openedTransaction())))))
                     : readAndDecide.apply(NO_EXECUTOR).flatMap(decision -> appendAndDispatch.apply(decision, false));
             // Nothing says a transaction of this attempt undid the write, so running the command again could write the events twice. The retry must not see this.
             return attempt.onErrorResume(failureAfterWrite::isHeldAfter, failure -> Mono.empty())

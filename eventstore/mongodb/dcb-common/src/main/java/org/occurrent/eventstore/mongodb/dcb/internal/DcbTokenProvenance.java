@@ -154,6 +154,42 @@ public final class DcbTokenProvenance {
     }
 
     /**
+     * Throws if a Spring Data MongoDB template runs its commands in no session bound for its database, which it does on
+     * {@code SessionSynchronization.NEVER}. A Spring store sets its template to {@code ALWAYS} when it's created, so this
+     * catches a template set back to {@code NEVER} afterwards. On it the store's DCB append would run outside the
+     * transaction it opens, and outside a caller's transaction that its read and its token check use. Spring Data has no
+     * public way to read the setting, so it's read from the template's {@code sessionSynchronization} field.
+     *
+     * @param template a {@code MongoTemplate} or a {@code ReactiveMongoTemplate}
+     * @throws IllegalStateException if the template is on {@code NEVER}, or the setting can't be read
+     */
+    public static void requireTemplateInBoundSessions(Object template) {
+        final Object sessionSynchronization;
+        try {
+            sessionSynchronization = sessionSynchronizationField(template.getClass()).get(template);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IllegalStateException("Cannot tell which session synchronization the " + template.getClass().getName() + " of the event store has, so a DCB operation can't verify that its commands run in the session it checks", e);
+        }
+        if (sessionSynchronization instanceof Enum<?> setting && "NEVER".equals(setting.name())) {
+            throw new IllegalStateException("The event store's " + template.getClass().getSimpleName() + " is on SessionSynchronization.NEVER, so a DCB append would write outside the transaction it runs in and outside the one its read and its token check use. "
+                    + "The store sets its template to SessionSynchronization.ALWAYS when it's created. Don't set it to NEVER afterwards, or give the store a template of its own.");
+        }
+    }
+
+    private static java.lang.reflect.Field sessionSynchronizationField(Class<?> templateClass) throws NoSuchFieldException {
+        for (Class<?> type = templateClass; type != null; type = type.getSuperclass()) {
+            try {
+                java.lang.reflect.Field field = type.getDeclaredField("sessionSynchronization");
+                field.setAccessible(true);
+                return field;
+            } catch (NoSuchFieldException e) {
+                // Declared on a superclass
+            }
+        }
+        throw new NoSuchFieldException("sessionSynchronization");
+    }
+
+    /**
      * {@code stream} with {@code provenance} on its consistency token.
      */
     public static DcbEventStream stamped(DcbEventStream stream, Mongo provenance) {
@@ -215,23 +251,32 @@ public final class DcbTokenProvenance {
      * rolls back with the dispatch. That takes a transaction the application service's transaction executor opened, on
      * the store's database, that a DCB read can read in. In a transaction the executor joined, a caller that catches a
      * failing handler can still commit the append, and with no transaction the append commits before any handler runs.
+     * When an executor opened its transaction on another resource, the store's database is still in the transaction that
+     * was in force before the executor ran, and a handler that throws doesn't roll that one back.
      *
-     * @param openedByExecutor whether the transaction executor opened the transaction the call runs in
-     * @param bound            the options of the transaction bound for the store's database, {@code null} when none is in force
-     * @param deployment       the store's deployment
+     * @param openedByExecutor      whether the transaction executor opened the transaction the call runs in
+     * @param inForceBeforeExecutor the generation of the transaction in force on the store's database before the executor
+     *                              ran, {@code null} when none was
+     * @param inForce               the generation of the transaction in force on the store's database now, {@code null} when none is
+     * @param inForceOptions        the options of that transaction, {@code null} when none is in force
+     * @param deployment            the store's deployment
      * @throws IllegalStateException if the append and the dispatch can't commit or roll back together
      */
-    public static void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable TransactionOptions bound, MongoDeployment deployment) {
+    public static void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor, @Nullable Generation inForce, @Nullable TransactionOptions inForceOptions, MongoDeployment deployment) {
         if (!openedByExecutor) {
             throw new IllegalStateException("A DCB application service that dispatches to synchronous subscriptions over a MongoDB event store needs its transaction executor to open the transaction the append runs in, "
                     + "so a handler that throws rolls the append back. This executor joined a transaction it didn't open, or runs in none. " + EXECUTOR_TO_USE);
         }
-        if (bound == null) {
+        if (inForce == null || inForceOptions == null) {
             throw new IllegalStateException("The transaction executor opened a transaction, but none is in force on the event store's database, so the append wouldn't roll back with a synchronous handler that throws. "
                     + EXECUTOR_TO_USE);
         }
+        if (inForce.equals(inForceBeforeExecutor)) {
+            throw new IllegalStateException("The transaction executor opened a transaction, but the event store's database is still in the transaction that was in force before the executor ran, "
+                    + "so the executor's transaction is on another resource and a synchronous handler that throws wouldn't roll the append back. " + EXECUTOR_TO_USE);
+        }
         try {
-            requireReadableTransaction(bound, deployment);
+            requireReadableTransaction(inForceOptions, deployment);
         } catch (IllegalStateException e) {
             throw new IllegalStateException("The transaction the executor opened for a DCB append with synchronous subscriptions can't hold the DCB read. " + e.getMessage(), e);
         }

@@ -2524,6 +2524,12 @@ This affects code that reads in one transaction and appends in a later one, for 
 `TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
 any transaction of yours.
 
+`SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
+`SessionSynchronization.ALWAYS` when they're created. If you set it back to `SessionSynchronization.NEVER` afterwards,
+a DCB `read`, `append`, `exists` and `count` throw `IllegalStateException` before they reserve a position. On `NEVER`
+the template ignores the transaction the store checked, so an append would write outside the transaction its read and
+its token check run in. Give the store a template of its own.
+
 In a transaction of yours, a DCB `read`, `exists` and `count` also return the events the transaction appended. Those
 events have positions above the position counter the read saw, so they're above the head the stream reports, and a
 read that pages on from that head can return them again. The explicit bounds, direction, skip and limit of
@@ -2918,8 +2924,10 @@ transaction manager has the options below. A service without synchronous subscri
 
 - `execute` throws `IllegalStateException` before it reads, reserves a position or writes. The message says the
   executor joined a transaction it didn't open, or runs in none, and names the executors that work.
-- It throws too when the executor opened a transaction but none is in force on the event store's database, for example
-  when the transaction manager is on another database factory than the store.
+- It throws too when the transaction the executor opened isn't the one in force on the event store's database, for
+  example when the executor's transaction manager is on another database factory than the store. The store then runs
+  in no transaction, or in a transaction of yours that was in force before the executor ran, and a handler that throws
+  wouldn't roll the append back.
 - It throws when the transaction the executor opened doesn't read from the primary with read concern `snapshot`, and,
   through a mongos, with write concern `majority`. The message quotes the option that's missing.
 - The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run the command

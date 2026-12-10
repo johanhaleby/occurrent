@@ -17,6 +17,7 @@
 package org.occurrent.eventstore.api.dcb.internal;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 
 /**
@@ -28,11 +29,19 @@ import org.occurrent.eventstore.api.dcb.DcbEventStore;
 public interface DcbSynchronousDispatchTransaction {
 
     /**
+     * The transaction in force for this store in the current scope, which only the store can compare, or {@code null}
+     * when none is. The DCB application service calls it before it calls its transaction executor.
+     */
+    @Nullable Object transactionInForce();
+
+    /**
      * Throws unless an append in the current scope, followed by synchronous dispatch, commits or rolls back with the
-     * dispatch. The DCB application service calls it inside its transaction executor, before it reads or writes.
+     * dispatch. The DCB application service calls it inside its transaction executor, before it reads or writes. A
+     * transaction in force for this store that is still {@code inForceBeforeExecutor} wasn't opened by the executor.
      *
-     * @param openedByExecutor whether the transaction executor opened the transaction the call runs in
+     * @param openedByExecutor      whether the transaction executor opened the transaction the call runs in
+     * @param inForceBeforeExecutor what {@link #transactionInForce()} returned before the executor ran
      * @throws IllegalStateException if the append and the dispatch can't commit or roll back together here
      */
-    void requireTransactionForSynchronousDispatch(boolean openedByExecutor);
+    void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor);
 }

@@ -344,8 +344,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     @Override
     public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
@@ -401,13 +402,34 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     @Override
-    public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+    public Mono<Optional<Object>> transactionInForce() {
+        return callerTransactionSession().map(session -> Optional.<Object>of(DcbTokenProvenance.Generation.of(session))).defaultIfEmpty(Optional.empty());
+    }
+
+    @Override
+    public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
-        return callerTransactionSession().map(session -> Optional.of(session.getTransactionOptions())).defaultIfEmpty(Optional.empty())
-                .doOnNext(bound -> DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, bound.orElse(null), deployment))
+        return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty())
+                .doOnNext(bound -> DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor.orElse(null),
+                        bound.map(DcbTokenProvenance.Generation::of).orElse(null), bound.map(ClientSession::getTransactionOptions).orElse(null), deployment))
                 .then();
+    }
+
+    // A DCB read, append, exists, count and dispatch check run their commands in the session they verify, which the
+    // template joins only off SessionSynchronization.NEVER
+    private @Nullable RuntimeException dcbOperationRefusal() {
+        if (!eventStoreCapabilities.contains(DCB)) {
+            return capabilityError(DCB);
+        }
+        try {
+            DcbTokenProvenance.requireTemplateInBoundSessions(mongoTemplate);
+            return null;
+        } catch (IllegalStateException e) {
+            return e;
+        }
     }
 
     private Mono<DcbEventStream> readThroughTemplate(DcbCriteria criteria, DcbReadOptions options) {
@@ -721,8 +743,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     @Override
     public Mono<Boolean> exists(DcbCriteria criteria, DcbReadOptions options) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
@@ -739,8 +762,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     @Override
     public Mono<Long> count(DcbCriteria criteria, DcbReadOptions options) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
@@ -752,16 +776,18 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     @Override
     public Mono<DcbAppendResult> append(List<CloudEvent> events) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
         return appendDcb(events, null);
     }
 
     @Override
     public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
-        if (!eventStoreCapabilities.contains(DCB)) {
-            return Mono.error(capabilityError(DCB));
+        RuntimeException refusal = dcbOperationRefusal();
+        if (refusal != null) {
+            return Mono.error(refusal);
         }
         requireNonNull(condition, "Append condition cannot be null");
         return appendDcb(events, condition);

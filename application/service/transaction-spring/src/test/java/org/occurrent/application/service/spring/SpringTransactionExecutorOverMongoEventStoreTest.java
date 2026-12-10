@@ -56,6 +56,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import org.springframework.transaction.TransactionDefinition;
@@ -456,6 +457,56 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
         var executor = new SpringTransactionExecutor(templateWith(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
 
         assertThat(executor.<Boolean>inTransactionTellingIfOpened(ExecutorScope::openedTransaction)).isFalse();
+    }
+
+    @Test
+    void a_failing_synchronous_handler_is_refused_before_it_decides_when_the_executor_opens_a_transaction_on_another_manager_over_the_stores_database_in_a_callers_transaction_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManagerOverASecondFactoryOfTheStoresDatabase()))
+                .build();
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                caught.set(catchThrowable(() -> applicationService.execute(CRITERIA, this::decide))));
+
+        assertThat(caught.get()).as("[exception caught by the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("still in the transaction that was in force before the executor ran");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary after the caller committed]").isEmpty();
+    }
+
+    @Test
+    void a_command_with_synchronous_subscriptions_is_refused_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(handlerRuns::incrementAndGet))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+        mongoTemplate.setSessionSynchronization(SessionSynchronization.NEVER);
+
+        Throwable thrown;
+        try {
+            thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
+        } finally {
+            mongoTemplate.setSessionSynchronization(SessionSynchronization.ALWAYS);
+        }
+
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    // A distinct factory instance over the same client and database as the store's
+    private MongoTransactionManager transactionManagerOverASecondFactoryOfTheStoresDatabase() {
+        return new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "springexecutorovermongo"), SNAPSHOT_AND_MAJORITY);
     }
 
     // Subscription a throws and b records the ids it receives

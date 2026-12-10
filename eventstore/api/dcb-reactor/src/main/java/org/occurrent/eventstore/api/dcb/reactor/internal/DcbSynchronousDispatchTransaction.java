@@ -20,6 +20,8 @@ import org.jspecify.annotations.NullMarked;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
 import reactor.core.publisher.Mono;
 
+import java.util.Optional;
+
 /**
  * Internal, not part of the public API. Implemented by a {@link DcbEventStore} whose DCB append can be dispatched to
  * synchronous subscriptions only inside a transaction the application service's transaction executor opened. A store
@@ -29,11 +31,19 @@ import reactor.core.publisher.Mono;
 public interface DcbSynchronousDispatchTransaction {
 
     /**
+     * The transaction in force for this store in the subscriber's context, which only the store can compare, or empty
+     * when none is. The DCB application service subscribes to it outside its transaction executor.
+     */
+    Mono<Optional<Object>> transactionInForce();
+
+    /**
      * Completes empty when an append in the subscriber's context, followed by synchronous dispatch, commits or rolls
      * back with the dispatch, and fails with an {@link IllegalStateException} otherwise. The DCB application service
-     * subscribes to it inside its transaction executor, before it reads or writes.
+     * subscribes to it inside its transaction executor, before it reads or writes. A transaction in force for this store
+     * that is still {@code inForceBeforeExecutor} wasn't opened by the executor.
      *
-     * @param openedByExecutor whether the transaction executor opened the transaction the call runs in
+     * @param openedByExecutor      whether the transaction executor opened the transaction the call runs in
+     * @param inForceBeforeExecutor what {@link #transactionInForce()} emitted outside the executor
      */
-    Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor);
+    Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor);
 }

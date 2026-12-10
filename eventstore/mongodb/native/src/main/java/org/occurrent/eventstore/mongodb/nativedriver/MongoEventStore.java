@@ -433,14 +433,20 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     @Override
-    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor) {
+    public DcbTokenProvenance.@Nullable Generation transactionInForce() {
+        ClientSession bound = ClientSessionHolder.get();
+        return bound == null || !bound.hasActiveTransaction() ? null : DcbTokenProvenance.Generation.of(bound);
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
         requireDcbCapability();
         ClientSession bound = ClientSessionHolder.get();
         if (bound != null && !bound.hasActiveTransaction()) {
             // A bound session without a transaction fails every DCB read, whoever bound it
             readableTransaction(bound);
         }
-        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, bound == null ? null : bound.getTransactionOptions(), deployment);
+        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor, bound == null ? null : DcbTokenProvenance.Generation.of(bound), bound == null ? null : bound.getTransactionOptions(), deployment);
     }
 
     // Also the full read a read with versions falls back to, so it reads in the bound session's transaction when there is one

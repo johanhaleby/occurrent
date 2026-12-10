@@ -78,6 +78,11 @@ the caller's opens no transaction, so the service doesn't set `firstOperationOfT
 session's default options. That transaction has no read concern `snapshot`, so a DCB read can't run in it, and it stays
 bound until the synchronization ends.
 
+The stores check the bound session, and their template joins it only off `SessionSynchronization.NEVER`. A template
+set back to `NEVER` after the store set `ALWAYS` would run the append outside the transaction its read and its token
+check use, so a DCB `read`, `append`, `exists` and `count`, and the check for a synchronous dispatch, throw
+`IllegalStateException` on it before they reserve a position.
+
 An earlier version of this decision had the Spring stores bind that session transaction on purpose, for a read with
 `confirmsAppendBeforeSaving`, so the decider's append joined it and a failing handler undid the append. That was the
 only thing undoing the append there, and the transaction it rested on can't hold a DCB read. It's replaced by the two
@@ -87,9 +92,11 @@ rules below.
 
 With synchronous subscriptions, the blocking and the reactive `GenericDcbApplicationService` over a MongoDB store
 throw `IllegalStateException` before the read, unless the executor opened the transaction the attempt runs in. The
-store also checks that a transaction is in force on its own database factory, and that it reads from the primary with
-read concern `snapshot`, and with write concern `majority` through a `mongos`. Nothing is read, reserved or written
-when it refuses. The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run
+store also checks that a transaction is in force on its own database factory, that it isn't the one that was in force
+there before the executor ran, and that it reads from the primary with read concern `snapshot`, and with write concern
+`majority` through a `mongos`. The service asks the store for that earlier transaction before it calls the executor,
+so an executor whose transaction manager is on another database factory, called in a transaction the caller opened
+on the store's factory, is refused. Nothing is read, reserved or written when it refuses. The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run
 the command again.
 
 That refuses `noTransaction()`, a Spring executor on the three propagations above, an executor that joins a
@@ -209,6 +216,13 @@ transaction the executor joined.
   stack, an executor that joins a transaction the caller opened under `Retry.max(3)`. Each asserts that the domain
   function didn't run and that the boundary is empty. In a caller's scope without a transaction, an executor that opens the
   transaction decides again after a concurrent append and stores both events once.
+- An executor whose transaction manager is on a second database factory, called in a transaction of the store's manager
+  that the caller opened, is refused on both Spring stacks, and so is a command on a template set back to
+  `SessionSynchronization.NEVER`. `FailureAfterWriteOverNativeMongoEventStoreTest` refuses an executor that reports a
+  transaction it opened on another resource while the caller's session is bound. In these three the handler throws if it
+  runs, but neither it nor the domain function runs, the caller catches the refusal and commits, and the boundary stays
+  empty. `SpringMongoEventStoreDcbTransactionIdentityTest` and its
+  reactive twin refuse a read and a conditional append on a `NEVER` template and reserve no position.
 - `SnapshotDcbDeciderApplicationServiceTest` and `ReactiveSnapshotDcbDeciderCriteriaTest` each have a control over
   `InMemoryEventStore`, where a synchronous subscription gets the event with no transaction.
 - One test per gap over a Spring MongoDB store, for a snapshot decider. On the blocking stack a write of the domain

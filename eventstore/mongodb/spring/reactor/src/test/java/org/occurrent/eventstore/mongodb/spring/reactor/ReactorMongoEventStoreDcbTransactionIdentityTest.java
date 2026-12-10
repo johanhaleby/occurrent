@@ -45,6 +45,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
@@ -379,6 +380,26 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
         assertThat(refusal.get()).as("The token of the aborted transaction holds what that transaction saw, and the new one is another transaction").isNotNull();
         assertThat(failure).as("The token of the new read is the one of this transaction").isNull();
         assertThat(idsOf(read(DcbCriteria.all()).events())).containsExactly("again");
+    }
+
+    @Test
+    void refuses_a_conditional_append_and_a_read_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created_and_reserves_no_position() {
+        ReactiveMongoTemplate template = new ReactiveMongoTemplate(databaseFactory);
+        ReactorMongoEventStore storeOnNeverTemplate = new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        DcbConsistencyToken token = read(BOUNDARY_A).consistencyToken();
+        template.setSessionSynchronization(SessionSynchronization.NEVER);
+        long eventsBefore = count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        Throwable append = catchThrowable(() -> storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)).block(TIMEOUT));
+        Throwable read = catchThrowable(() -> storeOnNeverTemplate.read(BOUNDARY_A).block(TIMEOUT));
+
+        assertThat(append).as("The template ignores the bound session on NEVER, so the append would write outside the transaction its read used")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(read).as("The read is refused on the same grounds")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
     }
 
     private void committing(Supplier<Mono<?>> body) {

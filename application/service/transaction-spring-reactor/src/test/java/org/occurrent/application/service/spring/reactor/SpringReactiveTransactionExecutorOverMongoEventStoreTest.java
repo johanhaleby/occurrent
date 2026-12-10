@@ -58,6 +58,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.core.query.Query;
@@ -481,6 +482,59 @@ class SpringReactiveTransactionExecutorOverMongoEventStoreTest {
         assertThat(receivedByB).as("[events received by b]").isEmpty();
         assertThat(commitFailure).as("[exception from the commit]").isNull();
         assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    @Test
+    void a_failing_synchronous_handler_is_refused_before_it_decides_when_the_executor_opens_a_transaction_on_another_manager_over_the_stores_database_in_a_callers_transaction_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> Mono.fromRunnable(() -> {
+                    handlerRuns.incrementAndGet();
+                    throw new IllegalArgumentException("handler failed");
+                })))
+                .transactionExecutor(new SpringReactiveTransactionExecutor(transactionManagerOverASecondFactoryOfTheStoresDatabase()))
+                .build();
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+
+        TransactionalOperator.create(transactionManager).transactional(
+                applicationService.execute(CRITERIA, this::decide).onErrorResume(failure -> {
+                    caught.set(failure);
+                    return Mono.empty();
+                })).block(TIMEOUT);
+
+        assertThat(caught.get()).as("[exception caught by the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("still in the transaction that was in force before the executor ran");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary after the caller committed]").isEmpty();
+    }
+
+    @Test
+    void a_command_with_synchronous_subscriptions_is_refused_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> Mono.fromRunnable(handlerRuns::incrementAndGet)))
+                .transactionExecutor(new SpringReactiveTransactionExecutor(transactionManager))
+                .build();
+        mongoTemplate.setSessionSynchronization(SessionSynchronization.NEVER);
+
+        Throwable thrown;
+        try {
+            thrown = failureOf(applicationService.execute(CRITERIA, this::decide));
+        } finally {
+            mongoTemplate.setSessionSynchronization(SessionSynchronization.ALWAYS);
+        }
+
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    // A distinct factory instance over the same client and database as the store's
+    private ReactiveMongoTransactionManager transactionManagerOverASecondFactoryOfTheStoresDatabase() {
+        return new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, "springreactiveexecutorovermongo"), SNAPSHOT_AND_MAJORITY);
     }
 
     // Commits an event to the boundary on another thread, outside the caller's synchronization

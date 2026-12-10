@@ -309,7 +309,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     @Override
     public DcbEventStream read(DcbCriteria criteria, DcbReadOptions options) {
-        requireDcbCapability();
+        requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
         ClientSession before = callerTransactionSession();
@@ -373,10 +373,16 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     @Override
-    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor) {
-        requireDcbCapability();
+    public DcbTokenProvenance.@Nullable Generation transactionInForce() {
         ClientSession bound = callerTransactionSession();
-        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, bound == null ? null : bound.getTransactionOptions(), deployment);
+        return bound == null ? null : DcbTokenProvenance.Generation.of(bound);
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
+        requireDcbOperation();
+        ClientSession bound = callerTransactionSession();
+        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor, bound == null ? null : DcbTokenProvenance.Generation.of(bound), bound == null ? null : bound.getTransactionOptions(), deployment);
     }
 
     // The markers, the counter and the events are read in the session of the caller's transaction itself, not wherever
@@ -589,20 +595,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     @Override
     public DcbAppendResult append(List<CloudEvent> events) {
-        requireDcbCapability();
+        requireDcbOperation();
         return appendDcb(events, null);
     }
 
     @Override
     public DcbAppendResult append(List<CloudEvent> events, DcbAppendCondition condition) {
-        requireDcbCapability();
+        requireDcbOperation();
         requireNonNull(condition, "Append condition cannot be null");
         return appendDcb(events, condition);
     }
 
     @Override
     public boolean exists(DcbCriteria criteria, DcbReadOptions options) {
-        requireDcbCapability();
+        requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
         requireReadableCallerTransaction();
@@ -611,7 +617,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     @Override
     public long count(DcbCriteria criteria, DcbReadOptions options) {
-        requireDcbCapability();
+        requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
         requireReadableCallerTransaction();
@@ -1663,6 +1669,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private void requireDcbCapability() {
         requireCapability(DCB);
+    }
+
+    // A DCB read, append, exists, count and dispatch check run their commands in the session they verify, which the
+    // template joins only off SessionSynchronization.NEVER
+    private void requireDcbOperation() {
+        requireDcbCapability();
+        DcbTokenProvenance.requireTemplateInBoundSessions(mongoTemplate);
     }
 
     private void requireCapability(EventStoreCapability capability) {

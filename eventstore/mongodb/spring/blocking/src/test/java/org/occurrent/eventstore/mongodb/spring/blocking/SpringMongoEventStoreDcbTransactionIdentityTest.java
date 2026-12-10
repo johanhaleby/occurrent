@@ -44,6 +44,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -380,6 +381,26 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
         });
 
         assertThat(idsOf(store.read(DcbCriteria.all()).events())).containsExactly("again");
+    }
+
+    @Test
+    void refuses_a_conditional_append_and_a_read_when_the_template_is_set_to_session_synchronization_never_after_the_store_is_created_and_reserves_no_position() {
+        MongoTemplate template = new MongoTemplate(databaseFactory);
+        SpringMongoEventStore storeOnNeverTemplate = new SpringMongoEventStore(template, config("events", new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+        DcbConsistencyToken token = store.read(BOUNDARY_A).consistencyToken();
+        template.setSessionSynchronization(SessionSynchronization.NEVER);
+        long eventsBefore = store.count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        Throwable append = catchThrowable(() -> storeOnNeverTemplate.append(List.of(taggedEventWithId("never", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)));
+        Throwable read = catchThrowable(() -> storeOnNeverTemplate.read(BOUNDARY_A));
+
+        assertThat(append).as("The template ignores the bound session on NEVER, so the append would write outside the transaction its read used")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(read).as("The read is refused on the same grounds")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("SessionSynchronization.NEVER");
+        assertThat(store.count(DcbCriteria.all())).as("A refused append stores nothing").isEqualTo(eventsBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
     }
 
     private void committing(Runnable body) {

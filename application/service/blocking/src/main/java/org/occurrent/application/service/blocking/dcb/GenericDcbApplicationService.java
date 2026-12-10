@@ -241,6 +241,8 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                     // A failure of the domain function goes through the executor unless the executor reports a transaction both
                     // before and inside the action and didn't open it
                     boolean transactionalBefore = transactionExecutor.isTransactional();
+                    // So the store's check can tell a transaction the executor opened from a caller's it left in force
+                    Object storeTransactionBefore = eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.transactionInForce() : null;
                     Attempt<Optional<DcbAppendResult>, List<E>> attempt = transactionExecutor.inTransactionTellingIfOpened(scope -> {
                         if (failureAfterWrite.isHeld()) {
                             // Before the read, so a run after the stand-in doesn't run the domain function again
@@ -252,7 +254,7 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                         try {
                             // Before the read, so a refusal reserves no positions
                             if (eventStore instanceof DcbSynchronousDispatchTransaction transaction) {
-                                transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction());
+                                transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), storeTransactionBefore);
                             }
                             decision = readAndDecide.apply(scope);
                         } catch (Throwable failure) {
