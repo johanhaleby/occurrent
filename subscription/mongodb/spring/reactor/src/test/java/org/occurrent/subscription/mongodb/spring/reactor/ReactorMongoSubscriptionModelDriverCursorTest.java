@@ -53,6 +53,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
 import org.occurrent.domain.NameWasChanged;
+import org.occurrent.eventstore.mongodb.internal.OperationTimeLiveStart;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -63,10 +64,12 @@ import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
@@ -710,6 +713,40 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         // The history is lost at the next reopen, which is the one of the resume
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
+
+        // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
+    }
+
+    @Test
+    void a_named_subscription_asks_its_history_loss_listener_with_its_resume_token_when_the_history_is_lost_after_a_pause_and_a_resume_at_a_checkpoint_that_is_a_string_holding_the_time_the_subscription_fell_back_to() {
+        // Given a listener that takes a subscription over, and a started subscription at a token of another collection
+        String subscriptionId = "history-lost-after-the-fall-back-and-a-resume-at-a-time-string";
+        CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
+        subscriptionModel.addHistoryLossListener((id, lostFrom) -> {
+            asked.add(id + "@" + lostFrom.asString());
+            return HistoryLossHandling.takeOver(() -> {
+            });
+        });
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        // A checkpoint that is not a MongoOperationTimeCheckpoint and holds the time inside the token
+        Checkpoint timeAsString = new StringBasedCheckpoint(OperationTimeLiveStart.format(requireNonNull(MongoCommons.clusterTimeOf(ofAnotherCollection))));
+        assertThat(timeAsString).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
+        waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
+        // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
+
+        // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
+        write(nameDefined());
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(commands.failed("aggregate")).as("reopens at the time inside the token the server failed").isNotEmpty()
+                .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
+        subscriptionModel.pauseSubscription(subscriptionId);
+        // The history is lost at the next reopen, which is the one of the resume
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeAsString));
 
         // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));

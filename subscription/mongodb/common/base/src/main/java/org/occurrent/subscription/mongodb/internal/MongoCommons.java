@@ -1247,9 +1247,20 @@ public class MongoCommons {
      * {@code from} it opened at, see {@link #lostFrom(StartAt, OpenedAt, FellBack)}.
      */
     public record FellBack(StartAt to, Checkpoint from) {
-        // By value, since a resume opens at a position of its own, and a dynamic one at an object it answered
+        // By the operation time a change stream opens at, since a resume opens at a position of its own, and the same
+        // time can be a MongoOperationTimeCheckpoint or a string
         private boolean isAt(@Nullable Checkpoint position) {
-            return to instanceof StartAtCheckpoint fellBackTo && fellBackTo.checkpoint.equals(position);
+            BsonTimestamp fellBackTime = operationTimeOf(to);
+            return fellBackTime != null && position != null && fellBackTime.equals(operationTimeOf(StartAt.checkpoint(position)));
+        }
+    }
+
+    // Decoded the way a change stream opens at it. Null for a resume token, the present, and a position that does not decode
+    private static @Nullable BsonTimestamp operationTimeOf(StartAt resolved) {
+        try {
+            return applyResolvedStartPosition((BsonTimestamp) null, (none, resumeToken) -> null, (none, operationTime) -> operationTime, resolved);
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 

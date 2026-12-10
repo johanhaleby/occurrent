@@ -3491,7 +3491,8 @@ When MongoDB has dropped the history at that time too, and answers 286 before th
 model reports the history as lost from the token it opened at and not from the time. A `HistoryLossListener` is asked
 with that token, and a catch-up subscription that handed over the token as its live start replays again and goes live.
 The model reports the token as well when the subscription is paused before it reads an event and resumed at a position
-that opens at that time again, such as a dynamic position that answers a catch-up's position.
+that opens at that time again, such as a dynamic position that answers a catch-up's position, or a position that holds
+the time as a string.
 
 A token the model can't read, because it isn't the hex string MongoDB writes or holds no cluster time, doesn't get a
 guess. The subscription stops with an error that names the subscription, the token, error 280 and the remedy, which is
