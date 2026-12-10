@@ -3624,7 +3624,8 @@ class BlockingHandoverTest {
     }
 
     // A fold of the asked replay asks again and interrupts its thread, so the next read of the history fails. The ask
-    // it made and the asks of the replay are both left for the next call.
+    // it made and the asks of the replay are both left for the next call, in the order they were made, so one replay
+    // answers both through the source of the later ask.
     @Test
     void an_ask_made_by_a_replay_that_fails_on_an_interrupt_is_left_for_the_next_call_too() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -3653,8 +3654,9 @@ class BlockingHandoverTest {
         assertThat(handover.refusesPermanently()).isFalse();
         handover.accept("L2");
 
-        assertThat(log).containsExactly("L1", "R1", "L2", "R1", "R2");
-        assertThat(asked.markCaughtUpCallCount()).isEqualTo(1);
+        assertThat(log).containsExactly("L1", "R1", "L2", "R3");
+        assertThat(askedByReplay.markCaughtUpCallCount()).isEqualTo(1);
+        assertThat(asked.markCaughtUpCallCount()).isZero();
     }
 
     // An InterruptedException can come from another thread, a pool task its shutdown interrupted say, while the thread

@@ -5984,7 +5984,8 @@ before that replay reads any history.
 A call on the feed whose code is running asks for a catch-up that runs once the thread has left the code of every
 feed. When the thread leaves through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs
 on that thread before that call returns. Otherwise it runs on a virtual thread of its own, and the call the thread
-came in through returns without waiting for it.
+came in through returns without waiting for it. It also runs on a virtual thread of its own when a call made before it
+on that feed is still waiting for its fold to return.
 
 In 0.34.0 only a `catchUp()` with history to replay, called from the feed's own view, was asked for this way. A
 `goLive()`, or a `catchUp()` that found its marker written, took the feed live before it returned, and a `catchUp()`
@@ -6011,14 +6012,21 @@ A call from code outside every feed, such as the startup code that runs `catchUp
   catch-up on its own thread throws it.
 - A failure that comes after a `stopCatchUp()` on the target, called after every call the catch-up runs for, ends the
   catch-up the way that stop does. It is logged at `INFO` and not recorded.
-- A `goLive()` asked for after a `catchUp()` on the same target runs once that catch-up has ended, so the history is
-  replayed before the target goes live.
+- The calls asked for this way on one target run in the order they were made, from any thread. A `goLive()` asked for
+  after a `catchUp()` on the same target runs once that catch-up has ended, so the history is replayed before the
+  target goes live.
+- A call whose fold has not returned holds up the calls made after it on that target, and on no other feed, for up to
+  10 seconds. Then the calls behind it whose folds have returned are given up without running and logged at `ERROR`.
+  The call whose fold had not returned runs once that fold returns.
 
 ### What to do
 
 Move the code that reads the target or delivers to it out of the fold, to where the thread has left every feed. To
 know when the target is live, check `isReadyForLiveDelivery()` on its `DomainEventFeed`. To know whether its
 catch-up failed, check `refusesPermanently()`.
+
+Don't wait in a fold for a catch-up that a fold on another thread asked for on the same target. When your fold asked
+for one on that target earlier, the other call runs only after your fold returns, and it is given up after 10 seconds.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
 fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).

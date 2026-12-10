@@ -27,6 +27,7 @@ import net.jqwik.api.statistics.Statistics;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -52,11 +53,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * another, to catch up or go live, stops, fold returns, deliveries from a fold to a handover it asked, and a replay
  * whose {@code replayStarted()} asks another handover and whose history read is then held. A controller thread steps
  * each scenario and, after every step that can start a catch-up, waits until every thread it knows of has ended or is
- * parked in a held read, so each step sees the same state whatever the scheduling.
+ * parked in a held read, so each step sees the same state whatever the scheduling. A handover's asked catch-up thread
+ * waiting for the front ask of its queue, made by a fold that is still open, counts as parked too, since the handover
+ * answers no ask behind that one before the fold returns.
  * <p>
  * Checked: no callback of an asked source runs before the fold or callback that asked for it has returned, a fold's
  * delivery to a live handover it asked is applied, a catch-up asked from {@code replayStarted()} runs while that
- * replay's read is held, and every thread ends within a bound once every read is released and every fold returns.
+ * replay's read is held unless an open fold asked that handover before it, in which case it does not run before that
+ * fold returns, and every thread ends within a bound once every read is released and every fold returns.
  */
 class BlockingHandoverCrossHandoverInterleavingTest {
 
@@ -98,6 +102,7 @@ class BlockingHandoverCrossHandoverInterleavingTest {
         }
         Statistics.label("a fold returned while another open fold had asked the same handover").collect(scenario.returnedWhileAnotherFoldAskedTheSameHandover);
         Statistics.label("a read was held after its replayStarted() asked another handover").collect(scenario.heldAReadThatAsked);
+        Statistics.label("that ask was behind an ask of an open fold").collect(scenario.heldAReadThatAskedBehindAnOpenFold);
         assertThat(scenario.violations).as(String.join("\n", scenario.trace)).isEmpty();
     }
 
@@ -118,6 +123,7 @@ class BlockingHandoverCrossHandoverInterleavingTest {
         int ids;
         boolean returnedWhileAnotherFoldAskedTheSameHandover;
         boolean heldAReadThatAsked;
+        boolean heldAReadThatAskedBehindAnOpenFold;
 
         Scenario() {
             for (int i = 0; i < HANDOVERS; i++) {
@@ -247,12 +253,19 @@ class BlockingHandoverCrossHandoverInterleavingTest {
                         throw new Abort();
                     }
                     Probe asked = source.asked;
-                    if (asked == null || asked.lookups.get() == 0) {
+                    // Behind an ask of a fold that has not returned, so it waits for that fold
+                    boolean behindAnOpenFoldsAsk = openFolds.stream().anyMatch(fold -> fold.asked.contains(target));
+                    if (behindAnOpenFoldsAsk) {
+                        heldAReadThatAskedBehindAnOpenFold = true;
+                        if (asked != null && asked.lookups.get() > 0) {
+                            violations.add("the " + kind + " that " + source.id + "'s replayStarted() asked on H" + target + " ran ahead of an ask an open fold made before it");
+                        }
+                    } else if (asked == null || asked.lookups.get() == 0) {
                         violations.add("the " + kind + " that " + source.id + "'s replayStarted() asked on H" + target + " did not run while the read of H" + on + " was held");
                     } else if (kind == AskKind.CATCH_UP && asked.replays.get() != 1) {
                         violations.add("the history of " + asked.id + " replayed " + asked.replays.get() + " times while the read of H" + on + " was held");
                     }
-                    if (!live(target)) {
+                    if (!behindAnOpenFoldsAsk && !live(target)) {
                         violations.add("H" + target + " is not live after the " + kind + " " + source.id + "'s replayStarted() asked for, while the read of H" + on + " is held");
                     }
                     return source.id + " holds the read of H" + on + " after asking H" + target + " " + kind + ", live " + liveness();
@@ -330,15 +343,16 @@ class BlockingHandoverCrossHandoverInterleavingTest {
             throw new Abort();
         }
 
-        // Waits until every thread a step started has ended or is parked in a held read. A thread can start another one
-        // and end after the list was read, so the list is read again and has to be unchanged.
+        // Waits until every thread a step started has ended, is parked in a held read, or is an asked catch-up thread
+        // waiting for the front ask of its handover while an open fold has asked that handover. A thread can start
+        // another one and end after the list was read, so the list is read again and has to be unchanged.
         private void settle(String after) {
             long deadline = System.nanoTime() + SECONDS.toNanos(5);
             while (true) {
                 List<Thread> seen = List.copyOf(tracked);
                 List<Thread> busy;
                 synchronized (holds) {
-                    busy = seen.stream().filter(thread -> thread.isAlive() && !heldThreads.contains(thread)).toList();
+                    busy = seen.stream().filter(thread -> thread.isAlive() && !heldThreads.contains(thread) && !waitsForAnOpenFoldsAsk(thread)).toList();
                 }
                 if (busy.isEmpty() && tracked.size() == seen.size()) {
                     tracked.removeIf(thread -> !thread.isAlive());
@@ -350,6 +364,23 @@ class BlockingHandoverCrossHandoverInterleavingTest {
                 }
                 Thread.onSpinWait();
             }
+        }
+
+        // An ask made by a fold that is still open is not ready, and the handover's asked catch-up thread waits for it
+        // rather than running the asks behind it. That fold's return ends the wait, which endEverything() checks.
+        private boolean waitsForAnOpenFoldsAsk(Thread thread) {
+            Thread.State state = thread.getState();
+            if (state != Thread.State.WAITING && state != Thread.State.TIMED_WAITING) {
+                return false;
+            }
+            for (int on = 0; on < HANDOVERS; on++) {
+                int handover = on;
+                if (thread.getName().equals("occurrent-asked-catch-up-H" + handover)
+                    && openFolds.stream().anyMatch(fold -> fold.asked.contains(handover))) {
+                    return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitReadyFrontUnderLock"));
+                }
+            }
+            return false;
         }
 
         private void holdRead(int on, String what) {

@@ -79,11 +79,13 @@ stopped wait that gave up its id before any start, the subscription is in the st
 its launcher kept, so `start(true)` or `resumeSubscription(id)` launches it again and it waits again. A cancel removes
 the launcher. On the feed, `catchUp()` counts the stops made so far when it starts, and only a `stopCatchUp()` made
 after the count of every `catchUp()` in the waiting replay ends the wait. The handover runs the catch-ups the view
-asked for from its folds as one replay, through the replay of the one that reached it last, and that one can have
+asked for from its folds as one replay, through the replay of the last one asked for, and that one can have
 counted before a stop that another one in the same replay came after, so the wait asks the handover whether any
 catch-up in the replay came after the last stop. A `goLive()` asked for from a fold is never part of that replay.
-The handover runs the asks in the order they came, so a `goLive()` asked after a `catchUp()` runs once that
-catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. A `catchUp()` on another thread waits for the replay before it to
+The handover runs the asks in the order they were made, from any thread, so a `goLive()` asked after a `catchUp()`
+runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. An ask whose
+fold has not returned holds up the asks behind it for up to 10 seconds, the same bound as `LIFECYCLE_WAIT`, and then
+the ones whose folds have returned are given up and logged. A `catchUp()` on another thread waits for the replay before it to
 end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
 own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
