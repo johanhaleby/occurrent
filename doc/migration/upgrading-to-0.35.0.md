@@ -5679,13 +5679,13 @@ should read them names them itself, for example with `DcbCriteria.types(..)`.
 
 Changing the type a class is written under needs a rollout order. A criterion built from a class reads only the one type `getCloudEventType` returns for it, and a subscription delivers only the types its criteria or filter name. Say the converter wrote `ClinicianAdded` and the class is now written as `ClinicianRegistered`. A node still on 0.34.0 that names only `ClinicianAdded` doesn't see a `ClinicianRegistered` event in its decision or in its append condition, and a subscription naming only `ClinicianAdded` isn't delivered it.
 
-Until nothing can write the old type any more and every durable subscription has processed the events stored under it, every reader matches and decodes both types:
+From before any node writes the new type, and for as long as events of the old type are stored, every reader matches and decodes both types:
 
 - A decider's criteria name both, for example `DcbCriteria.types("ClinicianAdded", "ClinicianRegistered")`.
 - A subscription's filter names both. A Kotlin `subscribe<E1>()` takes no filter and derives its own from `getCloudEventType(E1)`, so it matches one type only. Before any node writes the new type, move it to the `subscribe` overload that takes a filter, keep its current id, and give it a filter such as `StreamSubscriptionFilter.filter(Filter.type(Condition.or("ClinicianAdded", "ClinicianRegistered")))`.
 - The converter turns both types back into a class, since `toDomainEvent` resolves the class from the stored type, with `Class.forName` for a `ReflectionCloudEventTypeMapper.qualified()` mapper.
 
-Run that on every node, and only then switch the writer to the new type. Drop the old type from a reader after every durable subscription has processed past the last event stored under it. A subscription that is offline, or whose stored position is earlier than that event, would otherwise skip those events. Compare each subscription's stored position with that event yourself.
+Run that on every node, and only then switch the writer to the new type. Decider criteria, subscription filters and the converter keep reading the old type for as long as any event is stored under it, because a decision, an append condition or a replay reads those events.
 
 A Kotlin `subscribe<E>()` with no subscription id uses the CloudEvent type `getCloudEventType` returns for `E` as its
 id, so changing what `getCloudEventType` returns gives that subscription a new id. A durable subscription then no longer
