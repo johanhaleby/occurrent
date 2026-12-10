@@ -116,6 +116,33 @@ public class InMemorySubscriptionModelTest {
     }
 
     @Test
+    void an_event_written_while_the_model_is_stopped_is_dropped_and_starting_again_does_not_deliver_it() throws InterruptedException {
+        // Given
+        LocalDateTime now = LocalDateTime.now();
+        List<CloudEvent> whileStopped = serialize(new NameDefined(UUID.randomUUID().toString(), now, "name", "name1"));
+        List<CloudEvent> afterStart = serialize(new NameDefined(UUID.randomUUID().toString(), now, "name", "name2"));
+        CopyOnWriteArrayList<String> handled = new CopyOnWriteArrayList<>();
+        CountDownLatch afterStartHandled = new CountDownLatch(1);
+        inMemorySubscriptionModel.subscribe(UUID.randomUUID().toString(), e -> {
+            handled.add(e.getId());
+            if (e.getId().equals(afterStart.getFirst().getId())) {
+                afterStartHandled.countDown();
+            }
+        }).waitUntilStarted(Duration.of(10, ChronoUnit.SECONDS));
+        inMemorySubscriptionModel.stop();
+
+        // When
+        inMemoryEventStore.write("1", whileStopped);
+        inMemorySubscriptionModel.start(true);
+        inMemoryEventStore.write("2", afterStart);
+
+        // Then
+        assertThat(afterStartHandled.await(5, SECONDS)).as("the event written after the start was delivered").isTrue();
+        assertThat(handled).as("one queue per subscription, so an event kept from the stop would have arrived first")
+                .containsExactly(afterStart.getFirst().getId());
+    }
+
+    @Test
     void a_cancelled_subscription_delivers_none_of_the_events_it_had_queued() throws InterruptedException {
         // Given: the action holds on to the first event, so the next two wait in the subscription's queue
         CountDownLatch handlingFirstEvent = new CountDownLatch(1);

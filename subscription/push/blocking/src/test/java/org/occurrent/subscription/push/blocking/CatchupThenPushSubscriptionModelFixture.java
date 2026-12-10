@@ -62,13 +62,12 @@ class CatchupThenPushSubscriptionModelFixture implements SubscriptionModelFixtur
     }
 
     /**
-     * Once {@code waitUntilStarted()} has returned, the replay is over and the id has been forgotten from the replaying
-     * map, so pausing goes to {@code liveFeed.pauseSubscription(..)} and lands on the same
-     * {@code RegisteringSubscribable.route} as the raw push model: dropped, not deferred.
+     * A caught-up subscription's handover holds an event fed while the subscription is paused. Resuming delivers the
+     * held events in the order they were fed, before anything fed after the resume.
      */
     @Override
     public boolean deliversEventsPublishedWhilePaused() {
-        return false;
+        return true;
     }
 
     /**

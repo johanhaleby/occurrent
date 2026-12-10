@@ -301,6 +301,15 @@ public final class BlockingHandover<T, K> {
     // throws. The handover is not live meanwhile, so every payload fed during the drain waits in the buffer behind
     // the payloads the drain already took, and no second drain takes a round next to it.
     private boolean draining = false;
+    // Set while a handover that was live holds what holdWhileNotRunning(..) took. It is not live meanwhile, so a
+    // payload fed through offer(..) buffers behind the held ones rather than overtaking them, and it is never stopped,
+    // since nothing replays what a stopped one drops. Cleared by the drain that delivers them and goes live, or by
+    // the overflow that gives them up.
+    private boolean holdingPayloads = false;
+    // Set when holdWhileNotRunning(..) found the buffer full and gave up what it held. Only a replay from the
+    // beginning brings those payloads back, so no drain goes live while it is set, and a replay that has read the
+    // whole history clears it.
+    private boolean heldOverflowed = false;
     // Held by the catch-up whose replay is running, from the moment the replay starts until that catch-up returns or
     // throws, so its drain, its marker and its failure handling all finish before another replay starts. Separate from
     // replayRunning, which ends when the drain starts, since the drain, the marker and the catch block read and write
@@ -561,6 +570,11 @@ public final class BlockingHandover<T, K> {
                 // Dropped rather than buffered: the replay that would have drained this buffer was stopped, so
                 // nothing is coming to fold it and buffering would just fill up and overflow.
                 notHandled = Answer.STOPPED;
+            } else if (holdingPayloads && buffer.size() >= maxBufferedEvents) {
+                // The held payloads are given up for a replay from the beginning, which reads this payload too, so the
+                // catch-up that went live doesn't fail for it
+                overflowHeldUnderLock();
+                notHandled = Answer.STOPPED;
             } else if (buffer.size() >= maxBufferedEvents) {
                 PreDispatchRefusalException overflow = new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents));
                 if (!waitUntilApplied) {
@@ -753,6 +767,97 @@ public final class BlockingHandover<T, K> {
         }
         if (failure != null) {
             throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
+        }
+    }
+
+    /**
+     * What {@link #holdWhileNotRunning(Object)} left for the owner to do before the subscription runs again.
+     */
+    public enum Holding {
+        /**
+         * Nothing is held.
+         */
+        NOTHING,
+        /**
+         * Payloads are held, and a {@link #catchUp(Source)} whose {@link Source#isAlreadyCaughtUp()} answers
+         * {@code true} delivers them and goes live.
+         */
+        PAYLOADS,
+        /**
+         * The buffer filled up and the held payloads were given up. Only a {@link #catchUp(Source)} that replays the
+         * history from the beginning brings them back, and every drain stops short of going live until one has.
+         */
+        OVERFLOWED
+    }
+
+    /**
+     * Keep a payload fed while the owner's subscription is stopped or paused, so the drain the owner runs when the
+     * subscription runs again delivers it, in the order it was fed. Only for a handover that has gone live, or that
+     * holds payloads already. One that has never gone live has a replay coming that reads the payload from the store,
+     * so it keeps nothing.
+     * <p>
+     * The handover isn't live while it holds payloads, so a payload fed through
+     * {@link #acceptReportingDelivery(Object)} meanwhile buffers behind them, and {@link #acceptIfLive(Object)}
+     * refuses. Once the buffer holds {@code maxBufferedEvents}, the next payload held here or fed through
+     * {@link #acceptReportingDelivery(Object)} gives up what the buffer holds. The handover then drops what it's fed
+     * until a catch-up starts, and {@link #holding()} answers {@link Holding#OVERFLOWED} until a replay from the
+     * beginning has read the whole history. That replay skips what is among the last {@code dedupCacheSize} payloads
+     * the handover delivered live, and delivers again the rest of the history the subscription has already handled.
+     *
+     * @param payload A payload that is in the store the replay reads, since that replay is what brings it back after an
+     *                overflow.
+     */
+    public void holdWhileNotRunning(T payload) {
+        Objects.requireNonNull(payload, "payload cannot be null");
+        synchronized (lock) {
+            if (catchUpFailure != null || heldOverflowed || !(live || holdingPayloads)) {
+                return;
+            }
+            if (buffer.size() >= maxBufferedEvents) {
+                overflowHeldUnderLock();
+                return;
+            }
+            live = false;
+            holdingPayloads = true;
+            buffer.add(new Held<>(payload, false));
+        }
+    }
+
+    // Gives up the held payloads, and stops, so what is fed until the replay that brings them back starts is dropped
+    // too, since that replay reads it from the store as well
+    private void overflowHeldUnderLock() {
+        log.warn("The live buffer of {} {} filled up with {} events while the subscription was stopped or paused, so it "
+                + "replays the whole history when it runs again.", noun, id, maxBufferedEvents);
+        heldOverflowed = true;
+        holdingPayloads = false;
+        live = false;
+        answerAwaitedInBuffer(Answer.STOPPED, null);
+        buffer.clear();
+        stopUnderLock();
+    }
+
+    private boolean deliveredAlready(K key) {
+        synchronized (lock) {
+            return deliveredIds.contains(key);
+        }
+    }
+
+    // A marker doesn't cover what an overflow gave up, so the history is replayed whatever the source says
+    private boolean replayForcedByOverflow() {
+        synchronized (lock) {
+            return heldOverflowed;
+        }
+    }
+
+    /**
+     * @return What the owner has to run before its subscription runs again, see {@link Holding}.
+     */
+    public Holding holding() {
+        synchronized (lock) {
+            if (heldOverflowed) {
+                return Holding.OVERFLOWED;
+            }
+            return holdingPayloads ? Holding.PAYLOADS : Holding.NOTHING;
         }
     }
 
@@ -1035,7 +1140,7 @@ public final class BlockingHandover<T, K> {
         try {
             enterOwnCall();
             enteredOwnCall = true;
-            if (source.isAlreadyCaughtUp()) {
+            if (!replayForcedByOverflow() && source.isAlreadyCaughtUp()) {
                 Throwable failedWhileWaiting = null;
                 synchronized (lock) {
                     // This thread is outside every handover's code, so the replay and the drain waited for here
@@ -1207,7 +1312,8 @@ public final class BlockingHandover<T, K> {
             }
             // Read again under the turn, since the catch-up that held the turn while this call waited can have written
             // the marker
-            boolean caughtUpUnderTurn = source.isAlreadyCaughtUp();
+            boolean caughtUpUnderTurn = !replayForcedByOverflow() && source.isAlreadyCaughtUp();
+            boolean skipsDelivered = false;
             boolean stoppedUnderTurn = false;
             boolean goLiveAfterStop = false;
             synchronized (lock) {
@@ -1230,6 +1336,9 @@ public final class BlockingHandover<T, K> {
                     // before it.
                     replayedIds.clear();
                     this.source = source;
+                    // A replay an overflow of held payloads forced is after the payloads the handler lost, not the
+                    // ones it has, so it skips what deliveredIds still holds
+                    skipsDelivered = heldOverflowed;
                 }
             }
             if (stoppedUnderTurn) {
@@ -1256,7 +1365,9 @@ public final class BlockingHandover<T, K> {
                     // Outside the monitor on purpose: only the cache write needs it, neither the caller's fold nor its
                     // key function.
                     K key = dedupKey(replayed);
-                    deliver.accept(replayed);
+                    if (!skipsDelivered || !deliveredAlready(key)) {
+                        deliver.accept(replayed);
+                    }
                     synchronized (lock) {
                         replayedIds.add(key);
                         throwIfBufferOverflowedUnderLock();
@@ -1303,6 +1414,8 @@ public final class BlockingHandover<T, K> {
             synchronized (lock) {
                 replayRunning = false;
                 draining = true;
+                // The replay read every payload an overflow gave up, since each was stored before it was fed
+                heldOverflowed = false;
             }
             if (!deliverBufferAndGoLive(source)) {
                 // Stopped after the history was read. No marker, so the next catch-up replays the history again.
@@ -1993,9 +2106,17 @@ public final class BlockingHandover<T, K> {
                     stopDrainUnderLock(drain, List.of());
                     return true;
                 }
+                if (heldOverflowed) {
+                    // The held payloads were given up, so going live would skip them. Stopped instead, for the
+                    // replay from the beginning that brings them back.
+                    drain.stopped = true;
+                    stopDrainUnderLock(drain, List.of());
+                    return true;
+                }
                 // Released in the lock section that goes live, so draining never stands next to a live handover
                 // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to.
                 live = true;
+                holdingPayloads = false;
                 endDrainUnderLock(drain, drain.failure);
                 return true;
             }
@@ -2076,6 +2197,16 @@ public final class BlockingHandover<T, K> {
     // Assumes lock is held. The payloads of the round not answered yet go back to the front of the buffer, in their
     // order and ahead of every payload fed since the round was taken.
     private void putBackUnansweredUnderLock(List<Held<T>> taken) {
+        if (heldOverflowed) {
+            // Given up with the rest of the held payloads, for the replay from the beginning that brings them back
+            for (Held<T> held : taken) {
+                if (!held.answered && held.awaited) {
+                    answer(held, Answer.STOPPED);
+                }
+            }
+            lock.notifyAll();
+            return;
+        }
         List<Held<T>> putBack = new ArrayList<>(taken.size() + buffer.size());
         for (Held<T> held : taken) {
             if (!held.answered) {
@@ -2196,7 +2327,10 @@ public final class BlockingHandover<T, K> {
     // there is answered now rather than held until then. A payload fed through acceptReportingDelivery(..) stays
     // for that catch-up, since nobody waits on it and the store has it anyway.
     private void stopUnderLock() {
-        stopped = true;
+        // A handover holding payloads keeps taking them, since nothing replays what a stopped one drops
+        if (!holdingPayloads) {
+            stopped = true;
+        }
         answerAwaitedInBuffer(Answer.STOPPED, null);
     }
 

@@ -300,6 +300,23 @@ class PushSubscriptionModelTest {
     }
 
     @Test
+    void an_event_fed_while_the_model_is_stopped_is_dropped_and_starting_again_does_not_deliver_it() {
+        // Given
+        List<String> delivered = new ArrayList<>();
+        PushSubscriptionModel model = new PushSubscriptionModel();
+        model.subscribe("sub", cloudEvent -> delivered.add(cloudEvent.getId()));
+        model.stop();
+
+        // When
+        model.accept(cloudEvent("1", "NameDefined"));
+        model.start(true);
+        model.accept(cloudEvent("2", "NameDefined"));
+
+        // Then
+        assertThat(delivered).as("only the event fed after the start").containsExactly("2");
+    }
+
+    @Test
     void the_observer_is_told_unavailable_while_the_subscription_is_paused_on_a_running_model() {
         // Distinct from the stopped case above, and distinct from FILTERED: a paused subscription's filter is never
         // consulted, so reporting FILTERED here would tell a caller the event was this subscription's and it was
