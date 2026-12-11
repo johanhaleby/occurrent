@@ -2173,15 +2173,13 @@ public final class BlockingHandover<T, K> {
         int givenUp = 0;
         if (firstNotReady != null) {
             // Kept asks move up over the given-up ones and the gap is cut out once, so no ask moves twice
-            List<Ask<T>> asks = asked.asks;
-            int size = asks.size();
-            int next = placeOfUnderLock(asked, firstNotReady) + 1;
-            int kept = next;
-            for (; next < size; next++) {
-                Ask<T> ask = asks.get(next);
+            int size = asked.asks.size();
+            InOrderCompaction<Ask<T>> compaction = new InOrderCompaction<>(asked.asks, placeOfUnderLock(asked, firstNotReady) + 1);
+            while (compaction.next() < size) {
+                Ask<T> ask = compaction.peek();
                 asksLookedAtForTheirWait++;
                 if (!eligibleUnderLock(ask) || asked.notReady.contains(ask)) {
-                    asks.set(kept++, ask);
+                    compaction.keep();
                     continue;
                 }
                 long leftForAsk = ask.askedAt() + ASK_WAIT.toNanos() - now;
@@ -2189,11 +2187,10 @@ public final class BlockingHandover<T, K> {
                     left = leftForAsk;
                     break;
                 }
+                compaction.drop();
                 givenUp++;
             }
-            if (givenUp > 0) {
-                asks.subList(kept, next).clear();
-            }
+            compaction.cut();
         }
         asked.mayHoldUp = left != 0;
         asked.heldUpUntil = now + left;
@@ -2236,20 +2233,18 @@ public final class BlockingHandover<T, K> {
     // and a refused ask never runs, whether its code has returned or not. Only after them, since chosen and answered
     // count asks from the first.
     private void dropRefusedAsksUnderLock(AskedCatchUp<T> asked) {
-        List<Ask<T>> asks = asked.asks;
-        int size = asks.size();
-        int next = asked.chosen;
-        int kept = next;
-        for (; next < size; next++) {
-            Ask<T> ask = asks.get(next);
+        int size = asked.asks.size();
+        InOrderCompaction<Ask<T>> compaction = new InOrderCompaction<>(asked.asks, asked.chosen);
+        while (compaction.next() < size) {
+            Ask<T> ask = compaction.peek();
             if (eligibleUnderLock(ask)) {
-                asks.set(kept++, ask);
+                compaction.keep();
             } else {
                 asked.notReady.remove(ask);
+                compaction.drop();
             }
         }
-        // One cut, so no ask moves twice
-        asks.subList(kept, size).clear();
+        compaction.cut();
     }
 
     // Where an ask is decided against the stops and the failures decided, as it is taken off the queue. Drops every
@@ -2259,25 +2254,23 @@ public final class BlockingHandover<T, K> {
     // ask, otherwise only at the chosen ones, and the asks it answers are the chosen ones after it.
     private @Nullable Source<T> answerEligibleAsksUnderLock(AskedCatchUp<T> asked, AskKind kind, boolean takeReady) {
         asked.answered = 0;
-        List<Ask<T>> asks = asked.asks;
-        int end = takeReady ? asks.size() : asked.chosen;
+        int end = takeReady ? asked.asks.size() : asked.chosen;
         List<Source<T>> sources = new ArrayList<>();
-        // Answered asks move up over the refused ones and the gap is cut out once, so no ask moves twice
-        int next = 0;
-        while (next < end) {
-            Ask<T> ask = asks.get(next);
+        InOrderCompaction<Ask<T>> compaction = new InOrderCompaction<>(asked.asks, 0);
+        while (compaction.next() < end) {
+            Ask<T> ask = compaction.peek();
             if (!eligibleUnderLock(ask)) {
                 asked.notReady.remove(ask);
-                next++;
+                compaction.drop();
             } else if (!asked.notReady.contains(ask) && ask.kind() == kind) {
                 sources.add(new StopBound(ask));
-                asks.set(asked.answered++, ask);
-                next++;
+                compaction.keep();
             } else {
                 break;
             }
         }
-        asks.subList(asked.answered, next).clear();
+        compaction.cut();
+        asked.answered = compaction.kept();
         asked.chosen = asked.answered;
         if (sources.isEmpty()) {
             return null;
