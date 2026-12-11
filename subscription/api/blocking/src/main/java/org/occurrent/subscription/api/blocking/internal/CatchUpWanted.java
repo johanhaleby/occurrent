@@ -29,19 +29,19 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Internal, not part of the public API. Lets the code that registers a projection on a blocking feed withdraw every
- * catch-up of that one registration for good. The code names the registration with a key of its own, and
+ * catch-up and go-live of that one registration for good. The code names the registration with a key of its own, and
  * {@link #registerAs(Object, Runnable)} hands the key to the {@code register(..)} call it runs. {@code DomainEventFeed}
  * takes the key with {@link #registrationKey()} when its {@code register(..)} starts and keeps it with the registration
- * it makes. Its catch-up asks about that key right after it has counted the stops made so far, and when the key is
- * withdrawn the catch-up returns without waiting for {@code liveFeedReady()}, reading the store or replaying, as a
- * stopped catch-up does. A stop made before that count doesn't stop the catch-up, so code that withdraws a key before it
- * stops the feed always ends the catch-up. Either the catch-up sees the withdrawal, or the stop is newer than the count.
- * The Spring Boot starter withdraws the key of each {@code register(..)} call it makes for a catching-up projection as
- * its context closes, and waits only for the catch-ups it ran itself.
+ * it makes. Its catch-up and its go-live ask about that key right after they have counted the stops made so far, and
+ * when the key is withdrawn they return without waiting for {@code liveFeedReady()}, reading the store, replaying or
+ * delivering what the feed holds, as a stopped catch-up does. A stop made before that count doesn't stop them, so code
+ * that withdraws a key before it stops the feed always ends them. Either they see the withdrawal, or the stop is newer
+ * than the count. The Spring Boot starter withdraws the key of each {@code register(..)} call it makes as its context
+ * closes, and waits only for the catch-ups and go-lives it ran itself.
  * <p>
  * A key is withdrawn before {@code register(..)} has run, or while it runs, and only the registration that call makes
  * holds it. A {@code register(..)} that throws, or never runs, makes no registration with the key, and a registration
- * made by any other call holds a key nobody withdraws, the same view on the same feed included. Asked of the
+ * made by any other call holds no key, the same view on the same feed included. Asked of the
  * registration rather than the thread, so a catch-up of a withdrawn registration is refused whoever asks for it and on
  * whatever thread, a fold or callback of that feed included. Keys are compared by identity and held weakly.
  * <p>
@@ -87,12 +87,12 @@ public final class CatchUpWanted {
 
     /**
      * @return The key {@link #registerAs(Object, Runnable)} hands to the {@code register(..)} call it runs on this
-     * thread, at most once, otherwise a new key that is never withdrawn.
+     * thread, at most once, otherwise {@code null}, for a registration nothing withdraws.
      */
-    public static Object registrationKey() {
+    public static @Nullable Object registrationKey() {
         Object key = REGISTERING.get();
         REGISTERING.remove();
-        return key == null ? new Object() : key;
+        return key;
     }
 
     /**

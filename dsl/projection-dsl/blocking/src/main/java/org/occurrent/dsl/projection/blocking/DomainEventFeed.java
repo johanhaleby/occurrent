@@ -188,7 +188,7 @@ public final class DomainEventFeed<E> {
      */
     public void register(String id, MaterializedView<E> view, Filter replayFilter) {
         // Taken before the reader runs, so a register(..) the reader makes on this thread doesn't take it
-        Object registrationKey = CatchUpWanted.registrationKey();
+        @Nullable Object registrationKey = CatchUpWanted.registrationKey();
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
@@ -198,7 +198,9 @@ public final class DomainEventFeed<E> {
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
         }
-        CatchUpWanted.countsStopsWith(registrationKey, registering.stopCounter());
+        if (registrationKey != null) {
+            CatchUpWanted.countsStopsWith(registrationKey, registering.stopCounter());
+        }
     }
 
     /**
@@ -529,14 +531,15 @@ public final class DomainEventFeed<E> {
     // there is only ever one filter here, and its own javadoc for why it is not turned into a matcher until then.
     // liveMatcher caches the outcome of that first build, one cache per registration since a new register() call
     // creates a new Registered with a fresh, empty cache.
-    // key is the one the register(..) call that made this registration took, which a catch-up names to CatchUpWanted
+    // key is the one the register(..) call that made this registration took, which a catch-up and a go-live name to
+    // CatchUpWanted, null for a registration nothing withdraws
     private static final class Registered<E> {
         private final CatchupProjectionFeed<E> catchupFeed;
-        private final Object key;
+        private final @Nullable Object key;
         private final Filter replayFilter;
         private final AtomicReference<@Nullable LiveMatcher> liveMatcher = new AtomicReference<>();
 
-        private Registered(CatchupProjectionFeed<E> catchupFeed, Object key, Filter replayFilter) {
+        private Registered(CatchupProjectionFeed<E> catchupFeed, @Nullable Object key, Filter replayFilter) {
             this.catchupFeed = catchupFeed;
             this.key = key;
             this.replayFilter = replayFilter;
@@ -546,8 +549,23 @@ public final class DomainEventFeed<E> {
             return catchupFeed;
         }
 
-        private Object key() {
-            return key;
+        private void catchUp() {
+            catchupFeed.catchUp(this::stillWanted, key == null ? null : CatchUpWanted.stopsCountedEarlier(key));
+        }
+
+        // A go-live the Spring Boot starter can withdraw is stopped the way its catch-up is. A direct call on a
+        // registration the application made goes live through a stop, as in 0.34.0
+        private void goLive() {
+            if (key == null) {
+                catchupFeed.goLive();
+            } else {
+                catchupFeed.goLive(this::stillWanted);
+            }
+        }
+
+        // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
+        private boolean stillWanted() {
+            return key == null || CatchUpWanted.stillWanted(key);
         }
     }
 
@@ -596,13 +614,7 @@ public final class DomainEventFeed<E> {
      *                               feed nobody registered on caught up "successfully" and then silently fed nothing.
      */
     public void catchUpAll() {
-        Registered<E> registered = registeredProjection();
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered), CatchUpWanted.stopsCountedEarlier(registered.key()));
-    }
-
-    // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
-    private boolean catchUpStillWanted(Registered<E> registered) {
-        return CatchUpWanted.stillWanted(registered.key());
+        registeredProjection().catchUp();
     }
 
     /**
@@ -628,7 +640,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered), CatchUpWanted.stopsCountedEarlier(registered.key()));
+        registered.catchUp();
     }
 
     /**
@@ -654,6 +666,14 @@ public final class DomainEventFeed<E> {
      * {@link RoutingOutcome#DEFERRED} right after it, and {@link #isReadyForLiveDelivery()} answers whether it has gone
      * live. A {@link #stopCatchUp()} called after the call and before the projection goes live keeps the call from
      * taking it live. {@link CatchupProjectionFeed#goLive()} has the details.
+     * <p>
+     * When the Spring Boot starter closes the context that registered a {@code @Projection} on this feed, it withdraws
+     * that registration, and a call made after that returns at once without delivering anything, the way
+     * {@link #catchUpAll()} does. A {@link #stopCatchUp()} called after a call on such a registration and before the
+     * projection goes live keeps the call from taking it live, also while it delivers the events this feed held, and
+     * the events it had not delivered are handled as {@link CatchupProjectionFeed#stopCatchUp()} describes for a feed
+     * that had not gone live. A projection you registered yourself is never withdrawn, and a stop doesn't keep a call
+     * made outside the code of every feed from taking it live.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */
@@ -663,7 +683,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().goLive();
+        registered.goLive();
     }
 
     /**

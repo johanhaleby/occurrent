@@ -117,9 +117,9 @@ class ProjectionAnnotationRegistrar {
     // occurrent.subscription.mode = manual these are added from whichever thread calls ManualStartPushSources.start,
     // which can run long after refresh and alongside close().
     private final Queue<BackgroundCatchUp> backgroundCatchUps = new ConcurrentLinkedQueue<>();
-    // The CatchUpWanted key of every register(..) call this registrar makes on a DomainEventFeed for a catching-up
-    // projection, withdrawn by close(), see registeredForCatchUp. Kept rather than drained, since a feed's catch-up can
-    // be asked for again long after its first one ended.
+    // The CatchUpWanted key of every register(..) call this registrar makes on a DomainEventFeed, withdrawn by close(),
+    // see registeredForActivation. Kept rather than drained, since a feed's catch-up or go-live can be asked for again
+    // long after its first one ended.
     private final Queue<Object> domainFeedRegistrations = new ConcurrentLinkedQueue<>();
     // Set by close(). A background catch-up checks it before starting, because stopping a feed only takes effect once
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
@@ -137,7 +137,7 @@ class ProjectionAnnotationRegistrar {
     // platform thread this registrar would otherwise have to size for the whole registration count.
     // recordingLock guards all three fields' initialization together with close()'s shutdown of the two executors,
     // since a manually started push projection can register concurrently with another one, or with close() itself.
-    // close() sets closing under it, so registeredForCatchUp holds it too.
+    // close() sets closing under it, so registeredForActivation holds it too.
     private final Object recordingLock = new Object();
     private @Nullable AppliedAppendRecordingRegistry recordingRegistry;
     private @Nullable ScheduledExecutorService recordingPollScheduler;
@@ -166,7 +166,7 @@ class ProjectionAnnotationRegistrar {
     // Stop every catch-up this registrar started or created a model for, waiting for any replay still in flight to
     // unwind, so no replay thread it started survives the context that owns the store it is folding into. A catch-up
     // the application started on a feed before close() withdrew this registrar's registration on it is not waited
-    // for, see registeredForCatchUp.
+    // for, see registeredForActivation.
     void close() {
         // Stopped before the push models: a poll tick still in flight when shutdownNow() is called is interrupted,
         // and there is no in-flight replay of its own to wait for the way the push models below have. Setting
@@ -191,7 +191,7 @@ class ProjectionAnnotationRegistrar {
                 tickExecutorToClose.shutdownNow();
             }
         }
-        // Before anything is stopped, see registeredForCatchUp
+        // Before anything is stopped, see registeredForActivation
         domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
@@ -211,7 +211,7 @@ class ProjectionAnnotationRegistrar {
             draining.add(polled);
         }
         // One stop is enough. Each catch-up drained here asks whether its registration is withdrawn after it has taken
-        // the stop count it compares against, see registeredForCatchUp, so either it sees the withdrawal above or this
+        // the stop count it compares against, see registeredForActivation, so either it sees the withdrawal above or this
         // stop is newer than its count.
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
@@ -235,12 +235,12 @@ class ProjectionAnnotationRegistrar {
         }
     }
 
-    // Registers a catching-up projection on the feed, refusing with false once close() has begun. A new key names this
-    // one register() call, and is added to the ones close() withdraws before register() runs. The check and the add
-    // run under recordingLock, which close() sets closing under, so either close() sets closing after the add and
-    // withdraws the key with the others, or this sees closing set and the projection is never registered. Adding after
-    // register() would let close() return in between, and a catch-up the application asks for then would read history
-    // into a store the context has torn down.
+    // Registers a projection on the feed, catching up or not, refusing with null once close() has begun. A new key
+    // names this one register() call, and is added to the ones close() withdraws before register() runs. The check and
+    // the add run under recordingLock, which close() sets closing under, so either close() sets closing after the add
+    // and withdraws the key with the others, or this sees closing set and the projection is never registered. Adding
+    // after register() would let close() return in between, and a catch-up the application asks for then would read
+    // history into a store the context has torn down.
     // register() runs with no lock held, since it calls the feed's PositionOrderedReader, which is the application's.
     // A reader that stalls doesn't hold close() up, and a reader that closes the context on this thread has the key
     // withdrawn before register() publishes the registration that holds it.
@@ -252,13 +252,15 @@ class ProjectionAnnotationRegistrar {
     // under way. A catch-up that passed that check just before close() set closing and takes its count after close()'s
     // stop would wait for liveFeedReady() for good, or replay into a store the context has torn down. The feed asks
     // whether its registration is withdrawn right after it takes the count, and close() withdraws the key before it
-    // stops the feed, so either the feed sees the withdrawal or close()'s stop is newer than the count.
-    // Asked of the registration rather than the thread, so a catch-up that the feed's own fold or the application asks
-    // for after the withdrawal returns at once too. One the application started before it is the application's to stop.
+    // stops the feed, so either the feed sees the withdrawal or close()'s stop is newer than the count. A go-live of a
+    // catchup = NONE projection takes the count the same way, and stops before its next delivery of what the feed held.
+    // Asked of the registration rather than the thread, so a catch-up or go-live that the feed's own fold or the
+    // application asks for after the withdrawal returns at once too. One the application started before it is the
+    // application's to stop.
     // close() waits only for the catch-ups it runs itself, and stops another only by stopping one of its own on the
     // same feed.
     // Answers the key, or null when it refuses.
-    private <E> @Nullable Object registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
+    private <E> @Nullable Object registeredForActivation(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
         Object key = new Object();
         synchronized (recordingLock) {
             if (closing) {
@@ -1014,16 +1016,15 @@ class ProjectionAnnotationRegistrar {
         boolean waitUntilStarted = SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode());
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             if (catchesUp) {
-                // Refused once close() has begun, as a manual start is, see registeredForCatchUp
-                Object registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                // Refused once close() has begun, as a manual start is, see registeredForActivation
+                Object registration = registeredForActivation(feed, id, materializedView, eventFilter);
                 if (registration != null) {
                     // The stops are counted here, as start(id) counts them, so a stopCatchUp() made after this returns
                     // stops the catch-up also before catchUpCollectedFeeds(..) runs it
                     queueForCatchUp(new DomainFeedCatchUp(id, feed, waitUntilStarted,
                             CatchUpWanted.countingStopsNow(registration, feed::catchUpAll)));
                 }
-            } else {
-                feed.register(id, materializedView, eventFilter);
+            } else if (registeredForActivation(feed, id, materializedView, eventFilter) != null) {
                 // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(..). Live once the startup
                 // scan is done, like every other asynchronous start.
                 startupSubscribes.run(() -> goLiveTracked(feed, id));
@@ -1040,14 +1041,13 @@ class ProjectionAnnotationRegistrar {
                 if (closing) {
                     return false;
                 }
-                if (!catchesUp) {
-                    feed.register(id, materializedView, eventFilter);
-                    return goLiveTracked(feed, id);
-                }
-                // Checked again before the registration, see registeredForCatchUp
-                Object registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                // Checked again before the registration, see registeredForActivation
+                Object registration = registeredForActivation(feed, id, materializedView, eventFilter);
                 if (registration == null) {
                     return false;
+                }
+                if (!catchesUp) {
+                    return goLiveTracked(feed, id);
                 }
                 // A start(id) from inside handover code runs the catch-up the way a background one runs, since there it
                 // would only be asked for and reported live before its replay, see catchUpCollectedFeeds(..)

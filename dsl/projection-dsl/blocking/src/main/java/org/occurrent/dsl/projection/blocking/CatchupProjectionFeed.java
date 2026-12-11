@@ -662,6 +662,43 @@ public final class CatchupProjectionFeed<E> {
         handover.goLive();
     }
 
+    // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted. Stops the way
+    // catchUp(BooleanSupplier, Long) does, so a stop made after the count is taken ends the drain of what this feed
+    // holds before its next delivery. A direct goLive() call drains the rest through such a stop
+    void goLive(BooleanSupplier stillWanted) {
+        long stopsWhenAsked = stops.get();
+        // Asked after the count is taken, for the reason catchUp(BooleanSupplier, Long) gives
+        if (!stillWanted.getAsBoolean() || stops.get() != stopsWhenAsked) {
+            return;
+        }
+        if (BlockingHandover.calledFromHandoverCode()) {
+            // Only asks, and a stop made after the ask keeps it from going live
+            handover.goLive();
+            return;
+        }
+        handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
+            @Override
+            public boolean isAlreadyCaughtUp() {
+                return true;
+            }
+
+            @Override
+            public Stream<Delivered<E>> replay() {
+                throw new AssertionError("A go-live reads no history.");
+            }
+
+            @Override
+            public boolean keepReplaying() {
+                return stops.get() == stopsWhenAsked;
+            }
+
+            @Override
+            public void markCaughtUp() {
+                throw new AssertionError("A go-live writes no marker.");
+            }
+        });
+    }
+
     /**
      * Stop a replay still in flight. It notices at its next event and unwinds without writing the completion marker, so
      * a partial replay is never recorded as a finished one and the next {@link #catchUp()} replays the whole history
