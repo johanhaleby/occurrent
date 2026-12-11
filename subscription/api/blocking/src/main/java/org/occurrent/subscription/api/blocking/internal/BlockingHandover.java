@@ -1489,9 +1489,11 @@ public final class BlockingHandover<T, K> {
             replayOpen = false;
             Throwable failedDuringReplay = null;
             synchronized (lock) {
-                // Against the count the turn was taken at, so a failure the source did not stop for refuses this call
-                // rather than letting it go live and write the marker
-                if (admitUnderLock(Claim.DRAIN, failuresWhenReplayTurnTaken, source, null, null, false)) {
+                // A direct call is compared against the count its turn was taken at, so a failure the source did not
+                // stop for refuses it rather than letting it go live and write the marker. An asked run already holds
+                // its turn and is not compared here, so a failure during its replay does not stop it marking caught up
+                long stamp = asked == null ? failuresWhenReplayTurnTaken : failuresDecided;
+                if (admitUnderLock(Claim.DRAIN, stamp, source, null, null, false)) {
                     replayRunning = false;
                 } else {
                     failedDuringReplay = latestFailureDecided;
@@ -1507,6 +1509,8 @@ public final class BlockingHandover<T, K> {
             }
             drain = null;
             handOffAsksOnOtherHandoversBetweenCalls();
+            // The failure gate covers commits up to go-live. From here ADR 179 governs the marker, which a failure
+            // never touches
             source.markCaughtUp();
             return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
