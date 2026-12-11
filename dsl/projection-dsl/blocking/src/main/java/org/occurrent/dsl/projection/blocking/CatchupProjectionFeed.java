@@ -500,12 +500,13 @@ public final class CatchupProjectionFeed<E> {
      * without a {@link CheckpointStorage} for that marker replays without end.
      */
     public void catchUp() {
-        catchUp(() -> true);
+        catchUp(() -> true, null);
     }
 
-    // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted
-    void catchUp(BooleanSupplier stillWanted) {
-        long stopsWhenAsked = stops.get();
+    // Package-private: DomainEventFeed passes whether its registration is still wanted, and the stops counted when a
+    // caller accepted this catch-up on another thread, null to count them here, see CatchUpWanted
+    void catchUp(BooleanSupplier stillWanted, @Nullable Long stopsCounted) {
+        long stopsWhenAsked = stopsCounted != null ? stopsCounted : stops.get();
         // Asked after the count is taken, so code that withdraws the registration before it stops the feed never has its
         // stop missed. Either the withdrawal is seen here or the stop is newer than the count
         if (!stillWanted.getAsBoolean()) {
@@ -687,6 +688,11 @@ public final class CatchupProjectionFeed<E> {
     public void stopCatchUp() {
         stops.incrementAndGet();
         handover.stopIfNotCatchingUp();
+    }
+
+    // Package-private, DomainEventFeed counts the stops of its registration with it, see CatchUpWanted
+    long stopsSoFar() {
+        return stops.get();
     }
 
     // A null id would collapse every such event to one de-dup key and silently drop deliveries, so fail loud instead.

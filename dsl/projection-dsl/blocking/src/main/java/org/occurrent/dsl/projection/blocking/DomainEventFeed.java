@@ -198,6 +198,7 @@ public final class DomainEventFeed<E> {
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
         }
+        CatchUpWanted.countsStopsWith(registrationKey, registering::stopsSoFar);
     }
 
     /**
@@ -596,7 +597,7 @@ public final class DomainEventFeed<E> {
      */
     public void catchUpAll() {
         Registered<E> registered = registeredProjection();
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered), CatchUpWanted.stopsCountedEarlier(registered.key()));
     }
 
     // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
@@ -627,7 +628,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
+        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered), CatchUpWanted.stopsCountedEarlier(registered.key()));
     }
 
     /**

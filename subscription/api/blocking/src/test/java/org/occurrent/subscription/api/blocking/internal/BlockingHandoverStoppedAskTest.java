@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
@@ -116,6 +117,65 @@ class BlockingHandoverStoppedAskTest {
             goesLive.start();
             assertThat(goingLive).as("a go-live after the stop while L1 is still being delivered")
                     .succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+        } finally {
+            releaseL1.countDown();
+            deliversL1.join(Duration.ofSeconds(5));
+        }
+    }
+
+    @Test
+    void a_payload_buffered_behind_a_live_delivery_of_its_key_is_applied_when_that_delivery_throws_after_a_stop_of_an_asked_catch_up() throws Exception {
+        // Given
+        CountDownLatch inFirstDeliveryOfL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        AtomicInteger deliveriesOfL1 = new AtomicInteger();
+        List<String> appliedByT = new CopyOnWriteArrayList<>();
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+            if (payload.equals("L1") && deliveriesOfL1.incrementAndGet() == 1) {
+                inFirstDeliveryOfL1.countDown();
+                try {
+                    releaseL1.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IllegalStateException("first delivery of L1 failed");
+            }
+            appliedByT.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, thread -> {
+            askRunners.add(thread);
+            thread.start();
+        });
+        BlockingHandover<String, String> a = new BlockingHandover<>(payload -> t.catchUp(new NotCaughtUp()), payload -> payload,
+                CatchupThenLiveOptions.defaults(), "A", null, Thread::start);
+        assertThat(a.catchUp(new AlreadyCaughtUp())).as("A went live").isTrue();
+        assertThat(t.catchUp(new AlreadyCaughtUp())).as("T went live").isTrue();
+        Thread deliversL1 = new Thread(() -> {
+            try {
+                t.accept("L1");
+            } catch (RuntimeException expected) {
+                // The first delivery of L1 throws on purpose
+            }
+        }, "delivers-L1");
+        deliversL1.setDaemon(true);
+        try {
+            deliversL1.start();
+            awaitLatch(inFirstDeliveryOfL1);
+            feedOnANewThread(a, "trigger");
+            assertThat(askRunners).as("threads started for the ask").hasSize(1);
+            awaitWaitingForLiveDeliveries(askRunners.get(0));
+            assertThat(t.acceptReportingDelivery("L1")).as("L1 offered again while its first delivery runs").isTrue();
+
+            // When
+            t.stopIfNotCatchingUp();
+            // The stopped run must drain the buffered L1 before the first delivery of L1 ends
+            assertThat(becomesTrueWithin(Duration.ofSeconds(5), t::isReadyForLiveDelivery))
+                    .as("T live again after the stop while L1 is still being delivered").isTrue();
+            releaseL1.countDown();
+            assertThat(deliversL1.join(Duration.ofSeconds(5))).as("the first delivery of L1 ended").isTrue();
+
+            // Then
+            assertThat(appliedByT).as("what T applied after the first delivery of L1 threw").containsExactly("L1");
         } finally {
             releaseL1.countDown();
             deliversL1.join(Duration.ofSeconds(5));

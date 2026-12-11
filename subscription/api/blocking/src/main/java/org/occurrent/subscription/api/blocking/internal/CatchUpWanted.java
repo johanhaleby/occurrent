@@ -20,8 +20,10 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.LongSupplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -42,6 +44,9 @@ import static java.util.Objects.requireNonNull;
  * made by any other call holds a key nobody withdraws, the same view on the same feed included. Asked of the
  * registration rather than the thread, so a catch-up of a withdrawn registration is refused whoever asks for it and on
  * whatever thread, a fold or callback of that feed included. Keys are compared by identity and held weakly.
+ * <p>
+ * A caller that accepts a catch-up now and runs it later on another thread counts the stops when it accepts it, with
+ * {@link #countingStopsNow(Object, Runnable)}, so a stop made in between stops that catch-up too.
  */
 @NullMarked
 public final class CatchUpWanted {
@@ -51,6 +56,13 @@ public final class CatchUpWanted {
     // Set only while registerAs runs register, and taken by the first registrationKey() on the thread, so a
     // register(..) that the application's code calls from inside that one gets a key of its own
     private static final ThreadLocal<@Nullable Object> REGISTERING = new ThreadLocal<>();
+    // How each registration counts the stops made on it, see countsStopsWith(..)
+    private static final Map<Object, LongSupplier> STOPS = Collections.synchronizedMap(new WeakHashMap<>());
+    // Set while a catch-up countingStopsNow(..) returned runs on this thread, until the first ask about its key
+    private static final ThreadLocal<@Nullable CountedStops> COUNTED = new ThreadLocal<>();
+
+    private record CountedStops(Object key, long stops) {
+    }
 
     private CatchUpWanted() {
     }
@@ -95,5 +107,50 @@ public final class CatchUpWanted {
      */
     public static boolean stillWanted(Object key) {
         return !WITHDRAWN.contains(requireNonNull(key, "key cannot be null"));
+    }
+
+    /**
+     * Lets {@link #countingStopsNow(Object, Runnable)} count the stops made so far on the registration that holds
+     * {@code key}. {@code DomainEventFeed} calls it for the registration its {@code register(..)} makes.
+     */
+    public static void countsStopsWith(Object key, LongSupplier stops) {
+        STOPS.put(requireNonNull(key, "key cannot be null"), requireNonNull(stops, "stops cannot be null"));
+    }
+
+    /**
+     * Counts the stops made so far on the registration that holds {@code key}, for a catch-up a caller accepts now and
+     * runs later on another thread. The catch-up returned compares against this count rather than the one it would
+     * take when it runs, so a stop made after this call stops it, the way it stops one that ran on the calling thread.
+     * Returns {@code catchUp} itself when nothing counts the stops of that registration.
+     */
+    public static Runnable countingStopsNow(Object key, Runnable catchUp) {
+        requireNonNull(key, "key cannot be null");
+        requireNonNull(catchUp, "catchUp cannot be null");
+        LongSupplier stops = STOPS.get(key);
+        if (stops == null) {
+            return catchUp;
+        }
+        CountedStops counted = new CountedStops(key, stops.getAsLong());
+        return () -> {
+            COUNTED.set(counted);
+            try {
+                catchUp.run();
+            } finally {
+                COUNTED.remove();
+            }
+        };
+    }
+
+    /**
+     * @return The count {@link #countingStopsNow(Object, Runnable)} took for {@code key}, the first time a catch-up of
+     * that registration asks on the thread running the catch-up it returned, otherwise {@code null}.
+     */
+    public static @Nullable Long stopsCountedEarlier(Object key) {
+        CountedStops counted = COUNTED.get();
+        if (counted == null || counted.key() != key) {
+            return null;
+        }
+        COUNTED.remove();
+        return counted.stops();
     }
 }

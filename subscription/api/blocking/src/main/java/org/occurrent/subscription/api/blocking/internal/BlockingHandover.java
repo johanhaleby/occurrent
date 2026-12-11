@@ -28,11 +28,13 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
@@ -302,6 +304,9 @@ public final class BlockingHandover<T, K> {
     // deliveredIds. Without this a key could be marked delivered before deliver.accept(payload) actually succeeds,
     // and a delivery that then throws would leave a broker redelivery of the same payload silently skipped.
     private final Set<K> inFlight = new HashSet<>();
+    // Payloads fed without waiting that a drain took while a delivery outside it held their key, by that key. The
+    // delivery holding the key settles them when it ends, see endDeliveryUnderLock(..)
+    private final Map<K, List<Held<T, K>>> owedAfterDelivery = new HashMap<>();
     private boolean live = false;
     private boolean stopped = false;
     // While a replay runs, live payloads buffer even on a handover that was already live, because a view that buffers
@@ -1320,7 +1325,8 @@ public final class BlockingHandover<T, K> {
                     // A stop or a failure refused every ask the run chose while it waited, see
                     // awaitLiveDeliveriesUnderLock(..). Ends without the replay turn and gives back the live it took
                     // above, the way an interrupted wait gives it back, so a delivery that hangs keeps neither the
-                    // queue nor the feed. Asks made ready during the wait run once this run returns.
+                    // queue nor the feed. Asks made ready during the wait run once this run returns. The drain leaves a
+                    // payload fed without waiting to the delivery still holding its key, see answerRepeatsUnderLock(..)
                     everyAskRefused = true;
                     if (catchUpFailure != null) {
                         answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
@@ -2717,12 +2723,33 @@ public final class BlockingHandover<T, K> {
             return stopsHere;
         }
         synchronized (lock) {
-            for (int i = 0; i < repeats.size(); i++) {
-                repeats.get(i).answer(deliveredIds.contains(repeatKeys.get(i)) ? Answer.APPLIED : Answer.STILL_DELIVERING, null);
-            }
+            answerRepeatsUnderLock(repeats, repeatKeys);
             lock.notifyAll();
         }
         return false;
+    }
+
+    // Assumes lock is held. Answers the repeats of a round once its deliveries have returned. A repeat whose key a
+    // delivery applied is applied, and one a caller waits on is otherwise told the key is still being delivered, which
+    // hands it back to that caller. Nobody offers a payload fed without waiting again, so that one is delivered. It
+    // goes to the next round when the delivery that held its key has thrown already, and is otherwise settled by that
+    // delivery when it ends, see endDeliveryUnderLock(..)
+    private void answerRepeatsUnderLock(List<Held<T, K>> repeats, List<K> repeatKeys) {
+        List<Held<T, K>> nextRound = new ArrayList<>();
+        for (int i = 0; i < repeats.size(); i++) {
+            Held<T, K> repeat = repeats.get(i);
+            K key = repeatKeys.get(i);
+            if (deliveredIds.contains(key)) {
+                repeat.answer(Answer.APPLIED, null);
+            } else if (repeat.awaited) {
+                repeat.answer(Answer.STILL_DELIVERING, null);
+            } else if (inFlight.contains(key)) {
+                owedAfterDelivery.computeIfAbsent(key, k -> new ArrayList<>()).add(repeat);
+            } else {
+                nextRound.add(repeat);
+            }
+        }
+        putBackUnansweredUnderLock(nextRound);
     }
 
     // Assumes lock is held. The payloads of the round not answered yet go back to the front of the buffer, in their
@@ -3039,13 +3066,66 @@ public final class BlockingHandover<T, K> {
                 exitOwnCall();
             }
         } finally {
+            Held<T, K> owed;
             synchronized (lock) {
-                inFlight.remove(key);
-                if (succeeded) {
-                    deliveredIds.add(key);
-                }
-                lock.notifyAll();
+                owed = endDeliveryUnderLock(key, succeeded);
             }
+            if (owed != null) {
+                deliverOwed(owed);
+            }
+        }
+    }
+
+    // Assumes lock is held. Ends a delivery of key, and settles the payloads a drain left owed to it. Those are applied
+    // when this delivery applied the key. Otherwise they go back to the front of the buffer for the next drain when the
+    // handover is not live, and are dropped once it refuses everything, since what replaces it replays the store. On a
+    // live handover the first is returned for this thread to deliver, with its key reserved and the rest still owed.
+    private @Nullable Held<T, K> endDeliveryUnderLock(K key, boolean succeeded) {
+        inFlight.remove(key);
+        if (succeeded) {
+            deliveredIds.add(key);
+        }
+        lock.notifyAll();
+        List<Held<T, K>> owed = owedAfterDelivery.remove(key);
+        if (owed == null || succeeded || catchUpFailure != null) {
+            return null;
+        }
+        if (!live) {
+            putBackUnansweredUnderLock(owed);
+            return null;
+        }
+        inFlight.add(key);
+        if (owed.size() > 1) {
+            owedAfterDelivery.put(key, new ArrayList<>(owed.subList(1, owed.size())));
+        }
+        return owed.getFirst();
+    }
+
+    // Delivers a payload endDeliveryUnderLock(..) handed this thread after the delivery of the same key threw. Nobody
+    // offers it again, so a throw here fails the handover for good, the way a drain that throws does, and what replaces
+    // it replays the store. Not thrown on, since the caller of this thread is told about its own payload only.
+    private void deliverOwed(Held<T, K> owed) {
+        boolean succeeded = false;
+        Throwable failure = null;
+        try {
+            enterOwnCall();
+            try {
+                deliver.accept(owed.payload);
+                succeeded = true;
+            } finally {
+                exitOwnCall();
+            }
+        } catch (Throwable e) {
+            failure = e;
+            log.error("A payload the {} buffered without a caller waiting on it failed to apply after another delivery of "
+                    + "it threw, so the handover refuses every payload from now on.", describe(), e);
+        }
+        synchronized (lock) {
+            if (failure != null) {
+                recordFailureUnderLock(failure, false);
+            }
+            // Null, since the key is applied or the handover refuses everything
+            endDeliveryUnderLock(owed.key, succeeded);
         }
     }
 
