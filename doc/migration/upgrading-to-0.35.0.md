@@ -2465,15 +2465,14 @@ The check works the same in the store's own transaction, in one that `SpringTran
 or the write concern of any of them. The commit of its own read-only transaction waits for majority for at most
 `markerVersionsCommitTimeout`, 5 seconds by default.
 
-With `loadBalanced=true` the driver pins a session to one connection while its transaction runs. A commit doesn't
-release that connection. The session keeps it until it is closed, starts a new transaction or runs a non-transactional
-operation, and an abort releases it. While a transaction of yours is open, these calls take a second connection from the
-client's pool:
+With `loadBalanced=true` the driver pins a session to one connection for its transaction. The MongoDB transactions
+specification says when the driver releases that pin, under
+[When to unpin](https://github.com/mongodb/specifications/blob/master/source/transactions/transactions.md#when-to-unpin).
+These calls take a connection of their own from the client's pool, apart from the one your transaction holds:
 
 - The position reservation of a DCB append, and of a stream write that stores a position.
 - `isConfirmed`.
-- The read-only transaction of the conditional append's check, and that of a read that asks for marker versions as the
-  first operation of your transaction.
+- The read-only transaction of the conditional append's check, and that of a read that asks for marker versions.
 
 When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
 of the others gives back. Some of these waits end after `markerVersionsCommitTimeout`, 5 seconds by default, and others
@@ -2490,10 +2489,9 @@ without them.
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well, and the same bounds apply.
 
-On a load-balanced deployment, set `maxPoolSize` above the number of connections held at once, counting every
-session that has run a transaction and is not closed, even when its transaction has ended, plus open cursors, plus one
-for each of those sessions that calls the store. Count sessions, not threads, since with Reactor several subscriptions
-on one thread can each hold a session.
+On a load-balanced deployment, leave room in `maxPoolSize`, beyond what your application already holds, for one more
+connection for each transaction of yours that calls the store at the same time. With Reactor, count subscriptions, not
+threads.
 
 The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position taken while the append was
 refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own
