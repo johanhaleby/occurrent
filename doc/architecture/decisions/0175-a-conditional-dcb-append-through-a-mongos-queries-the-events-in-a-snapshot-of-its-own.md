@@ -37,8 +37,15 @@ inside a transaction of their own, at whatever read concern and write concern th
 
 ### The store queries the events in a read-only snapshot transaction of its own
 
-Through a mongos, when the markers can't settle a criteria item and the store has to query the events, it doesn't query
-them in the append's transaction. It starts a second session and a read-only transaction on it, at read concern
+Through a mongos, when the markers can't settle a criteria item and the store has to query the events, where it queries
+them depends on the options of the append's transaction. A transaction that reads from the primary, or has no read
+preference, at read concern `snapshot` and write concern `majority` reads every shard at one point in time and sees its
+own writes, so the store queries the events in it. The transaction managers of both Spring Boot starters and
+`NativeMongoTransactionExecutor` open transactions with those options. A transaction with no read concern of its own
+runs at the server's default and doesn't qualify.
+
+For any other options the store doesn't query the events in the append's transaction. It starts a second session and a
+read-only transaction on it, at read concern
 `snapshot` and write concern `majority`, with `markerVersionsCommitTimeout` as the bound on its commit. A read with
 `withVersions()` uses the same options. In that transaction it reads the condition's markers again and compares them with what the append's
 transaction read.
@@ -56,7 +63,9 @@ All three stores do the same. The Spring and reactor stores take the second sess
 factory and use a copy of the template bound to it, with session synchronization `NEVER`, so no Spring transaction
 binds that session.
 
-The scope of the check now depends only on the deployment that ADR 149's `hello` test finds.
+The scope of the check depends only on the deployment that ADR 149's `hello` test finds. The options of the append's
+transaction decide only where the store queries the events, and the scope still selects which criteria items it
+queries.
 
 | Scope | When | Step 3 |
 | --- | --- | --- |
@@ -87,6 +96,8 @@ the append's transaction read k after E's increment.
   A version that high was written by E's commit or by a later one, so the snapshot's point in time is after E's commit.
   A snapshot transaction through a mongos reads every shard at one point in time, so it sees E's event document too.
   The marker of k moved since the token, so the query selects on k, and it finds E under the conditions of ADR 149.
+  When the append's transaction is at read concern `snapshot` and write concern `majority`, it read k at its own point
+  in time, which is then after E's commit, and its query of the events reads every shard at that same point in time.
 - **It didn't.** The append's transaction increments k from a snapshot of k's shard without E's increment. MongoDB
   commits only one of two transactions that write the same document, so the two appends serialize as ADR 149 says. When
   E's append committed first, the append's transaction fails with a write conflict. The store's own transaction retries
@@ -96,9 +107,10 @@ the append's transaction read k after E's increment.
 Neither case depends on the read concern or the write concern of the append's transaction, so the check is the same in
 the store's own transaction, in one a `TransactionExecutor` opened and in a caller's.
 
-The comparison is what makes the first case work. The second session isn't causally consistent with the append's, so
-the store doesn't rely on its snapshot being from after the append's read, and refuses one that shows an earlier
-version.
+With a second session, the comparison is what makes the first case work. The second session isn't causally consistent
+with the append's, so the store doesn't rely on its snapshot being from after the append's read, and refuses one that
+shows an earlier version. A query in the append's own transaction reads the markers and the events at one point in time,
+so it needs no comparison.
 
 ## Consequences
 
@@ -110,21 +122,30 @@ version.
   caller's transaction. A unit test checks the comparison. [ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md) turned
   the test of a token read while a matching event had committed on one shard and not the other into a test that the
   read returns that event and that an append with the token it returns is refused.
-- A conditional append through a mongos that has to query the events costs a second session and a read-only
-  transaction, whose commit waits for `majority` for at most `markerVersionsCommitTimeout`. An append whose markers
-  didn't move, or rule out every item, doesn't start it.
+- A conditional append through a mongos that has to query the events, in a transaction that isn't at read concern
+  `snapshot` and write concern `majority`, costs a second session and a read-only transaction, whose commit waits for
+  `majority` for at most `markerVersionsCommitTimeout`. An append whose markers didn't move, or rule out every item,
+  doesn't start it, and neither does an append in a transaction at those options.
 - The append's transaction keeps the options it was given on all three stores, a stronger `w` such as `3` or a custom
   write concern name included.
 - The check refuses with no matching event when the snapshot shows a marker under another epoch or at a lower version
   than the append's transaction read, or when the snapshot transaction can't start, read or commit. That throws
   `DcbAppendConditionNotFulfilledException` for an append that could have passed, and lets nothing through. The store
   logs the first failure of each kind of the snapshot transaction as a warning, and later ones at debug level.
-- Two conditional appends in one transaction that share a marker key behave this way when the second one's markers
-  moved. The second reads that marker at the first one's increment, which isn't committed, so the snapshot shows a lower
-  version and the second append is refused. When the first append matches the second one's criteria, that refusal is
-  the one the condition asks for. The snapshot can't see the uncommitted event, so the comparison is what refuses the
-  second append, and the test with two appends in one caller's transaction checks it. When the first append doesn't
-  match them, the refusal is one with no matching event.
+- In a transaction at read concern `snapshot` and write concern `majority`, a conditional append after an event of
+  the same transaction that shares a marker key with its criteria queries the events in that transaction. It finds
+  that event when it matches the criteria, and passes when it doesn't. Tests on two shards for each store check both,
+  with a token read in the transaction and with one read before it, and check that such an append starts no
+  transaction on a second session.
+- In a transaction at other options, two conditional appends that share a marker key behave this way when the second
+  one's markers moved. The second reads that marker at the first one's increment, which isn't committed, so the
+  snapshot shows a lower version and the second append is refused. When the first append matches the second one's
+  criteria, that refusal is the one the condition asks for. The snapshot can't see the uncommitted event, so the
+  comparison is what refuses the second append, and the test with two appends in one caller's transaction checks it.
+  When the first append doesn't match them, the refusal is one with no matching event.
+- So a transaction at other options that already moved a marker of the criteria, through a mongos, with an event of its
+  own that doesn't match them, is refused on every retry. Nothing gets through that the condition should refuse. The
+  remedy is to run that transaction at read concern `snapshot` and write concern `majority`.
 - The type marker stripes of [ADR 162](0162-a-dcb-type-marker-is-split-into-stripes.md) change only the keys of an item
   without tags, which already select on every moved key in every scope. This ADR changes step 3 only for items with
   tags, whose keys the stripes don't touch. The stripes change is
@@ -166,7 +187,8 @@ then reads one point in time. Spring Data 5.1 keeps a transaction manager's opti
 and reactor stores could get the pair only by aborting the transaction they had just begun and starting it again, and
 by reading the bound session through a protected method of the transaction manager. A stronger `w` would become
 `majority`. An append in a caller's or a `TransactionExecutor`'s transaction at other options would still refuse every
-moved marker.
+moved marker. Forcing those options stays rejected. A transaction that already has them is used as it is, see the
+Decision.
 
 **Move the second session's cluster time up to the append's session.** The Spring and reactor stores can't reach the
 session Spring binds without internals of Spring Data 5.1, since `MongoResourceHolder` and

@@ -2451,14 +2451,19 @@ doesn't match a condition's criteria no longer fails it, so you'll see fewer `Dc
 on a busy tag. A condition can still fail with no matching event, for example after a marker was deleted, when a
 0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had written.
 
-Through a mongos, an event of another transaction that doesn't match the criteria doesn't fail it either. A transaction
-through a mongos can read each shard at another point in time, so the store doesn't query the events in the append's
-transaction there. It starts a read-only transaction of its own on a second session, at read concern `snapshot` and write concern `majority`,
-reads the markers of the criteria again in it, and queries the events in it. When that snapshot shows a marker under
-another epoch or at an earlier version than the append's transaction read, or when the store can't run that
-transaction, the condition fails with no matching event. It also fails there for the reasons it does on a replica set,
-after a marker was deleted, when a 0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had
-written.
+Through a mongos, an event of another transaction that doesn't match the criteria doesn't fail it either. When the
+append's transaction reads from the primary at read concern `snapshot` and write concern `majority`, it reads every
+shard at one point in time, and the store queries the events in that transaction. The transaction managers both Spring
+Boot starters create, and `NativeMongoTransactionExecutor`, open their transactions with those options.
+
+A transaction with other options can read each shard at another point in time, so the store starts a read-only
+transaction of its own on a second session, at read concern `snapshot` and write concern `majority`. It reads the
+markers of the criteria again in it and queries the events in it. When that transaction reads a marker under another epoch
+or at an earlier version than the append's transaction read, or when the store can't run that transaction, the
+condition fails with no matching event.
+
+Through a mongos the condition also fails for the reasons it does on a replica set, after a marker was deleted, when a
+0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had written.
 
 The check works the same in the store's own transaction, in one that `SpringTransactionExecutor` or
 `SpringReactiveTransactionExecutor` opened and in a transaction of your own. The store doesn't change the read concern
@@ -2574,9 +2579,13 @@ This affects code that reads in one transaction and appends in a later one, for 
 `TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
 any transaction of yours.
 
-Through a mongos, a conditional append is refused when its transaction already moved a marker of its criteria with an
-event of its own that doesn't match them, and the marker comparison has to query the events. The store runs that query in
-a snapshot of its own, which can't see what your transaction hasn't committed.
+Through a mongos, a conditional append in a transaction of yours that isn't at read concern `snapshot` and write concern
+`majority` is refused when the transaction already moved a marker of its criteria with an event of its own that doesn't
+match them, and the marker comparison has to query the events. The store runs that query in a read-only transaction of
+its own, which can't see what your transaction hasn't committed, so a retry of the same transaction is refused again.
+
+To avoid that, open the transaction with `ReadConcern.SNAPSHOT` and `WriteConcern.MAJORITY`, as the starters and
+`NativeMongoTransactionExecutor` do. The store then queries the events in your transaction, which sees its own events.
 
 `SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
 `SessionSynchronization.ALWAYS` when they're created. A DCB append, and a DCB `read`, `exists` and `count` in a
@@ -2601,8 +2610,12 @@ read that pages on from that head can return them again. The explicit bounds, di
 On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
 has no transaction. So does a DCB append, before it reserves a position or writes anything. In 0.34.0 it wrote with no
 transaction, so each insert and marker increment committed alone and a refused append could leave part of itself stored.
-Start the transaction on the session before you append, or don't bind the session. A stream `write` runs in the bound
-session as before.
+Start the transaction on the session before you append, or don't bind the session.
+
+A stream `write` in a bound session with no transaction runs in a transaction the store starts on that session for the
+write alone, and commits before the write returns. In 0.34.0 it inserted the events with no transaction, so a write that
+failed on a later event left the events before it stored. A `write` in a session with an active transaction joins that
+transaction.
 
 On `SpringMongoEventStore` and `ReactorMongoEventStore`, a DCB `read` throws `IllegalStateException` before it reads
 when the template's database factory reports a transaction in force, and no Spring transaction is bound to that

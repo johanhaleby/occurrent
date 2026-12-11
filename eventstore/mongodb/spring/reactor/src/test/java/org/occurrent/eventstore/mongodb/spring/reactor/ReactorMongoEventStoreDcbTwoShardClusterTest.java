@@ -18,6 +18,7 @@ package org.occurrent.eventstore.mongodb.spring.reactor;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoException;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.TransactionOptions;
@@ -88,7 +89,8 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedE
  * What the reactor store answers to a conditional append through a mongos in front of two shards (ADR 175). The events
  * live on the second shard, the marker of tag course:c1 on the first and the marker of tag student:s1 on the second, so
  * a read can see one of an event's markers and not the other. The store asks for the events a moved marker may stand for in
- * a snapshot transaction of its own, whatever transaction the append runs in.
+ * a snapshot transaction of its own, unless the append runs in a caller's transaction at read concern snapshot and write
+ * concern majority, which reads every shard at one point in time and so is asked in itself.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactorMongoEventStoreDcbTwoShardClusterTest {
@@ -108,6 +110,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
     private static final int WTIMEOUT_MS = 12_345;
     private static final long MARKER_VERSIONS_COMMIT_TIMEOUT_MS = 6_543;
     private static final WriteConcern CONFIGURED_WRITE_CONCERN = WriteConcern.W1.withWTimeout(WTIMEOUT_MS, MILLISECONDS).withJournal(true);
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     private static final List<BsonDocument> COMMANDS = new CopyOnWriteArrayList<>();
 
@@ -376,7 +379,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         Throwable thrown = catchThrowable(() -> TransactionalOperator.create(callersTransactionManager)
                 .transactional(eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token))).block());
 
-        assertThat(thrown).as("The marker of the tag moved, and the store's own snapshot transaction finds no matching event above it").isNull();
+        assertThat(thrown).as("The marker of the tag moved, and the caller's own transaction finds no matching event above it, since it reads every shard at one point in time").isNull();
         assertTheCallersTransactionWasNeverRestartedAndEndedWith("commitTransaction");
         assertThat(read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
     }
@@ -586,6 +589,135 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         });
     }
 
+    @Test
+    void accepts_an_append_after_an_event_of_another_type_with_the_tag_appended_in_the_same_callers_transaction_after_a_read_in_it() {
+        Throwable thrown = inACallersTransaction(Mono.defer(() -> eventStore.read(TICKETS_OF_K1)).flatMap(read ->
+                eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)))
+                        .then(Mono.defer(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(read.consistencyToken()))))));
+
+        assertThat(thrown)
+                .as("The transaction's own uncommitted append moved the marker of the tag, and the events the append asks for are read in that same transaction, which finds no matching event above it")
+                .isNull();
+        assertThat(read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void accepts_an_append_after_an_event_of_another_type_with_the_tag_appended_in_the_same_callers_transaction_with_a_token_read_before_it_started() {
+        DcbConsistencyToken token = read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown = inACallersTransaction(eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)))
+                .then(Mono.defer(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token)))));
+
+        assertThat(thrown)
+                .as("The transaction's own uncommitted append moved the marker of the tag, and the events the append asks for are read in that same transaction, which finds no matching event above it")
+                .isNull();
+        assertThat(read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void accepts_the_second_of_two_conditional_appends_in_a_callers_transaction_when_the_first_one_appended_an_event_of_another_type_with_the_tag() {
+        DcbConsistencyToken token = read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown = inACallersTransaction(eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)), failIfEventsMatch(token))
+                .then(Mono.defer(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token)))));
+
+        assertThat(thrown)
+                .as("The first append moved the marker of the tag without a matching event, and the second append asks the events in the same transaction, which finds none above the marker")
+                .isNull();
+        assertThat(read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void refuses_an_append_after_a_matching_event_appended_in_the_same_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() {
+        Throwable thrown = inACallersTransaction(Mono.defer(() -> eventStore.read(TICKETS_OF_K1)).flatMap(read ->
+                eventStore.append(List.of(taggedEventWithId("matching", TICKET_SOLD, CONCERT_K1)))
+                        .then(Mono.defer(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(read.consistencyToken()))))));
+
+        assertThat(thrown)
+                .as("The marker of the tag moved, and the transaction finds the matching event it appended itself above the marker")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(read(DcbCriteria.all()).events()).as("nothing of the caller's transaction was stored").isEmpty();
+    }
+
+    @Test
+    void refuses_an_append_after_a_matching_event_that_committed_after_the_callers_transaction_read_the_events_at_read_concern_snapshot_and_write_concern_majority() {
+        DcbConsistencyToken token = read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown = inACallersTransaction(
+                template.exists(new Query(Criteria.where("id").is("none")), "events")
+                        // toFuture subscribes without the caller's transaction, so the matching event commits on a transaction of its own
+                        .then(Mono.defer(() -> Mono.fromFuture(eventStore.append(List.of(taggedEventWithId("matching", TICKET_SOLD, CONCERT_K1))).toFuture())))
+                        .then(Mono.defer(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token)))));
+
+        assertThat(thrown)
+                .as("The caller's transaction reads at the point in time of its first read, before the matching event committed, so it either finds the marker it increments changed after "
+                        + "that point in time and fails with a write conflict, or finds the matching event. It never accepts the append")
+                .satisfiesAnyOf(
+                        throwable -> assertThat(throwable).as("a refusal by the append condition").isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class),
+                        throwable -> assertThat(isAWriteConflict(throwable)).as("a write conflict, which is a TransientTransactionError or error code 112 in the cause chain of " + throwable).isTrue());
+        assertThat(read(DcbCriteria.all()).events()).as("only the event that committed outside the caller's transaction was stored").extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void refuses_an_append_with_a_token_that_holds_one_tag_marker_from_after_a_matching_event_and_the_other_from_before_it_in_a_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() {
+        DcbConsistencyToken before = read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
+        append(taggedEventWithId("matching", ENROLLED, COURSE_C1, STUDENT_S1));
+        DcbConsistencyToken after = read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
+        Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
+        tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
+        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
+                .withProvenance(after.provenance());
+
+        Throwable thrown = inACallersTransaction(eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(torn)));
+
+        assertThat(thrown)
+                .as("The marker of course c1 in the token is from after the matching event, so it didn't move. The marker of student s1 moved, "
+                        + "and the caller's own transaction asks the events above it, where the matching event is")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(read(ENROLLMENTS_OF_S1_IN_C1).events()).extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void refuses_an_append_with_a_token_whose_marker_on_the_events_shard_was_read_before_a_matching_event_the_read_returned_in_a_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() throws Exception {
+        DcbEventStream read = readWhileTheCommitOfAMatchingEventIsHeldOnTheEventsShard();
+        assertThat(read.events()).as("The read returns the matching event").extracting(CloudEvent::getId).containsExactly("matching");
+        assertThat(read.consistencyToken().markers().get(COURSE_C1_KEY).version()).as("The token holds the marker of the course the matching event created").isEqualTo(1);
+        assertThat(read.consistencyToken().markers().get(STUDENT_S1_KEY).version()).as("The token holds the marker of the student from before the matching event").isZero();
+
+        Throwable thrown = inACallersTransaction(eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(read.consistencyToken())));
+
+        assertThat(thrown)
+                .as("The marker of the student in the token moved, and the caller's own transaction asks the events above it, where the matching event is")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(read(ENROLLMENTS_OF_S1_IN_C1).events()).extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_the_callers_transaction_and_in_no_other_session_at_read_concern_snapshot_and_write_concern_majority() {
+        List<BsonDocument> commands = commandsOfAnAppendInACallersTransaction(SNAPSHOT_AND_MAJORITY);
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(theOtherTransactions(commands)).as("the commands of a transaction on another session than the caller's, since the events are asked in the caller's own transaction").isEmpty();
+            softly.assertThat(theOtherTransactions(commands)).filteredOn(command -> command.containsKey("startTransaction")).as("the transactions started on another session than the caller's").isEmpty();
+            softly.assertThat(theAppendsTransaction(commands)).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in the caller's transaction").hasSize(1);
+            softly.assertThat(commands).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events queries of the moved marker on any session").hasSize(1);
+        });
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_a_snapshot_transaction_on_another_session_when_the_callers_transaction_has_read_concern_majority() {
+        List<BsonDocument> commands = commandsOfAnAppendInACallersTransaction(TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(WriteConcern.MAJORITY).build());
+
+        assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(commands);
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_a_snapshot_transaction_on_another_session_when_the_callers_transaction_has_write_concern_one() {
+        List<BsonDocument> commands = commandsOfAnAppendInACallersTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.W1).build());
+
+        assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(commands);
+    }
+
     private Recorded recordedConditionalAppendWithConfiguredConcerns() {
         return recordedAppend(TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(CONFIGURED_WRITE_CONCERN).build(), true);
     }
@@ -622,6 +754,87 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
     }
 
     private record Recorded(List<BsonDocument> commands, List<String> eventIds) {
+    }
+
+    // The caller's transaction, which everything the body appends or reads joins. Commits when the body completes, rolls back when it errors
+    private Throwable inACallersTransaction(Mono<?> body) {
+        return catchThrowable(() -> TransactionalOperator.create(new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)).transactional(body).block());
+    }
+
+    // The commit of a matching event is held on the events shard, and the read begins after its marker on the first shard is there. Returns once the held commit is released and the read is done
+    private DcbEventStream readWhileTheCommitOfAMatchingEventIsHeldOnTheEventsShard() throws Exception {
+        CompletableFuture<?> matching = null;
+        try {
+            try (Hold hold = cluster.holdCommitsOnSecondShard()) {
+                matching = eventStore.append(List.of(taggedEventWithId("matching", ENROLLED, COURSE_C1, STUDENT_S1))).toFuture();
+                awaitMarkerOnTheFirstShard(COURSE_C1_KEY);
+                CompletableFuture<DcbEventStream> reading = CompletableFuture.supplyAsync(() -> eventStore.read(ENROLLMENTS_OF_S1_IN_C1).block(Duration.ofSeconds(10)));
+                // Gives the read a fair chance to return or to block on the held commit
+                try {
+                    reading.get(2, TimeUnit.SECONDS);
+                } catch (TimeoutException blockedOnTheHeldCommit) {
+                    // Released below
+                }
+                assertThat(reading).as("The read waits for the held commit of the matching event on the events shard").isNotDone();
+                hold.close();
+                return reading.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            // The hold is released by now, so the append still in flight finishes
+            if (matching != null) {
+                matching.get(30, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private static boolean isAWriteConflict(Throwable thrown) {
+        for (Throwable current = thrown; current != null; current = current.getCause()) {
+            if (current instanceof MongoException mongoException && (mongoException.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL) || mongoException.getCode() == 112)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The store asks the events of the moved marker in a read-only transaction of its own, which starts on another session than the caller's
+    private static void assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(List<BsonDocument> commands) {
+        List<BsonDocument> other = theOtherTransactions(commands);
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(other).filteredOn(command -> command.containsKey("startTransaction")).as("the transactions started on another session than the caller's").hasSize(1);
+            softly.assertThat(other).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker on that other session").hasSize(1);
+            softly.assertThat(other).filteredOn(command -> command.containsKey("startTransaction")).extracting(command -> command.getDocument("readConcern").getString("level").getValue())
+                    .as("the read concern that other transaction starts with").containsExactly("snapshot");
+            softly.assertThat(theAppendsTransaction(commands)).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in the caller's transaction").isEmpty();
+        });
+    }
+
+    // The commands of a conditional append in a caller's transaction on a store of its own, after a first event moved the marker the append's token holds
+    private static List<BsonDocument> commandsOfAnAppendInACallersTransaction(TransactionOptions callersOptions) {
+        List<BsonDocument> recorded = new CopyOnWriteArrayList<>();
+        CommandListener recorder = new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+                recorded.add(event.getCommand().clone());
+            }
+        };
+        MongoClientSettings settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(cluster.getConnectionString())).addCommandListener(recorder).build();
+        try (MongoClient recordingClient = MongoClients.create(settings)) {
+            String recordingDatabase = cluster.createDatabase(TwoShardMongoCluster.SECOND_SHARD);
+            SimpleReactiveMongoDatabaseFactory factory = new SimpleReactiveMongoDatabaseFactory(recordingClient, recordingDatabase);
+            ReactorMongoEventStore store = new ReactorMongoEventStore(new ReactiveMongoTemplate(factory),
+                    configuration().transactionConfig(new ReactiveMongoTransactionManager(factory))
+                            .markerVersionsCommitTimeout(Duration.ofMillis(MARKER_VERSIONS_COMMIT_TIMEOUT_MS)).build());
+            cluster.shardCheckpointCollection(recordingDatabase, "events_dcb_checkpoints");
+            DcbConsistencyToken token = store.read(TICKETS_OF_K1).block().consistencyToken();
+            store.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1))).block();
+            recorded.clear();
+
+            TransactionalOperator.create(new ReactiveMongoTransactionManager(factory, callersOptions))
+                    .transactional(store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token))).block();
+
+            assertThat(store.read(TICKETS_OF_K1).block().events()).extracting(CloudEvent::getId).containsExactly("sold");
+            return new ArrayList<>(recorded);
+        }
     }
 
     private static BsonDocument single(List<BsonDocument> commands, String name) {

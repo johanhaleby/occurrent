@@ -51,9 +51,11 @@ public final class DcbAppendConditionCheck {
          */
         REPLICA_SET,
         /**
-         * The append's transaction can read each shard at another point in time, and a token's markers can come from
-         * different points in time. The store queries the events in a snapshot transaction of its own, whose answer
-         * counts only when {@link #snapshotHoldsTheAppendsRead(Map, Map)} (ADR 175).
+         * A token's markers can come from different points in time. The store queries the events in the append's
+         * transaction when that transaction reads every shard at one point in time, see
+         * {@link DcbTokenProvenance#readsAtOnePointInTime}. Any other transaction can read each shard at another point
+         * in time, so the store queries the events in a snapshot transaction of its own, whose answer counts only when
+         * {@link #snapshotHoldsTheAppendsRead(Map, Map)} (ADR 175).
          */
         SNAPSHOT_THROUGH_MONGOS,
         /**

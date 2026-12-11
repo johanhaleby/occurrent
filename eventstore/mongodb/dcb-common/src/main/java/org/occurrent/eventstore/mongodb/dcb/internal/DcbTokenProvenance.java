@@ -236,23 +236,46 @@ public final class DcbTokenProvenance {
      * @throws IllegalStateException if the transaction doesn't
      */
     public static void requireReadableTransaction(TransactionOptions options, MongoDeployment deployment) {
-        ReadPreference readPreference = options.getReadPreference();
-        if (readPreference != null && !readPreference.equals(ReadPreference.primary())) {
-            throw new IllegalStateException("A DCB read in a caller's transaction needs the transaction to read from the primary, but it reads with " + readPreference);
+        if (readsAtOnePointInTime(options, deployment)) {
+            return;
         }
-        ReadConcernLevel level = options.getReadConcern() == null ? null : options.getReadConcern().getLevel();
+        if (!readsFromThePrimary(options)) {
+            throw new IllegalStateException("A DCB read in a caller's transaction needs the transaction to read from the primary, but it reads with " + options.getReadPreference());
+        }
+        ReadConcernLevel level = readConcernLevel(options);
         if (level != ReadConcernLevel.SNAPSHOT) {
             throw new IllegalStateException("A DCB read in a caller's transaction needs the transaction to have read concern snapshot, so it reads the markers, the position counter and the events at one point in time, but it has "
                     + (level == null ? "the server default" : level.getValue()) + ". " + OPTIONS_TO_SET);
         }
-        if (deployment != MongoDeployment.MONGOS) {
-            return;
-        }
+        throw new IllegalStateException("A DCB read in a caller's transaction through a mongos needs the transaction to have write concern majority, since read concern snapshot holds only for a transaction that commits with it, but it has "
+                + options.getWriteConcern() + ". " + OPTIONS_TO_SET);
+    }
+
+    /**
+     * Whether a transaction with {@code options} reads every collection, and through a mongos every shard, at one point
+     * in time. It does when it reads from the primary and uses {@code ReadConcern.SNAPSHOT}, and through a mongos also
+     * {@code WriteConcern.MAJORITY}. A transaction with no read concern of its own runs at the server's default and
+     * doesn't.
+     *
+     * @param options    the effective options of the transaction
+     * @param deployment the store's deployment
+     */
+    public static boolean readsAtOnePointInTime(TransactionOptions options, MongoDeployment deployment) {
+        return readsFromThePrimary(options) && readConcernLevel(options) == ReadConcernLevel.SNAPSHOT && (deployment != MongoDeployment.MONGOS || commitsWithMajority(options));
+    }
+
+    private static boolean readsFromThePrimary(TransactionOptions options) {
+        ReadPreference readPreference = options.getReadPreference();
+        return readPreference == null || readPreference.equals(ReadPreference.primary());
+    }
+
+    private static @Nullable ReadConcernLevel readConcernLevel(TransactionOptions options) {
+        return options.getReadConcern() == null ? null : options.getReadConcern().getLevel();
+    }
+
+    private static boolean commitsWithMajority(TransactionOptions options) {
         WriteConcern writeConcern = options.getWriteConcern();
-        if (writeConcern == null || !"majority".equals(writeConcern.getWObject())) {
-            throw new IllegalStateException("A DCB read in a caller's transaction through a mongos needs the transaction to have write concern majority, since read concern snapshot holds only for a transaction that commits with it, but it has "
-                    + writeConcern + ". " + OPTIONS_TO_SET);
-        }
+        return writeConcern != null && "majority".equals(writeConcern.getWObject());
     }
 
     /**

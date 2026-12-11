@@ -352,6 +352,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return DcbTokenProvenance.Generation.of(session);
     }
 
+    private boolean readsAtOnePointInTime(@Nullable ClientSession session) {
+        return session != null && DcbTokenProvenance.readsAtOnePointInTime(session.getTransactionOptions(), deployment);
+    }
+
     // Runs every command in session, whatever session synchronization the store's template is set to
     private MongoTemplate boundTo(ClientSession session) {
         MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
@@ -1069,10 +1073,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return documents;
     }
 
-    // Through a mongos the append's transaction reads each shard from when it first touched it, so it can miss an event
-    // that the markers it read reflect. The events are queried in a read-only snapshot transaction of the store's own
-    // instead, on a session no synchronization binds, and the answer counts only when that snapshot holds the markers
-    // the append read. Anything else refuses (ADR 175).
+    // Through a mongos an append's transaction at other options than read concern snapshot, the primary and write concern
+    // majority reads each shard from when it first touched it, so it can miss an event that the markers it read reflect.
+    // Its events are queried in a read-only snapshot transaction of the store's own instead, on a session no
+    // synchronization binds, and the answer counts only when that snapshot holds the markers the append read. Anything
+    // else refuses (ADR 175).
     private boolean conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent) {
         try (ClientSession snapshotSession = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
             snapshotSession.startTransaction(markerVersionsTransactionOptions);
@@ -1115,7 +1120,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                             .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                             .toList()));
-                    if (scope == Scope.SNAPSHOT_THROUGH_MONGOS) {
+                    if (scope == Scope.SNAPSHOT_THROUGH_MONGOS && !readsAtOnePointInTime(callerTransactionSession())) {
                         yield conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent);
                     }
                     yield template.exists(matchingEvent, eventStoreCollectionName);

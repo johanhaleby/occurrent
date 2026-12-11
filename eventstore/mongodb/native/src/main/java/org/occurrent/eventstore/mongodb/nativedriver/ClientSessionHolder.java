@@ -33,8 +33,10 @@ import java.util.Objects;
  * <p>
  * A DCB append, {@code read}, {@code exists} or {@code count} with a session bound needs the session to have an active
  * transaction, and throws {@link IllegalStateException} before it reads, reserves a position or writes anything when it
- * has none. The store never starts a transaction on the bound session, since the executor owns its commit and abort.
- * A stream {@code write} runs in the bound session as it is.
+ * has none. The store starts no transaction on the bound session for them, since the executor owns its commit and abort.
+ * A stream {@code write} joins the session's active transaction. With none active, the store starts a transaction on the
+ * bound session for that one write and commits it before the write returns, so a write whose later insert fails stores
+ * none of its events.
  * <p>
  * A DCB {@code read}, {@code exists} or {@code count} reads the markers, the position counter and
  * the events in the session's transaction, so the session must have an active transaction that reads from the primary

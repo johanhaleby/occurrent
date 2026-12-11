@@ -377,6 +377,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return DcbTokenProvenance.Generation.of(session);
     }
 
+    private Mono<Boolean> callerTransactionReadsAtOnePointInTime() {
+        return callerTransactionSession().map(session -> DcbTokenProvenance.readsAtOnePointInTime(session.getTransactionOptions(), deployment)).defaultIfEmpty(false);
+    }
+
     // Runs every command in session, whatever session synchronization the store's template is set to
     private ReactiveMongoTemplate boundTo(ClientSession session) {
         if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
@@ -880,10 +884,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         });
     }
 
-    // Through a mongos the append's transaction reads each shard from when it first touched it, so it can miss an event
-    // that the markers it read reflect. The events are queried in a read-only snapshot transaction of the store's own
-    // instead, on a session no synchronization binds, and the answer counts only when that snapshot holds the markers
-    // the append read. Anything else refuses (ADR 175).
+    // Through a mongos an append's transaction at other options than read concern snapshot, the primary and write concern
+    // majority reads each shard from when it first touched it, so it can miss an event that the markers it read reflect.
+    // Its events are queried in a read-only snapshot transaction of the store's own instead, on a session no
+    // synchronization binds, and the answer counts only when that snapshot holds the markers the append read. Anything
+    // else refuses (ADR 175).
     private Mono<Boolean> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent) {
         return Mono.usingWhen(
                         mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
@@ -937,7 +942,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                                 .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                                 .toList()));
-                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : template.exists(matchingEvent, eventStoreCollectionName);
+                        Mono<Boolean> queriedInTheAppendsTransaction = scope == Scope.SNAPSHOT_THROUGH_MONGOS ? callerTransactionReadsAtOnePointInTime() : Mono.just(true);
+                        yield queriedInTheAppendsTransaction.flatMap(inTheAppendsTransaction -> inTheAppendsTransaction
+                                ? template.exists(matchingEvent, eventStoreCollectionName)
+                                : conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent));
                     }
                 };
             });
