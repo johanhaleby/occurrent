@@ -2476,16 +2476,18 @@ yours is open, these calls take a second connection from the client's pool:
 When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
 of the others gives back. The wait ends after `maxWaitTime`, or after `timeoutMS` when you set it above 0, with a
 `MongoTimeoutException`. A `timeoutMS` of 0 means no limit, but the position reservation, `isConfirmed` and the
-read-only check transactions wait for `markerVersionsCommitTimeout` instead, 5 seconds by default. Everything else the
-store does runs with your `timeoutMS`, so a `timeoutMS` of 0 can wait without limit for a connection when the pool is
-exhausted.
+read-only check transactions wait for `markerVersionsCommitTimeout` instead, 5 seconds by default. The event query of a
+read is not among them. It runs with your `timeoutMS`, so with 0 it can wait without limit for a connection when the
+pool is exhausted.
 
 The Spring stores throw the exception from the reservation translated the way `mongoTemplate` translates driver
 exceptions, and `MongoEventStore` throws it as it is. `isConfirmed` returns `false`.
 
 The read-only transactions run with `markerVersionsCommitTimeout` as their timeout whatever `timeoutMS` is. After about
-that long the conditional check refuses its append, and the read reports no marker versions, or throws
-`DcbSnapshotInvalidException` when it resumes after saved ones.
+that long the conditional check refuses its append. A read that resumes after saved marker versions throws
+`DcbSnapshotInvalidException`. Any other read that asked for marker versions reads again without them, and the event
+query of that second read runs with your `timeoutMS`, so with 0 it can wait without limit for a connection when the
+pool is exhausted.
 
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well, and the same bounds apply.
