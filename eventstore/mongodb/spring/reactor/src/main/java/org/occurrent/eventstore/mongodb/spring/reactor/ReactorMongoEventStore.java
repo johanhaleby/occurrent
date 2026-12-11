@@ -727,7 +727,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 Filters.gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
                 Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
         // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
-        return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(database.getCollection(eventStoreCollectionName)
+        return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(boundedWhenUnlimited(database.getCollection(eventStoreCollectionName))
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                         .find(filter).projection(Projections.include(ID)).limit(1).first())))
                 .hasElement()
@@ -1028,7 +1028,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private MongoCollection<Document> reservationCollection(MongoCollection<Document> collection) {
-        collection = collection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(collection.getWriteConcern(), markerVersionsCommitTimeout));
+        return boundedWhenUnlimited(collection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(collection.getWriteConcern(), markerVersionsCommitTimeout)));
+    }
+
+    // A client with a timeoutMS of 0 waits without bound for a pooled connection, and a call in a session of the store's
+    // own inside a caller's transaction can be waiting for the one that transaction holds. Such a call gets
+    // markerVersionsCommitTimeout instead, as the reservation does.
+    private MongoCollection<Document> boundedWhenUnlimited(MongoCollection<Document> collection) {
         Long timeoutMillis = DcbMarkerModel.reservationTimeoutMillis(collection.getTimeout(TimeUnit.MILLISECONDS), markerVersionsCommitTimeout);
         return timeoutMillis == null ? collection : collection.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
@@ -1189,7 +1195,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Mono<Long> positionInSessionOfItsOwn() {
-        return onDatabaseInSessionOfItsOwn(database -> Mono.from(database.getCollection(dcbPositionCollectionName)
+        return onDatabaseInSessionOfItsOwn(database -> Mono.from(boundedWhenUnlimited(database.getCollection(dcbPositionCollectionName))
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                         .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
                 .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())

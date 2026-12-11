@@ -594,7 +594,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
         // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
         try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
-            return mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(eventStoreCollectionName)
+            return boundedWhenUnlimited(mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(eventStoreCollectionName))
                     .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(filter).projection(Projections.include(ID)).limit(1).first() != null;
         } catch (RuntimeException e) {
@@ -1226,7 +1226,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private MongoCollection<Document> reservationCollection(ClientSession session) {
         MongoCollection<Document> collection = mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(dcbPositionCollectionName);
-        collection = collection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(collection.getWriteConcern(), markerVersionsCommitTimeout));
+        return boundedWhenUnlimited(collection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(collection.getWriteConcern(), markerVersionsCommitTimeout)));
+    }
+
+    // A client with a timeoutMS of 0 waits without bound for a pooled connection, and a call in a session of the store's
+    // own inside a caller's transaction can be waiting for the one that transaction holds. Such a call gets
+    // markerVersionsCommitTimeout instead, as the reservation does.
+    private MongoCollection<Document> boundedWhenUnlimited(MongoCollection<Document> collection) {
         Long timeoutMillis = DcbMarkerModel.reservationTimeoutMillis(collection.getTimeout(TimeUnit.MILLISECONDS), markerVersionsCommitTimeout);
         return timeoutMillis == null ? collection : collection.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
@@ -1269,7 +1275,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private long positionInSessionOfItsOwn() {
         try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
-            Document document = mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(dcbPositionCollectionName)
+            Document document = boundedWhenUnlimited(mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(dcbPositionCollectionName))
                     .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
             return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
