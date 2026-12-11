@@ -57,6 +57,7 @@ import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -118,6 +119,8 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
 
             // When
             shutDown();
+            // The client signals the consumer after the closed channel's last delivery
+            consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
             recover();
             deliver(LATER_TAG, "later");
 
@@ -174,6 +177,8 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
             // When
             releaseHead.countDown();
             assertThat(headAckReturned.await(5, TimeUnit.SECONDS)).isTrue();
+            // The client signals the consumer after the closed channel's last delivery
+            consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
             deliver(AFTER_TAG, "after");
 
             // Then
@@ -182,6 +187,36 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
             assertAll(
                     () -> assertThat(handled).containsExactly("head", "after"),
                     () -> assertThat(acknowledged).containsExactly(HEAD_TAG, AFTER_TAG)
+            );
+        }
+    }
+
+    @Test
+    void a_delivery_the_client_had_buffered_before_a_plain_channel_shut_down_and_calls_back_after_it_is_neither_handled_nor_acknowledged() throws Exception {
+        // Given
+        stubChannel();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> handled.add(cloudEvent.getId()));
+
+        try (RabbitMqCloudEventSource ignored = RabbitMqCloudEventSource.builder(connection, model, "queue")
+                .declareTopology(false)
+                .pollInterval(Duration.ofSeconds(10))
+                .build()) {
+            await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
+            shutdownListeners.addAll(capturedShutdownListeners());
+
+            // When
+            shutDown();
+            // The client calls back what it had buffered before the shutdown, then signals the consumer
+            deliver(HEAD_TAG, "buffered-before-the-shutdown");
+            consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
+
+            // Then
+            await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).isEmpty());
+            assertAll(
+                    () -> verify(channel, never()).basicAck(anyLong(), anyBoolean()),
+                    () -> verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean()),
+                    () -> verify(channel, never()).basicReject(anyLong(), anyBoolean())
             );
         }
     }

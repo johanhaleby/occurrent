@@ -17,10 +17,12 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
+import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.AfterEach;
@@ -43,6 +45,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * The ordered, retrying side of {@link RabbitMqDeliveryWorker}: a delivery its attempt does not settle stays at the
@@ -54,6 +57,8 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
     private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("held-head-worker", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerHeldHeadTest.class));
 
+    private final RabbitMqDeliveryWorker.Intake intake = worker.intake(mock(Channel.class));
+
     @AfterEach
     void stopWorker() {
         worker.stop(Duration.ofSeconds(2));
@@ -64,15 +69,15 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         List<String> settled = new CopyOnWriteArrayList<>();
         AtomicInteger headAttempts = new AtomicInteger();
 
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
             return HELD;
         });
-        worker.submit(delivery(2), d -> {
+        intake.submit(delivery(2), d -> {
             settled.add("second");
             return SETTLED;
         });
-        worker.submit(delivery(3), d -> {
+        intake.submit(delivery(3), d -> {
             settled.add("third");
             return SETTLED;
         });
@@ -87,15 +92,15 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     void retryHeld_settles_the_head_and_drains_the_rest_in_order() {
         List<String> order = new CopyOnWriteArrayList<>();
         AtomicBoolean headSettles = new AtomicBoolean();
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             order.add("head");
             return headSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(2), d -> {
+        intake.submit(delivery(2), d -> {
             order.add("second");
             return SETTLED;
         });
-        worker.submit(delivery(3), d -> {
+        intake.submit(delivery(3), d -> {
             order.add("third");
             return SETTLED;
         });
@@ -112,15 +117,15 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     void a_second_delivery_whose_attempt_does_not_settle_becomes_the_next_head() {
         List<String> order = new CopyOnWriteArrayList<>();
         AtomicBoolean secondSettles = new AtomicBoolean();
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             order.add("first");
             return SETTLED;
         });
-        worker.submit(delivery(2), d -> {
+        intake.submit(delivery(2), d -> {
             order.add("second");
             return secondSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(3), d -> {
+        intake.submit(delivery(3), d -> {
             order.add("third");
             return SETTLED;
         });
@@ -137,7 +142,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         CountDownLatch blockerEntered = new CountDownLatch(1);
         CountDownLatch releaseBlocker = new CountDownLatch(1);
         AtomicInteger headAttempts = new AtomicInteger();
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
             return HELD;
         });
@@ -162,7 +167,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     @Test
     void retryHeld_does_nothing_when_nothing_is_held() throws Exception {
         AtomicInteger attempts = new AtomicInteger();
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             attempts.incrementAndGet();
             return SETTLED;
         });
@@ -180,11 +185,11 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         AtomicInteger headAttempts = new AtomicInteger();
         assertThat(worker.isIdle()).isTrue();
 
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
             return headSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(2), d -> SETTLED);
+        intake.submit(delivery(2), d -> SETTLED);
         await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
 
         assertThat(worker.isIdle()).as("the head is held and one waits behind it").isFalse();
@@ -204,14 +209,15 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         when(closed.getActiveDeliveryTagOffset()).thenReturn(0L);
         when(closed.getMaxSeenDeliveryTag()).thenReturn(3L);
         worker.discardOnShutdown(channel);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
         ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
         verify(channel).addShutdownListener(shutdownListener.capture());
         List<String> attempted = new CopyOnWriteArrayList<>();
-        worker.submit(delivery(1), d -> {
+        intake.submit(delivery(1), d -> {
             attempted.add("held-from-the-dead-channel");
             return HELD;
         });
-        worker.submit(delivery(2), d -> {
+        intake.submit(delivery(2), d -> {
             attempted.add("behind-the-held-one");
             return SETTLED;
         });
@@ -219,11 +225,11 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         assertThat(worker.isIdle()).isFalse();
 
         shutdownListener.getValue().shutdownCompleted(mock(ShutdownSignalException.class));
-        worker.submit(delivery(3), d -> {
+        intake.submit(delivery(3), d -> {
             attempted.add("late-from-the-dead-channel");
             return SETTLED;
         });
-        worker.submit(delivery(4), d -> {
+        intake.submit(delivery(4), d -> {
             attempted.add("from-the-recovered-channel");
             return SETTLED;
         });
@@ -231,6 +237,33 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("held-from-the-dead-channel", "from-the-recovered-channel"));
         await().atMost(TIMEOUT).until(worker::isIdle);
+    }
+
+    @Test
+    void an_intake_attempts_no_delivery_the_client_calls_back_after_the_shutdown_listener_ran_until_its_consumer_is_signalled() {
+        // Given
+        Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
+        worker.discardOnShutdown(channel);
+        ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
+        verify(channel).addShutdownListener(shutdownListener.capture());
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        List<String> attempted = new CopyOnWriteArrayList<>();
+
+        // When
+        shutdownListener.getValue().shutdownCompleted(mock(ShutdownSignalException.class));
+        intake.submit(delivery(1), d -> {
+            attempted.add("buffered-before-the-shutdown");
+            return SETTLED;
+        });
+        intake.channelShutDown();
+        intake.submit(delivery(2), d -> {
+            attempted.add("from-the-recovered-channel");
+            return SETTLED;
+        });
+
+        // Then
+        await().atMost(TIMEOUT).until(worker::isIdle);
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("from-the-recovered-channel"));
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

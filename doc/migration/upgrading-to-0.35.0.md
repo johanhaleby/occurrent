@@ -392,8 +392,8 @@ other sections compile fine and behave differently, so read them first.
   can wait forever. Compiles unchanged.
 - [A RabbitMQ source keeps a failed delivery instead of returning it to the queue](#a-rabbitmq-source-keeps-a-failed-delivery-instead-of-returning-it-to-the-queue).
   A failed delivery stays unacknowledged, and every delivery after it waits until it succeeds or is parked. Three log
-  lines change their text. `RabbitMqDeliveryFailureAction#apply`, `redeliver` and `redeliverFailure` are deprecated.
-  Compiles unchanged.
+  lines change their text. `RabbitMqDeliveryFailureAction#apply`, `redeliver` and `redeliverFailure` are deprecated,
+  and so is `RabbitMqDeliveryWorker#discardOnRecovery`. Compiles unchanged.
 
 #### Kafka
 
@@ -6066,6 +6066,14 @@ if (failureAction.publishToParking(properties, body)) {
 
 `apply` also parks a persistent copy without an expiration. The code compiles unchanged, with
 deprecation warnings, and there is no OpenRewrite recipe, since the replacement needs a retry the recipe can't write.
+
+### Code that calls `RabbitMqDeliveryWorker`
+
+`discardOnRecovery(Channel)` is deprecated, and it now calls `discardOnShutdown(Channel)`. In 0.34.0 it dropped the
+deliveries waiting for the worker once an automatic recovery of the client's own `AutorecoveringChannel` started, and
+did nothing for any other channel. From 0.35.0 it drops them on every shutdown of the channel, whatever its type, and
+RabbitMQ delivers them again once the channel is recovered. Replace the call with `discardOnShutdown(channel)`. The code
+compiles unchanged, with a deprecation warning.
 
 ## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
 

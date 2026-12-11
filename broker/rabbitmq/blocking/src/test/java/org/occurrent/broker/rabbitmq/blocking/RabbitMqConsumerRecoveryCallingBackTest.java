@@ -33,6 +33,7 @@ class RabbitMqConsumerRecoveryCallingBackTest {
     private final RabbitMqConsumerRecovery recovery = new RabbitMqConsumerRecovery(new AtomicReference<>(), "queue", LoggerFactory.getLogger(RabbitMqConsumerRecoveryCallingBackTest.class));
     private final Consumer consumer = recovery.consumer((tag, delivery) -> {
     }, tag -> {
+    }, (tag, signal) -> {
     });
 
     @Test

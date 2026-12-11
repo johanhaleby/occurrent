@@ -77,9 +77,11 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
                     Consumer registered = invocation.getArgument(2);
+                    consumer.set(registered);
                     deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
                     return "consumer-tag";
                 });
@@ -116,6 +118,8 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
             deliverCallback.get().handle("consumer-tag", delivery(2, "queued-before-the-shutdown"));
 
             shutDown(shutdownListeners.getAllValues());
+            // The client signals the consumer after the closed channel's last delivery
+            consumer.get().handleShutdownSignal("consumer-tag", new ShutdownSignalException(true, false, null, mock(Connection.class)));
             // Numbered from 1 again, the way a channel with no offset of its own might number them.
             deliverCallback.get().handle("consumer-tag", delivery(1, "from-the-recovered-channel"));
             releaseFirstCall.countDown();

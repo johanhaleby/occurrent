@@ -22,6 +22,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.ConsumerShutdownSignalCallback;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
@@ -173,18 +174,19 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * The consumer a source registers, which hands each delivery to {@code onDelivery} and a cancel the broker sends to
-     * {@code onCancel}, and also keeps track of whether the client may still call it back with a delivery, see
-     * {@link #isCallingBack()}.
+     * The consumer a source registers, which hands each delivery to {@code onDelivery}, a cancel the broker sends to
+     * {@code onCancel} and the shutdown of its channel to {@code onShutdownSignal}, and also keeps track of whether the
+     * client may still call it back with a delivery, see {@link #isCallingBack()}.
      * <p>
      * The client calls one channel's consumers back one at a time, in the order the frames arrived. A {@code CancelOk}
      * follows every delivery sent to that consumer before it, so once the client has called {@code handleCancelOk},
      * {@code handleCancel} or {@code handleShutdownSignal}, the consumer has handed over every delivery it got.
      * {@code basicCancel} returns before that, as soon as the reply arrives.
      */
-    public Consumer consumer(DeliverCallback onDelivery, CancelCallback onCancel) {
+    public Consumer consumer(DeliverCallback onDelivery, CancelCallback onCancel, ConsumerShutdownSignalCallback onShutdownSignal) {
         requireNonNull(onDelivery, "onDelivery cannot be null");
         requireNonNull(onCancel, "onCancel cannot be null");
+        requireNonNull(onShutdownSignal, "onShutdownSignal cannot be null");
         return new Consumer() {
             @Override
             public void handleConsumeOk(String consumerTag) {
@@ -205,6 +207,7 @@ public final class RabbitMqConsumerRecovery {
             @Override
             public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
                 calledBack.remove(consumerTag);
+                onShutdownSignal.handleShutdownSignal(consumerTag, sig);
             }
 
             @Override
@@ -219,10 +222,11 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Whether the client may still call back a consumer from {@link #consumer(DeliverCallback, CancelCallback)} with a
-     * delivery. A source that cancelled its consumer starts a new one only once this is {@code false}, since a delivery
-     * the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
-     * {@code prefetchCount} of its own.
+     * Whether the client may still call back a consumer from
+     * {@link #consumer(DeliverCallback, CancelCallback, ConsumerShutdownSignalCallback)} with a delivery. A source that
+     * cancelled its consumer starts a new one only once this is {@code false}, since a delivery the client has not
+     * handed over yet would otherwise wait in memory while the new consumer gets a full {@code prefetchCount} of its
+     * own.
      */
     public boolean isCallingBack() {
         return !calledBack.isEmpty();

@@ -20,6 +20,7 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownSignalException;
 import io.cloudevents.CloudEvent;
@@ -474,7 +475,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
                         && !consumerRecovery.isCallingBack() && worker.isIdle()) {
                     consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false,
-                            consumerRecovery.consumer(this::submitDelivery, this::handleCancel)));
+                            newConsumer()));
                 }
             } finally {
                 consumeLock.unlock();
@@ -556,9 +557,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
     }
 
-    // Runs on the client's shared consumer thread, so it only hands the delivery to this source's own worker.
-    private void submitDelivery(String deliveryConsumerTag, Delivery delivery) {
-        worker.submit(delivery, this::handleDeliveryOrStop);
+    // A new intake for every consumer, so a delivery the client calls back after its channel shut down counts toward
+    // that channel. The callbacks run on the client's shared consumer thread, so they only hand the delivery over.
+    private Consumer newConsumer() {
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel);
+        return consumerRecovery.consumer((consumerTag, delivery) -> intake.submit(delivery, this::handleDeliveryOrStop),
+                this::handleCancel, (consumerTag, signal) -> intake.channelShutDown());
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,

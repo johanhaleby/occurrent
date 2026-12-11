@@ -38,6 +38,10 @@ Amended by [ADR 170](0170-a-rabbitmq-source-and-sink-take-a-mapper-for-the-wire-
 default mappers only. A sink built with a custom `RabbitMqOutboundMapper`, or a source built with a custom
 `RabbitMqInboundMapper`, uses the wire format of that mapper, which decides whether the extensions are headers at all.
 
+Superseded in part by [ADR 195](0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md). A
+RabbitMQ source's worker drops what a channel sent once that channel shuts down, on every channel type, instead of once
+a recovery of the client's own `AutorecoveringChannel` starts as the 2026-09-15 amendment below says.
+
 ## Context
 
 A production deployment often forwards Occurrent cloud events to RabbitMQ or Kafka and consumes them there instead of
