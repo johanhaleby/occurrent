@@ -698,7 +698,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private Mono<Long> positionOf(ReactiveMongoOperations template) {
         return template.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
                 .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
-                .defaultIfEmpty(0L);
+                .defaultIfEmpty(0L)
+                .onErrorMap(RuntimeException.class, e -> {
+                    RuntimeException translated = mongoTemplate.getMongoDatabaseFactory().getExceptionTranslator().translateExceptionIfPossible(e);
+                    return translated == null ? e : translated;
+                });
     }
 
     // Carries the phase a read with marker versions failed in to the fallback, and never leaves this class
@@ -1189,7 +1193,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                         .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
                 .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
-                .defaultIfEmpty(0L);
+                .defaultIfEmpty(0L)
+                .onErrorMap(RuntimeException.class, e -> {
+                    RuntimeException translated = mongoTemplate.getMongoDatabaseFactory().getExceptionTranslator().translateExceptionIfPossible(e);
+                    return translated == null ? e : translated;
+                });
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own

@@ -1273,6 +1273,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
             return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+        } catch (RuntimeException e) {
+            DataAccessException translated = mongoTemplate.getExceptionTranslator().translateExceptionIfPossible(e);
+            throw translated == null ? e : translated;
         }
     }
 

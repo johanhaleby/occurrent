@@ -2465,11 +2465,21 @@ The check works the same in the store's own transaction, in one that `SpringTran
 or the write concern of any of them. The commit of its own read-only transaction waits for majority for at most
 `markerVersionsCommitTimeout`, 5 seconds by default.
 
-The read-only transaction takes a second connection from the client's pool while the append's transaction is open. With
-`loadBalanced=true` the driver keeps every transaction on one connection until it ends, so when as many conditional appends
-as `maxPoolSize` reach the query at once, each one waits for a connection that none of the others gives back. Each check
-then fails after about `markerVersionsCommitTimeout`, and its append is refused. On a load-balanced deployment, set
-`maxPoolSize` above the number of conditional appends you run at the same time.
+With `loadBalanced=true` the driver keeps every transaction on one connection until it ends. While a transaction of
+yours is open, these calls take a second connection from the client's pool:
+
+- The position reservation of a DCB append, and of a stream write that stores a position.
+- `isConfirmed`.
+- The read-only transaction of the conditional append's check.
+- The read of the position counter in `readInPositionOrder`, when a transaction is open on the store's database factory.
+
+The blocking and the reactor Spring stores do this alike. When as many transactions that call the store as `maxPoolSize`
+are open at once, each waits for a connection that none of the others gives back. The wait ends after `maxWaitTime`, or
+after `timeoutMS` when you set it, with a `MongoTimeoutException`. The reservation and the counter read throw it
+translated the way `mongoTemplate` translates driver exceptions, `isConfirmed` returns `false`, and the conditional
+check fails after about `markerVersionsCommitTimeout`, so its append is refused.
+
+On a load-balanced deployment, set `maxPoolSize` above the number of concurrent transactions that call the store.
 
 A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
 On any deployment, a read whose events are behind its token can do this, for
