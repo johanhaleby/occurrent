@@ -25,6 +25,7 @@ import com.rabbitmq.client.impl.AMQChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.slf4j.Logger;
 
 import java.io.IOException;

@@ -78,6 +78,7 @@ class RabbitMqDomainEventSourceStopPermanentlyRaceTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
 
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
         AtomicInteger consumeCalls = new AtomicInteger();

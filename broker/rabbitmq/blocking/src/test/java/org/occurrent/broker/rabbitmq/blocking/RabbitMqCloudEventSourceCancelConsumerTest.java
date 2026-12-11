@@ -26,10 +26,10 @@ import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
-import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -54,6 +54,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -63,8 +64,8 @@ import static org.mockito.Mockito.when;
  * connection recovered underneath it throws for a consumer the client no longer has, and a source that kept the tag
  * would think it was still consuming and never register another. A cancel whose reply timed out, or that failed in a
  * way that says nothing about the consumer, may have left it registered, so the next poll cancels again. A cancel
- * made while a recovery runs could miss the consumer the recovery registers again, so it waits for the recovery to
- * finish and cancels that consumer under its new tag. The poll is driven directly
+ * made while a recovery runs could race the recovery's own registrations, so it waits for the recovery to finish. The
+ * poll is driven directly
  * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A cancel that fails while
  * the source stops for good is logged at debug when the channel is already closed, since it has no consumer left,
  * and as a warning otherwise.
@@ -72,7 +73,6 @@ import static org.mockito.Mockito.when;
 class RabbitMqCloudEventSourceCancelConsumerTest {
 
     private static final String CONSUMER_TAG = "consumer-tag-1";
-    private static final String RECOVERED_CONSUMER_TAG = "consumer-tag-2";
 
     private final Channel channel = mock(Channel.class);
     private final AtomicBoolean ready = new AtomicBoolean(true);
@@ -82,6 +82,7 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
 
     @BeforeEach
     void startConsuming() throws Exception {
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> { });
@@ -150,25 +151,22 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_consumer_paused_while_a_recovery_runs_is_cancelled_under_the_tag_the_recovery_registered_it_with_before_another_is_registered() throws Exception {
+    void a_consumer_paused_while_a_recovery_runs_is_cancelled_once_the_recovery_has_ended_before_another_is_registered() throws Exception {
         AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
         consumerRecovery().attachTo(connection, channel);
         RecoveryListener recoveryListener = captured(RecoveryListener.class, captor -> verify(connection).addRecoveryListener(captor.capture()));
-        ConsumerRecoveryListener consumerListener = captured(ConsumerRecoveryListener.class, captor -> verify(connection).addConsumerRecoveryListener(captor.capture()));
-        // The recovered channel has no consumer under the old tag until topology recovery registers it again
-        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
 
         recoveryListener.handleRecoveryStarted(connection);
         ready.set(false);
         poll();
-        consumerListener.consumerRecovered(CONSUMER_TAG, RECOVERED_CONSUMER_TAG);
+        verify(channel, never()).basicCancel(anyString());
         recoveryListener.handleRecovery(connection);
         poll();
         ready.set(true);
         poll();
 
         InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicCancel(RECOVERED_CONSUMER_TAG);
+        inOrder.verify(channel).basicCancel(CONSUMER_TAG);
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 

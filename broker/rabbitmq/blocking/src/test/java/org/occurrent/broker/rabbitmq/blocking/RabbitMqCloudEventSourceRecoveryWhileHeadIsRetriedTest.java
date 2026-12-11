@@ -17,13 +17,13 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Envelope;
+import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
-import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
-import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
@@ -49,6 +49,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * A shutdown of the channel while the worker retries the held head must drop the delivery buffered behind it, since it
@@ -58,7 +59,7 @@ class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
 
     private static final Duration POLL_INTERVAL = Duration.ofMillis(50);
 
-    private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+    private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
     private final AtomicReference<Consumer> consumer = new AtomicReference<>();
     private final AtomicReference<List<ShutdownListener>> shutdownListeners = new AtomicReference<>();
     private final AtomicInteger headAttempts = new AtomicInteger();
@@ -67,12 +68,7 @@ class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
     @Test
     void a_delivery_buffered_behind_the_head_is_not_handled_when_the_channel_shuts_down_during_the_retry_of_the_head() throws Exception {
         Connection connection = mock(Connection.class);
-        RecoveryAwareChannelN closed = mock(RecoveryAwareChannelN.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.getDelegate()).thenReturn(closed);
-        // The closed channel issued tags 1 and 2, so the channel replacing it numbers its deliveries from 3
-        when(closed.getActiveDeliveryTagOffset()).thenReturn(0L);
-        when(closed.getMaxSeenDeliveryTag()).thenReturn(2L);
         when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
             consumer.set(invocation.getArgument(2));

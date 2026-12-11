@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import org.jspecify.annotations.Nullable;
 
@@ -24,8 +24,9 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 
 /**
- * What {@link RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource} share when they close. Public only
- * because the two sources live in different packages. Not part of the supported API.
+ * What {@code RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource} share when they close.
+ * <p>
+ * Internal, not API.
  */
 public final class RabbitMqTeardown {
 

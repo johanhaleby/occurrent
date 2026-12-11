@@ -65,7 +65,8 @@ import static org.mockito.Mockito.withSettings;
 
 /**
  * Whatever the type of the channel, its shutdown drops the deliveries the worker held or buffered for it, since the
- * broker puts them back on the queue. A delivery that arrives after the shutdown is handled.
+ * broker puts them back on the queue. A delivery that arrives after the shutdown, on the
+ * consumer the source registers once the closed channel's consumer was signalled, is handled.
  */
 @DisplayName("RabbitMqDomainEventSourceChannelShutdown")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
@@ -113,6 +114,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
+            Consumer first = consumer.get();
             shutdownListeners.addAll(capturedShutdownListeners());
             deliver(HEAD_TAG, "head");
             assertThat(headAckThrew.await(5, TimeUnit.SECONDS)).isTrue();
@@ -122,6 +124,8 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             // The client signals the consumer after the closed channel's last delivery
             consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
             recover();
+            // The consumer registered before the shutdown drops what it gets, so the next delivery comes to a new one
+            await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != first);
             deliver(LATER_TAG, "later");
 
             // Then
@@ -168,6 +172,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
+            Consumer first = consumer.get();
             shutdownListeners.addAll(capturedShutdownListeners());
             deliver(HEAD_TAG, "head");
             assertThat(headEntered.await(5, TimeUnit.SECONDS)).isTrue();
@@ -178,6 +183,8 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             assertThat(headAckReturned.await(5, TimeUnit.SECONDS)).isTrue();
             // The client signals the consumer after the closed channel's last delivery
             consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
+            // The consumer registered before the shutdown drops what it gets, so the next delivery comes to a new one
+            await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != first);
             deliver(AFTER_TAG, "after");
 
             // Then

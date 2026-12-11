@@ -97,6 +97,8 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
         RabbitMqDomainEventSource<Object> source = sourceOn(channel);
 
         channelShutDown(channel, new ShutdownSignalException(true, false, null, mock(Connection.class)));
+        // A recovery underneath reopened it
+        when(channel.isOpen()).thenReturn(true);
         poll(source);
 
         verify(channel, never()).close();

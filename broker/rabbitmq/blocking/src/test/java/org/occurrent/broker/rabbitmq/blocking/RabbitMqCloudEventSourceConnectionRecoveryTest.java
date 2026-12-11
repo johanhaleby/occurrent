@@ -219,9 +219,10 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
     }
 
     /**
-     * A handler blocked across two recoveries finds the message waiting for it a second time from each recovered
-     * channel unless the source drops what the dead channel left behind. With prefetch one the message is handled
-     * twice here, once by the blocked call and once by the copy the last recovered channel delivered.
+     * A handler blocked across two recoveries would find the message waiting for it a second time after each recovery
+     * unless the source drops what the dead channel left behind. The source registers no consumer while its handler is
+     * blocked, so the copy the broker put back waits on the queue. The message is handled twice here, once by the
+     * blocked call and once by the copy the consumer registered after the release gets.
      */
     @Test
     void a_handler_blocked_across_two_recoveries_handles_the_message_once_more_rather_than_once_per_recovery() throws Exception {
@@ -267,9 +268,9 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
                 int expectedRecoveries = recovery;
                 forceCloseAllConnectionsOrFail();
                 await().atMost(Duration.ofSeconds(30)).until(() -> recoveries.get() == expectedRecoveries);
-                // The recovered consumer has taken the requeued copy once the queue has nothing ready on it.
                 await().atMost(Duration.ofSeconds(10)).ignoreExceptions()
-                        .untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+                        .untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isOne());
+                assertThat(adminChannel.queueDeclarePassive(queue).getConsumerCount()).as("consumers while the handler is blocked").isZero();
             }
             releaseFirstCall.countDown();
 

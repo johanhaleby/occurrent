@@ -31,19 +31,19 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqBuildFailureClassifier;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqTeardown;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -367,13 +367,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return "RabbitMqDomainEventSource on queue \"" + queue + "\"";
     }
 
-    // Runs on a thread of the client, so it only records the close for the poll to act on
+    // Runs on a thread of the client, before a recovery starts. Records the close for the poll to act on, and cancels
+    // the consumers on the closed channel so no recovery registers them again.
     private void onChannelShutdown(ShutdownSignalException cause) {
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
         } else if (failureAction.isClosedForGood(cause)) {
             closedForGood = cause;
         }
+        consumerRecovery.channelShutDown(consumeChannel);
     }
 
     /**
@@ -408,9 +410,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
                     + "channel, so after a connection close that amqp-client's default recovery-triggering condition "
                     + "accepts, the source can't tell whether a recovery is going to reopen the channel. Such a close doesn't "
-                    + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. When the "
-                    + "connection isn't the AutorecoveringConnection itself either, the source stops consuming after a "
-                    + "recovery with topology recovery turned off. Build the source with the AutorecoveringConnection itself.",
+                    + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. Build the source "
+                    + "with the AutorecoveringConnection itself.",
                     queue, consumeChannel.getClass().getName());
         }
         // The first poll waits at the gate, so nothing is consumed before the ready below is accepted
@@ -444,7 +445,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         try {
             consumeLock.lock();
             try {
-                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
+                if (permanentlyStopped || stopIfClosedForGood() || stopIfRegisteredAgain() || stopUnlessConnectionDropped()) {
                     return;
                 }
                 boolean readyForLiveDelivery = feed.isReadyForLiveDelivery();
@@ -473,8 +474,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 }
                 // Waits for the worker to settle what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle
                 if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
-                        && !consumerRecovery.isCallingBack() && worker.isIdle()) {
-                    consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false,
+                        && consumeChannel.isOpen() && !consumerRecovery.isCallingBack() && worker.isIdle()) {
+                    consumerRecovery.consume(consumeChannel, () -> consumeChannel.basicConsume(queue, false,
                             newConsumer()));
                 }
             } finally {
@@ -525,6 +526,22 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return true;
     }
 
+    // Under consumeLock. A consumer registered a second time hears from two channels, and this source drops every
+    // delivery it gets once its first channel has shut down. Returns whether this source stopped.
+    private boolean stopIfRegisteredAgain() {
+        String tag = consumerRecovery.registeredAgain();
+        if (tag == null) {
+            return false;
+        }
+        log.error("Consumer \"{}\" on queue \"{}\" was registered a second time after this source cancelled it when its "
+                + "channel shut down. A Channel that wraps the client's own and doesn't pass basicCancel on does that, and "
+                + "the client may then call the consumer back from two channels. Stopping this source and closing its "
+                + "channel, which puts every delivery this source had not acknowledged back on the queue. Build the source "
+                + "with a channel that passes basicCancel on.", tag, queue);
+        stopPermanently();
+        return true;
+    }
+
     // Under consumeLock. The broker closes a channel after a channel error, such as 406 PRECONDITION_FAILED when a
     // delivery outlives consumer_timeout, and nothing reopens it. With nothing held, no acknowledgement would
     // notice, and this source would stay silent and consume nothing. Returns whether this source stopped.
@@ -557,12 +574,13 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
     }
 
-    // A new intake for every consumer, so a delivery the client calls back after its channel shut down counts toward
-    // that channel. The callbacks run on the client's shared consumer thread, so they only hand the delivery over.
+    // A new intake for every consumer, so the shutdown of the channel the consumer was registered on drops a delivery
+    // the client calls it back with later. The callbacks run on the client's shared consumer thread, so they only hand
+    // the delivery over.
     private Consumer newConsumer() {
         RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel);
         return consumerRecovery.consumer((consumerTag, delivery) -> intake.submit(delivery, this::handleDeliveryOrStop),
-                this::handleCancel, (consumerTag, signal) -> intake.channelShutDown());
+                this::handleCancel);
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,

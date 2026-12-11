@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -33,7 +33,6 @@ class RabbitMqConsumerRecoveryCallingBackTest {
     private final RabbitMqConsumerRecovery recovery = new RabbitMqConsumerRecovery(new AtomicReference<>(), "queue", LoggerFactory.getLogger(RabbitMqConsumerRecoveryCallingBackTest.class));
     private final Consumer consumer = recovery.consumer((tag, delivery) -> {
     }, tag -> {
-    }, (tag, signal) -> {
     });
 
     @Test
@@ -70,14 +69,55 @@ class RabbitMqConsumerRecoveryCallingBackTest {
 
     @Test
     void it_stays_true_until_every_registered_consumer_has_ended() {
+        Consumer second = recovery.consumer((tag, delivery) -> {
+        }, tag -> {
+        });
         consumer.handleConsumeOk("first");
-        consumer.handleConsumeOk("second");
+        second.handleConsumeOk("second");
 
         consumer.handleCancelOk("first");
         assertThat(recovery.isCallingBack()).isTrue();
 
-        consumer.handleCancelOk("second");
+        second.handleCancelOk("second");
         assertThat(recovery.isCallingBack()).isFalse();
+    }
+
+    @Test
+    void a_consumer_registered_once_is_not_registered_again() {
+        consumer.handleConsumeOk(TAG);
+
+        assertThat(recovery.registeredAgain()).isNull();
+    }
+
+    @Test
+    void a_second_handleConsumeOk_on_the_same_consumer_reports_it_as_registered_again() {
+        consumer.handleConsumeOk(TAG);
+
+        consumer.handleConsumeOk(TAG);
+
+        assertThat(recovery.registeredAgain()).isEqualTo(TAG);
+    }
+
+    @Test
+    void a_consumer_registered_again_does_not_count_as_one_more_consumer_calling_back() {
+        consumer.handleConsumeOk(TAG);
+        consumer.handleConsumeOk(TAG);
+
+        consumer.handleShutdownSignal(TAG, mock(ShutdownSignalException.class));
+
+        assertThat(recovery.isCallingBack()).isFalse();
+    }
+
+    @Test
+    void two_consumers_registered_once_each_are_not_registered_again() {
+        Consumer second = recovery.consumer((tag, delivery) -> {
+        }, tag -> {
+        });
+
+        consumer.handleConsumeOk("first");
+        second.handleConsumeOk("second");
+
+        assertThat(recovery.registeredAgain()).isNull();
     }
 
     @Test

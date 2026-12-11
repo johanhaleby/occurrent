@@ -57,6 +57,7 @@ class RabbitMqDomainEventSourcePollFailureTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
 
         DomainEventFeed<String> feed = mock(DomainEventFeed.class);

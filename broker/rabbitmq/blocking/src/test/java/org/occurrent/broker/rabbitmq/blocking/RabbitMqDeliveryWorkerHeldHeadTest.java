@@ -20,9 +20,6 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
-import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
-import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
-import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.AfterEach;
@@ -44,8 +41,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 /**
  * The ordered, retrying side of {@link RabbitMqDeliveryWorker}: a delivery its attempt does not settle stays at the
@@ -202,12 +197,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
     @Test
     void a_shutdown_drops_the_held_head_and_those_behind_it_from_the_closed_channel_and_restores_idle() throws Exception {
-        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
-        RecoveryAwareChannelN closed = mock(RecoveryAwareChannelN.class);
-        when(channel.getDelegate()).thenReturn(closed);
-        // The closed channel issued tags 1 to 3, so the channel replacing it numbers its deliveries from 4
-        when(closed.getActiveDeliveryTagOffset()).thenReturn(0L);
-        when(closed.getMaxSeenDeliveryTag()).thenReturn(3L);
+        Channel channel = mock(Channel.class);
         worker.discardOnShutdown(channel);
         RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
         ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
@@ -229,7 +219,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
             attempted.add("late-from-the-dead-channel");
             return SETTLED;
         });
-        intake.submit(delivery(4), d -> {
+        worker.intake(channel).submit(delivery(4), d -> {
             attempted.add("from-the-recovered-channel");
             return SETTLED;
         });
@@ -237,33 +227,6 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("held-from-the-dead-channel", "from-the-recovered-channel"));
         await().atMost(TIMEOUT).until(worker::isIdle);
-    }
-
-    @Test
-    void an_intake_attempts_no_delivery_the_client_calls_back_after_the_shutdown_listener_ran_until_its_consumer_is_signalled() {
-        // Given
-        Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
-        worker.discardOnShutdown(channel);
-        ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
-        verify(channel).addShutdownListener(shutdownListener.capture());
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
-        List<String> attempted = new CopyOnWriteArrayList<>();
-
-        // When
-        shutdownListener.getValue().shutdownCompleted(mock(ShutdownSignalException.class));
-        intake.submit(delivery(1), d -> {
-            attempted.add("buffered-before-the-shutdown");
-            return SETTLED;
-        });
-        intake.channelShutDown();
-        intake.submit(delivery(2), d -> {
-            attempted.add("from-the-recovered-channel");
-            return SETTLED;
-        });
-
-        // Then
-        await().atMost(TIMEOUT).until(worker::isIdle);
-        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("from-the-recovered-channel"));
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

@@ -21,6 +21,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 
 import java.io.IOException;
 import java.time.Duration;

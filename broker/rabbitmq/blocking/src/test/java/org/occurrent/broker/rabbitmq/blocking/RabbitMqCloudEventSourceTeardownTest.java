@@ -136,6 +136,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> {
@@ -163,6 +164,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel("consumer-tag-1");
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
@@ -192,6 +194,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
             Consumer registered = invocation.getArgument(2);
             deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
@@ -247,6 +250,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
@@ -420,6 +424,7 @@ class RabbitMqCloudEventSourceTeardownTest {
     private static RabbitMqCloudEventSource consumingSourceOver(Channel channel) throws Exception {
         Connection connection = mock(Connection.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> {
