@@ -98,8 +98,9 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * way in both.
  * <p>
  * Every method that changes which subscriptions are known is called with the model's monitor held, the one
- * {@link #ChangeStreamSubscriptions the constructor} is given, except {@link #start(boolean)}, {@link #stop()} and
- * {@link #shutdown()}, which take it themselves. The threads that read the change streams take it only when a history
+ * {@link #ChangeStreamSubscriptions the constructor} is given, except {@link #subscribe}, {@link #resumeSubscription(String, StartAt)},
+ * {@link #start(boolean)}, {@link #stop()} and {@link #shutdown()}, which take it themselves. The first two read the
+ * string of a custom checkpoint, which is application code, before they take it. The threads that read the change streams take it only when a history
  * is lost and when a restart or a resume at the present gets no position, to see whether the run still holds the
  * subscription and to pause one a listener takes over or one held without a position, and wait for no action while
  * they hold it. Nothing waits for an action to return, or for the executor to shut down, while it holds the monitor
@@ -209,7 +210,7 @@ public final class ChangeStreamSubscriptions {
     private final Predicate<Throwable> RETRYABLE = NOT_SHUTDOWN.and(NOT_A_REFUSED_CHECKPOINT_WRITE);
 
     /**
-     * @param monitor    The monitor the model holds when it calls a method that changes which subscriptions are known
+     * @param monitor    The monitor this class takes for a method that changes which subscriptions are known, and that the model's own synchronized methods take
      * @param model      What this class asks of the model
      * @param modelClass The model's class, which a dynamic start position is told it is resolved for
      * @param log        The model's logger
@@ -241,6 +242,20 @@ public final class ChangeStreamSubscriptions {
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
 
+        // The start position is checked here rather than on the executor thread. A checkpoint the model cannot parse
+        // would fail there, where the retry wrapper throws it again forever and the caller holds a subscription whose
+        // latch never counts down. A dynamic position is a no-op in there, for a reason checkStartPosition documents.
+        // Both calls read a custom checkpoint with its asString(), which is caller code, so they run before the model's
+        // monitor is taken and the code under it reads nothing from the checkpoint.
+        MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+        MongoCommons.refuseCatchupPosition(startAt);
+
+        synchronized (monitor) {
+            return subscribeHoldingTheMonitor(subscriptionId, pipeline, startAt, action, holdPaused);
+        }
+    }
+
+    private Subscription subscribeHoldingTheMonitor(String subscriptionId, Supplier<List<Bson>> pipeline, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
         if (isKnown(subscriptionId)) {
             throw new DuplicateSubscriptionIdException(subscriptionId);
         }
@@ -248,11 +263,6 @@ public final class ChangeStreamSubscriptions {
         // Built here rather than on the executor thread, so a filter the model cannot apply is refused to the caller
         // instead of failing where nobody is listening
         List<Bson> changeStreamPipeline = pipeline.get();
-        // The start position for the same reason. A checkpoint the model cannot parse would fail on the executor
-        // thread, where the retry wrapper throws it again forever and the caller holds a subscription whose latch
-        // never counts down. A dynamic position is a no-op in there, for a reason checkStartPosition documents.
-        MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
-        MongoCommons.refuseCatchupPosition(startAt);
 
         if (shutdown || model.executorIsShutDown()) {
             throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
@@ -1300,6 +1310,16 @@ public final class ChangeStreamSubscriptions {
      * does a dynamic {@code repositionTo} each time it resolves to such a checkpoint.
      */
     public Subscription resumeSubscription(String subscriptionId, @Nullable StartAt repositionTo) {
+        // Reads a custom checkpoint with its asString(), which is caller code, so it runs before the model's monitor is
+        // taken and the code under it reads nothing from the checkpoint
+        Checkpoint unreadable = repositionTo == null ? null : notAChangeStreamPosition(repositionTo);
+        String unreadableAsString = unreadable == null ? null : unreadable.asString();
+        synchronized (monitor) {
+            return resumeHoldingTheMonitor(subscriptionId, repositionTo, unreadableAsString);
+        }
+    }
+
+    private Subscription resumeHoldingTheMonitor(String subscriptionId, @Nullable StartAt repositionTo, @Nullable String unreadableAsString) {
         if (shutdown) {
             throw new IllegalStateException(SubscriptionModel.class.getSimpleName() + " is shutdown");
         }
@@ -1312,7 +1332,7 @@ public final class ChangeStreamSubscriptions {
         if (internalSubscription == null) {
             throw new SubscriptionNotRunningException(subscriptionId);
         }
-        UnaryOperator<StartAt> reposition = repositioning(subscriptionId, repositionTo, internalSubscription.presentAtSubscribe);
+        UnaryOperator<StartAt> reposition = repositioning(subscriptionId, repositionTo, unreadableAsString, internalSubscription.presentAtSubscribe);
         running = true;
 
         // Shares the same currentStartAt reference so a resume continues from the last change-stream document
@@ -1341,12 +1361,12 @@ public final class ChangeStreamSubscriptions {
     // checkpoint the change stream can't open at. A dynamic repositionTo is resolved when the change stream opens, as
     // any dynamic position is, and the position it replaced stands in for it whenever it resolves to such a checkpoint,
     // with the present asked for at subscribe when that is the position the subscription was made with.
-    private @Nullable UnaryOperator<StartAt> repositioning(String subscriptionId, @Nullable StartAt repositionTo, PresentAtSubscribe present) {
+    private @Nullable UnaryOperator<StartAt> repositioning(String subscriptionId, @Nullable StartAt repositionTo, @Nullable String unreadableAsString, PresentAtSubscribe present) {
         if (repositionTo == null) {
             return null;
         }
-        if (notAChangeStreamPosition(repositionTo) instanceof Checkpoint unreadable) {
-            logResumingFromTheTrackedPosition(subscriptionId, unreadable);
+        if (unreadableAsString != null) {
+            logResumingFromTheTrackedPosition(subscriptionId, unreadableAsString);
             return null;
         }
         if (!repositionTo.isDynamic()) {
@@ -1355,7 +1375,7 @@ public final class ChangeStreamSubscriptions {
         return tracked -> StartAt.dynamic(ctx -> {
             StartAt resolved = repositionTo.get(ctx);
             if (notAChangeStreamPosition(resolved) instanceof Checkpoint unreadable) {
-                logResumingFromTheTrackedPosition(subscriptionId, unreadable);
+                logResumingFromTheTrackedPosition(subscriptionId, unreadable.asString());
                 StartAt fallback = present.pinnedIfSubscribedAt(tracked);
                 NoPositionAtThePresent noPosition = present.noPositionAt(tracked);
                 if (noPosition == null) {
@@ -1378,9 +1398,9 @@ public final class ChangeStreamSubscriptions {
         return position instanceof StartAtCheckpoint checkpoint && MongoCommons.opensAtThePresent(position) ? checkpoint.checkpoint : null;
     }
 
-    private void logResumingFromTheTrackedPosition(String subscriptionId, Checkpoint unreadable) {
+    private void logResumingFromTheTrackedPosition(String subscriptionId, String unreadable) {
         log.info("Subscription {} resumes from its own position rather than at checkpoint {}, which is not a change stream position. Events that checkpoint already covers can be delivered again.",
-                subscriptionId, unreadable.asString());
+                subscriptionId, unreadable);
     }
 
     // Replaces the resumed run in one write. The executor never took the resumed run, so nothing else removed it

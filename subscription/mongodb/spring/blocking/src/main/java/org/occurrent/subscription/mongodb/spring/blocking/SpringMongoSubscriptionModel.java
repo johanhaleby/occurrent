@@ -264,7 +264,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, false);
     }
 
@@ -274,7 +274,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * is delivered the events written from this call on.
      */
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, true);
     }
 
@@ -457,7 +457,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * @see RepositionableSubscriptions#resumeSubscription(String, StartAt)
      */
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+    public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, "StartAt cannot be null");
         subscriptions.checkStartPosition(startAt);
         requireNotShutdown(subscriptionId);

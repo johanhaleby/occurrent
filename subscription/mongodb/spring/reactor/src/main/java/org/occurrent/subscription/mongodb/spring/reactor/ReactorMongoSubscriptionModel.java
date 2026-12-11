@@ -342,6 +342,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
         requireNonNull(cancelled, "cancelled cannot be null");
 
+        // The start position is checked here rather than inside the run. A checkpoint this model cannot parse would fail
+        // there, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never answers and
+        // isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason checkStartPosition
+        // documents. Both calls read a custom checkpoint with its asString(), which is caller code, so they run before
+        // the monitor is taken and the code under it reads nothing from the checkpoint.
+        MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        MongoCommons.refuseCatchupPosition(startAt);
         RunStart runStart;
         synchronized (this) {
             // Under the monitor that cancelSubscription(..) takes, so a cancel either finds the subscription or keeps it
@@ -363,12 +370,6 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             // NativeMongoSubscriptionModel does the same. The plain Flux subscribe(filter, startAt) stays lazy on purpose,
             // since a cold publisher delivers its failure to the subscriber.
             ApplyFilterToChangeStreamOptionsBuilder.applyFilter(timeRepresentation, filter, ChangeStreamOptions.builder());
-            // And the start position, for the same reason. A checkpoint this model cannot parse would fail
-            // inside the run, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never
-            // answers and isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason
-            // checkStartPosition documents.
-            MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
-            MongoCommons.refuseCatchupPosition(startAt);
             AtomicBoolean opened = new AtomicBoolean();
             StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(startAt, subscriptionId, opened::get);
             InternalSubscription internalSubscription = new InternalSubscription(subscriptionId, filter, new AtomicReference<>(subscribedAt), new AtomicReference<>(presentNow()), opened, new AtomicReference<>(), action);
@@ -1102,6 +1103,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
         MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        // Read before the monitor is taken, since a custom checkpoint answers with its asString(), which is caller code
+        String catchupPosition = MongoCommons.isCatchupPosition(startAt) ? startAt.toString() : null;
         RunStart runStart;
         synchronized (this) {
             if (shutdown) {
@@ -1117,8 +1120,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 throw new UnknownSubscriptionException(subscriptionId);
             }
             running = true;
-            if (MongoCommons.isCatchupPosition(startAt)) {
-                logResumingFromItsOwnPosition(subscriptionId, startAt);
+            if (catchupPosition != null) {
+                logResumingFromItsOwnPosition(subscriptionId, catchupPosition);
                 // As resumeSubscription(id) resumes it, sharing the position a step of the paused run that is still
                 // under way moves
                 runStart = startRun(paused);
@@ -1143,7 +1146,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return StartAt.dynamic(ctx -> {
             StartAt answered = startAt.get(ctx);
             if (MongoCommons.isCatchupPosition(answered)) {
-                logResumingFromItsOwnPosition(subscriptionId, answered);
+                logResumingFromItsOwnPosition(subscriptionId, answered.toString());
                 // Answered before the present is read, since a paused position that is itself a resume at a dynamic
                 // position sets the present it was made with when it answers
                 StartAt readTo = paused.currentStartAt.get().get(ctx);
@@ -1155,7 +1158,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         });
     }
 
-    private static void logResumingFromItsOwnPosition(String subscriptionId, StartAt catchupPosition) {
+    private static void logResumingFromItsOwnPosition(String subscriptionId, String catchupPosition) {
         log.info("Subscription {} resumes from its own position rather than at {}, which is not a change stream position. Events that checkpoint already covers can be delivered again.",
                 subscriptionId, catchupPosition);
     }

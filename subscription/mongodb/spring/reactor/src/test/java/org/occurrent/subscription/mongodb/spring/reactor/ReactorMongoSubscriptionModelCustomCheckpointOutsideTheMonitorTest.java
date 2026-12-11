@@ -1,0 +1,159 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.mongodb.spring.reactor;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.reactivestreams.client.MongoClient;
+import com.mongodb.reactivestreams.client.MongoClients;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import reactor.core.publisher.Mono;
+
+import java.time.Duration;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * A checkpoint that is not one of the library's own is read with its {@code asString()}, which is application code that
+ * can wait on a lock. A subscribe or a resume at such a checkpoint reads it before the model's monitor is taken, so a
+ * call that enters another synchronized method of the model while it is read does not wait for it.
+ */
+@Timeout(60)
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Testcontainers
+class ReactorMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
+
+    private static final String SUBSCRIPTION_ID = "custom-checkpoint";
+
+    @Container
+    private static final ReplicaSetReadyMongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion();
+
+    private MongoClient mongoClient;
+    private ReactorMongoSubscriptionModel subscriptionModel;
+
+    @BeforeEach
+    void create_the_subscription_model() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("customcheckpoint"));
+        mongoClient = MongoClients.create(connectionString);
+        subscriptionModel = new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(mongoClient, requireNonNull(connectionString.getDatabase())), "events-" + UUID.randomUUID(), TimeRepresentation.RFC_3339_STRING);
+    }
+
+    @AfterEach
+    void shut_down() {
+        subscriptionModel.shutdown();
+        mongoClient.close();
+    }
+
+    @Test
+    void subscription_ids_returns_while_a_subscribe_at_a_custom_checkpoint_waits_on_a_lock_in_its_string() {
+        // Given a checkpoint that is not one of the library's own and waits on a lock when it is asked for its string
+        CheckpointThatWaitsOnALock custom = new CheckpointThatWaitsOnALock();
+
+        // When, and then
+        subscriptionIdsReturnsWhileTheCallWaits(custom, () -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> Mono.empty()));
+    }
+
+    @Test
+    void subscription_ids_returns_while_a_resume_at_a_custom_checkpoint_waits_on_a_lock_in_its_string() {
+        // Given a paused subscription, and a checkpoint that is not one of the library's own and waits on a lock when it is asked for its string
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> Mono.empty()).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        CheckpointThatWaitsOnALock custom = new CheckpointThatWaitsOnALock();
+
+        // When, and then
+        subscriptionIdsReturnsWhileTheCallWaits(custom, () -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(custom)));
+    }
+
+    private void subscriptionIdsReturnsWhileTheCallWaits(CheckpointThatWaitsOnALock custom, Supplier<Subscription> call) {
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            // The call is started on a thread of its own, and the checkpoint waits for the test when that thread asks it for its string
+            CompletableFuture<Subscription> called = CompletableFuture.supplyAsync(() -> {
+                custom.waitOnTheLockOnThisThreadFromNowOn();
+                return call.get();
+            }, callers);
+            int reads = 0;
+            try {
+                // Then subscriptionIds() returns at every read of the checkpoint's string, since the call does not hold the model's monitor for it
+                while (!called.isDone()) {
+                    if (custom.readsWaiting.tryAcquire(50, TimeUnit.MILLISECONDS)) {
+                        reads++;
+                        CompletableFuture<Set<String>> subscriptionIds = CompletableFuture.supplyAsync(subscriptionModel::subscriptionIds, callers);
+                        assertThat(subscriptionIds).as("subscriptionIds() returns while the call waits for the checkpoint's string").succeedsWithin(Duration.ofSeconds(5));
+                        custom.readsAllowed.release();
+                    }
+                }
+            } finally {
+                custom.readsAllowed.release(1000);
+            }
+            assertThat(reads).as("the number of times the call asked the checkpoint for its string").isPositive();
+            assertThat(called).as("the call completes once the checkpoint answers").succeedsWithin(Duration.ofSeconds(10));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
+    // A checkpoint that is not one of the library's own, with a position the model does not recognise so it opens at the present.
+    // The thread that waits on the lock is held at every read of the string until the test lets it go on.
+    private static final class CheckpointThatWaitsOnALock implements Checkpoint {
+        final Semaphore readsWaiting = new Semaphore(0);
+        final Semaphore readsAllowed = new Semaphore(0);
+        private final AtomicReference<Thread> waitingThread = new AtomicReference<>();
+
+        void waitOnTheLockOnThisThreadFromNowOn() {
+            waitingThread.set(Thread.currentThread());
+        }
+
+        @Override
+        public String asString() {
+            if (Thread.currentThread() == waitingThread.get()) {
+                readsWaiting.release();
+                try {
+                    readsAllowed.tryAcquire(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return "custom-position";
+        }
+    }
+}
