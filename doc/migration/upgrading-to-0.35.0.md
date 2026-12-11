@@ -2488,7 +2488,17 @@ The read-only transactions run with `markerVersionsCommitTimeout` as their timeo
 that long the conditional check refuses its append, and the read reports no marker versions, or throws
 `DcbSnapshotInvalidException` when it resumes after saved ones.
 
-On a load-balanced deployment, set `maxPoolSize` above the number of concurrent transactions that call the store.
+A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
+connection as well. The calls the store makes while it is open run like your own commands, with your `timeoutMS`, so
+a `timeoutMS` of 0 waits without limit for a connection.
+
+On a load-balanced deployment, set `maxPoolSize` above the number of connections your threads hold at once, counting
+open transactions and open cursors, plus one for each thread that calls the store while it holds one.
+
+The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position at or above every event the check
+could see, and at or below the event store's current position. 0.34.0 documented it as the position at the time the
+append failed. The MongoDB stores now read the position counter in the append's own session, so after a refusal inside
+your transaction it is at least the last position of the events that transaction appended.
 
 A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
 On any deployment, a read whose events are behind its token can do this, for

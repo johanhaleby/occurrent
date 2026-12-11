@@ -18,6 +18,10 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -42,6 +46,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
@@ -93,5 +98,32 @@ class MongoEventStoreRefusedAppendPositionReadTest {
         List<BsonDocument> positionReads = commands.stream().filter(command -> "find".equals(command.getFirstKey()) && positions.equals(command.getString("find").getValue())).toList();
         assertThat(positionReads).as("the finds of the position collection issued by the refused append").isNotEmpty();
         assertThat(positionReads).as("the finds of the position collection of the refused append, each of which must run in the append's transaction").allSatisfy(find -> assertThat(find.containsKey("txnNumber")).isTrue());
+    }
+
+    @Test
+    void refused_conditional_append_in_a_joined_transaction_reports_a_position_at_or_above_the_transactions_own_earlier_append() {
+        try (MongoClient client = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            MongoEventStore store = new MongoEventStore(client, "dcb-" + UUID.randomUUID(), EVENTS, new EventStoreConfig.Builder()
+                    .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                    .eventStoreCapabilities(STREAM, DCB)
+                    .build());
+            try (ClientSession session = client.startSession()) {
+                session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
+                ClientSessionHolder.set(session);
+                try {
+                    // A read first pins the transaction snapshot, since the first append reserves its position outside the transaction
+                    store.exists(TICKETS_OF_K1);
+                    long earlierAppend = store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1))).lastSequencePosition();
+
+                    Throwable refusal = catchThrowable(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1)));
+
+                    assertThat(refusal).isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+                    assertThat(((DcbAppendConditionNotFulfilledException) refusal).currentPosition()).isGreaterThanOrEqualTo(earlierAppend);
+                } finally {
+                    ClientSessionHolder.remove();
+                    session.abortTransaction();
+                }
+            }
+        }
     }
 }

@@ -878,7 +878,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // that the markers it read reflect. The events are queried in a read-only snapshot transaction of the store's own
     // instead, on a session no synchronization binds, and the answer counts only when that snapshot holds the markers
     // the append read. Anything else refuses (ADR 175).
-    private Mono<Boolean> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent) {
+    private Mono<CheckedConflict> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent) {
         return Mono.usingWhen(
                         mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
                         snapshotSession -> Mono.defer(() -> {
@@ -887,21 +887,29 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                             // emits a value, so neither this fallback nor defaultIfEmpty runs there and no test reaches
                             // them. They refuse if a later version changes that.
                             if (!(mongoTemplate.withSession(snapshotSession) instanceof ReactiveMongoTemplate sessionTemplate)) {
-                                return Mono.just(true);
+                                return Mono.just(CheckedConflict.of(true));
                             }
                             sessionTemplate.setSessionSynchronization(NEVER);
                             return queryMarkers(criteria, sessionTemplate)
                                     .flatMap(markers -> DcbAppendConditionCheck.snapshotHoldsTheAppendsRead(current, DcbMarkerVersionsDocuments.observe(current.keySet(), markers))
                                             ? sessionTemplate.exists(matchingEvent, eventStoreCollectionName)
                                             : Mono.just(true))
-                                    .flatMap(conflict -> Mono.from(snapshotSession.commitTransaction()).thenReturn(conflict));
+                                    // Read in the check's own transaction, so it covers every event that check could see
+                                    .flatMap(conflict -> conflict ? positionOf(sessionTemplate).map(position -> new CheckedConflict(true, position)) : Mono.just(CheckedConflict.of(false)))
+                                    .flatMap(checked -> Mono.from(snapshotSession.commitTransaction()).thenReturn(checked));
                         }),
                         // Closing the session aborts a read-only transaction that is still open
                         snapshotSession -> Mono.fromRunnable(snapshotSession::close),
                         (snapshotSession, error) -> Mono.fromRunnable(snapshotSession::close),
                         snapshotSession -> Mono.fromRunnable(snapshotSession::close))
-                .onErrorResume(RuntimeException.class, e -> Mono.just(appendCheckFailed(e)))
-                .defaultIfEmpty(true);
+                .onErrorResume(RuntimeException.class, e -> Mono.just(CheckedConflict.of(appendCheckFailed(e))))
+                .defaultIfEmpty(CheckedConflict.of(true));
+    }
+
+    private record CheckedConflict(boolean conflict, long counterInSnapshot) {
+        static CheckedConflict of(boolean conflict) {
+            return new CheckedConflict(conflict, 0);
+        }
     }
 
     private boolean appendCheckFailed(RuntimeException cause) {
@@ -915,7 +923,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private Mono<Map<String, Document>> enforceAppendCondition(DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe, ReactiveMongoOperations template) {
         Optional<DcbConsistencyToken> expectedToken = condition.consistencyToken();
-        final Mono<Boolean> conflictMono;
+        final Mono<CheckedConflict> conflictMono;
         if (expectedToken.isPresent()) {
             // The condition carries the consistency token the command observed when it read the query. The check
             // compares each of the query's markers with what the read saw of it, and then queries the events above those
@@ -925,25 +933,27 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             conflictMono = queryMarkers(condition.criteria(), template).flatMap(markers -> {
                 Map<String, DcbConsistencyToken.MarkerObservation> current = DcbMarkerVersionsDocuments.observe(DcbMarkerModel.queryMarkerKeys(condition.criteria()), markers);
                 return switch (DcbAppendConditionCheck.check(expectedToken.get(), condition.criteria(), current, scope)) {
-                    case DcbAppendConditionCheck.Pass ignored -> Mono.just(false);
-                    case DcbAppendConditionCheck.Refuse ignored -> Mono.just(true);
+                    case DcbAppendConditionCheck.Pass ignored -> Mono.just(CheckedConflict.of(false));
+                    case DcbAppendConditionCheck.Refuse ignored -> Mono.just(CheckedConflict.of(true));
                     case DcbAppendConditionCheck.QueryEvents query -> {
                         Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                                 .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                                 .toList()));
-                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : template.exists(matchingEvent, eventStoreCollectionName);
+                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : template.exists(matchingEvent, eventStoreCollectionName).map(CheckedConflict::of);
                     }
                 };
             });
         } else {
             // No token: an absolute "fail if any matching event exists" guard. The marker increments below still
             // serialize concurrent unconditional guards on the same boundary so two of them cannot both pass.
-            conflictMono = template.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
+            conflictMono = template.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName).map(CheckedConflict::of);
         }
-        return conflictMono.flatMap(conflict -> {
-            if (conflict) {
-                // Read in the append's session, since a read outside it waits for a pooled connection the session may hold
-                return positionOf(template).flatMap(position -> Mono.<Map<String, Document>>error(new DcbAppendConditionNotFulfilledException(condition, position)));
+        return conflictMono.flatMap(checked -> {
+            if (checked.conflict()) {
+                // Read in the append's session, since a read outside it waits for a pooled connection the session may hold.
+                // That read can miss this transaction's own earlier appends, which lastPosition covers, and the events
+                // the check's own transaction saw, which counterInSnapshot covers
+                return positionOf(template).flatMap(position -> Mono.<Map<String, Document>>error(new DcbAppendConditionNotFulfilledException(condition, Math.max(position, Math.max(lastPosition, checked.counterInSnapshot())))));
             }
             // Increment a marker per key for the union of the query's keys and the appended events' keys. Always
             // increment the query's markers so a concurrent append whose events match the query is serialized even

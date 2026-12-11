@@ -796,16 +796,21 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // that the markers it read reflect. The events are queried in a read-only snapshot transaction of the store's own
     // instead, and the answer counts only when that snapshot holds the markers the append read. Anything else refuses
     // (ADR 175).
-    private boolean conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Bson matchingEvent) {
+    private SnapshotCheck conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Bson matchingEvent) {
         try (ClientSession snapshotSession = mongoClient.startSession()) {
             snapshotSession.startTransaction(markerVersionsTransactionOptions);
             Map<String, DcbConsistencyToken.MarkerObservation> inSnapshot = DcbMarkerVersionsDocuments.observe(current.keySet(), queryMarkers(snapshotSession, criteria));
             boolean conflict = !DcbAppendConditionCheck.snapshotHoldsTheAppendsRead(current, inSnapshot) || findsAnEvent(snapshotSession, matchingEvent);
+            // Read in the check's own transaction, so it covers every event that check could see
+            long counterInSnapshot = conflict ? currentPosition(snapshotSession) : 0;
             snapshotSession.commitTransaction();
-            return conflict;
+            return new SnapshotCheck(conflict, counterInSnapshot);
         } catch (RuntimeException e) {
-            return appendCheckFailed(e);
+            return new SnapshotCheck(appendCheckFailed(e), 0);
         }
+    }
+
+    private record SnapshotCheck(boolean conflict, long counterInSnapshot) {
     }
 
     private boolean appendCheckFailed(RuntimeException cause) {
@@ -824,6 +829,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private Map<String, Document> enforceAppendCondition(ClientSession clientSession, DcbAppendCondition condition, List<CloudEvent> eventsToAppend, long lastPosition, int stripe) {
         Optional<DcbConsistencyToken> expectedToken = condition.consistencyToken();
         final boolean conflict;
+        long counterInCheckSnapshot = 0;
         if (expectedToken.isPresent()) {
             // The condition carries the consistency token the command observed when it read the query
             // (DcbEventStream.consistencyToken()). The check compares each of the query's markers with what the read
@@ -840,7 +846,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                     Bson matchingEvent = or(query.items().stream()
                             .map(item -> and(toBsonFilter(item.item()), DcbMarkerVersionsDocuments.selectionFilter(DcbMarkerVersionsDocuments.selections(item, markers))))
                             .toList());
-                    yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : findsAnEvent(clientSession, matchingEvent);
+                    if (scope == Scope.SNAPSHOT_THROUGH_MONGOS) {
+                        SnapshotCheck snapshotCheck = conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent);
+                        counterInCheckSnapshot = snapshotCheck.counterInSnapshot();
+                        yield snapshotCheck.conflict();
+                    }
+                    yield findsAnEvent(clientSession, matchingEvent);
                 }
             };
         } else {
@@ -851,8 +862,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             conflict = eventCollection.find(clientSession, toDcbBsonQuery(condition.criteria(), 0, Long.MAX_VALUE)).limit(1).first() != null;
         }
         if (conflict) {
-            // Read in the append's session, since a read outside it waits for a pooled connection the session may hold
-            throw new DcbAppendConditionNotFulfilledException(condition, currentPosition(clientSession));
+            // Read in the append's session, since a read outside it waits for a pooled connection the session may hold.
+            // That read can miss this transaction's own earlier appends, which lastPosition covers, and the events
+            // the check's own transaction saw, which counterInCheckSnapshot covers
+            throw new DcbAppendConditionNotFulfilledException(condition, Math.max(currentPosition(clientSession), Math.max(lastPosition, counterInCheckSnapshot)));
         }
         // Increment a marker per key for the union of the query's keys and the appended events' keys. The increment
         // forces a write-write conflict that serializes concurrent appends sharing a marker, so the loser re-runs

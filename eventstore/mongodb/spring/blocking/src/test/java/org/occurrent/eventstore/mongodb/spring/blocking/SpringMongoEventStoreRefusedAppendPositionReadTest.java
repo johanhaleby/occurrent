@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -35,6 +38,7 @@ import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -46,6 +50,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
@@ -102,5 +107,31 @@ class SpringMongoEventStoreRefusedAppendPositionReadTest {
         List<BsonDocument> positionReads = commands.stream().filter(command -> "find".equals(command.getFirstKey()) && positions.equals(command.getString("find").getValue())).toList();
         assertThat(positionReads).as("the finds of the position collection issued by the refused append").isNotEmpty();
         assertThat(positionReads).as("the finds of the position collection of the refused append, each of which must run in the append's transaction").allSatisfy(find -> assertThat(find.containsKey("txnNumber")).isTrue());
+    }
+
+    @Test
+    void refused_conditional_append_in_a_joined_transaction_reports_a_position_at_or_above_the_transactions_own_earlier_append() {
+        try (MongoClient client = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(client, "dcb-" + UUID.randomUUID());
+            MongoTransactionManager transactionManager = new MongoTransactionManager(factory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
+            SpringMongoEventStore store = new SpringMongoEventStore(new MongoTemplate(factory), new EventStoreConfig.Builder()
+                    .eventStoreCollectionName(EVENTS)
+                    .transactionConfig(transactionManager)
+                    .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                    .eventStoreCapabilities(STREAM, DCB)
+                    .build());
+
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                // A read first pins the transaction snapshot, since the first append reserves its position outside the transaction
+                store.exists(TICKETS_OF_K1);
+                long earlierAppend = store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1))).lastSequencePosition();
+
+                Throwable refusal = catchThrowable(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1)));
+
+                assertThat(refusal).isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+                assertThat(((DcbAppendConditionNotFulfilledException) refusal).currentPosition()).isGreaterThanOrEqualTo(earlierAppend);
+                status.setRollbackOnly();
+            });
+        }
     }
 }
