@@ -269,6 +269,9 @@ other sections compile fine and behave differently, so read them first.
 - [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
   A `liveFeedReady()` call after a catch-up on the same model or feed started reading the event store throws, so a
   RabbitMQ or Kafka source built that late fails its `build()`. Compiles unchanged.
+- [A catch-up asked for from a feed's code runs after that code returns](#a-catch-up-asked-for-from-a-feeds-code-runs-after-that-code-returns).
+  A `catchUp()` or `goLive()` called from a view's fold returns before it has run, where 0.34.0 could take the feed
+  live first or wait. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -5968,6 +5971,76 @@ the read model can't take an event twice, delete its data first, as the rebuild 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't change the order in which an
 application builds its sources. See
 [ADR 191](../architecture/decisions/0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md).
+
+## A catch-up asked for from a feed's code runs after that code returns
+
+A `catchUp()` or `goLive()` on a `CatchupProjectionFeed`, and a `catchUpAll()`, `catchUp(id)` or `goLive(id)` on a
+`DomainEventFeed`, returns at once when it is called from code a feed is running. That code is a view's fold, the
+method that applies an event to the view, or a replay callback such as `replayStarted()`, of the same feed or of
+another one, or an action a `CatchupThenPushSubscriptionModel` runs. The call doesn't read the catch-up marker, change anything on the feed or
+wait. It only asks for the catch-up.
+
+Nothing changes on the feed that was called until the fold or callback that called it, and every one around it on the
+thread, has returned. So a fold that catches up a live feed can still deliver to that feed with `acceptAndWait(..)`
+before it returns.
+
+A call on another feed than the one whose code is running then starts the catch-up on a virtual thread of its own. When
+the thread is replaying the feed whose code ran, that happens before the replay reads or folds the next event, so a
+replay that stalls on its event store doesn't hold the catch-up up. A call from `replayStarted()` starts the catch-up
+before that replay reads any history.
+
+A call on the feed whose code is running asks for a catch-up that runs once the thread has left the code of every
+feed. When the thread leaves through an `acceptAndWait(..)`, `catchUp()` or `goLive()` on that feed, the catch-up runs
+on that thread before that call returns. Otherwise it runs on a virtual thread of its own, and the call the thread
+came in through returns without waiting for it. It also runs on a virtual thread of its own when a call made before it
+on that feed is still waiting for its fold to return.
+
+In 0.34.0 only a `catchUp()` with history to replay, called from the feed's own view, was asked for this way. A
+`goLive()`, or a `catchUp()` that found its marker written, took the feed live before it returned, and a `catchUp()`
+from another feed's fold waited for that feed's live deliveries and replay. Two feeds whose folds caught each other up
+could then wait for each other forever, and so could a fold that held a lock the other feed's replay needed.
+
+### Who is affected
+
+- Code in a view's fold, or in a subscription's action, that takes another feed live or catches it up and then reads
+  that feed, or delivers to it, expecting it live.
+- Code in a view's fold that calls `goLive()` on the view's own feed and expects the feed live when the call returns.
+
+A call from code outside every feed, such as the startup code that runs `catchUpAll()`, waits and throws as before.
+
+### What changes
+
+- The call returns before the catch-up has run, also when there is nothing to replay. An `acceptOrDefer(..)` on the
+  target right after it can still return `DEFERRED`.
+- A `stopCatchUp()` on the target after the call and before its replay starts, or before it goes live when there is
+  nothing to replay, ends that catch-up without replaying or writing a marker. A target that was live stays live, and
+  one that wasn't isn't taken live. A stop after that stops it like any other catch-up.
+- A failure of the catch-up is recorded on the target, so it refuses later events as after any other failed catch-up,
+  and it is logged at `ERROR`. It is not thrown to the fold that asked. A `catchUp()` or `goLive()` that runs the
+  catch-up on its own thread throws it.
+- A failure that comes after a `stopCatchUp()` on the target, called after every call the catch-up runs for, ends the
+  catch-up the way that stop does. It is logged at `INFO` and not recorded.
+- The calls asked for this way on one target run in the order they were made, from any thread. A `goLive()` asked for
+  after a `catchUp()` on the same target runs once that catch-up has ended, so the history is replayed before the
+  target goes live.
+- A call whose fold has not returned holds up the calls made after it on that target, and on no other feed. Each call
+  behind it whose fold has returned is given up without running and logged at `ERROR` once 10 seconds have passed
+  since that call was made, and a call made later doesn't change that time. The call whose fold had not returned runs once that fold returns. A call that a `stopCatchUp()` or a failed catch-up
+  has ended holds up nothing, even while its fold runs.
+
+### What to do
+
+Move the code that reads the target or delivers to it out of the fold, to where the thread has left every feed. To
+know when the target is live, check `isReadyForLiveDelivery()` on its `DomainEventFeed`. To know whether its
+catch-up failed, check `refusesPermanently()`.
+
+Don't wait in a fold for a catch-up that a fold on another thread asked for on the same target. When your fold asked
+for one on that target earlier, the other call runs only after your fold returns, or once a `stopCatchUp()` made
+between the two calls has ended your fold's call. Otherwise it is given up once 10 seconds have passed since it was
+made and its own fold has returned.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
+fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 

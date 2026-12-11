@@ -57,7 +57,8 @@ import static org.awaitility.Awaitility.await;
  * <p>
  * The first feed's projection is held in its fold on a latch that ignores interrupts, and the test releases it once
  * {@code close()} waits for that catch-up, which it does only after it began. The fold then calls
- * {@code catchUpAll()} on a second feed that the test built and registered itself.
+ * {@code catchUpAll()} on a second feed that the test built and registered itself. Called from a fold, that call
+ * returns once the catch-up is asked for, and the catch-up runs later on a thread of its own.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -100,6 +101,8 @@ class DomainEventFeedCatchUpCalledByAFoldAfterCloseBeganOnAnotherFeedTest {
             // Then
             assertThat(calls.otherCatchUpReturned.await(20, SECONDS)).as("the catch-up the fold called on the other feed returned").isTrue();
             assertThat(calls.otherCatchUpFailure.get()).as("failure of the catch-up on the other feed").isNull();
+            // Returned once asked, the catch-up runs later on a thread of its own
+            await("the other feed to go live").atMost(20, SECONDS).until(otherFeed::isReadyForLiveDelivery);
             assertThat(otherViews.findById("other")).as("events the other feed replayed into its view").contains(2);
             assertThat(otherReader.reads.get()).as("reads of the store of the other feed").isPositive();
             assertThat(otherFeed.isReadyForLiveDelivery()).as("other feed ready for live delivery").isTrue();

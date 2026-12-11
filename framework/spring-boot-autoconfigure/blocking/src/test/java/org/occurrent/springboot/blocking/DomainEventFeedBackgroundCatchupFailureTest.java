@@ -52,7 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * fails does not fail the context either, and the failure lands in {@link PushCatchupStatus} the same way.
  * {@code BackgroundCatchupFailureTest} only exercises the {@code PushSubscriptionModel} flavour, and the domain-feed
  * background path is separate code in {@code ProjectionAnnotationRegistrar} ({@code runInBackground}, reached only
- * through {@code catchUpCollectedFeeds()}), so a regression there would otherwise be uncovered.
+ * through {@code catchUpCollectedFeeds(..)}), so a regression there would otherwise be uncovered.
  * <p>
  * Container-free: a fake reader that throws, and the real {@code DomainEventFeed}. Unlike the reactive stack, the
  * blocking annotation post-processor scans every bean definition directly in {@code afterSingletonsInstantiated}

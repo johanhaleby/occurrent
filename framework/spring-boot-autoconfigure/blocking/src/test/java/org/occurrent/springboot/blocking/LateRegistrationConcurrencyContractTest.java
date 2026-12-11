@@ -141,7 +141,6 @@ class LateRegistrationConcurrencyContractTest {
 
     @Test
     void every_collection_a_late_registration_appends_to_is_a_queue_rather_than_a_list() throws Exception {
-        assertQueue(ProjectionAnnotationRegistrar.class, "domainFeedsToCatchUp");
         assertQueue(ProjectionAnnotationRegistrar.class, "pushModels");
         assertQueue(ProjectionAnnotationRegistrar.class, "backgroundCatchUps");
         assertQueue(SagaAnnotationRegistrar.class, "pushModels");

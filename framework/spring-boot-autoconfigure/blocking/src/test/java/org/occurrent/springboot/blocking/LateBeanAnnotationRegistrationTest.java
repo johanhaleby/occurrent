@@ -26,6 +26,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.awaitility.core.ConditionTimeoutException;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.annotation.Subscription;
@@ -39,6 +40,8 @@ import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus;
+import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.springframework.aop.framework.ProxyFactory;
@@ -47,6 +50,7 @@ import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
@@ -54,6 +58,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Scope;
 import org.springframework.core.NestedExceptionUtils;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Proxy;
 import java.net.URI;
@@ -61,15 +66,22 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -99,8 +111,30 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicInteger PROJECTION_FACTORY_INVOCATIONS = new AtomicInteger();
     private static final AtomicInteger INTERFACE_PROJECTION_FACTORY_INVOCATIONS = new AtomicInteger();
     private static final AtomicInteger FAILING_PROJECTION_FACTORY_CALLS = new AtomicInteger();
-    private static final java.util.concurrent.atomic.AtomicBoolean DRAIN_TRIGGERED = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final AtomicBoolean DRAIN_TRIGGERED = new AtomicBoolean();
+    // Run on the startup replay right after it built the lazy projection
+    private static final AtomicReference<Runnable> AFTER_DRAIN_BUILT_HOOK = new AtomicReference<>(() -> {
+    });
     private static final AtomicInteger LATE_FEED_READS = new AtomicInteger();
+    private static final AtomicReference<CountDownLatch> LATE_REPLAY_FAILED = new AtomicReference<>(new CountDownLatch(0));
+    private static final AtomicBoolean LIVE_FOLD_TRIGGERED = new AtomicBoolean();
+    private static final AtomicReference<CountDownLatch[]> LIVE_FOLD_LATCHES = new AtomicReference<>();
+    private static final AtomicReference<Runnable> LATE_READ_HOOK = new AtomicReference<>(() -> {
+    });
+    private static final AtomicReference<Runnable> DEEPEST_READ_HOOK = new AtomicReference<>(() -> {
+    });
+    private static final AtomicReference<CountDownLatch> STOPPED_AFTER_MANUAL_START = new AtomicReference<>(new CountDownLatch(0));
+    // Told the bean name of each TwoEagerFeedsConfiguration feed a replay reads
+    private static final AtomicReference<Consumer<String>> TWO_EAGER_FEEDS_READ_HOOK = new AtomicReference<>(feed -> {
+    });
+    // Run in the @Projection method of the outer lazy bean of NestedLazyProjectionsConfiguration
+    private static final AtomicReference<Consumer<ApplicationContext>> NESTED_OUTER_DESCRIPTOR_HOOK = new AtomicReference<>(context -> {
+    });
+    private static final AtomicInteger NESTED_INNER_FOLDS = new AtomicInteger();
+    // Feed of the first descriptor of LeftoverCatchUpHolder to run, whichever method reflection lists first
+    private static final AtomicReference<String> LEFTOVER_REGISTERED_FEED = new AtomicReference<>();
+    private static final AtomicReference<CountDownLatch> LEFTOVER_FOLDED = new AtomicReference<>(new CountDownLatch(0));
+    private static final AtomicBoolean NESTED_INNER_REPLAY_FAILS = new AtomicBoolean();
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -529,18 +563,654 @@ class LateBeanAnnotationRegistrationTest {
 
     // The catch-up drain polls until the queue is empty rather than iterating it and clearing, so a feed added
     // while the drain is running is still caught up. Iterating and then clearing drops such an entry, and a
-    // dropped entry there is a projection that never replays its history.
+    // dropped entry there is a projection that never replays its history. The added feed's catch-up is asked from
+    // inside the first feed's replay, and the projection counts as live and the startup as done only once that
+    // replay has run.
     @Test
     @Timeout(60)
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
         DRAIN_TRIGGERED.set(false);
         LATE_FEED_READS.set(0);
-        runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class).run(context -> {
-            assertThat(context).hasNotFailed();
+        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        doAnswer(invocation -> {
+            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            return invocation.callRealMethod();
+        }).when(status).recordLive("drain-added-projection");
+        runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
 
-            assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
-            assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up too").hasValueGreaterThan(0);
+                    assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                    DomainEventFeed<?> lateFeed = context.getBean("lateFeed", DomainEventFeed.class);
+                    assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up when the context started").hasValueGreaterThan(0);
+                    assertThat(lateFeed.isReadyForLiveDelivery()).describedAs("the feed added during the drain is live when the context started").isTrue();
+                });
+    }
+
+    // A replay asked from inside another feed's replay that fails leaves its projection failed, never live, so the
+    // startup does not report it as caught up.
+    @Test
+    @Timeout(60)
+    void a_feed_registered_while_the_catch_up_drain_runs_whose_replay_fails_is_not_reported_live() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        LATE_REPLAY_FAILED.set(new CountDownLatch(1));
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        runner.withUserConfiguration(FailingLateFeedDuringCatchUpConfiguration.class)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .run(context -> {
+                    assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                    assertThat(LATE_REPLAY_FAILED.get().await(20, TimeUnit.SECONDS)).describedAs("the late feed's replay ran and failed").isTrue();
+
+                    assertThat(status.of("drain-added-projection")).describedAs("status of the projection whose replay failed").isNotInstanceOf(PushCatchupStatus.Live.class);
+                });
+    }
+
+    // A catch-up started from inside a fold that is still running reads the store only before close() returns.
+    @Test
+    @Timeout(60)
+    void a_late_catch_up_queued_inside_a_fold_does_not_read_after_the_context_closed() throws Exception {
+        LIVE_FOLD_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        CountDownLatch foldBuiltTheLateProjection = new CountDownLatch(1);
+        CountDownLatch foldMayReturn = new CountDownLatch(1);
+        CountDownLatch lateReadAfterClose = new CountDownLatch(1);
+        AtomicBoolean closed = new AtomicBoolean();
+        LIVE_FOLD_LATCHES.set(new CountDownLatch[]{foldBuiltTheLateProjection, foldMayReturn});
+        AtomicReference<String> readAfterCloseOn = new AtomicReference<>();
+        LATE_READ_HOOK.set(() -> {
+            if (closed.get()) {
+                readAfterCloseOn.compareAndSet(null, Thread.currentThread().getName());
+                lateReadAfterClose.countDown();
+            }
         });
+        runner.withUserConfiguration(LiveFoldBuildsLateProjectionConfiguration.class).run(context -> {
+            assertThat(context).hasNotFailed();
+            @SuppressWarnings("unchecked")
+            DomainEventFeed<TestEvent> triggerFeed = context.getBean("triggerFeed", DomainEventFeed.class);
+            ExecutorService folding = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> fold = folding.submit(() -> triggerFeed.acceptAndWait(new TestEvent()));
+                assertThat(foldBuiltTheLateProjection.await(20, TimeUnit.SECONDS)).describedAs("the live fold built the lazy projection").isTrue();
+
+                context.close();
+                closed.set(true);
+                foldMayReturn.countDown();
+                try {
+                    fold.get(20, TimeUnit.SECONDS);
+                } catch (ExecutionException ignored) {
+                    // A fold refused because the context closed is fine here
+                }
+
+                boolean readAfterClose = lateReadAfterClose.await(5, TimeUnit.SECONDS);
+                assertThat(readAfterClose).describedAs("the late feed's reader was read after close() returned, on %s", readAfterCloseOn.get()).isFalse();
+            } finally {
+                foldMayReturn.countDown();
+                folding.shutdownNow();
+                LATE_READ_HOOK.set(() -> {
+                });
+            }
+        });
+    }
+
+    // Under manual mode a start(id) made from inside another feed's fold counts the projection as live only once its
+    // replay has run. The replay runs on a background thread, so the test waits for the live recording.
+    @Test
+    @Timeout(60)
+    void a_manual_start_from_inside_a_fold_records_the_projection_live_only_after_its_replay() throws Exception {
+        LIVE_FOLD_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        CountDownLatch recordedLive = new CountDownLatch(1);
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        doAnswer(invocation -> {
+            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            recordedLive.countDown();
+            return invocation.callRealMethod();
+        }).when(status).recordLive("drain-added-projection");
+        runner.withBean(PushCatchupStatusImpl.class, () -> status)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withUserConfiguration(ManualStartFromLiveFoldConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    context.getBean(ManualStartPushSources.class).start("drain-trigger-projection");
+                    @SuppressWarnings("unchecked")
+                    DomainEventFeed<TestEvent> triggerFeed = context.getBean("triggerFeed", DomainEventFeed.class);
+
+                    triggerFeed.acceptAndWait(new TestEvent());
+
+                    assertThat(LIVE_FOLD_TRIGGERED).describedAs("the live fold started the late projection").isTrue();
+                    assertThat(recordedLive.await(20, TimeUnit.SECONDS)).describedAs("the late projection was recorded live within 20 seconds").isTrue();
+                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                });
+    }
+
+    @Test
+    @Timeout(60)
+    void the_startup_returns_only_after_a_waiting_replay_asked_two_replays_deep_has_run() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        AtomicBoolean deepestBuilt = new AtomicBoolean();
+        CountDownLatch inDeepestReplay = new CountDownLatch(1);
+        CountDownLatch releaseDeepestReplay = new CountDownLatch(1);
+        CountDownLatch startupReturned = new CountDownLatch(1);
+        LATE_READ_HOOK.set(() -> {
+            if (deepestBuilt.compareAndSet(false, true)) {
+                starting.get().getBean("deepestProjectionHolder");
+            }
+        });
+        DEEPEST_READ_HOOK.set(() -> {
+            inDeepestReplay.countDown();
+            try {
+                releaseDeepestReplay.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        startupReturned.countDown();
+                        assertThat(context).hasNotFailed();
+                    }));
+            assertThat(inDeepestReplay.await(20, TimeUnit.SECONDS)).describedAs("the deepest feed's replay started").isTrue();
+
+            // Long enough for a startup that does not wait for the held replay to return
+            boolean returnedWhileHeld = startupReturned.await(2, TimeUnit.SECONDS);
+            releaseDeepestReplay.countDown();
+
+            assertThat(returnedWhileHeld).describedAs("the startup returned while the deepest replay was held").isFalse();
+            startup.get(20, TimeUnit.SECONDS);
+            assertThat(startupReturned.getCount()).describedAs("startups not returned after the deepest replay was released").isZero();
+        } finally {
+            releaseDeepestReplay.countDown();
+            startingUp.shutdownNow();
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_waiting_replay_asked_two_replays_deep_fails_the_startup() {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        AtomicBoolean deepestBuilt = new AtomicBoolean();
+        LATE_READ_HOOK.set(() -> {
+            if (deepestBuilt.compareAndSet(false, true)) {
+                starting.get().getBean("deepestProjectionHolder");
+            }
+        });
+        DEEPEST_READ_HOOK.set(() -> {
+            throw new IllegalStateException("deepest feed replay failed");
+        });
+        try {
+            runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        assertThat(deepestBuilt).describedAs("the late feed's replay built the deepest projection").isTrue();
+                        assertThat(context).hasFailed();
+                        assertThat(NestedExceptionUtils.getMostSpecificCause(context.getStartupFailure())).hasMessage("deepest feed replay failed");
+                    });
+        } finally {
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_projection_whose_feed_is_stopped_during_a_replay_asked_from_the_startup_replay_is_not_reported_live() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        CountDownLatch inLateReplay = new CountDownLatch(1);
+        CountDownLatch releaseLateReplay = new CountDownLatch(1);
+        AtomicReference<PushCatchupStatus.CatchupStatus> stateAtStartup = new AtomicReference<>();
+        AtomicBoolean lateFeedLiveAtStartup = new AtomicBoolean(true);
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        LATE_READ_HOOK.set(() -> {
+            inLateReplay.countDown();
+            try {
+                releaseLateReplay.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
+                    .withBean(PushCatchupStatusImpl.class, () -> status)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        stateAtStartup.set(status.of("drain-added-projection"));
+                        lateFeedLiveAtStartup.set(context.getBean("lateFeed", DomainEventFeed.class).isReadyForLiveDelivery());
+                    }));
+            assertThat(inLateReplay.await(20, TimeUnit.SECONDS)).describedAs("the late feed's replay started").isTrue();
+
+            starting.get().getBean("lateFeed", DomainEventFeed.class).stopCatchUp();
+            releaseLateReplay.countDown();
+            startup.get(20, TimeUnit.SECONDS);
+
+            assertThat(stateAtStartup.get()).describedAs("status of the projection whose feed was stopped during its replay").isNotInstanceOf(PushCatchupStatus.Live.class);
+            assertThat(lateFeedLiveAtStartup).describedAs("the stopped late feed takes live events").isFalse();
+        } finally {
+            releaseLateReplay.countDown();
+            startingUp.shutdownNow();
+            LATE_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void the_startup_waits_for_a_replay_its_own_replay_asked_for_while_another_thread_registers_a_late_projection() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        CountDownLatch lateProjectionBuilt = new CountDownLatch(1);
+        CountDownLatch releaseStartupReplay = new CountDownLatch(1);
+        AtomicBoolean startupReplayReleased = new AtomicBoolean();
+        CountDownLatch inHeldLateReplay = new CountDownLatch(1);
+        CountDownLatch releaseLateReplay = new CountDownLatch(1);
+        CountDownLatch deepestReplayed = new CountDownLatch(1);
+        CountDownLatch startupReturned = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            lateProjectionBuilt.countDown();
+            holdUntil(releaseStartupReplay);
+        });
+        // Held only once the startup replay is released, so a late replay another thread runs before that returns
+        LATE_READ_HOOK.set(() -> {
+            if (startupReplayReleased.get()) {
+                inHeldLateReplay.countDown();
+                holdUntil(releaseLateReplay);
+            }
+        });
+        DEEPEST_READ_HOOK.set(deepestReplayed::countDown);
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        startupFailure.set(context.getStartupFailure());
+                        startupReturned.countDown();
+                    }));
+            assertThat(lateProjectionBuilt.await(20, TimeUnit.SECONDS)).describedAs("the startup replay built the late projection").isTrue();
+            buildingElsewhere.submit(() -> starting.get().getBean("deepestProjectionHolder")).get(20, TimeUnit.SECONDS);
+            assertThat(deepestReplayed.await(20, TimeUnit.SECONDS)).describedAs("the other thread's late registration replayed the projection it built").isTrue();
+
+            startupReplayReleased.set(true);
+            releaseStartupReplay.countDown();
+            // Long enough for a startup that does not wait for the late replay to return
+            boolean returnedWhileLateReplayHeld = startupReturned.await(2, TimeUnit.SECONDS);
+            boolean lateReplayHeld = inHeldLateReplay.getCount() == 0;
+            releaseLateReplay.countDown();
+
+            assertThat(returnedWhileLateReplayHeld).describedAs("the startup returned while the late replay was held").isFalse();
+            assertThat(lateReplayHeld).describedAs("the late replay ran after the startup replay was released").isTrue();
+            startup.get(20, TimeUnit.SECONDS);
+            assertThat(startupFailure.get()).describedAs("startup failure once the late replay was released").isNull();
+        } finally {
+            releaseStartupReplay.countDown();
+            releaseLateReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            });
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_replay_the_startup_replay_asked_for_fails_the_startup_while_another_thread_registers_a_late_projection() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        CountDownLatch lateProjectionBuilt = new CountDownLatch(1);
+        CountDownLatch releaseStartupReplay = new CountDownLatch(1);
+        AtomicBoolean startupReplayReleased = new AtomicBoolean();
+        CountDownLatch deepestReplayed = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            lateProjectionBuilt.countDown();
+            holdUntil(releaseStartupReplay);
+        });
+        // Fails only once the startup replay is released, so a late replay another thread runs before that succeeds
+        LATE_READ_HOOK.set(() -> {
+            if (startupReplayReleased.get()) {
+                throw new IllegalStateException("late feed replay failed");
+            }
+        });
+        DEEPEST_READ_HOOK.set(deepestReplayed::countDown);
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> startupFailure.set(context.getStartupFailure())));
+            assertThat(lateProjectionBuilt.await(20, TimeUnit.SECONDS)).describedAs("the startup replay built the late projection").isTrue();
+            buildingElsewhere.submit(() -> starting.get().getBean("deepestProjectionHolder")).get(20, TimeUnit.SECONDS);
+            assertThat(deepestReplayed.await(20, TimeUnit.SECONDS)).describedAs("the other thread's late registration replayed the projection it built").isTrue();
+
+            startupReplayReleased.set(true);
+            releaseStartupReplay.countDown();
+            startup.get(20, TimeUnit.SECONDS);
+
+            assertThat(startupFailure.get()).describedAs("startup failure once the late replay failed").isNotNull();
+            assertThat(NestedExceptionUtils.getMostSpecificCause(startupFailure.get())).describedAs("cause of the startup failure").hasMessage("late feed replay failed");
+        } finally {
+            releaseStartupReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            });
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void the_startup_runs_its_second_eager_replay_itself_while_another_thread_registers_a_late_projection() throws Exception {
+        TwoEagerFeedsStartup started = startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(false);
+
+        assertThat(started.secondReplayThread()).describedAs("thread that replayed the second eager feed").isEqualTo(started.startupThread());
+        assertThat(started.startupFailure()).describedAs("startup failure").isNull();
+        assertThat(started.lateBeanFailure()).describedAs("what building the late bean threw").isNull();
+        assertThat(started.lateReplayedWhileHeld()).describedAs("the late bean's own replay ran while the startup replay was held").isTrue();
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_second_eager_replay_fails_the_startup_and_not_a_late_bean_another_thread_builds() throws Exception {
+        TwoEagerFeedsStartup started = startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(true);
+
+        assertThat(started.startupFailure()).describedAs("startup failure once the second eager replay failed").isNotNull();
+        assertThat(NestedExceptionUtils.getMostSpecificCause(started.startupFailure())).describedAs("cause of the startup failure").hasMessage("second eager feed replay failed");
+        assertThat(started.lateBeanFailure()).describedAs("what building the late bean threw").isNull();
+    }
+
+    @Test
+    @Timeout(60)
+    void a_lazy_projection_a_descriptor_builds_has_replayed_by_the_time_getBean_returns_it() {
+        AtomicInteger foldsWhenInnerReturned = new AtomicInteger(-1);
+        resetNestedLazyProjections();
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            context.getBean("nestedInnerHolder");
+            foldsWhenInnerReturned.set(NESTED_INNER_FOLDS.get());
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                context.getBean("nestedOuterHolder");
+
+                assertThat(foldsWhenInnerReturned.get()).describedAs("events the inner projection had folded when getBean of it returned inside the outer descriptor").isEqualTo(1);
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_replay_of_a_lazy_projection_a_descriptor_builds_fails_that_getBean_and_not_the_one_of_the_descriptor() {
+        AtomicReference<Throwable> innerFailure = new AtomicReference<>();
+        resetNestedLazyProjections();
+        NESTED_INNER_REPLAY_FAILS.set(true);
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            try {
+                context.getBean("nestedInnerHolder");
+            } catch (RuntimeException e) {
+                innerFailure.set(e);
+            }
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable outerFailure = null;
+                try {
+                    context.getBean("nestedOuterHolder");
+                } catch (RuntimeException e) {
+                    outerFailure = e;
+                }
+
+                assertThat(innerFailure.get()).describedAs("what getBean of the inner holder threw inside the outer descriptor").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(innerFailure.get())).describedAs("cause of the inner failure").hasMessage("nested inner replay failed");
+                assertThat(outerFailure).describedAs("what getBean of the outer holder threw").isNull();
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_lazy_projection_a_descriptor_built_goes_live_when_that_descriptor_then_throws() {
+        resetNestedLazyProjections();
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            context.getBean("nestedInnerHolder");
+            throw new IllegalStateException("outer descriptor failed");
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable outerFailure = null;
+                try {
+                    context.getBean("nestedOuterHolder");
+                } catch (RuntimeException e) {
+                    outerFailure = e;
+                }
+
+                assertThat(outerFailure).describedAs("what getBean of the outer holder threw").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(outerFailure)).describedAs("cause of the outer failure").hasMessage("outer descriptor failed");
+                DomainEventFeed<?> innerFeed = context.getBean("nestedInnerFeed", DomainEventFeed.class);
+                assertThat(innerFeed.isReadyForLiveDelivery()).describedAs("inner projection's feed went live").isTrue();
+                assertThat(NESTED_INNER_FOLDS.get()).describedAs("events the inner projection folded").isEqualTo(1);
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_projection_a_throwing_scan_registered_before_it_threw_replays_and_goes_live() throws Exception {
+        CountDownLatch folded = new CountDownLatch(1);
+        LEFTOVER_REGISTERED_FEED.set(null);
+        LEFTOVER_FOLDED.set(folded);
+        try {
+            runner.withUserConfiguration(LeftoverCatchUpConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable failure = null;
+                try {
+                    context.getBean("leftoverHolder");
+                } catch (RuntimeException e) {
+                    failure = e;
+                }
+
+                assertThat(failure).describedAs("what getBean of the holder threw").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(failure)).describedAs("cause of the failure").hasMessage("second descriptor failed");
+                String registeredFeed = LEFTOVER_REGISTERED_FEED.get();
+                assertThat(registeredFeed).describedAs("feed of the projection whose descriptor returned").isNotNull();
+                assertThat(folded.await(10, TimeUnit.SECONDS)).describedAs("registered projection folded its stored event").isTrue();
+                // No latch observes the feed going live, which happens after the replay applied its last event
+                assertThat(awaitsLive(context.getBean(registeredFeed, DomainEventFeed.class))).describedAs("registered projection's feed went live").isTrue();
+            });
+        } finally {
+            LEFTOVER_REGISTERED_FEED.set(null);
+            LEFTOVER_FOLDED.set(new CountDownLatch(0));
+        }
+    }
+
+    private static boolean awaitsLive(DomainEventFeed<?> feed) {
+        try {
+            await().atMost(10, TimeUnit.SECONDS).until(feed::isReadyForLiveDelivery);
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
+    }
+
+    private static void resetNestedLazyProjections() {
+        NESTED_INNER_FOLDS.set(0);
+        NESTED_INNER_REPLAY_FAILS.set(false);
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+        });
+    }
+
+    private record TwoEagerFeedsStartup(String startupThread, String secondReplayThread, Throwable startupFailure,
+                                        Throwable lateBeanFailure, boolean lateReplayedWhileHeld) {
+    }
+
+    // Holds whichever eager replay startup runs first, builds the lazy bean on another thread until its getBean returns
+    // or throws, then releases the held replay and waits for startup
+    private TwoEagerFeedsStartup startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(boolean failSecondReplay) throws Exception {
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        AtomicReference<String> startupThread = new AtomicReference<>();
+        AtomicReference<String> heldFeed = new AtomicReference<>();
+        AtomicReference<String> secondReplayThread = new AtomicReference<>();
+        CountDownLatch inFirstReplay = new CountDownLatch(1);
+        CountDownLatch releaseFirstReplay = new CountDownLatch(1);
+        CountDownLatch lateReplayed = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        TWO_EAGER_FEEDS_READ_HOOK.set(feed -> {
+            if (feed.equals("lazyOwnFeed")) {
+                lateReplayed.countDown();
+            } else if (heldFeed.compareAndSet(null, feed)) {
+                inFirstReplay.countDown();
+                holdUntil(releaseFirstReplay);
+            } else if (!feed.equals(heldFeed.get())) {
+                secondReplayThread.compareAndSet(null, Thread.currentThread().getName());
+                if (failSecondReplay) {
+                    throw new IllegalStateException("second eager feed replay failed");
+                }
+            }
+        });
+        ExecutorService startingUp = Executors.newSingleThreadExecutor(task -> new Thread(task, "starting-up"));
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor(task -> new Thread(task, "building-late-bean"));
+        try {
+            Future<?> startup = startingUp.submit(() -> {
+                startupThread.set(Thread.currentThread().getName());
+                runner.withUserConfiguration(TwoEagerFeedsConfiguration.class)
+                        .withInitializer(starting::set)
+                        .run(context -> startupFailure.set(context.getStartupFailure()));
+            });
+            assertThat(inFirstReplay.await(20, TimeUnit.SECONDS)).describedAs("startup entered its first eager replay").isTrue();
+            Throwable lateBeanFailure = null;
+            try {
+                buildingElsewhere.submit(() -> starting.get().getBean("lazyOwnProjectionHolder")).get(20, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                lateBeanFailure = e.getCause();
+            }
+            boolean lateReplayedWhileHeld = lateReplayed.getCount() == 0;
+
+            releaseFirstReplay.countDown();
+            startup.get(20, TimeUnit.SECONDS);
+            return new TwoEagerFeedsStartup(startupThread.get(), secondReplayThread.get(), startupFailure.get(), lateBeanFailure, lateReplayedWhileHeld);
+        } finally {
+            releaseFirstReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            TWO_EAGER_FEEDS_READ_HOOK.set(feed -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_projection_whose_feed_is_stopped_right_after_the_startup_replay_built_it_is_not_replayed() {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> starting.get().getBean("lateFeed", DomainEventFeed.class).stopCatchUp());
+        try {
+            runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
+                    .withBean(PushCatchupStatusImpl.class, () -> status)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(DRAIN_TRIGGERED).describedAs("the startup replay built the late projection").isTrue();
+
+                        assertThat(LATE_FEED_READS).describedAs("reads of the late feed stopped before its replay started").hasValue(0);
+                        assertThat(status.of("drain-added-projection")).describedAs("status of the projection whose feed was stopped before its replay").isNotInstanceOf(PushCatchupStatus.Live.class);
+                        assertThat(context.getBean("lateFeed", DomainEventFeed.class).isReadyForLiveDelivery()).describedAs("the stopped late feed takes live events").isFalse();
+                    });
+        } finally {
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_stop_made_right_after_a_manual_start_from_inside_a_fold_refuses_that_starts_replay() throws Exception {
+        LIVE_FOLD_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        CountDownLatch stoppedAfterStart = new CountDownLatch(1);
+        CountDownLatch replayThreadPastTheHold = new CountDownLatch(1);
+        CountDownLatch lateRead = new CountDownLatch(1);
+        STOPPED_AFTER_MANUAL_START.set(stoppedAfterStart);
+        LATE_READ_HOOK.set(lateRead::countDown);
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        doAnswer(invocation -> {
+            // Holds the replay thread before it reaches the feed until the fold has stopped the feed
+            stoppedAfterStart.await(20, TimeUnit.SECONDS);
+            try {
+                return invocation.callRealMethod();
+            } finally {
+                replayThreadPastTheHold.countDown();
+            }
+        }).when(status).recordCatchingUp("drain-added-projection");
+        try {
+            runner.withBean(PushCatchupStatusImpl.class, () -> status)
+                    .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                    .withPropertyValues("occurrent.subscription.mode=manual")
+                    .withUserConfiguration(ManualStartThenStopFromLiveFoldConfiguration.class)
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        context.getBean(ManualStartPushSources.class).start("drain-trigger-projection");
+                        @SuppressWarnings("unchecked")
+                        DomainEventFeed<TestEvent> triggerFeed = context.getBean("triggerFeed", DomainEventFeed.class);
+
+                        triggerFeed.acceptAndWait(new TestEvent());
+
+                        assertThat(LIVE_FOLD_TRIGGERED).describedAs("the live fold started and stopped the late projection").isTrue();
+                        assertThat(replayThreadPastTheHold.await(20, TimeUnit.SECONDS)).describedAs("the replay thread got past the hold").isTrue();
+                        // Long enough for a replay thread that ignored the stop to read the late feed
+                        assertThat(lateRead.await(2, TimeUnit.SECONDS)).describedAs("the late feed was replayed after a stop made once start returned").isFalse();
+                        assertThat(context.getBean("lateFeed", DomainEventFeed.class).isReadyForLiveDelivery()).describedAs("the stopped late feed takes live events").isFalse();
+                        assertThat(status.of("drain-added-projection")).describedAs("status of the projection stopped after its start").isNotInstanceOf(PushCatchupStatus.Live.class);
+                    });
+        } finally {
+            stoppedAfterStart.countDown();
+            LATE_READ_HOOK.set(() -> {
+            });
+        }
     }
 
     // A registration refused because its id belongs to something else must not hand that id away on its way out.
@@ -1566,8 +2236,36 @@ class LateBeanAnnotationRegistrationTest {
         org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
             return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
                     .id(event -> "k")
-                    .on(TestEvent.class, (state, event) -> state + 1)
+                    .on(TestEvent.class, (state, event) -> fold(state))
                     .build();
+        }
+
+        Integer fold(Integer state) {
+            return state + 1;
+        }
+    }
+
+    // Builds the lazy projection from inside a live fold, then holds the fold until the test lets it return
+    static class LiveFoldTriggeringProjectionHolder extends DrainTriggeringProjectionHolder {
+        private final ApplicationContext context;
+
+        LiveFoldTriggeringProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Override
+        Integer fold(Integer state) {
+            if (LIVE_FOLD_TRIGGERED.compareAndSet(false, true)) {
+                CountDownLatch[] latches = LIVE_FOLD_LATCHES.get();
+                context.getBean("drainAddedProjectionHolder");
+                latches[0].countDown();
+                try {
+                    latches[1].await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return state + 1;
         }
     }
 
@@ -1619,6 +2317,7 @@ class LateBeanAnnotationRegistrationTest {
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     if (DRAIN_TRIGGERED.compareAndSet(false, true)) {
                         context.getBean("drainAddedProjectionHolder");
+                        AFTER_DRAIN_BUILT_HOOK.get().run();
                     }
                     return Stream.empty();
                 }
@@ -1644,6 +2343,7 @@ class LateBeanAnnotationRegistrationTest {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     LATE_FEED_READS.incrementAndGet();
+                    LATE_READ_HOOK.get().run();
                     return Stream.empty();
                 }
 
@@ -1663,7 +2363,7 @@ class LateBeanAnnotationRegistrationTest {
         }
 
         @Bean
-        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder() {
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
             return new DrainTriggeringProjectionHolder();
         }
 
@@ -1672,6 +2372,250 @@ class LateBeanAnnotationRegistrationTest {
         Marker drainAddedProjectionHolder() {
             return new DrainAddedProjectionHolder();
         }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class FailingLateFeedDuringCatchUpConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> lateFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                LATE_FEED_READS.incrementAndGet();
+                LATE_REPLAY_FAILED.get().countDown();
+                throw new IllegalStateException("late feed replay failed");
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+    }
+
+    // The trigger feed's replay reads nothing, and its live fold is what builds the lazy projection
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class LiveFoldBuildsLateProjectionConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> triggerFeed(CloudEventConverter<TestEvent> converter, ApplicationContext context) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Override
+        @Bean
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
+            return new LiveFoldTriggeringProjectionHolder(context);
+        }
+    }
+
+    // Starts the late projection by id from inside a live fold
+    static class LiveFoldStartsLateProjectionHolder extends DrainTriggeringProjectionHolder {
+        private final ApplicationContext context;
+
+        LiveFoldStartsLateProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Override
+        Integer fold(Integer state) {
+            if (LIVE_FOLD_TRIGGERED.compareAndSet(false, true)) {
+                context.getBean(ManualStartPushSources.class).start("drain-added-projection");
+            }
+            return state + 1;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class ManualStartFromLiveFoldConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> triggerFeed(CloudEventConverter<TestEvent> converter, ApplicationContext context) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Override
+        @Bean
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
+            return new LiveFoldStartsLateProjectionHolder(context);
+        }
+
+        @Override
+        @Bean
+        Marker drainAddedProjectionHolder() {
+            return new DrainAddedProjectionHolder();
+        }
+    }
+
+    // Starts the late projection by id from inside a live fold, then stops its feed right after the start returns
+    static class LiveFoldStartsThenStopsLateProjectionHolder extends DrainTriggeringProjectionHolder {
+        private final ApplicationContext context;
+
+        LiveFoldStartsThenStopsLateProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Override
+        Integer fold(Integer state) {
+            if (LIVE_FOLD_TRIGGERED.compareAndSet(false, true)) {
+                context.getBean(ManualStartPushSources.class).start("drain-added-projection");
+                context.getBean("lateFeed", DomainEventFeed.class).stopCatchUp();
+                STOPPED_AFTER_MANUAL_START.get().countDown();
+            }
+            return state + 1;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class ManualStartThenStopFromLiveFoldConfiguration extends ManualStartFromLiveFoldConfiguration {
+        @Override
+        @Bean
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
+            return new LiveFoldStartsThenStopsLateProjectionHolder(context);
+        }
+    }
+
+    static class DeepestProjectionHolder implements Marker {
+        @Projection(id = "deepest-projection", source = Source.PUSH, subscriptionModelName = "deepestFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> state + 1)
+                    .build();
+        }
+    }
+
+    // The trigger feed's replay builds the late projection, and the test makes the late feed's replay build the
+    // deepest one
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class ThreeDeepCatchUpConfiguration extends DrainDuringCatchUpConfiguration {
+        @Bean
+        DomainEventFeed<TestEvent> deepestFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                DEEPEST_READ_HOOK.get().run();
+                return Stream.empty();
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        @Lazy
+        Marker deepestProjectionHolder() {
+            return new DeepestProjectionHolder();
+        }
+    }
+
+    static class TwoEagerProjectionsHolder {
+        @Projection(id = "first-eager-projection", source = Source.PUSH, subscriptionModelName = "firstEagerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> first() {
+            return countingProjection();
+        }
+
+        @Projection(id = "second-eager-projection", source = Source.PUSH, subscriptionModelName = "secondEagerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> second() {
+            return countingProjection();
+        }
+    }
+
+    static class LazyOwnProjectionHolder implements Marker {
+        @Projection(id = "lazy-own-projection", source = Source.PUSH, subscriptionModelName = "lazyOwnFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return countingProjection();
+        }
+    }
+
+    private static org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> countingProjection() {
+        return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                .id(event -> "k")
+                .on(TestEvent.class, (state, event) -> state + 1)
+                .build();
+    }
+
+    // Two eager feeds the startup scan registers, and a lazy bean whose projection reads a feed of its own
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class TwoEagerFeedsConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> firstEagerFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("firstEagerFeed", converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> secondEagerFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("secondEagerFeed", converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> lazyOwnFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("lazyOwnFeed", converter);
+        }
+
+        @Bean
+        TwoEagerProjectionsHolder twoEagerProjectionsHolder() {
+            return new TwoEagerProjectionsHolder();
+        }
+
+        @Bean
+        @Lazy
+        Marker lazyOwnProjectionHolder() {
+            return new LazyOwnProjectionHolder();
+        }
+
+        private static DomainEventFeed<TestEvent> feedTellingTheReadHook(String name, CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                TWO_EAGER_FEEDS_READ_HOOK.get().accept(name);
+                return Stream.empty();
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+    }
+
+    private static void holdUntil(CountDownLatch release) {
+        try {
+            release.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static PositionOrderedReader readerOf(Supplier<Stream<CloudEvent>> read) {
+        return new PositionOrderedReader() {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return read.get();
+            }
+
+            @Override
+            public long currentPosition() {
+                return 0;
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
     }
 
     static class FirstClashingSubscriber implements Marker {
@@ -1795,6 +2739,149 @@ class LateBeanAnnotationRegistrationTest {
         @Bean
         MixedDescriptorHolder mixedDescriptorHolder() {
             return new MixedDescriptorHolder();
+        }
+    }
+
+    // The outer lazy bean's @Projection method builds the inner lazy bean, whose projection reads a stored event from a
+    // ready feed and waits for it at startup
+    static class NestedOuterProjectionHolder implements Marker {
+        private final ApplicationContext context;
+
+        NestedOuterProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Projection(id = "nested-outer-projection", source = Source.PUSH, subscriptionModelName = "nestedOuterFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            NESTED_OUTER_DESCRIPTOR_HOOK.get().accept(context);
+            return countingProjection();
+        }
+    }
+
+    static class NestedInnerProjectionHolder implements Marker {
+        @Projection(id = "nested-inner-projection", source = Source.PUSH, subscriptionModelName = "nestedInnerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> {
+                        NESTED_INNER_FOLDS.incrementAndGet();
+                        return state + 1;
+                    })
+                    .build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class NestedLazyProjectionsConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> nestedOuterFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> nestedInnerFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                if (NESTED_INNER_REPLAY_FAILS.get()) {
+                    throw new IllegalStateException("nested inner replay failed");
+                }
+                return Stream.of(converter.toCloudEvent(new TestEvent()));
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        @Lazy
+        Marker nestedOuterHolder(ApplicationContext context) {
+            return new NestedOuterProjectionHolder(context);
+        }
+
+        @Bean
+        @Lazy
+        Marker nestedInnerHolder() {
+            return new NestedInnerProjectionHolder();
+        }
+    }
+
+    // Two projections on two ready feeds, the second descriptor to run throws after the first registered its catch-up
+    static class LeftoverCatchUpHolder implements Marker {
+        @Projection(id = "leftover-projection-one", source = Source.PUSH, subscriptionModelName = "leftoverFeedOne",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> one() {
+            return descriptor("leftoverFeedOne");
+        }
+
+        @Projection(id = "leftover-projection-two", source = Source.PUSH, subscriptionModelName = "leftoverFeedTwo",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> two() {
+            return descriptor("leftoverFeedTwo");
+        }
+
+        private static org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> descriptor(String feed) {
+            if (!LEFTOVER_REGISTERED_FEED.compareAndSet(null, feed)) {
+                throw new IllegalStateException("second descriptor failed");
+            }
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> {
+                        LEFTOVER_FOLDED.get().countDown();
+                        return state + 1;
+                    })
+                    .build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class LeftoverCatchUpConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> leftoverFeedOne(CloudEventConverter<TestEvent> converter) {
+            return feedHoldingOneStoredEvent(converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> leftoverFeedTwo(CloudEventConverter<TestEvent> converter) {
+            return feedHoldingOneStoredEvent(converter);
+        }
+
+        @Bean
+        @Lazy
+        Marker leftoverHolder() {
+            return new LeftoverCatchUpHolder();
+        }
+
+        private static DomainEventFeed<TestEvent> feedHoldingOneStoredEvent(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> Stream.of(converter.toCloudEvent(new TestEvent()))), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

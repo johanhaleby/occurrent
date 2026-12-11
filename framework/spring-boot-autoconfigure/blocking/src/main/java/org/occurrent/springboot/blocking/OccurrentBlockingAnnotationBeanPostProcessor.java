@@ -771,19 +771,22 @@ class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor,
         // A descriptor is read once, so a scoped bean's factory runs on the instance its scope held when this pass read
         // it, and invokeDescriptorFactory checks that instance's class, never a call through the scoped proxy
         Function<String, Object> descriptorSources = name -> scopedTargets.containsKey(name) ? scopedTargets.get(name) : beanResolver.apply(name);
-        for (Object[] pm : projectionMethods) {
-            String beanName = (String) pm[0];
-            HandlerMethod handler = (HandlerMethod) pm[1];
-            Method method = handler.method();
-            org.occurrent.annotation.Projection projection = (org.occurrent.annotation.Projection) pm[2];
-            if (registeredHandlers.markRegistered(beanName, handler)) {
-                registerDescriptor(beanName, handler, lateLiveStart, projection.id(),
-                        "Duplicate subscription/projection id '%s' (used by @Projection on %s#%s), each id must be unique because it is the durable checkpoint key.".formatted(projection.id(), method.getDeclaringClass().getName(), method.getName()),
-                        () -> projectionRegistrar.processProjectionAnnotation(descriptorSources.apply(beanName), method, projection));
+        Runnable catchUp = projectionRegistrar.collectingCatchUps(() -> {
+            for (Object[] pm : projectionMethods) {
+                String beanName = (String) pm[0];
+                HandlerMethod handler = (HandlerMethod) pm[1];
+                Method method = handler.method();
+                org.occurrent.annotation.Projection projection = (org.occurrent.annotation.Projection) pm[2];
+                if (registeredHandlers.markRegistered(beanName, handler)) {
+                    registerDescriptor(beanName, handler, lateLiveStart, projection.id(),
+                            "Duplicate subscription/projection id '%s' (used by @Projection on %s#%s), each id must be unique because it is the durable checkpoint key.".formatted(projection.id(), method.getDeclaringClass().getName(), method.getName()),
+                            () -> projectionRegistrar.processProjectionAnnotation(descriptorSources.apply(beanName), method, projection));
+                }
             }
-        }
-        // Catch up each domain-push feed once, after all its projections are registered.
-        startupSubscribes.run(projectionRegistrar::catchUpCollectedFeeds);
+        });
+        // Catch up each domain-push feed once, after all its projections are registered. Only this catch-up runs what
+        // this scan registered, so a scan on another thread never takes a replay startup waits for.
+        startupSubscribes.run(catchUp);
         for (Object[] sm : snapshotMethods) {
             String beanName = (String) sm[0];
             HandlerMethod handler = (HandlerMethod) sm[1];
