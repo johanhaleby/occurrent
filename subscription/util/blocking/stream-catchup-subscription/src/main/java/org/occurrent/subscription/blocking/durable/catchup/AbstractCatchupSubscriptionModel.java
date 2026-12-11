@@ -1340,17 +1340,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * The resume a {@code start(true)} left until after its turn owes one subscription, made in that turn for the
-     * record the subscription had then. It acts only while {@link #owedResumes} still holds it and the subscription
-     * still has that record, so it never resumes a subscription made again since the turn, and a pause or a cancel that
-     * counted since takes it off, so it never undoes either. Asked under the subscription's {@link #claim}, which the
-     * pause and the cancel hold as they take it off, and asked again after each {@code StartAt.dynamic(..)} function and
-     * {@link CatchupListener} the resume calls before it resumes the subscription, since such code can pause or cancel
-     * the subscription on the resuming thread, which holds the claim already.
+     * record the subscription had then. A subscription with no record as the turn ends, such as one a cancel that
+     * returned in the turn took the record of, is owed nothing, so a resume of it finds it unknown. It acts only while
+     * {@link #owedResumes} still holds it and the subscription still has that record, so it never resumes a subscription
+     * made again since the turn, and a pause or a cancel that counted since takes it off, so it never undoes either.
+     * Asked under the subscription's {@link #claim}, which the pause and the cancel hold as they take it off, and asked
+     * again after each {@code StartAt.dynamic(..)} function and {@link CatchupListener} the resume calls before it
+     * resumes the subscription, since such code can pause or cancel the subscription on the resuming thread, which holds
+     * the claim already.
      */
     static final class OwedResume {
         private final String subscriptionId;
-        // Moved only to the record a cancel that threw keeps in place of it, under the claim
-        private volatile @Nullable Subscribed made;
+        // Moved only to the record a cancel that threw keeps in place of it, under the claim. Never null, so a
+        // subscription a cancel has taken the record of never counts as still owed
+        private volatile Subscribed made;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
         // The stop() calls of these models and their dispatcher begun, at the end of the turn
@@ -1359,7 +1362,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // start waits for once the resume has returned, see StartResumes
         private volatile @Nullable Subscription resumedInTheLiveDelegate;
 
-        private OwedResume(String subscriptionId, @Nullable Subscribed made, List<AbstractCatchupSubscriptionModel> models, long stopsBegunAtTheTurn) {
+        private OwedResume(String subscriptionId, Subscribed made, List<AbstractCatchupSubscriptionModel> models, long stopsBegunAtTheTurn) {
             this.subscriptionId = subscriptionId;
             this.made = made;
             this.stopsBegunAtTheTurn = stopsBegunAtTheTurn;
@@ -1487,15 +1490,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.stopsAtTheTurn = stopsOf(models);
             this.stopsBegunAtTheTurn = stopsBegun.get();
             this.handedShutdownsReturnedAtTheTurn = handedShutdownsReturned.get();
-            for (String subscriptionId : afterTheTurn) {
-                OwedResume owedResume;
+            for (Iterator<String> ids = afterTheTurn.iterator(); ids.hasNext(); ) {
+                String subscriptionId = ids.next();
+                OwedResume owedResume = null;
                 // Under the monitor a cancel that threw keeps its record under, so the cancel either moves this resume
                 // to the kept record or this resume is made for it
                 synchronized (subscribed) {
-                    owedResume = new OwedResume(subscriptionId, subscribed.get(subscriptionId), models, stopsBegunAtTheTurn);
-                    owedResumes.put(subscriptionId, owedResume);
+                    Subscribed made = subscribed.get(subscriptionId);
+                    if (made != null) {
+                        owedResume = new OwedResume(subscriptionId, made, models, stopsBegunAtTheTurn);
+                        owedResumes.put(subscriptionId, owedResume);
+                    }
                 }
-                owed.put(subscriptionId, owedResume);
+                // A cancel that returned in the turn took the record, so nothing is owed, see OwedResume
+                if (owedResume == null) {
+                    ids.remove();
+                } else {
+                    owed.put(subscriptionId, owedResume);
+                }
             }
         }
 
