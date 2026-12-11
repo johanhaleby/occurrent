@@ -100,7 +100,9 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * Every method that changes which subscriptions are known is called with the model's monitor held, the one
  * {@link #ChangeStreamSubscriptions the constructor} is given, except {@link #subscribe}, {@link #resumeSubscription(String, StartAt)},
  * {@link #start(boolean)}, {@link #stop()} and {@link #shutdown()}, which take it themselves. The first two read the
- * string of a custom checkpoint, which is application code, before they take it. The threads that read the change streams take it only when a history
+ * string of a custom checkpoint, which is application code, before they take it. {@link #subscribe} also builds the
+ * pipeline before it takes it and hands the run to the executor once it has let go of it, since an executor that runs
+ * a task on the calling thread when it is full would run the task under it. The threads that read the change streams take it only when a history
  * is lost and when a restart or a resume at the present gets no position, to see whether the run still holds the
  * subscription and to pause one a listener takes over or one held without a position, and wait for no action while
  * they hold it. Nothing waits for an action to return, or for the executor to shut down, while it holds the monitor
@@ -250,78 +252,103 @@ public final class ChangeStreamSubscriptions {
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
 
-        // A duplicate id and a filter the model cannot apply are refused before the checkpoint is read, so a checkpoint whose asString() waits can't hold them up.
-        // The checkpoint is read outside the monitor. A position the model can't parse is refused before a shut down model and a catch-up position after it,
+        // Nothing the caller supplies runs while the monitor is held, so neither the filter, the checkpoint's asString()
+        // nor the task the executor is handed runs under it. An executor that runs a task on the calling thread when it
+        // is full would run that task under it. A duplicate id and a filter the model cannot apply are refused before the checkpoint is
+        // read. A position the model can't parse is refused before a shut down model and a catch-up position after it,
         // the order 0.34.0 refused them in, so a shut down model never formats a checkpoint it refuses for another reason.
-        List<Bson> changeStreamPipeline;
         synchronized (monitor) {
             if (isKnown(subscriptionId)) {
                 throw new DuplicateSubscriptionIdException(subscriptionId);
             }
-            // Built here so a filter the model cannot apply is refused to the caller, not on the executor thread
-            changeStreamPipeline = pipeline.get();
         }
+        // Built here so a filter the model cannot apply is refused to the caller, not on the executor thread
+        List<Bson> changeStreamPipeline = pipeline.get();
+        ReadPosition position = read(startAt);
 
-        RuntimeException unparsablePosition = refusalOfUnparsablePosition(startAt);
-        // Asked of a position checkStartPosition accepted, which looked at the same checkpoint in 0.34.0, so it asks nothing more of it
-        boolean catchupPosition = unparsablePosition == null && MongoCommons.isCatchupPosition(startAt);
-
+        @Nullable InternalSubscription registered;
+        boolean opens;
         synchronized (monitor) {
             if (isKnown(subscriptionId)) {
                 throw new DuplicateSubscriptionIdException(subscriptionId);
             }
-            if (unparsablePosition != null) {
-                throw unparsablePosition;
+            if (position.refusal() != null) {
+                throw position.refusal();
             }
             if (shutdown || model.executorIsShutDown()) {
-                throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
+                throw new IllegalStateException(EXECUTOR_IS_SHUT_DOWN);
             }
-            if (!catchupPosition) {
-                return subscribeHoldingTheMonitor(subscriptionId, changeStreamPipeline, startAt, action, holdPaused);
-            }
+            opens = running && !holdPaused;
+            registered = position.catchup() ? null : register(subscriptionId, changeStreamPipeline, startAt, action, opens);
+        }
+        if (registered == null) {
+            // Formats the checkpoint, so it happens outside the monitor
+            MongoCommons.refuseCatchupPosition(startAt);
+            throw new IllegalStateException("A catch-up position was not refused");
         }
 
-        // Formats the checkpoint, so it happens outside the monitor
-        MongoCommons.refuseCatchupPosition(startAt);
-        throw new IllegalStateException("A catch-up position was not refused");
+        InternalSubscription run = registered;
+        // A run on a running model opens its change stream. One held paused asks for the present, so this returns
+        // without waiting for MongoDB, and a change stream that opens at the answer waits for it
+        handToTheExecutor(subscriptionId, run, opens ? () -> runUntilStopped(subscriptionId, run) : run.presentAtSubscribe::ask);
+        // Follows every run of the subscription, so it answers true once start() or a resume opens the change stream of
+        // one subscribed while the model was stopped, or paused before its change stream opened
+        return model.subscription(subscriptionId, run.firstStart.latch, failureOf(subscriptionId, run));
     }
 
-    private @Nullable RuntimeException refusalOfUnparsablePosition(StartAt startAt) {
+    private static final String EXECUTOR_IS_SHUT_DOWN = "Cannot start subscription because the executor is shutdown or terminated.";
+
+    // What the model makes of a fixed start position, read outside the monitor, which is the refusal of a position it
+    // can't parse or whether it is a catch-up position. Read in one go, so a checkpoint whose asString() throws the second
+    // time it is read is refused as unparsable rather than thrown past the checks that come before it
+    private record ReadPosition(@Nullable RuntimeException refusal, boolean catchup) {
+    }
+
+    private ReadPosition read(StartAt startAt) {
         try {
             MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
-            return null;
+            return new ReadPosition(null, MongoCommons.isCatchupPosition(startAt));
         } catch (RuntimeException e) {
-            return e;
+            return new ReadPosition(e, false);
         }
     }
 
-    private Subscription subscribeHoldingTheMonitor(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
+    // Known from here on rather than once its change stream opens, so a pause or a cancel reaches it while MongoDB
+    // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. Opens nothing
+    // until start() or a resume does when it is held paused, like a subscription that stop() paused
+    private InternalSubscription register(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, Consumer<CloudEvent> action, boolean opens) {
         FirstStart firstStart = new FirstStart();
         StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
         AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
         PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled));
         InternalSubscription internalSubscription = new InternalSubscription(log, currentStartAt, new AtomicReference<>(), action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
-        // Known from here on rather than once its change stream opens, so a pause or a cancel reaches it while MongoDB
-        // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. On a
-        // running model a run that opens at the present asks for it first.
-        if (running && !holdPaused) {
-            held.put(subscriptionId, Held.running(internalSubscription));
-            startSubscription(subscriptionId, internalSubscription, () -> removeRunning(subscriptionId, internalSubscription));
-        } else {
-            // Opens nothing until start() or a resume does, like a subscription that stop() paused. The present is
-            // asked for on the executor, so this returns without waiting for MongoDB, and a change stream that opens
-            // at the answer waits for it.
-            held.put(subscriptionId, Held.paused(internalSubscription));
-            try {
-                model.execute(presentAtSubscribe::ask);
-            } catch (RuntimeException e) {
-                held.remove(subscriptionId, Held.paused(internalSubscription));
-                throw e;
+        held.put(subscriptionId, opens ? Held.running(internalSubscription) : Held.paused(internalSubscription));
+        return internalSubscription;
+    }
+
+    // After the registration, so refuseStart(..) on the executor thread finds the run it removes, and without the
+    // monitor. A pause, a stop, a cancel or a shutdown before the executor runs the task closes the run, as it closes a
+    // run the executor has queued, and a subscribe with the same id is refused as a duplicate. A rejection, or a failure
+    // the task throws when the executor runs it on this thread, cancels whichever run of this subscription holds the id
+    // by then, so a run a resume started meanwhile doesn't wait for a present nobody asks for. A rejection after a
+    // shutdown throws what the shutdown check throws
+    private void handToTheExecutor(String subscriptionId, InternalSubscription registered, Runnable task) {
+        try {
+            model.execute(task);
+        } catch (RuntimeException e) {
+            synchronized (monitor) {
+                Held current = held.get(subscriptionId);
+                if (current != null && current.run().firstStart == registered.firstStart) {
+                    held.remove(subscriptionId);
+                    current.run().cancel();
+                    current.run().firstStart.cancelled(subscriptionId);
+                }
+                if (shutdown || model.executorIsShutDown()) {
+                    throw new IllegalStateException(EXECUTOR_IS_SHUT_DOWN, e);
+                }
             }
+            throw e;
         }
-        // Follows every run of the subscription, so it answers true once start() or a resume opens the change stream of
-        // one subscribed while the model was stopped, or paused before its change stream opened
-        return model.subscription(subscriptionId, internalSubscription.firstStart.latch, failureOf(subscriptionId, internalSubscription));
     }
 
     // A position of the subscription's own, so a resume given the very instance subscribe was given isn't taken for the
@@ -484,16 +511,6 @@ public final class ChangeStreamSubscriptions {
 
     private static boolean needsThePresent(StartAt position) {
         return position.isDynamic() || MongoCommons.opensAtThePresent(position);
-    }
-
-    // Called once the subscription is registered, so refuseStart(..) on the executor thread always finds the run it removes
-    private void startSubscription(String subscriptionId, InternalSubscription internalSubscription, Runnable unregister) {
-        try {
-            model.execute(() -> runUntilStopped(subscriptionId, internalSubscription));
-        } catch (RuntimeException e) {
-            unregister.run();
-            throw e;
-        }
     }
 
     // Restarts with the retry strategy's backoff until the subscription is closed or the strategy gives up. A pause,

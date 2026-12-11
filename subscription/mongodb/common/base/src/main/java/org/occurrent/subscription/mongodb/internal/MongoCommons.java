@@ -966,8 +966,11 @@ public class MongoCommons {
         return catchupPositionIn(startAt) != null;
     }
 
+    // A resume token or an operation time is a change stream position whatever its asString() answers, as
+    // applyResolvedStartPosition reads it, so it's classified without calling a subclass's asString()
     private static @Nullable Checkpoint catchupPositionIn(@Nullable StartAt startAt) {
         return startAt instanceof StartAtCheckpoint position
+                && !(position.checkpoint instanceof MongoResumeTokenCheckpoint || position.checkpoint instanceof MongoOperationTimeCheckpoint)
                 && (GlobalCheckpoint.isGlobalCheckpoint(position.checkpoint) || CatchupTimeCheckpoint.isCatchupTimeCheckpoint(position.checkpoint))
                 ? position.checkpoint : null;
     }

@@ -19,6 +19,10 @@ package org.occurrent.subscription.mongodb.spring.blocking;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
+import org.bson.codecs.configuration.CodecRegistry;
+import org.bson.conversions.Bson;
 import org.bson.json.JsonParseException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +41,8 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.mongodb.MongoFilterSpecification.MongoBsonFilterSpecification;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -51,7 +57,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,6 +71,7 @@ import java.util.function.Supplier;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * A checkpoint that is not one of the library's own is read with its {@code asString()}, which is application code that
@@ -212,10 +223,13 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         };
         Checkpoint global = GlobalCheckpoint.of(7, liveFrom, 3, 9);
 
-        // When, and then
-        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(global), __ -> {
-        })).isExactlyInstanceOf(IllegalStateException.class);
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(global), __ -> {
+        }));
+
+        // Then
         assertThat(liveFromReads).as("the number of times the live start was asked for its string").hasValue(0);
+        assertThat(thrown).as("what the call threw").isExactlyInstanceOf(IllegalStateException.class);
     }
 
     @Test
@@ -229,10 +243,13 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         };
         Checkpoint global = GlobalCheckpoint.of(7, liveFrom, 3, 9);
 
-        // When, and then
-        assertThatThrownBy(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(global), __ -> {
-        })).isExactlyInstanceOf(IllegalStateException.class);
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(global), __ -> {
+        }));
+
+        // Then
         assertThat(liveFromReads).as("the number of times the live start was asked for its string").hasValue(0);
+        assertThat(thrown).as("what the call threw").isExactlyInstanceOf(IllegalStateException.class);
     }
 
     @Test
@@ -278,6 +295,144 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         // When, and then the id is refused without the checkpoint's string having been asked for
         refusesWithoutReadingTheCheckpoint(custom, () -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> {
         }), DuplicateSubscriptionIdException.class);
+    }
+
+    @Test
+    void a_subscribe_whose_task_a_full_executor_runs_on_the_calling_thread_does_not_hold_the_monitor_while_it_reads_a_custom_checkpoint() throws InterruptedException {
+        // Given a model on an executor that runs a task on the calling thread when its only thread is busy, and a checkpoint that waits when the executor's rejection handler runs the task that reads it
+        SaturatedCallerRunsExecutor saturated = new SaturatedCallerRunsExecutor();
+        SpringMongoSubscriptionModel model = modelOn(saturated.pool);
+        CheckpointThatWaitsWhenReadByTheRejectedTask custom = new CheckpointThatWaitsWhenReadByTheRejectedTask(saturated);
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            saturated.occupyTheOnlyThread();
+
+            // When the subscribe hands its task to the executor, which runs it on the subscribing thread, and the checkpoint waits there
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> {
+            }), callers);
+            assertThat(custom.reached.await(10, TimeUnit.SECONDS)).as("the task that runs on the subscribing thread reached the checkpoint's string").isTrue();
+
+            // Then another subscribe, a call that lists the ids and a shutdown all return without waiting for it. The other subscribe is held paused, since the executor would
+            // run the change stream of a running one on the calling thread for as long as it lives. The busy task is let go right before the shutdown so that an
+            // executor that has to terminate first, as the native model's does, doesn't count against the bound
+            CompletableFuture<Subscription> another = CompletableFuture.supplyAsync(() -> model.subscribePaused("another-id", null, StartAt.now(), __ -> {
+            }), callers);
+            assertThat(another).as("a subscribe of another id returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+            CompletableFuture<Set<String>> subscriptionIds = CompletableFuture.supplyAsync(model::subscriptionIds, callers);
+            assertThat(subscriptionIds).as("subscriptionIds() returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+            saturated.busyTask.countDown();
+            CompletableFuture<Void> shuttingDown = CompletableFuture.runAsync(model::shutdown, callers);
+            assertThat(shuttingDown).as("shutdown() returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+
+            // And the subscribing thread finishes once the checkpoint answers
+            custom.release.countDown();
+            assertThat(subscribing).as("the subscribe returns once the checkpoint's string is answered").succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            custom.release.countDown();
+            saturated.busyTask.countDown();
+            callers.shutdownNow();
+            model.shutdown();
+            saturated.pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_subscribe_paused_whose_task_a_full_executor_runs_on_the_calling_thread_does_not_hold_the_monitor_while_it_reads_a_custom_checkpoint() throws InterruptedException {
+        // Given a model on an executor that runs a task on the calling thread when its only thread is busy, and a checkpoint that waits when the executor's rejection handler runs the task that reads it
+        SaturatedCallerRunsExecutor saturated = new SaturatedCallerRunsExecutor();
+        SpringMongoSubscriptionModel model = modelOn(saturated.pool);
+        CheckpointThatWaitsWhenReadByTheRejectedTask custom = new CheckpointThatWaitsWhenReadByTheRejectedTask(saturated);
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            saturated.occupyTheOnlyThread();
+
+            // When the subscribe hands its task to the executor, which runs it on the subscribing thread, and the checkpoint waits there
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribePaused(SUBSCRIPTION_ID, null, StartAt.checkpoint(custom), __ -> {
+            }), callers);
+            assertThat(custom.reached.await(10, TimeUnit.SECONDS)).as("the task that runs on the subscribing thread reached the checkpoint's string").isTrue();
+
+            // Then another subscribe, a call that lists the ids and a shutdown all return without waiting for it. The busy task is let go right before the shutdown so that an
+            // executor that has to terminate first, as the native model's does, doesn't count against the bound
+            CompletableFuture<Subscription> another = CompletableFuture.supplyAsync(() -> model.subscribePaused("another-id", null, StartAt.now(), __ -> {
+            }), callers);
+            assertThat(another).as("a subscribe of another id returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+            CompletableFuture<Set<String>> subscriptionIds = CompletableFuture.supplyAsync(model::subscriptionIds, callers);
+            assertThat(subscriptionIds).as("subscriptionIds() returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+            saturated.busyTask.countDown();
+            CompletableFuture<Void> shuttingDown = CompletableFuture.runAsync(model::shutdown, callers);
+            assertThat(shuttingDown).as("shutdown() returns while the checkpoint's string is read").succeedsWithin(Duration.ofSeconds(5));
+
+            // And the subscribing thread finishes once the checkpoint answers
+            custom.release.countDown();
+            assertThat(subscribing).as("the subscribe returns once the checkpoint's string is answered").succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            custom.release.countDown();
+            saturated.busyTask.countDown();
+            callers.shutdownNow();
+            model.shutdown();
+            saturated.pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_subscribe_on_a_shut_down_model_throws_illegal_state_without_reading_the_string_of_a_resume_token_checkpoint() {
+        // Given a shut down model, and a resume token checkpoint that counts the times it is asked for its string
+        subscriptionModel.shutdown();
+        ResumeTokenCheckpointThatCountsItsStringReads resumeToken = new ResumeTokenCheckpointThatCountsItsStringReads();
+
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(resumeToken), __ -> {
+        }));
+
+        // Then
+        assertThat(resumeToken.stringReads).as("the number of times the resume token checkpoint was asked for its string").hasValue(0);
+        assertThat(thrown).as("what the call threw").isExactlyInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_subscribe_paused_on_a_shut_down_model_throws_illegal_state_without_reading_the_string_of_a_resume_token_checkpoint() {
+        // Given a shut down model, and a resume token checkpoint that counts the times it is asked for its string
+        subscriptionModel.shutdown();
+        ResumeTokenCheckpointThatCountsItsStringReads resumeToken = new ResumeTokenCheckpointThatCountsItsStringReads();
+
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(resumeToken), __ -> {
+        }));
+
+        // Then
+        assertThat(resumeToken.stringReads).as("the number of times the resume token checkpoint was asked for its string").hasValue(0);
+        assertThat(thrown).as("what the call threw").isExactlyInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_subscribe_whose_id_is_taken_while_its_filter_is_built_throws_duplicate_subscription_id_without_reading_the_string_of_a_resume_token_checkpoint() {
+        // Given a resume token checkpoint that counts the times it is asked for its string, and a filter that subscribes the same id, once, on the calling thread as the model builds the pipeline
+        ResumeTokenCheckpointThatCountsItsStringReads resumeToken = new ResumeTokenCheckpointThatCountsItsStringReads();
+        AtomicBoolean subscribed = new AtomicBoolean();
+        Bson stageThatTakesTheId = new Bson() {
+            @Override
+            public <TDocument> BsonDocument toBsonDocument(Class<TDocument> documentClass, CodecRegistry codecRegistry) {
+                if (subscribed.compareAndSet(false, true)) {
+                    subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> {
+                    });
+                }
+                return new BsonDocument("$match", new BsonDocument());
+            }
+        };
+
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, MongoBsonFilterSpecification.filter(stageThatTakesTheId), StartAt.checkpoint(resumeToken), __ -> {
+        }));
+
+        // Then
+        assertThat(resumeToken.stringReads).as("the number of times the resume token checkpoint was asked for its string").hasValue(0);
+        assertThat(thrown).as("what the call threw").isExactlyInstanceOf(DuplicateSubscriptionIdException.class);
+    }
+
+    private SpringMongoSubscriptionModel modelOn(Executor modelExecutor) {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("customcheckpoint"));
+        MongoTemplate mongoTemplate = new MongoTemplate(mongoClient, requireNonNull(connectionString.getDatabase()));
+        return new SpringMongoSubscriptionModel(mongoTemplate, SpringMongoSubscriptionModelConfig.withConfig("events-" + UUID.randomUUID(), TimeRepresentation.RFC_3339_STRING).executor(modelExecutor));
     }
 
     private <T> void refusesWithoutReadingTheCheckpoint(CheckpointThatWaitsOnALatch custom, Supplier<T> subscribe, Class<? extends Throwable> expected) {
@@ -386,6 +541,84 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
                 Thread.currentThread().interrupt();
             }
             return "custom-position";
+        }
+    }
+
+    // An executor with one thread, no queue, and a rejection handler that runs a task that finds the thread busy on the calling thread, as CallerRunsPolicy does.
+    // The handler marks the thread it runs the task on, so a checkpoint can tell a read made by that task from any other read.
+    private static final class SaturatedCallerRunsExecutor {
+        final ThreadLocal<Boolean> insideTheRejectionHandler = ThreadLocal.withInitial(() -> false);
+        final CountDownLatch busyTaskStarted = new CountDownLatch(1);
+        final CountDownLatch busyTask = new CountDownLatch(1);
+        final ThreadPoolExecutor pool;
+
+        SaturatedCallerRunsExecutor() {
+            ThreadPoolExecutor.CallerRunsPolicy callerRuns = new ThreadPoolExecutor.CallerRunsPolicy();
+            RejectedExecutionHandler marking = (task, executor) -> {
+                insideTheRejectionHandler.set(true);
+                try {
+                    callerRuns.rejectedExecution(task, executor);
+                } finally {
+                    insideTheRejectionHandler.set(false);
+                }
+            };
+            pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>(), marking);
+        }
+
+        // Keeps the only thread busy until the test counts down busyTask, so the next task handed to the executor is rejected
+        void occupyTheOnlyThread() throws InterruptedException {
+            pool.execute(() -> {
+                busyTaskStarted.countDown();
+                try {
+                    busyTask.await(60, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            if (!busyTaskStarted.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("The task that occupies the executor's only thread did not start");
+            }
+        }
+    }
+
+    // A checkpoint that is not one of the library's own, with a position the model does not recognise so it opens at the present. Asked for its string by a task the
+    // executor's rejection handler runs on the calling thread, it tells the test and waits for it. Asked by anything else, which includes the subscribe's own validation
+    // of it, it answers at once.
+    private static final class CheckpointThatWaitsWhenReadByTheRejectedTask implements Checkpoint {
+        final CountDownLatch reached = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        private final SaturatedCallerRunsExecutor saturated;
+
+        CheckpointThatWaitsWhenReadByTheRejectedTask(SaturatedCallerRunsExecutor saturated) {
+            this.saturated = saturated;
+        }
+
+        @Override
+        public String asString() {
+            if (saturated.insideTheRejectionHandler.get()) {
+                reached.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return "custom-position";
+        }
+    }
+
+    // A library checkpoint whose string a model has no reason to read, since the position is a resume token whatever its string says
+    private static final class ResumeTokenCheckpointThatCountsItsStringReads extends MongoResumeTokenCheckpoint {
+        final AtomicInteger stringReads = new AtomicInteger();
+
+        ResumeTokenCheckpointThatCountsItsStringReads() {
+            super(new BsonDocument("_data", new BsonString("8263F0000000000000012B0229296E04")));
+        }
+
+        @Override
+        public String asString() {
+            stringReads.incrementAndGet();
+            throw new IllegalArgumentException("The string of this checkpoint cannot be formatted");
         }
     }
 }
