@@ -235,7 +235,7 @@ class RabbitMqDomainEventSourceWrappedConnectionRecoveryTest {
         };
     }
 
-    // The connection is Recoverable only when asked to, so the source can follow the recovery through it
+    // The connection is Recoverable only when asked to
     private static Connection wrapping(Connection connection, boolean recoverable, List<Long> consumeCalls) {
         Class<?>[] interfaces = recoverable ? new Class<?>[]{Connection.class, Recoverable.class} : new Class<?>[]{Connection.class};
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), interfaces, (proxy, method, args) -> {

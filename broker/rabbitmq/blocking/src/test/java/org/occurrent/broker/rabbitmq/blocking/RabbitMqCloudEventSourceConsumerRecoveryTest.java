@@ -23,6 +23,8 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
+import com.rabbitmq.client.impl.recovery.TopologyRecoveryFilter;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,7 +41,6 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -54,8 +55,8 @@ import static org.awaitility.Awaitility.await;
 /**
  * A {@link RabbitMqCloudEventSource} consumes again after its connection has recovered automatically, whether or not
  * the client's topology recovery is turned on. With it turned off the client does not register the consumer on the
- * recovered channel, so the source has to register a new one itself. With it turned on the client registers the
- * source's consumer again, and the source keeps it.
+ * recovered channel, so the source has to register a new one itself. With it turned on the client does, and the source
+ * must not add a second one next to it.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker. The
  * source's connection is the only one that recovers. The test publishes and inspects the queue on short-lived
@@ -90,12 +91,16 @@ class RabbitMqCloudEventSourceConsumerRecoveryTest {
     }
 
     @Test
-    void a_source_keeps_the_consumer_the_recovery_registers_again_when_topology_recovery_is_on() throws Exception {
+    void a_source_keeps_the_consumer_the_client_recovered_and_registers_no_second_one_when_topology_recovery_is_on() throws Exception {
         consumesAgainAfterForcedRecovery(true);
     }
 
+    /**
+     * The client reports the tag {@code basicConsume} first returned as the old tag on every recovery, so on the second
+     * one it no longer is the same {@code String} the source holds, only an equal one.
+     */
     @Test
-    void a_source_keeps_its_consumer_across_two_recoveries_when_topology_recovery_is_on() throws Exception {
+    void a_source_keeps_the_consumer_the_client_recovered_across_two_recoveries_when_topology_recovery_is_on() throws Exception {
         consumesAgainAfterForcedRecoveries(true, 2);
     }
 
@@ -162,18 +167,29 @@ class RabbitMqCloudEventSourceConsumerRecoveryTest {
     }
 
     /**
-     * The client records the source's consumer, so the recovery registers it again, and the source cancels it once the
-     * recovery has ended. A listener that holds the recovery at the start of topology recovery is what lets a poll that
-     * pauses the source run while the recovery is still under way, every time.
+     * Topology recovery registers every consumer it found recorded when it started, so a consumer this source cancels
+     * after that point comes back. A filter that holds the recovery right after it has read the records is what lets
+     * a poll that pauses the source run in exactly that window, every time.
      */
     @Test
-    void a_source_paused_while_topology_recovery_runs_cancels_the_consumer_the_recovery_registered_and_registers_one_when_it_resumes() throws Exception {
-        CountDownLatch topologyRecoveryHeld = new CountDownLatch(1);
-        CountDownLatch releaseTopologyRecovery = new CountDownLatch(1);
+    void a_source_paused_while_topology_recovery_registers_its_consumer_again_cancels_that_consumer_and_registers_one_when_it_resumes() throws Exception {
+        AtomicBoolean holdConsumerRecovery = new AtomicBoolean();
+        CountDownLatch consumerRecoveryHeld = new CountDownLatch(1);
+        CountDownLatch releaseConsumerRecovery = new CountDownLatch(1);
         ConnectionFactory sourceConnectionFactory = plainConnectionFactory();
         sourceConnectionFactory.setAutomaticRecoveryEnabled(true);
         sourceConnectionFactory.setTopologyRecoveryEnabled(true);
         sourceConnectionFactory.setNetworkRecoveryInterval(500);
+        sourceConnectionFactory.setTopologyRecoveryFilter(new TopologyRecoveryFilter() {
+            @Override
+            public boolean filterConsumer(RecordedConsumer recordedConsumer) {
+                if (holdConsumerRecovery.get()) {
+                    consumerRecoveryHeld.countDown();
+                    awaitUninterruptibly(releaseConsumerRecovery);
+                }
+                return true;
+            }
+        });
 
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         List<String> received = new CopyOnWriteArrayList<>();
@@ -191,7 +207,6 @@ class RabbitMqCloudEventSourceConsumerRecoveryTest {
                      })
                      .build()) {
             CountDownLatch recovered = new CountDownLatch(1);
-            AtomicReference<Set<String>> recordedAtTopologyRecovery = new AtomicReference<>();
             ((Recoverable) sourceConnection).addRecoveryListener(new RecoveryListener() {
                 @Override
                 public void handleRecovery(Recoverable recoverable) {
@@ -201,36 +216,27 @@ class RabbitMqCloudEventSourceConsumerRecoveryTest {
                 @Override
                 public void handleRecoveryStarted(Recoverable recoverable) {
                 }
-
-                @Override
-                public void handleTopologyRecoveryStarted(Recoverable recoverable) {
-                    recordedAtTopologyRecovery.set(Set.copyOf(((AutorecoveringConnection) sourceConnection).getRecordedConsumers().keySet()));
-                    topologyRecoveryHeld.countDown();
-                    awaitUninterruptibly(releaseTopologyRecovery);
-                }
             });
             publish("before");
             await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(received).contains("before"));
 
+            holdConsumerRecovery.set(true);
             forceCloseAllConnectionsOrFail();
-            assertThat(topologyRecoveryHeld.await(30, TimeUnit.SECONDS)).as("topology recovery started").isTrue();
+            assertThat(consumerRecoveryHeld.await(30, TimeUnit.SECONDS)).as("topology recovery reached the consumer").isTrue();
             ready.set(false);
             int checksBeforePause = readinessChecks.get();
             // The polls run one after the other, so the second one to start after the pause means the first has finished
             await().atMost(Duration.ofSeconds(10)).until(() -> readinessChecks.get() >= checksBeforePause + 2);
-            releaseTopologyRecovery.countDown();
+            releaseConsumerRecovery.countDown();
             assertThat(recovered.await(30, TimeUnit.SECONDS)).as("connection recovered").isTrue();
 
-            assertThat(recordedAtTopologyRecovery.get()).as("consumers recorded when topology recovery started").hasSize(1);
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(10))
                     .untilAsserted(() -> assertThat(consumerCount()).as("consumers while paused").isZero());
             ready.set(true);
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(10))
                     .untilAsserted(() -> assertThat(consumerCount()).as("consumers after resuming").isOne());
-            publish("after");
-            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(received).contains("after"));
         } finally {
-            releaseTopologyRecovery.countDown();
+            releaseConsumerRecovery.countDown();
         }
     }
 
@@ -248,7 +254,6 @@ class RabbitMqCloudEventSourceConsumerRecoveryTest {
             Thread.currentThread().interrupt();
         }
     }
-
 
     private int consumerCount() throws Exception {
         try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {

@@ -2216,17 +2216,13 @@ once the recovery has finished and consumes again. The reason is in
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
 Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
-the source consuming, you can stop doing that. Who registers the consumer after a recovery depends on the connection
-you build the source with:
+the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
+registered and starts no second one.
 
-- On a `Recoverable` connection, amqp-client's own `AutorecoveringConnection` or a wrapper around it that is
-  `Recoverable`, the source keeps its consumer as in 0.34.0, and with topology recovery on the client registers it
-  again. After a recovery without topology recovery, the source registers a new one.
-- On a `Connection` wrapper that isn't `Recoverable`, the source doesn't cancel its consumer and lets the client
-  recover it, as in 0.34.0, and logs a warning when it's built.
-
-The reason is in
-[ADR 195](../architecture/decisions/0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md).
+This needs the source to be built with amqp-client's own `AutorecoveringConnection`. On a `Connection` that wraps it,
+the source lets the client recover its consumer as in 0.34.0, so with topology recovery off it consumes nothing after
+a recovery. It logs a warning when it's built if the wrapper or its channel is `Recoverable`. A later pull request
+for 0.35.0 adds the same recovery to a wrapper that is `Recoverable`.
 
 A source now stops, with a line at `error`, in two cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.

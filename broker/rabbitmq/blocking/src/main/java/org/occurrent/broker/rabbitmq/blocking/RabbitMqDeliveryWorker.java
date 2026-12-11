@@ -358,14 +358,16 @@ public final class RabbitMqDeliveryWorker {
     // Worker thread only. The broker put every delivery from a channel that shut down back on the queue
     private void dropShutDownInOrder() {
         Pending head = inOrder.peekFirst();
-        if (head != null && head.fromShutDownChannel()) {
-            held = null;
-        }
         int dropped = 0;
+        // One read of each flag, since a shutdown can set it during the scan
         for (Iterator<Pending> pending = inOrder.iterator(); pending.hasNext(); ) {
-            if (pending.next().fromShutDownChannel()) {
+            Pending next = pending.next();
+            if (next.fromShutDownChannel()) {
                 pending.remove();
                 dropped++;
+                if (next == head) {
+                    held = null;
+                }
             }
         }
         if (dropped > 0) {

@@ -214,26 +214,14 @@ import static java.util.Objects.requireNonNull;
  * <strong>A delivery finishing while the connection is down is left for RabbitMQ to deliver again.</strong> Its
  * acknowledgement cannot be sent, since the channel it would go on is closed, and RabbitMQ has put the delivery back on
  * the queue for the dropped connection. On a connection with automatic recovery this source logs that at {@code warn}
- * and keeps its channel, and the recovered channel delivers the message again once a consumer is registered on it
- * again, see below. Stopping instead would mean closing the
+ * and keeps its channel, and the recovered channel delivers the message again once the recovery has registered the
+ * consumer on it. With topology recovery turned on, which a {@code ConnectionFactory} has by default, the client
+ * registers the consumer. With it turned off this source registers a new consumer on its first poll after the
+ * recovery has finished, once the worker has no delivery left from the old one. Stopping instead would mean closing the
  * channel, which takes it out of the connection's recovery, so this source would never consume again while every other
  * source on the connection did. A connection without automatic recovery never comes back, so on one of those this
  * source stops for good, as it does for an {@link Error} a projection throws, an {@link AssertionError} aside, which
  * goes through {@link DeliveryFailurePolicy} like any other projection failure.
- * <p>
- * <strong>Who registers the consumer again after an automatic recovery depends on the connection this source is built
- * with.</strong>
- * <ul>
- *     <li>On a {@code Recoverable} connection, the client's own {@code AutorecoveringConnection} or one that wraps it,
- *     this source keeps its consumer as 0.34.0 did. With topology recovery on, which a {@code ConnectionFactory} has by
- *     default, the client registers it again. With it off, this source registers a new consumer on its first poll after
- *     the recovery has finished. The client may call the consumer back with a delivery from the closed channel after
- *     the shutdown. On the client's own {@code AutorecoveringChannel} this source drops that delivery by its tag, and on
- *     any other channel it handles that message a second time.</li>
- *     <li>On a {@code Connection} that wraps the client's own and isn't {@code Recoverable}, this source keeps its
- *     consumer as 0.34.0 did. With topology recovery on the client registers it again, and with it off this source
- *     consumes nothing after a recovery.</li>
- * </ul>
  * <p>
  * This source also stops for good on its next poll, also when it holds no delivery, when its channel is closed and
  * nothing reopens it. The broker closes the channel after a delivery outlived the broker's {@code consumer_timeout},
@@ -420,8 +408,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
                     + "channel, so after a connection close that amqp-client's default recovery-triggering condition "
                     + "accepts, the source can't tell whether a recovery is going to reopen the channel. Such a close doesn't "
-                    + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. Build the source "
-                    + "with the AutorecoveringConnection itself.",
+                    + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. When the "
+                    + "connection isn't the AutorecoveringConnection itself either, the source stops consuming after a "
+                    + "recovery with topology recovery turned off. Build the source with the AutorecoveringConnection itself.",
                     queue, consumeChannel.getClass().getName());
         }
         // The first poll waits at the gate, so nothing is consumed before the ready below is accepted
@@ -485,7 +474,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // Waits for the worker to settle what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle
                 if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
                         && consumeChannel.isOpen() && !consumerRecovery.isCallingBack() && worker.isIdle()) {
-                    consumerRecovery.consume(consumeChannel, channel -> channel.basicConsume(queue, false,
+                    consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false,
                             newConsumer()));
                 }
             } finally {
@@ -560,8 +549,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private void handleCancel(String cancelledConsumerTag) {
         consumeLock.lock();
         try {
-            // The client may still have a record of a consumer the broker cancelled, and a recovery with topology
-            // recovery on would register it again, so it is retired for a cancel that removes the record
+            // The client keeps its record of a consumer the broker cancelled, and a recovery with topology recovery on
+            // would register it again, so it is retired for a cancel that removes the record
             consumerRecovery.retire(cancelledConsumerTag);
         } finally {
             consumeLock.unlock();

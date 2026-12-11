@@ -196,7 +196,7 @@ class RabbitMqCloudEventSourceSharedConnectionRecoveryTest {
         }
     }
 
-    // Recoverable, so the source follows the recovery through the real connection
+    // Recoverable, and passes the recovery listeners on to the real connection
     private static Connection wrapping(Connection connection, BlockedConsume blockedConsume) {
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class, Recoverable.class}, (proxy, method, args) -> {
             Object result = invoke(connection, method, args);

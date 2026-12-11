@@ -53,11 +53,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A {@link RabbitMqDomainEventSource} keeps consuming after its connection has recovered automatically. A source
- * that left the first delivery after a recovery unacknowledged would, at the default prefetch of one, never receive
- * anything again. This is the domain-feed twin of {@code RabbitMqCloudEventSourceConnectionRecoveryTest}. It runs
- * against a real broker, because what makes the fix correct is the client's own handling of a delivery tag from the
- * channel that died, which no stub can stand in for. See <a
+ * A {@link RabbitMqDomainEventSource} keeps consuming after its connection has recovered automatically. The
+ * RabbitMQ client re-issues {@code basic.consume} while it recovers topology, before it notifies any recovery
+ * listener, so a source that decided a delivery's fate from what a recovery listener had told it would leave the
+ * first delivery after a recovery unacknowledged and, at the default prefetch of one, never receive anything
+ * again. This is the domain-feed twin of
+ * {@code RabbitMqCloudEventSourceConnectionRecoveryTest}, which the cloud-event source has for the same reason. It
+ * runs against a real broker, because what makes the fix correct is the client's own handling of a delivery tag
+ * from the channel that died, which no stub can stand in for. See <a
  * href="https://github.com/johanhaleby/occurrent/issues/922">occurrent#922</a>.
  * <p>
  * Its own container and its own connection, rather than the one {@code RabbitMqTestSupport} shares, because
@@ -92,24 +95,37 @@ class RabbitMqDomainEventSourceConnectionRecoveryTest {
         connection.close();
     }
 
-    /**
-     * The consumer the source had before the shutdown is cancelled, so the client does not register it again. The
-     * source registers one of its own once the recovery has ended, and it gets what was published after it.
-     */
     @Test
-    void messages_published_after_a_recovery_are_consumed_by_the_one_consumer_the_source_registers_after_it() throws Exception {
+    void a_delivery_arriving_before_the_connections_recovery_listeners_run_is_still_consumed() throws Exception {
         String queue = "test-queue-" + UUID.randomUUID();
         adminChannel.queueDeclare(queue, false, false, false, null);
         adminChannel.queueBind(queue, exchange, TestOrderPlaced.class.getName());
+
+        // The two halves of a handshake between the recovered consumer and the connection's recovery listeners,
+        // so neither side depends on how fast the other one got there. The order-2 delivery announces itself, the
+        // listeners run only then, and the delivery finishes only once they have. A source that invalidated a
+        // delivery tag from a recovery listener would therefore always decide order-2's fate after the
+        // invalidation, and drop it.
+        CountDownLatch order2Started = new CountDownLatch(1);
+        CountDownLatch recoveryComplete = new CountDownLatch(1);
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
         DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
-        feed.register("proj", handled::add, Filter.type(TestOrderPlaced.class.getName()));
+        feed.register("proj", event -> {
+            handled.add(event);
+            if (event.orderId().equals("order-2")) {
+                order2Started.countDown();
+                awaitLatch(recoveryComplete);
+            }
+        }, Filter.type(TestOrderPlaced.class.getName()));
         feed.goLive("proj");
-        CountDownLatch recovered = new CountDownLatch(1);
+
+        // Registered before the source is built, and recovery listeners run in registration order, so this one
+        // holds every later listener back until order-2 is being handled.
         ((Recoverable) connection).addRecoveryListener(new RecoveryListener() {
             @Override
             public void handleRecovery(Recoverable recoverable) {
-                recovered.countDown();
+                awaitLatch(order2Started);
+                recoveryComplete.countDown();
             }
 
             @Override
@@ -119,19 +135,22 @@ class RabbitMqDomainEventSourceConnectionRecoveryTest {
 
         try (RabbitMqDomainEventSource<TestOrderPlaced> source = RabbitMqDomainEventSource.builder(connection, feed, queue)
                 .declareTopology(false)
-                .pollInterval(Duration.ofMillis(200))
+                .pollInterval(Duration.ofSeconds(2))
                 .build()) {
             publish("order-1");
             await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(handled).contains(new TestOrderPlaced("order-1")));
 
             forceCloseAllConnectionsOrFail();
-            assertThat(recovered.await(30, TimeUnit.SECONDS)).as("connection recovered").isTrue();
+            await().atMost(Duration.ofSeconds(20)).until(() -> connection.isOpen());
+
+            // Published after the connection is back, so both land on the recovered consumer. The handshake above
+            // is what orders them against the recovery listeners, not this call's own timing.
             publish("order-2");
             publish("order-3");
 
-            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(handled)
-                    .containsExactly(new TestOrderPlaced("order-1"), new TestOrderPlaced("order-2"), new TestOrderPlaced("order-3")));
-            assertThat(adminChannel.queueDeclarePassive(queue).getConsumerCount()).as("consumers").isOne();
+            // order-3 is what this test is really after. At the default prefetch of one, an order-2 left
+            // unacknowledged means order-3 is never delivered at all.
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(handled).contains(new TestOrderPlaced("order-3")));
         }
     }
 

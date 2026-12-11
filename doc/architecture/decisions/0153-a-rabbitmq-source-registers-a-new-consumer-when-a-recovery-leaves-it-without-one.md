@@ -14,12 +14,6 @@ Accepted. Resolves [#1066](https://github.com/johanhaleby/occurrent/issues/1066)
 [ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md) on one point, the limit
 it records for a connection with topology recovery turned off.
 
-Superseded in part by [ADR 195](0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md). A
-source still keeps the consumer the client registers again, but it tells that the client did so by whether the
-recovery ran topology recovery, and no longer adds a `ConsumerRecoveryListener`. It follows the recoveries of any
-`Recoverable` connection, not only an `AutorecoveringConnection`. A consumer the poll registered while a recovery
-started is held, as in 0.34.0, instead of retired as point 3 below says.
-
 ## Context
 
 ADR 133 records that a RabbitMQ source keeps its channel when the connection under it drops, and that it consumes

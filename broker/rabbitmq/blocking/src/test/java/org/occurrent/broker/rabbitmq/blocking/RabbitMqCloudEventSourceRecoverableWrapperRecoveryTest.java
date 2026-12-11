@@ -58,7 +58,6 @@ import static org.awaitility.Awaitility.await;
  * from a quorum queue after a connection recovery.
  * <p>
  * A {@code basicConsume} that is still running when the connection recovers does not hold up the client's recovery.
- * With topology recovery off, the source registers a new consumer once the recovery has ended.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker.
  */
@@ -129,44 +128,6 @@ class RabbitMqCloudEventSourceRecoverableWrapperRecoveryTest {
         }
     }
 
-    @Test
-    void with_topology_recovery_off_the_source_registers_a_new_consumer_after_the_recovery_and_the_queue_drains() throws Exception {
-        // Given
-        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
-        List<String> received = new CopyOnWriteArrayList<>();
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> received.add(ce.getId()));
-
-        try (Connection sourceConnection = recoveringConnectionFactory(false).newConnection()) {
-            AutorecoveringConnection recovering = (AutorecoveringConnection) sourceConnection;
-            RecoveryTimer timer = new RecoveryTimer();
-            recovering.addRecoveryListener(timer);
-
-            try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(wrapping(sourceConnection, Stall.none()), model, queue)
-                    .declareTopology(false)
-                    .pollInterval(POLL_INTERVAL)
-                    .build()) {
-                publish("before");
-                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(received).contains("before"));
-
-                // When
-                forceCloseAllConnectionsOrFail();
-                assertThat(timer.recovered.await(30, TimeUnit.SECONDS)).as("connection recovered").isTrue();
-                List<String> ids = IntStream.rangeClosed(1, MESSAGES).mapToObj(i -> "after-" + i).toList();
-                for (String id : ids) {
-                    publish(id);
-                }
-
-                // Then
-                await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).containsAll(ids));
-                await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
-                    assertThat(source.status()).as("status of the source").isNotEqualTo(RabbitMqSourceStatus.STOPPED);
-                    assertThat(unacknowledged()).as("unacknowledged messages").isZero();
-                    assertThat(consumerCount()).as("consumers").isOne();
-                });
-            }
-        }
-    }
-
     private static final class RecoveryTimer implements RecoveryListener {
         private final AtomicLong startedAt = new AtomicLong();
         private final AtomicLong endedAt = new AtomicLong();
@@ -192,10 +153,6 @@ class RabbitMqCloudEventSourceRecoverableWrapperRecoveryTest {
     private record Stall(AtomicBoolean armed, CountDownLatch started) {
         static Stall theFirstBasicConsume() {
             return new Stall(new AtomicBoolean(true), new CountDownLatch(1));
-        }
-
-        static Stall none() {
-            return new Stall(new AtomicBoolean(false), new CountDownLatch(1));
         }
     }
 
