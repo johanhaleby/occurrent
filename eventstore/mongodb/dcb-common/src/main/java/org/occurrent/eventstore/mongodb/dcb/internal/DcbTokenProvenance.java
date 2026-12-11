@@ -180,6 +180,24 @@ public final class DcbTokenProvenance {
     }
 
     /**
+     * Throws when a Spring store found no transaction holder for its database factory, but the factory itself reports a
+     * transaction in force. A factory bound to a session, such as the one behind a template from {@code withSession},
+     * runs the store's commands in that session's transaction with nothing bound that the store can read the session
+     * from. A read there can't tell which transaction its token holds, so it must not read.
+     *
+     * @param holderFound               whether the store found the session of a transaction bound for its database factory
+     * @param factoryReportsTransaction what the store's database factory answers to {@code isTransactionActive()}
+     * @throws IllegalStateException if the factory reports a transaction and the store found none
+     */
+    public static void requireIdentifiedTransaction(boolean holderFound, boolean factoryReportsTransaction) {
+        if (!holderFound && factoryReportsTransaction) {
+            throw new IllegalStateException("The event store's database factory reports a transaction in force, but no transaction bound through Spring holds its session, "
+                    + "so a DCB read can't tell which transaction it reads in and reads nothing. This happens with a template on a factory bound to a session, such as one from withSession. "
+                    + "Build the store on a template whose factory isn't bound to a session, and open the transaction through a Spring transaction manager.");
+        }
+    }
+
+    /**
      * {@code stream} with {@code provenance} on its consistency token.
      */
     public static DcbEventStream stamped(DcbEventStream stream, Mongo provenance) {

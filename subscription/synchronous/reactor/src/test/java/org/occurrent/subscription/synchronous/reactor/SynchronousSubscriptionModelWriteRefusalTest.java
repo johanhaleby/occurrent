@@ -36,6 +36,7 @@ import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.reactor.EventStore;
 import org.occurrent.eventstore.api.reactor.EventStream;
 import org.occurrent.filter.Filter;
@@ -49,6 +50,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -530,7 +532,7 @@ class SynchronousSubscriptionModelWriteRefusalTest {
 
     // Keeps every appended event at its position, one based, and reads them back between the positions asked for.
     // It evaluates no condition, since these tests never append concurrently to what one of them read.
-    private static final class InMemoryReactiveDcbEventStore implements DcbEventStore {
+    private static final class InMemoryReactiveDcbEventStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
         private final List<CloudEvent> events = new CopyOnWriteArrayList<>();
 
         List<CloudEvent> stored() {
@@ -562,6 +564,16 @@ class SynchronousSubscriptionModelWriteRefusalTest {
         @Override
         public Mono<DcbAppendResult> append(List<CloudEvent> newEvents, DcbAppendCondition condition) {
             return append(newEvents);
+        }
+
+        @Override
+        public Mono<Optional<Object>> transactionInForce() {
+            return Mono.just(Optional.empty());
+        }
+
+        @Override
+        public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+            return Mono.empty();
         }
     }
 

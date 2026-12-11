@@ -518,6 +518,43 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
         }
     }
 
+    @Test
+    void a_read_through_a_template_on_a_factory_bound_to_a_session_with_a_transaction_in_force_is_refused_when_no_spring_transaction_is_bound() {
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnBoundTemplate = storeOnTemplateBoundTo(session);
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            try {
+                assertThatThrownBy(() -> storeOnBoundTemplate.read(BOUNDARY_A))
+                        .as("The factory reports a transaction but no Spring transaction holds its session, so the read can't tell which transaction it reads in")
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("reports a transaction in force");
+            } finally {
+                session.abortTransaction();
+            }
+        }
+    }
+
+    @Test
+    void a_read_through_a_template_on_a_factory_bound_to_a_session_with_no_transaction_in_force_reads_and_stamps_a_token_for_use_outside_a_transaction() {
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT_A)));
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnBoundTemplate = storeOnTemplateBoundTo(session);
+
+            DcbConsistencyToken token = storeOnBoundTemplate.read(BOUNDARY_A).consistencyToken();
+
+            assertThatCode(() -> storeOnBoundTemplate.append(List.of(taggedEventWithId("conditional", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)))
+                    .as("With no transaction in force the read is outside a transaction, so the token can be used with no transaction")
+                    .doesNotThrowAnyException();
+        }
+        assertThat(idsOf(store.read(BOUNDARY_A).events())).containsExactly("seed", "conditional");
+    }
+
+    // Built before the session starts its transaction, as a template from withSession is in a caller that opens the transaction later
+    private SpringMongoEventStore storeOnTemplateBoundTo(ClientSession session) {
+        MongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
+        return new SpringMongoEventStore(new MongoTemplate(boundToSession), config("events", new MongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+    }
+
     private void committing(Runnable body) {
         callersTransaction.executeWithoutResult(status -> body.run());
     }

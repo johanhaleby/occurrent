@@ -15,10 +15,10 @@
  */
 
 /**
- * Internal types shared by the DCB event stores, the DCB catch-up subscription models and the DCB application services.
- * These are {@code public} only because the event stores and the modules that use them live in separate modules.
- * They are not part of the public API and may change or be removed at any time. End users work with
- * {@code org.occurrent.eventstore.api.dcb} and never reference this package.
+ * Internal types shared by the DCB event stores and the DCB catch-up subscription models. These are {@code public} only
+ * because the event stores and the subscription models live in separate modules. They are not part of the public API
+ * and may change or be removed at any time. End users work with {@code org.occurrent.eventstore.api.dcb} and never
+ * reference this package.
  */
 @NullMarked
 package org.occurrent.eventstore.api.dcb.internal;

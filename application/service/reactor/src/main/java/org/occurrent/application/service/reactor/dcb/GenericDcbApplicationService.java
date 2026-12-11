@@ -29,7 +29,7 @@ import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
-import org.occurrent.eventstore.api.dcb.reactor.internal.DcbSynchronousDispatchTransaction;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
@@ -156,6 +156,9 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         // waits for something that does, never waits for this write
         return Mono.using(() -> synchronousEventDispatcher == null ? ReactiveSynchronousEventDispatcher.WriteCheck.NONE : synchronousEventDispatcher.beforeWrite(), writeCheck -> {
             boolean dispatchSynchronously = synchronousEventDispatcher != null && synchronousEventDispatcher.hasSubscriptions();
+            // Before the retry and the read, so a refused store reads and writes nothing. Mono.using closes the write check
+            // and emits what this throws.
+            @Nullable DcbSynchronousDispatchTransaction dispatchTransaction = dispatchSynchronously ? synchronousDispatchTransaction() : null;
             FailureAfterWrite failureAfterWrite = new FailureAfterWrite();
             // Given what the executor set up for the attempt the read runs in
             Function<ExecutorScope, Mono<Decision<E>>> readAndDecide = scope -> Mono.defer(() -> readOptions == null
@@ -197,13 +200,12 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             // transaction executor to open, and the append keeps its prior semantics. The append's condition holds the read's
             // token, and a failed condition goes to the retry around this, which can read and decide again.
             // Outside the executor, so the store's check can tell a transaction the executor opened from a caller's it left in force
-            Mono<Optional<Object>> storeTransactionBefore = eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.transactionInForce() : Mono.just(Optional.empty());
-            Mono<Result<E>> attempt = dispatchSynchronously
-                    ? storeTransactionBefore.flatMap(before -> transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
+            Mono<Result<E>> attempt = dispatchTransaction != null
+                    ? dispatchTransaction.transactionInForce().flatMap(before -> transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
                             // Before the read, so a run after the stand-in doesn't run the domain function again
                             ? Mono.<Result<E>>empty()
                             // The store's check runs before the read, so a refusal reserves no positions
-                            : (eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), before) : Mono.<Void>empty())
+                            : dispatchTransaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), before)
                             .then(readAndDecide.apply(scope)).flatMap(decision -> appendAndDispatch.apply(decision, scope.openedTransaction())))))
                     : readAndDecide.apply(NO_EXECUTOR).flatMap(decision -> appendAndDispatch.apply(decision, false));
             // Nothing says a transaction of this attempt undid the write, so running the command again could write the events twice. The retry must not see this.
@@ -223,6 +225,16 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
 
     private Mono<Boolean> reportsTransaction(boolean dispatchSynchronously) {
         return dispatchSynchronously ? transactionExecutor.isTransactional().defaultIfEmpty(false) : Mono.just(false);
+    }
+
+    // The store object the service was given, so a wrapper that doesn't forward the check is refused
+    private DcbSynchronousDispatchTransaction synchronousDispatchTransaction() {
+        if (eventStore instanceof DcbSynchronousDispatchTransaction transaction) {
+            return transaction;
+        }
+        throw new IllegalStateException("A DCB application service dispatches to synchronous subscriptions only over an event store that implements "
+                + DcbSynchronousDispatchTransaction.class.getName() + ", and " + eventStore.getClass().getName() + " doesn't. "
+                + "A store that wraps another implements it and forwards both methods to the store it wraps.");
     }
 
     @Override
@@ -374,6 +386,11 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
          * service re-reads the just-appended global-position block (enriched with positions) and composes a dispatch to
          * it before {@code execute} completes. Adds one read per append while at least one synchronous subscription is
          * registered. It is not free.
+         * <p>
+         * While a synchronous subscription is registered, {@code execute} fails with {@link IllegalStateException}
+         * before it reads unless the event store the service was given implements
+         * {@link DcbSynchronousDispatchTransaction}. A store that wraps another implements it and forwards both methods
+         * to the store it wraps.
          */
         public Builder<E> synchronousSubscriptions(ReactiveSynchronousEventDispatcher synchronousEventDispatcher) {
             this.synchronousEventDispatcher = Objects.requireNonNull(synchronousEventDispatcher, "synchronousEventDispatcher cannot be null");

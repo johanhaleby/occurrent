@@ -134,11 +134,14 @@ exception, such as `Retry.max(3)` on the reactive service, runs the service agai
 before the read, the domain function never runs, and the caller gets the refusal after the last attempt, on the
 reactive service as the cause of a `RetryExhaustedException`.
 
-The service asks the store through `DcbSynchronousDispatchTransaction`, one interface in the `internal` package of
-each DCB API module. It isn't public API, as `DcbCatchupReads` isn't. The native, the Spring and the reactor MongoDB
-stores implement it, with the check in `DcbTokenProvenance`. A store that doesn't implement it, such as
-`InMemoryEventStore`, appends and dispatches in any scope, as before. So does a decorator of a MongoDB store that
-doesn't implement it, which this decision doesn't cover.
+The service asks the store through `DcbSynchronousDispatchTransaction`, one public interface in each DCB API module,
+next to `DcbAppendConfirmation`. The native, the Spring and the reactor MongoDB stores implement it, with the check in
+`DcbTokenProvenance`. `InMemoryEventStore` implements it and accepts every scope, as before. The service asks the store
+object it was given, and with synchronous subscriptions it throws `IllegalStateException` before the read when that
+object doesn't implement the interface. A decorator of a MongoDB store, for metrics or tracing, implements it and
+forwards both methods to the store it wraps. One that doesn't is refused, where an earlier version of this decision let
+it append and dispatch in any scope. `BlockingEventStoreOverReactive` in the reactor TCK forwards both methods to the
+reactive store it wraps.
 
 The Spring stores bind their own commands to that transaction themselves, as described above, whatever session
 synchronization their template is set to. A synchronous handler's writes join the transaction only through a template
@@ -266,6 +269,14 @@ transaction the executor joined.
   events through a callback that completes empty stores both and reports two.
 - `SnapshotDcbDeciderApplicationServiceTest` and `ReactiveSnapshotDcbDeciderCriteriaTest` each have a control over
   `InMemoryEventStore`, where a synchronous subscription gets the event with no transaction.
+- `SynchronousSubscriptionsOverAStoreThatDoesNotForwardTheTransactionCheckTest` and its reactive twin wrap a Spring
+  MongoDB store in a decorator that doesn't implement `DcbSynchronousDispatchTransaction`. The service refuses before
+  the decorator sees a read, and the boundary stays empty. In
+  `SynchronousSubscriptionsOverAStoreThatForwardsTheTransactionCheckTest` and its reactive twin the decorator forwards
+  both methods, a handler throws, and the append rolls back with it.
+- `SpringMongoEventStoreDcbTransactionIdentityTest` and its reactive twin refuse a read on a template over a factory
+  that `withSession` bound to a session with a transaction started outside Spring. With no transaction on that session
+  the read succeeds, and a conditional append with its token outside a transaction succeeds.
 - One test per gap over a Spring MongoDB store, for a snapshot decider. On the blocking stack a write of the domain
   function rolls back. On both stacks a transient read failure gets the executor's retry and the command succeeds. The
   reactive service's domain function is synchronous, so the first gap has no reactive test.

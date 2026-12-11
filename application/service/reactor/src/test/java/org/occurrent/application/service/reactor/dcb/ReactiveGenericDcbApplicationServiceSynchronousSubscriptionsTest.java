@@ -43,6 +43,7 @@ import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -60,6 +61,7 @@ import reactor.test.StepVerifier;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -198,8 +200,8 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
         return new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "Johan");
     }
 
-    // Hides that the MongoDB store asks for a transaction the executor opened, so a joining executor reaches the dispatcher
-    private record StoreWithoutTheSynchronousDispatchCheck(DcbEventStore delegate) implements DcbEventStore {
+    // Checks nothing where the MongoDB store asks for a transaction the executor opened, so a joining executor reaches the dispatcher
+    private record StoreWithoutTheSynchronousDispatchCheck(DcbEventStore delegate) implements DcbEventStore, DcbSynchronousDispatchTransaction {
 
         @Override
         public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
@@ -214,6 +216,16 @@ class ReactiveGenericDcbApplicationServiceSynchronousSubscriptionsTest {
         @Override
         public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
             return delegate.append(events, condition);
+        }
+
+        @Override
+        public Mono<Optional<Object>> transactionInForce() {
+            return Mono.just(Optional.empty());
+        }
+
+        @Override
+        public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+            return Mono.empty();
         }
     }
 

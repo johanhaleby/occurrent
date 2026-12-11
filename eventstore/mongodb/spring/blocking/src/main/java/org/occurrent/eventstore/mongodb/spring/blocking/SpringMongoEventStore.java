@@ -52,7 +52,6 @@ import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
-import org.occurrent.eventstore.api.dcb.internal.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.internal.PositionBackfillValidator;
 import org.occurrent.eventstore.api.internal.UpdateEventRepairValidator;
 import org.occurrent.eventstore.api.internal.StreamReadFilterToFilterMapper;
@@ -314,13 +313,21 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        ClientSession before = callerTransactionSession();
+        ClientSession before = identifiedCallerTransactionSession();
         DcbTokenProvenance.Generation generation = before == null ? null : readableTransaction(before);
         DcbEventStream stream = options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
         // With no transaction bound before the read, one the template bound for its first command is the one it read in.
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
-        ClientSession after = callerTransactionSession();
+        ClientSession after = identifiedCallerTransactionSession();
         return DcbTokenProvenance.stamped(stream, readOutsideATransaction, generation, after == null ? null : readableTransaction(after));
+    }
+
+    // Null only when no transaction is in force for the session the template's commands run in, so a token marked as
+    // read outside a transaction really was read outside one
+    private @Nullable ClientSession identifiedCallerTransactionSession() {
+        ClientSession session = callerTransactionSession();
+        DcbTokenProvenance.requireIdentifiedTransaction(session != null, mongoTemplate.getMongoDatabaseFactory().isTransactionActive());
+        return session;
     }
 
     // The session of the transaction bound for this store's database factory, which the template's commands run in, or

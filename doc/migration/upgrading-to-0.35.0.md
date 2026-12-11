@@ -137,6 +137,9 @@ other sections compile fine and behave differently, so read them first.
 - [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
   `execute` throws `IllegalStateException` before it reads with `noTransaction()`, a Spring executor that opens no
   transaction or joins yours, and a transaction without read concern `snapshot`. Compiles unchanged.
+- [A DCB event store implements DcbSynchronousDispatchTransaction for synchronous subscriptions](#a-dcb-event-store-implements-dcbsynchronousdispatchtransaction-for-synchronous-subscriptions).
+  With synchronous subscriptions, `execute` throws `IllegalStateException` before it reads over a store of your own or
+  a decorator that doesn't implement the interface. Compiles unchanged.
 - [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
@@ -2564,6 +2567,13 @@ read that pages on from that head can return them again. The explicit bounds, di
 On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
 has no transaction.
 
+On `SpringMongoEventStore` and `ReactorMongoEventStore`, a DCB `read` throws `IllegalStateException` before it reads
+when the template's database factory reports a transaction in force, and no Spring transaction is bound to that
+factory. That's a template on a factory that `withSession` bound to a session, after you started a transaction on that
+session yourself. The store can't tell which transaction the read runs in, so it can't tell whether its token may be
+used outside that transaction. Build the store on a template whose factory isn't bound to a session, and start the
+transaction with a Spring transaction manager.
+
 On every MongoDB store, a DCB `read`, `exists` or `count` in a transaction of yours throws `IllegalStateException` unless
 the transaction reads from the primary with read concern `snapshot`. Through a mongos it also needs write concern
 `majority`. Read concern `snapshot` is the only one for which MongoDB promises that a transaction reads every collection
@@ -2993,6 +3003,54 @@ transaction manager has the options below. A service without synchronous subscri
   transaction of its own, or move the call outside your transaction.
 - If you relied on a handler running after the append with no transaction, move that handler to an asynchronous
   subscription, or drop `synchronousSubscriptions(..)` from the service.
+
+## A DCB event store implements DcbSynchronousDispatchTransaction for synchronous subscriptions
+
+A DCB application service with synchronous subscriptions throws `IllegalStateException` before it reads, unless the
+event store you gave it implements `DcbSynchronousDispatchTransaction`. The service asks that interface whether the
+transaction the command runs in can roll the append back, as the section above describes. `MongoEventStore`,
+`SpringMongoEventStore`, `ReactorMongoEventStore` and `InMemoryEventStore` implement it. It applies to the blocking and
+the reactive `GenericDcbApplicationService`, and so to the snapshot deciders and to the Spring Boot starters' DCB
+services.
+
+### Who is affected
+
+You use a DCB application service with synchronous subscriptions over a `DcbEventStore` of your own, or over a
+decorator around one of the stores above, for example one that records metrics or tracing. In 0.34.0 such a service
+dispatched over any store, so a handler that threw could leave the append stored. A service without synchronous
+subscriptions doesn't check the store.
+
+### What to do
+
+Implement the interface for your blocking store, `org.occurrent.eventstore.api.dcb.DcbSynchronousDispatchTransaction`.
+A decorator forwards both methods to the store it wraps:
+
+```java
+public class TracingDcbEventStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
+    private final DcbEventStore delegate; // a MongoDB store, which implements the interface
+
+    @Override
+    public @Nullable Object transactionInForce() {
+        return ((DcbSynchronousDispatchTransaction) delegate).transactionInForce();
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
+        ((DcbSynchronousDispatchTransaction) delegate).requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor);
+    }
+
+    // the DcbEventStore methods, which trace and call the delegate
+}
+```
+
+For a reactive store, implement `org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction` the same
+way. Its `transactionInForce()` returns `Mono<Optional<Object>>`, and its
+`requireTransactionForSynchronousDispatch(boolean, Optional<Object>)` returns `Mono<Void>`.
+
+A store of your own with no transactions to check returns `null` from `transactionInForce()`, or an empty `Optional`
+on the reactive interface, and accepts every call to `requireTransactionForSynchronousDispatch`, as
+`InMemoryEventStore` does. Do that only when a handler that throws can't leave the append stored, or when you accept
+that it can.
 
 ## A failure after the write doesn't run the command again
 

@@ -24,16 +24,18 @@ import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
- * The blocking {@link InMemoryEventStore} as a reactive DCB event store. It doesn't ask the service for a transaction
- * the executor opened, so a synchronous subscription runs on it in any scope.
+ * The blocking {@link InMemoryEventStore} as a reactive DCB event store. It implements {@link DcbSynchronousDispatchTransaction}
+ * with no check, so it doesn't ask the service for a transaction the executor opened and a synchronous subscription runs on it in any scope.
  */
-record ReactiveEventStore(InMemoryEventStore delegate) implements DcbEventStore, DcbAppendConfirmation {
+record ReactiveEventStore(InMemoryEventStore delegate) implements DcbEventStore, DcbAppendConfirmation, DcbSynchronousDispatchTransaction {
     @Override
     public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
         return Mono.fromSupplier(() -> delegate.read(criteria, options));
@@ -52,5 +54,15 @@ record ReactiveEventStore(InMemoryEventStore delegate) implements DcbEventStore,
     @Override
     public Mono<Boolean> isConfirmed(DcbAppendResult result) {
         return Mono.fromSupplier(() -> delegate.isConfirmed(result));
+    }
+
+    @Override
+    public Mono<Optional<Object>> transactionInForce() {
+        return Mono.just(Optional.empty());
+    }
+
+    @Override
+    public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+        return Mono.empty();
     }
 }

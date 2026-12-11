@@ -27,7 +27,6 @@ import org.occurrent.application.service.dcb.TagGenerator;
 import org.occurrent.application.service.internal.FailureAfterWrite;
 import org.occurrent.application.service.internal.WrittenEventTypes;
 import org.occurrent.eventstore.api.dcb.*;
-import org.occurrent.eventstore.api.dcb.internal.DcbSynchronousDispatchTransaction;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.retry.RetryStrategy.Retry;
 
@@ -169,6 +168,8 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
     private Written<E> executeAdmitted(DcbCriteria criteria, DcbExecuteOptions<E> options, Function<List<E>, List<E>> functionThatCallsDomainModel,
                                        SynchronousEventDispatcher.WriteCheck writeCheck) {
         boolean dispatchSynchronously = synchronousEventDispatcher != null && synchronousEventDispatcher.hasSubscriptions();
+        // Before the retry and the read, so a refused store reads and writes nothing
+        @Nullable DcbSynchronousDispatchTransaction dispatchTransaction = dispatchSynchronously ? synchronousDispatchTransaction() : null;
         @Nullable DcbReadOptions readOptions = readOptions(options);
         boolean versionsRequested = options.versionsRequested();
 
@@ -237,12 +238,12 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                 return new Attempt<>(Optional.empty(), List.of());
             }
             try {
-                if (dispatchSynchronously) {
+                if (dispatchTransaction != null) {
                     // A failure of the domain function goes through the executor unless the executor reports a transaction both
                     // before and inside the action and didn't open it
                     boolean transactionalBefore = transactionExecutor.isTransactional();
                     // So the store's check can tell a transaction the executor opened from a caller's it left in force
-                    Object storeTransactionBefore = eventStore instanceof DcbSynchronousDispatchTransaction transaction ? transaction.transactionInForce() : null;
+                    Object storeTransactionBefore = dispatchTransaction.transactionInForce();
                     Attempt<Optional<DcbAppendResult>, List<E>> attempt = transactionExecutor.inTransactionTellingIfOpened(scope -> {
                         if (failureAfterWrite.isHeld()) {
                             // Before the read, so a run after the stand-in doesn't run the domain function again
@@ -253,9 +254,7 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
                         final Optional<Decision<E>> decision;
                         try {
                             // Before the read, so a refusal reserves no positions
-                            if (eventStore instanceof DcbSynchronousDispatchTransaction transaction) {
-                                transaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), storeTransactionBefore);
-                            }
+                            dispatchTransaction.requireTransactionForSynchronousDispatch(scope.openedTransaction(), storeTransactionBefore);
                             decision = readAndDecide.apply(scope);
                         } catch (Throwable failure) {
                             // Throwable, since a domain function in Kotlin can throw a checked exception
@@ -289,6 +288,16 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
         failureAfterWrite.rethrowIfHeld();
 
         return new Written<>(result.v1, result.v2);
+    }
+
+    // The store object the service was given, so a wrapper that doesn't forward the check is refused
+    private DcbSynchronousDispatchTransaction synchronousDispatchTransaction() {
+        if (eventStore instanceof DcbSynchronousDispatchTransaction transaction) {
+            return transaction;
+        }
+        throw new IllegalStateException("A DCB application service dispatches to synchronous subscriptions only over an event store that implements "
+                + DcbSynchronousDispatchTransaction.class.getName() + ", and " + eventStore.getClass().getName() + " doesn't. "
+                + "A store that wraps another implements it and forwards both methods to the store it wraps.");
     }
 
     @Override
@@ -442,6 +451,10 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
          * re-reads the just-appended global-position block (enriched with positions) and dispatches to it synchronously
          * before {@code execute} returns. Adds one read per append while at least one synchronous subscription is
          * registered. It is not free.
+         * <p>
+         * While a synchronous subscription is registered, {@code execute} throws {@link IllegalStateException} before it
+         * reads unless the event store the service was given implements {@link DcbSynchronousDispatchTransaction}. A
+         * store that wraps another implements it and forwards both methods to the store it wraps.
          */
         public Builder<E> synchronousSubscriptions(SynchronousEventDispatcher synchronousEventDispatcher) {
             this.synchronousEventDispatcher = Objects.requireNonNull(synchronousEventDispatcher, "synchronousEventDispatcher cannot be null");

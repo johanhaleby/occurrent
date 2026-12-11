@@ -77,7 +77,7 @@ import static org.occurrent.inmemory.filtermatching.FilterMatcher.matchesFilter;
  * when the store first increments it and again after {@link #deleteAll()}, and no marker has unstamped increments.
  */
 @NullMarked
-public class InMemoryEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class InMemoryEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
 
     // The one stripe of a type marker this store writes. It derives every stripe key a condition reads, so the versions it reports mean the same as on the MongoDB stores.
     private static final int TYPE_MARKER_STRIPE = 0;
@@ -425,6 +425,22 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
                     .filter(event -> position(event) >= appendResult.firstSequencePosition() && position(event) <= appendResult.lastSequencePosition())
                     .anyMatch(event -> appendIdValue.equals(event.getExtension(OccurrentCloudEventExtension.APPEND_ID)));
         }
+    }
+
+    /**
+     * Returns {@code null}, since the in-memory store has no transactions.
+     */
+    @Override
+    public @Nullable Object transactionInForce() {
+        return null;
+    }
+
+    /**
+     * Accepts every call, so a DCB application service dispatches to synchronous subscriptions over this store in any
+     * scope, as it did in 0.34.0.
+     */
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
     }
 
     private static List<CloudEvent> applySelection(List<CloudEvent> ascendingMatches, DcbReadOptions options) {

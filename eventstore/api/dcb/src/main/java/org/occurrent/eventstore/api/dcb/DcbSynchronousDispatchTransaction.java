@@ -14,16 +14,20 @@
  * limitations under the License.
  */
 
-package org.occurrent.eventstore.api.dcb.internal;
+package org.occurrent.eventstore.api.dcb;
 
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import org.occurrent.eventstore.api.dcb.DcbEventStore;
 
 /**
- * Internal, not part of the public API. Implemented by a {@link DcbEventStore} whose DCB append can be dispatched to
- * synchronous subscriptions only inside a transaction the application service's transaction executor opened. A store
- * that doesn't implement it lets the application service append and dispatch in any scope.
+ * Implemented by a {@link DcbEventStore} that a DCB application service can dispatch to synchronous subscriptions
+ * over. The service refuses synchronous dispatch over a store that doesn't implement it, with an
+ * {@link IllegalStateException} before it reads.
+ * <p>
+ * The service checks the store object it was given. A store that wraps another, for metrics or tracing, implements
+ * this interface and forwards both methods to the store it wraps. A store with nothing to check, such as the in-memory
+ * store, returns {@code null} from {@link #transactionInForce()} and accepts every call to
+ * {@link #requireTransactionForSynchronousDispatch(boolean, Object)}.
  */
 @NullMarked
 public interface DcbSynchronousDispatchTransaction {

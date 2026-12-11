@@ -48,7 +48,7 @@ import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
 import org.occurrent.eventstore.api.dcb.reactor.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.reactor.internal.DcbCatchupReads;
-import org.occurrent.eventstore.api.dcb.reactor.internal.DcbSynchronousDispatchTransaction;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
 import org.occurrent.eventstore.api.internal.PositionBackfillValidator;
@@ -354,7 +354,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         requireNonNull(options, "Read options cannot be null");
         // With no transaction bound before the read, one the template bound for its first command is the one it read in.
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
-        Mono<Optional<DcbTokenProvenance.Generation>> callerTransaction = callerTransactionSession().map(this::readableTransaction).map(Optional::of).defaultIfEmpty(Optional.empty());
+        // Empty only when no transaction is in force for the session the template's commands run in, so a token marked as
+        // read outside a transaction really was read outside one
+        Mono<Optional<DcbTokenProvenance.Generation>> callerTransaction = callerTransactionSession().map(this::readableTransaction).map(Optional::of).defaultIfEmpty(Optional.empty())
+                .doOnNext(found -> DcbTokenProvenance.requireIdentifiedTransaction(found.isPresent(), mongoTemplate.getMongoDatabaseFactory().isTransactionActive()));
         return callerTransaction.flatMap(before -> (options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options))
                 .flatMap(stream -> callerTransaction.map(after -> DcbTokenProvenance.stamped(stream, readOutsideATransaction, before.orElse(null), after.orElse(null)))));
     }

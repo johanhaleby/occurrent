@@ -33,6 +33,7 @@ import org.occurrent.eventstore.api.AppendId;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.reactor.DcbAppendConfirmation;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import reactor.core.publisher.Mono;
 import org.occurrent.eventstore.api.dcb.DcbMarkerVersions.MarkerVersion;
 
@@ -620,7 +621,7 @@ class GenericDcbApplicationServiceMarkerVersionsTest {
     /**
      * Reports the versions it was given on a read and on an append, whatever the read asked for.
      */
-    private static class ScriptedStore implements DcbEventStore {
+    private static class ScriptedStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
         final List<Optional<DcbReadOptions>> readOptions = new ArrayList<>();
         final DcbAppendResult appended;
         final DcbSnapshotInvalidException refusal = new DcbSnapshotInvalidException(CRITERIA, versions("epoch-1", 2), "refused (test double)");
@@ -674,6 +675,16 @@ class GenericDcbApplicationServiceMarkerVersionsTest {
         public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
             appendCalls++;
             return Mono.just(appended);
+        }
+
+        @Override
+        public Mono<Optional<Object>> transactionInForce() {
+            return Mono.just(Optional.empty());
+        }
+
+        @Override
+        public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+            return Mono.empty();
         }
     }
 

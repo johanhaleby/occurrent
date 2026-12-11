@@ -626,7 +626,7 @@ class GenericDcbApplicationServiceMarkerVersionsTest {
     /**
      * Reports the versions it was given on a read and on an append, whatever the read asked for.
      */
-    private static class ScriptedStore implements DcbEventStore {
+    private static class ScriptedStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
         final List<Optional<DcbReadOptions>> readOptions = new ArrayList<>();
         final DcbAppendResult appended;
         final DcbSnapshotInvalidException refusal = new DcbSnapshotInvalidException(CRITERIA, versions("epoch-1", 2), "refused (test double)");
@@ -680,6 +680,15 @@ class GenericDcbApplicationServiceMarkerVersionsTest {
         public DcbAppendResult append(List<CloudEvent> events, DcbAppendCondition condition) {
             appendCalls++;
             return appended;
+        }
+
+        @Override
+        public Object transactionInForce() {
+            return null;
+        }
+
+        @Override
+        public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, Object inForceBeforeExecutor) {
         }
     }
 
