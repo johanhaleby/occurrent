@@ -174,6 +174,34 @@ class ReactorMongoEventStoreDcbPreparedNamespaceTest {
         assertThat(documentsHeldBy(client.getDatabase(databaseB))).as("Documents in the second database").isZero();
     }
 
+    @Test
+    void leaves_the_head_and_the_position_counter_as_they_were_when_an_append_is_refused_because_the_template_redirects_only_the_event_collection_to_another_database() {
+        assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(EVENTS);
+    }
+
+    @Test
+    void leaves_the_head_and_the_position_counter_as_they_were_when_an_append_is_refused_because_the_template_redirects_only_the_markers_to_another_database() {
+        assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(DcbMarkerModel.checkpointCollectionName(EVENTS));
+    }
+
+    private void assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(String redirectedCollection) {
+        storeOfTheFirstDatabase.append(List.of(taggedEventWithId("first", DEPOSITED, ACCOUNT))).block(TIMEOUT);
+        long headBefore = store.currentPosition().block(TIMEOUT);
+        Document counterBefore = positionCounter();
+        template.redirect(Set.of(redirectedCollection));
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(".prepareCollection returns");
+
+        assertThat(store.currentPosition().block(TIMEOUT)).as("The reported head after the refused append").isEqualTo(headBefore);
+        assertThat(positionCounter()).as("The position counter document after the refused append").isEqualTo(counterBefore);
+    }
+
+    private Document positionCounter() {
+        return Mono.from(client.getDatabase(databaseA).getCollection(DcbMarkerModel.positionCollectionName(EVENTS)).find().first()).block(TIMEOUT);
+    }
+
     private void assertNoEventIsHeldByEitherDatabase() {
         assertThat(Mono.from(client.getDatabase(databaseA).getCollection(EVENTS).countDocuments()).block(TIMEOUT)).as("Events in the first database").isZero();
         assertThat(Mono.from(client.getDatabase(databaseB).getCollection(EVENTS).countDocuments()).block(TIMEOUT)).as("Events in the second database").isZero();

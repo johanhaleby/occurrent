@@ -170,6 +170,34 @@ class SpringMongoEventStoreDcbPreparedNamespaceTest {
         assertThat(documentsHeldBy(client.getDatabase(databaseB))).as("Documents in the second database").isZero();
     }
 
+    @Test
+    void leaves_the_head_and_the_position_counter_as_they_were_when_an_append_is_refused_because_the_template_redirects_only_the_event_collection_to_another_database() {
+        assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(EVENTS);
+    }
+
+    @Test
+    void leaves_the_head_and_the_position_counter_as_they_were_when_an_append_is_refused_because_the_template_redirects_only_the_markers_to_another_database() {
+        assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(DcbMarkerModel.checkpointCollectionName(EVENTS));
+    }
+
+    private void assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(String redirectedCollection) {
+        storeOfTheFirstDatabase.append(List.of(taggedEventWithId("first", DEPOSITED, ACCOUNT)));
+        long headBefore = store.currentPosition();
+        Document counterBefore = positionCounter();
+        template.redirect(Set.of(redirectedCollection));
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(".prepareCollection returns");
+
+        assertThat(store.currentPosition()).as("The reported head after the refused append").isEqualTo(headBefore);
+        assertThat(positionCounter()).as("The position counter document after the refused append").isEqualTo(counterBefore);
+    }
+
+    private Document positionCounter() {
+        return client.getDatabase(databaseA).getCollection(DcbMarkerModel.positionCollectionName(EVENTS)).find().first();
+    }
+
     private void assertNoEventIsHeldByEitherDatabase() {
         assertThat(client.getDatabase(databaseA).getCollection(EVENTS).countDocuments()).as("Events in the first database").isZero();
         assertThat(client.getDatabase(databaseB).getCollection(EVENTS).countDocuments()).as("Events in the second database").isZero();

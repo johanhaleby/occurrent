@@ -111,6 +111,7 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -605,7 +606,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 clientSession -> Mono.defer(() -> {
                     clientSession.startTransaction(markerVersionsTransactionOptions);
                     return readMarkerVersionsWith(new OneDatabase(database, clientSession), criteria, options);
-                }).onErrorMap(e -> e instanceof RuntimeException && !(e instanceof DcbSnapshotInvalidException || e instanceof PreparedInAnotherNamespace), e -> new MarkerVersionsReadFailure("read", e))
+                }).onErrorMap(e -> e instanceof RuntimeException && !(e instanceof DcbSnapshotInvalidException || e instanceof NotTheStoresCollection), e -> new MarkerVersionsReadFailure("read", e))
                         // A failed commit leaves the session in the committed state, so closing it sends no abort
                         .flatMap(eventStream -> Mono.from(clientSession.commitTransaction())
                                 .onErrorMap(RuntimeException.class, e -> new MarkerVersionsReadFailure("commit", e))
@@ -793,8 +794,12 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Throwable translated(RuntimeException e) {
-        if (e instanceof PreparedInAnotherNamespace) {
+        if (e instanceof NotTheStoresCollection) {
             return e;
+        }
+        NotTheStoresCollection ofAnotherClient = NotTheStoresCollection.ofAnotherClient(mongoTemplate, e);
+        if (ofAnotherClient != null) {
+            return ofAnotherClient;
         }
         RuntimeException translated = mongoTemplate.getMongoDatabaseFactory().getExceptionTranslator().translateExceptionIfPossible(e);
         return translated == null ? e : translated;
@@ -807,25 +812,40 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // Every collection a command runs on comes from collection(name), prepared as the template prepares its collections.
     private final class OneDatabase {
         private final MongoDatabase database;
-        // Null only for a read that couldn't start a session
+        // Null only for a read that couldn't start a session, and for the collections of an append before it takes one
         private final @Nullable ClientSession session;
+        // Each collection prepared once, by the first command that takes it, and shared by the same database in another session
+        private final Map<String, MongoCollection<Document>> prepared;
 
         private OneDatabase(MongoDatabase database, @Nullable ClientSession session) {
+            this(database, session, new ConcurrentHashMap<>());
+        }
+
+        private OneDatabase(MongoDatabase database, @Nullable ClientSession session, Map<String, MongoCollection<Document>> prepared) {
             this.database = database;
             this.session = session;
+            this.prepared = prepared;
+        }
+
+        // This database and the collections prepared for it, with the commands in another session
+        OneDatabase inSession(ClientSession otherSession) {
+            return new OneDatabase(database, otherSession, prepared);
         }
 
         // Prepared as the template's prepareCollection prepares it, which by default only sets the template's read
         // preference. Inside a transaction the driver takes the read preference, read concern and write concern from the
         // transaction instead. A token names this database and the configured event collection, so a hook that moves the
         // collection to another namespace gets refused instead of running under a token that names the configured one.
+        // A command with a session passes it, so the driver refuses a collection of another client.
         MongoCollection<Document> collection(String collectionName) {
-            MongoCollection<Document> prepared = preparedAsTheTemplate(database.getCollection(collectionName));
-            MongoNamespace expected = new MongoNamespace(database.getName(), collectionName);
-            if (!expected.equals(prepared.getNamespace())) {
-                throw new PreparedInAnotherNamespace(mongoTemplate, expected, prepared.getNamespace());
-            }
-            return prepared;
+            return prepared.computeIfAbsent(collectionName, name -> {
+                MongoCollection<Document> collection = preparedAsTheTemplate(database.getCollection(name));
+                MongoNamespace expected = new MongoNamespace(database.getName(), name);
+                if (!expected.equals(collection.getNamespace())) {
+                    throw new NotTheStoresCollection(mongoTemplate, expected, collection.getNamespace());
+                }
+                return collection;
+            });
         }
 
         // What an append here compares a token with
@@ -952,7 +972,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
         return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(boundedWhenUnlimited(database.collection(eventStoreCollectionName))
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
-                        .find(filter).projection(Projections.include(ID)).limit(1).first())))
+                        .find(requireNonNull(database.session), filter).projection(Projections.include(ID)).limit(1).first())))
                 .hasElement()
                 .onErrorResume(e -> {
                     LOGGER.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
@@ -1071,10 +1091,12 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // Before the reservation, so a token this append can't use costs no positions, and again in the transaction it
             // writes in, before it writes. A token read in a caller's transaction can only be used in that transaction.
             // Every command of the append runs on one database, and a token read on another database, or through another
-            // client, is refused before the first.
-            return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().flatMap(database -> reservePositions(database, eventCount, condition).flatMap(firstPosition -> {
+            // client, is refused before the first. Neither does a prepareCollection that moves one of the append's collections
+            // cost positions, since all three are prepared and checked before the reservation and every command of the
+            // append takes them from there.
+            return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().map(this::appendCollections).flatMap(database -> reservePositions(database, eventCount, condition).flatMap(firstPosition -> {
                 long lastPosition = firstPosition + eventCount - 1;
-                Mono<DcbAppendResult> append = sessionInTransaction().map(session -> new OneDatabase(database, session)).flatMap(inTransaction -> requireUsableToken(condition, inTransaction).then(currentStreamVersion(streamId, inTransaction)).flatMap(currentStreamVersion -> {
+                Mono<DcbAppendResult> append = sessionInTransaction().map(database::inSession).flatMap(inTransaction -> requireUsableToken(condition, inTransaction).then(currentStreamVersion(streamId, inTransaction)).flatMap(currentStreamVersion -> {
                             final Mono<Map<String, Document>> conditionAndMarkers;
                             if (condition != null) {
                                 conditionAndMarkers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe, inTransaction);
@@ -1106,12 +1128,12 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // Its events are queried in a read-only snapshot transaction of the store's own instead, on a session no
     // synchronization binds, and the answer counts only when that snapshot holds the markers the append read. Anything
     // else refuses (ADR 175).
-    private Mono<Boolean> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent, MongoDatabase database) {
+    private Mono<Boolean> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent, OneDatabase database) {
         return Mono.usingWhen(
                         mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
                         snapshotSession -> Mono.defer(() -> {
                             snapshotSession.startTransaction(markerVersionsTransactionOptions);
-                            OneDatabase inSnapshotSession = new OneDatabase(database, snapshotSession);
+                            OneDatabase inSnapshotSession = database.inSession(snapshotSession);
                             // Every step below emits a value, so defaultIfEmpty refuses only if one stops doing so
                             return queryMarkers(criteria, inSnapshotSession)
                                     .flatMap(markers -> DcbAppendConditionCheck.snapshotHoldsTheAppendsRead(current, DcbMarkerVersionsDocuments.observe(current.keySet(), markers))
@@ -1123,7 +1145,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         snapshotSession -> Mono.fromRunnable(snapshotSession::close),
                         (snapshotSession, error) -> Mono.fromRunnable(snapshotSession::close),
                         snapshotSession -> Mono.fromRunnable(snapshotSession::close))
-                .onErrorResume(RuntimeException.class, e -> Mono.just(appendCheckFailed(e)))
+                // The refusal passes through, so an application doesn't retry it as a conflict
+                .onErrorResume(e -> e instanceof RuntimeException && !(e instanceof NotTheStoresCollection), e -> Mono.just(appendCheckFailed((RuntimeException) e)))
                 .defaultIfEmpty(true);
     }
 
@@ -1157,7 +1180,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         Mono<Boolean> queriedInTheAppendsTransaction = scope == Scope.SNAPSHOT_THROUGH_MONGOS ? callerTransactionReadsAtOnePointInTime() : Mono.just(true);
                         yield queriedInTheAppendsTransaction.flatMap(inTheAppendsTransaction -> inTheAppendsTransaction
                                 ? database.exists(matchingEvent, eventStoreCollectionName)
-                                : conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent, database.database));
+                                : conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent, database));
                     }
                 };
             });
@@ -1221,18 +1244,27 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Mono<Long> reservePositions(int eventCount) {
-        return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().flatMap(database -> reservePositions(database, eventCount, null));
+        return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().flatMap(database -> reservePositions(new OneDatabase(database, null), eventCount, null));
+    }
+
+    // The counter, the markers and the events, each prepared and checked once for every command of one append
+    private OneDatabase appendCollections(MongoDatabase database) {
+        OneDatabase append = new OneDatabase(database, null);
+        for (String collectionName : List.of(dcbPositionCollectionName, dcbCheckpointCollectionName, eventStoreCollectionName)) {
+            append.collection(collectionName);
+        }
+        return append;
     }
 
     // A token the condition holds is checked first, in the reservation's session, so a token this append can't use costs
     // no positions
-    private Mono<Long> reservePositions(MongoDatabase database, int eventCount, @Nullable DcbAppendCondition condition) {
+    private Mono<Long> reservePositions(OneDatabase database, int eventCount, @Nullable DcbAppendCondition condition) {
         // In a session of the store's own. Through mongoTemplate the update would join a transaction in the subscriber
         // context, and through the factory of a template from withSession it would join the caller's session. It waits
         // for majority, see DcbMarkerModel.reservationWriteConcern.
         return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
                         session -> {
-                            OneDatabase reservation = new OneDatabase(database, session);
+                            OneDatabase reservation = database.inSession(session);
                             return requireUsableToken(condition, reservation).then(Mono.defer(() -> Mono.from(reservationCollection(reservation.collection(dcbPositionCollectionName)).findOneAndUpdate(session,
                                     Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                     Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
@@ -1430,7 +1462,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private Mono<Long> positionInSessionOfItsOwn() {
         return onDatabaseInSessionOfItsOwn(database -> Mono.from(boundedWhenUnlimited(database.collection(dcbPositionCollectionName))
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
-                        .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
+                        .find(requireNonNull(database.session), Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
                 .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
                 .defaultIfEmpty(0L)
                 .onErrorMap(RuntimeException.class, this::translated);
@@ -2166,11 +2198,24 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         });
     }
 
-    // Its own type so the template's exception translation passes it through unchanged
-    private static final class PreparedInAnotherNamespace extends IllegalStateException {
-        PreparedInAnotherNamespace(ReactiveMongoTemplate template, MongoNamespace expected, MongoNamespace prepared) {
+    // Its own type so the template's exception translation passes it through unchanged, and no fallback or conflict
+    // check takes it for a failed command
+    private static final class NotTheStoresCollection extends IllegalStateException {
+        // The assertion the driver fails a command with when its session comes from another client than its collection
+        // (ClientSessionHelper.withClientSession, 5.8.0)
+        private static final String SESSION_OF_ANOTHER_CLIENT = "state should be: ClientSession from same MongoClient";
+
+        NotTheStoresCollection(ReactiveMongoTemplate template, MongoNamespace expected, MongoNamespace prepared) {
             super(template.getClass().getName() + ".prepareCollection returns " + expected + " as " + prepared
                   + ", and a DCB command must run on the database and collection its consistency token names. Route to another database with a ReactiveMongoDatabaseFactory instead.");
+        }
+
+        private NotTheStoresCollection(ReactiveMongoTemplate template, IllegalStateException driverRefusal) {
+            super(template.getClass().getName() + " gives a DCB command a collection of another MongoClient than the session it runs in, and a DCB command must run through the client its consistency token names. Route to another client with a ReactiveMongoDatabaseFactory instead.", driverRefusal);
+        }
+
+        static @Nullable NotTheStoresCollection ofAnotherClient(ReactiveMongoTemplate template, RuntimeException e) {
+            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
         }
     }
 }
