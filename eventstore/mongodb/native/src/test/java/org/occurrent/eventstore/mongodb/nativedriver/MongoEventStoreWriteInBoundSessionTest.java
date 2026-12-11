@@ -17,7 +17,10 @@
 package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -41,6 +44,7 @@ import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.tck.ConformanceEvents.event;
@@ -191,6 +195,26 @@ class MongoEventStoreWriteInBoundSessionTest {
         }
 
         assertThat(idsOf(eventStore.read(STREAM_ID).events())).as("events in the stream after the transaction was committed").containsExactly("stored", "new-1", "new-2", "new-3");
+    }
+
+    @Test
+    void a_write_in_a_bound_session_with_no_transaction_and_a_secondary_preferred_default_transaction_read_preference_stores_its_events() {
+        ClientSessionOptions secondaryPreferredByDefault = ClientSessionOptions.builder()
+                .defaultTransactionOptions(TransactionOptions.builder().readPreference(ReadPreference.secondaryPreferred()).build())
+                .build();
+
+        try (ClientSession session = mongoClient.startSession(secondaryPreferredByDefault)) {
+            ClientSessionHolder.set(session);
+            try {
+                assertThatCode(() -> eventStore.write(STREAM_ID, List.of(event("new-1", "Happened"), event("new-2", "Happened"))))
+                        .as("the write in a session whose default transaction read preference is secondaryPreferred")
+                        .doesNotThrowAnyException();
+            } finally {
+                ClientSessionHolder.remove();
+            }
+        }
+
+        assertThat(idsOf(eventStore.read(STREAM_ID).events())).as("events a read with no session bound sees").containsExactly("stored", "new-1", "new-2");
     }
 
     private <T> T inBoundSessionWithNoTransaction(Function<ClientSession, T> body) {

@@ -531,7 +531,7 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
-    void refuses_an_append_on_subscription_when_the_templates_session_bound_template_is_not_a_reactive_mongo_template_and_writes_no_event() {
+    void appends_and_stores_the_event_when_the_templates_session_bound_template_is_not_a_reactive_mongo_template() {
         ReactiveMongoTemplate hidingItsSessionTemplate = new ReactiveMongoTemplate(databaseFactory) {
             @Override
             public ReactiveMongoOperations withSession(ClientSession session) {
@@ -548,11 +548,10 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
         ReactorMongoEventStore storeOnHidingTemplate = new ReactorMongoEventStore(hidingItsSessionTemplate, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
         hidingItsSessionTemplate.setSessionSynchronization(SessionSynchronization.NEVER);
 
-        assertThatThrownBy(() -> storeOnHidingTemplate.append(List.of(taggedEventWithId("hidden", DEPOSITED, ACCOUNT_A))).block(TIMEOUT))
-                .as("The commands can't be kept in the session the store checked through a template that isn't a ReactiveMongoTemplate")
-                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("not a ReactiveMongoTemplate");
+        Throwable failure = catchThrowable(() -> storeOnHidingTemplate.append(List.of(taggedEventWithId("hidden", DEPOSITED, ACCOUNT_A))).block(TIMEOUT));
 
-        assertThat(count(DcbCriteria.all())).as("A refused append stores nothing").isZero();
+        assertThat(failure).as("what the append failed with").isNull();
+        assertThat(idsOf(read(DcbCriteria.all()).events())).as("The store runs its commands on the database, so a wrapped session template changes nothing").containsExactly("hidden");
     }
 
     @Test

@@ -44,9 +44,11 @@ import java.util.Objects;
  * <p>
  * The client object stands in for the deployment, and it can't tell two deployments apart on its own. A client
  * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
- * identity, so the append accepts the token. A Spring store takes the database name from its database factory on each
- * call, when a read returns its token and when an append checks it, so a factory that routes to another database between the two
- * makes the append refuse the token. A token built by hand through this class holds whatever namespace and client it's given.
+ * identity, so the append accepts the token. A Spring store asks its database factory for the database once when a DCB
+ * read starts and once when a DCB append starts. Every command of that read or append goes to that database, and the
+ * token holds its name. When the factory answers another database for the append than for the read, the append refuses
+ * the token before it writes anything. A token built by hand through this class holds whatever namespace and client
+ * it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {

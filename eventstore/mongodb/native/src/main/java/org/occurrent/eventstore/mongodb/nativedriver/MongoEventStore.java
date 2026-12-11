@@ -69,6 +69,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -122,6 +123,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final MongoClient mongoClient;
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
+    private final TransactionOptions boundSessionTransactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
@@ -171,6 +173,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         this.dcbPositionCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventCollectionName));
         this.dcbCheckpointCollection = database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollectionName));
         transactionOptions = config.transactionOptions;
+        // A transaction reads only on the primary, and a bound session's own defaults can name another read preference.
+        // 0.34.0 wrote in such a session without a transaction, so the store's configuration decides, and the primary
+        // when it sets no read preference.
+        boundSessionTransactionOptions = transactionOptions.getReadPreference() == null
+                ? TransactionOptions.merge(transactionOptions, TransactionOptions.builder().readPreference(ReadPreference.primary()).build())
+                : transactionOptions;
         this.timeRepresentation = config.timeRepresentation;
         this.queryOptions = config.queryOptions;
         this.eventStoreCapabilities = config.eventStoreCapabilities;
@@ -353,16 +361,16 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         // A bound session with no transaction gets one for this write alone, committed before the write returns, so a
         // batch whose later insert fails stores none of its events
-        Function<ClientSession, WriteResult> writeInTransaction = clientSession -> {
-            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
+        BiFunction<ClientSession, TransactionOptions, WriteResult> writeInTransaction = (clientSession, options) -> {
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), options);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         };
         Supplier<WriteResult> writeEvents = () -> {
             if (ambientSession != null) {
-                return writeInTransaction.apply(ambientSession);
+                return writeInTransaction.apply(ambientSession, boundSessionTransactionOptions);
             }
             try (ClientSession clientSession = mongoClient.startSession()) {
-                return writeInTransaction.apply(clientSession);
+                return writeInTransaction.apply(clientSession, transactionOptions);
             }
         };
 

@@ -2561,9 +2561,10 @@ A second store over the same client accepts the token.
 
 The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
 between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
-such a switch. A Spring store takes the database name from its database factory on each call, when a read returns its token and
-when an append checks it. A factory that routes to another database between the read and the append makes the append
-throw `IllegalArgumentException`, the same as a token from a store on another database.
+such a switch. A Spring store asks its database factory for the database once when a DCB read starts and once when a DCB
+append starts. Every command of that read or append goes to that database, and the token holds its name. When the factory
+answers another database for the append than for the read, the append throws `IllegalArgumentException` before it
+writes anything, the same as a token from a store on another database.
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
 committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of

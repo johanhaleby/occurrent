@@ -24,6 +24,7 @@ import com.mongodb.WriteConcern;
 import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
+import com.mongodb.reactivestreams.client.MongoDatabase;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
@@ -40,8 +41,8 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.mongodb.ReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
-import org.springframework.data.mongodb.core.ReactiveCollectionCallback;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
 import org.springframework.transaction.TransactionDefinition;
@@ -466,9 +467,9 @@ class ReactorMongoEventStoreDcbTest {
      * counts how many inserts it was asked for.
      */
     private ReactorMongoEventStore storeThatFailsFirstInsert(AtomicInteger inserts) {
-        // Reuse the client and database this test class already connected to, so the failing template and the
+        // Reuse the client and database this test class already connected to, so the failing database and the
         // caller-owned transaction genuinely share one database.
-        ReactiveMongoTemplate failingTemplate = failingFirstInsert(new ReactiveMongoTemplate(mongoClient, databaseName), inserts);
+        ReactiveMongoTemplate failingTemplate = new ReactiveMongoTemplate(failingFirstInsert(inserts));
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -478,29 +479,17 @@ class ReactorMongoEventStoreDcbTest {
         return new ReactorMongoEventStore(failingTemplate, config);
     }
 
-    // The append inserts its events with the driver through the session-bound copy of the template, so the copy fails the same way
-    private static ReactiveMongoTemplate failingFirstInsert(ReactiveMongoTemplate base, AtomicInteger inserts) {
-        return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
+    // The append inserts its events with the driver on the database the factory hands out, so the database fails the same way
+    private ReactiveMongoDatabaseFactory failingFirstInsert(AtomicInteger inserts) {
+        return new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
             @Override
-            public ReactiveMongoTemplate withSession(ClientSession session) {
-                return failingFirstInsertOfTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserts);
-            }
-        };
-    }
-
-    private static ReactiveMongoTemplate failingFirstInsertOfTheSession(ReactiveMongoTemplate base, AtomicInteger inserts) {
-        return new ReactiveMongoTemplate(base.getMongoDatabaseFactory(), base.getConverter()) {
-            @Override
-            public <T> Flux<T> execute(String collectionName, ReactiveCollectionCallback<T> action) {
-                if ("events".equals(collectionName) && inserts.incrementAndGet() == 1) {
-                    return Flux.error(new DuplicateKeyException("Simulated partition stream-version collision"));
-                }
-                return super.execute(collectionName, action);
-            }
-
-            @Override
-            public ReactiveMongoTemplate withSession(ClientSession session) {
-                return failingFirstInsertOfTheSession(new ReactiveMongoTemplate(getMongoDatabaseFactory().withSession(session), getConverter()), inserts);
+            public Mono<MongoDatabase> getMongoDatabase() {
+                return super.getMongoDatabase().map(database -> EventInsertsIntercepted.over(database, insert -> {
+                    if (inserts.incrementAndGet() == 1) {
+                        return Mono.error(new DuplicateKeyException("Simulated partition stream-version collision"));
+                    }
+                    return insert.get();
+                }));
             }
         };
     }
