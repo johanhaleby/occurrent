@@ -65,6 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -215,6 +216,15 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
 
     @Test
     void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        pauseWhileAResumeComparesAPositionThatWaitsOnALock(checkpoint -> StartAt.checkpoint(checkpoint));
+    }
+
+    @Test
+    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        pauseWhileAResumeComparesAPositionThatWaitsOnALock(checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
+    }
+
+    private void pauseWhileAResumeComparesAPositionThatWaitsOnALock(Function<Checkpoint, StartAt> resumeAt) {
         // Given a started subscription at a token of another collection, and a checkpoint that holds the time inside the token
         // and, like application code that waits on a lock, waits on a latch the test holds when a thread that holds the run lock asks it for its string
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
@@ -232,8 +242,8 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         FailPoint.off(mongoClient);
         timeThatWaits.waitOnTheLockFromNowOn();
         try {
-            // When the subscription is resumed at the checkpoint, and is paused again while the reopen compares it with the time it fell back to
-            Subscription resumed = subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(timeThatWaits));
+            // When the subscription is resumed at the position, and is paused again while the reopen compares it with the time it fell back to
+            Subscription resumed = subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAt.apply(timeThatWaits));
             CompletableFuture<Boolean> reopened = CompletableFuture.supplyAsync(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)));
             // Until the checkpoint is asked for its string by the thread that holds the run lock, or the reopen is over without it
             await().atMost(Duration.ofSeconds(15)).until(() -> timeThatWaits.askedWhileTheRunLockWasHeld() || reopened.isDone());

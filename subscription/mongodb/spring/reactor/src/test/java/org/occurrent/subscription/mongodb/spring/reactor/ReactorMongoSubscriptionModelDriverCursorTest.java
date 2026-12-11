@@ -109,6 +109,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static java.time.ZoneOffset.UTC;
 import static java.time.temporal.ChronoUnit.MILLIS;
@@ -756,14 +757,32 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
     @Test
     void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-compares-a-checkpoint-that-waits", checkpoint -> StartAt.checkpoint(checkpoint));
+    }
+
+    @Test
+    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-compares-a-dynamic-position-that-waits", checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
+    }
+
+    @Test
+    void a_pause_returns_while_a_resume_of_a_subscription_that_reads_through_springs_change_stream_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+        useTheChangeStreamOfSpring();
+        pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-through-springs-change-stream-compares-a-dynamic-position-that-waits", checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
+    }
+
+    private void pauseWhileAResumeComparesAPositionThatWaitsOnALock(String subscriptionId, Function<Checkpoint, StartAt> resumeAt) {
         // Given a started subscription at a token of another collection, and a checkpoint that holds the time inside the token
         // and, like application code that waits on a lock, waits on a latch the test holds when a thread that holds the run lock asks it for its string
-        String subscriptionId = "paused-while-a-resume-compares-a-checkpoint-that-waits";
+        AtomicInteger received = new AtomicInteger();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         CountDownLatch theLockTheApplicationWaitsOn = new CountDownLatch(1);
         CheckpointThatWaitsOnALock timeThatWaits = new CheckpointThatWaitsOnALock(OperationTimeLiveStart.format(requireNonNull(MongoCommons.clusterTimeOf(ofAnotherCollection))), theLockTheApplicationWaitsOn);
         assertThat(timeThatWaits).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
-        waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
+        waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> {
+            received.incrementAndGet();
+            return Mono.empty();
+        }));
         // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
         // An error that is neither 280 nor 286, so the reopens fail before they read anything and the position stays the time inside the token
@@ -776,11 +795,13 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         FailPoint.off(mongoClient);
         timeThatWaits.waitOnTheLockFromNowOn();
         try {
-            // When the subscription is resumed at the checkpoint, and is paused again while the reopen compares it with the time it fell back to
-            Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeThatWaits));
-            CompletableFuture<Boolean> reopened = CompletableFuture.supplyAsync(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)).block());
-            // Until the checkpoint is asked for its string by the thread that holds the run lock, or the reopen is over without it
-            await().atMost(15, SECONDS).until(() -> timeThatWaits.askedWhileTheRunLockWasHeld() || reopened.isDone());
+            // When the subscription is resumed at the position, and is paused again while the reopen compares it with the time it fell back to
+            int receivedBeforeTheResume = received.get();
+            // Asynchronous, so the test thread never blocks in a resume that asks the checkpoint for its string under the lock
+            CompletableFuture<Subscription> resumed = CompletableFuture.supplyAsync(() -> subscriptionModel.resumeSubscription(subscriptionId, resumeAt.apply(timeThatWaits)));
+            // Started says only that the change stream was subscribed to, and the reopen compares when the cursor has arrived. The event written before
+            // the pause is delivered again once it has, so the pause waits for the checkpoint to be asked for its string by the thread that holds the run lock, or for that event
+            await().atMost(15, SECONDS).until(() -> timeThatWaits.askedWhileTheRunLockWasHeld() || received.get() > receivedBeforeTheResume);
             CompletableFuture<Void> paused = CompletableFuture.runAsync(() -> subscriptionModel.pauseSubscription(subscriptionId));
 
             // Then the pause returns, and no thread that holds the run lock asked the checkpoint for its string
@@ -814,7 +835,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
         @Override
         public String asString() {
-            if (waitingOnTheLock && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().endsWith("$InternalSubscription") && frame.getMethodName().equals("changeStreamOpened")))) {
+            if (waitingOnTheLock && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> (frame.getClassName().endsWith("$InternalSubscription") && frame.getMethodName().equals("changeStreamOpened")) || (frame.getClassName().endsWith("$Run") && frame.getMethodName().equals("whileOpen"))))) {
                 askedWhileTheRunLockWasHeld = true;
                 try {
                     theLockItWaitsOn.await(30, SECONDS);

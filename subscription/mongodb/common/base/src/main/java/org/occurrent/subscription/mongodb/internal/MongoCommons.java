@@ -1186,14 +1186,16 @@ public class MongoCommons {
      * dynamic one. A model keeps one for each opening, so a loss of history can tell whether the
      * position it lost is the one the stream opened at.
      * <p>
-     * {@code openingTime} is the operation time the change stream opens at, or {@code null} when it opens at a resume
-     * token, at the present, or at a position that doesn't decode. Building an {@code OpenedAt} decodes it, which for a
+     * {@code atThePresent} is whether the change stream opens at the present, as {@link #opensAtThePresent(StartAt)}
+     * answers. {@code openingTime} is the operation time it opens at, or {@code null} when it opens at a resume token,
+     * at the present, or at a position that doesn't decode. Building an {@code OpenedAt} decodes both, which for a
      * custom {@link Checkpoint} calls the caller's {@code asString()}. So a model builds it where it prepares the
-     * change stream, before it takes the lock that {@link #openedWhereItFellBack(FellBack, OpenedAt)} runs under.
+     * change stream, before it takes the lock that {@link #recordWhereItOpened(OpenedAt, BiPredicate)} and
+     * {@link #openedWhereItFellBack(FellBack, OpenedAt)} run under.
      */
-    public record OpenedAt(StartAt openingPosition, StartAt tracked, @Nullable BsonTimestamp openingTime) {
+    public record OpenedAt(StartAt openingPosition, StartAt tracked, boolean atThePresent, @Nullable BsonTimestamp openingTime) {
         public OpenedAt(StartAt openingPosition, StartAt tracked) {
-            this(openingPosition, tracked, operationTimeOf(openingPosition));
+            this(openingPosition, tracked, opensAtThePresent(openingPosition), operationTimeOf(openingPosition));
         }
     }
 
@@ -1204,12 +1206,15 @@ public class MongoCommons {
      * which could answer another position. Nothing is recorded when the tracked position isn't dynamic, when the
      * stream opened at the present, or when the tracked position has changed since {@code openedAt} was read, so a
      * checkpoint written from another thread is kept.
+     * <p>
+     * Reads whether the stream opened at the present from {@code openedAt}, which decoded it when it was built, so it
+     * runs none of the caller's code and a model can call it under a lock.
      *
      * @param compareAndSet Sets the tracked position to its second argument when it still holds its first
      * @return What {@code compareAndSet} answered, or {@code false} when it wasn't asked
      */
     public static boolean recordWhereItOpened(OpenedAt openedAt, BiPredicate<StartAt, StartAt> compareAndSet) {
-        return openedAt.tracked().isDynamic() && !opensAtThePresent(openedAt.openingPosition()) && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
+        return openedAt.tracked().isDynamic() && !openedAt.atThePresent() && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
     }
 
     /**
