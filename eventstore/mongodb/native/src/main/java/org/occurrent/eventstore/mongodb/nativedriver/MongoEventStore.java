@@ -327,7 +327,6 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         }
 
         rejectDcbTaggedEvents(events);
-        requireTransactionInBoundSession("stream write");
 
         // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
         // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
@@ -748,8 +747,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         });
     }
 
-    // Like a DCB read, a write in the bound session needs a transaction in force. It joins the one the executor owns,
-    // so without one each insert and marker increment would commit alone, and a refused write could leave part of itself stored.
+    // Like a DCB read, an append in the bound session needs a transaction in force. It joins the one the executor owns,
+    // so without one each insert and marker increment would commit alone, and a refused append could leave part of itself stored.
     private static void requireTransactionInBoundSession(String operation) {
         ClientSession bound = ClientSessionHolder.get();
         if (bound != null && !bound.hasActiveTransaction()) {

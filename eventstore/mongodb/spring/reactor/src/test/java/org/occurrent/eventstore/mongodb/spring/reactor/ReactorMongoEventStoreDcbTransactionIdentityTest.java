@@ -240,6 +240,52 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
+    void refuses_a_token_read_on_one_database_in_an_append_after_a_routing_factory_switched_to_another_and_appends_nothing() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        ReactorMongoEventStore routedStore = routedStoreOn(routing);
+        DcbConsistencyToken readOnA = routedStore.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+        routing.routeTo("routing-b");
+        assertThat(routedStore.read(BOUNDARY_A).block(TIMEOUT).consistencyToken().markers())
+                .as("The control of the refusal below: neither database holds a marker for the boundary, so the markers of the token say the same on both")
+                .isEqualTo(readOnA.markers());
+
+        assertThatThrownBy(() -> routedStore.append(List.of(taggedEventWithId("switched", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnA)).block(TIMEOUT))
+                .as("The token was read on the database the factory resolved then, and the append runs on the one it resolves now")
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("wasn't returned by a read on this event store");
+
+        assertThat(eventsIn("routing-b")).as("A refused append stores nothing on the database it was refused on").isZero();
+        assertThat(eventsIn("routing-a")).as("Nor on the database the token was read on").isZero();
+    }
+
+    @Test
+    void appends_with_the_token_of_a_read_on_the_database_a_routing_factory_resolves_when_it_resolved_database_a() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        ReactorMongoEventStore routedStore = routedStoreOn(routing);
+        DcbConsistencyToken readOnA = routedStore.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+
+        Throwable failure = catchThrowable(() -> routedStore.append(List.of(taggedEventWithId("on-a", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnA)).block(TIMEOUT));
+
+        assertThat(failure).as("The token was read on the database the factory still resolves").isNull();
+        assertThat(eventsIn("routing-a")).as("The append stored its event on database A").isEqualTo(1);
+        assertThat(eventsIn("routing-b")).as("And none on database B").isZero();
+    }
+
+    @Test
+    void appends_with_the_token_of_a_read_on_the_database_a_routing_factory_resolves_after_it_switched_to_database_b() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        ReactorMongoEventStore routedStore = routedStoreOn(routing);
+        routing.routeTo("routing-b");
+        DcbConsistencyToken readOnB = routedStore.read(BOUNDARY_A).block(TIMEOUT).consistencyToken();
+
+        Throwable failure = catchThrowable(() -> routedStore.append(List.of(taggedEventWithId("on-b", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnB)).block(TIMEOUT));
+
+        assertThat(failure).as("The refusal of a token from the other database is not a one-way effect of the switch: this token was read on the database the factory resolves now").isNull();
+        assertThat(eventsIn("routing-b")).as("The append stored its event on database B").isEqualTo(1);
+        assertThat(eventsIn("routing-a")).as("And none on database A").isZero();
+    }
+
+    @Test
     void reads_its_own_events_above_the_position_counter_it_read_in_the_transaction() {
         append("seed");
         AtomicReference<List<String>> read = new AtomicReference<>();
@@ -753,6 +799,38 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
 
     private ReactorMongoEventStore storeOn(ReactiveMongoTemplate template) {
         return new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY)));
+    }
+
+    private RoutingDatabaseFactory routingFactoryOnDatabase(String database) {
+        Mono.from(client.getDatabase("routing-a").drop()).block(TIMEOUT);
+        Mono.from(client.getDatabase("routing-b").drop()).block(TIMEOUT);
+        return new RoutingDatabaseFactory(client, database);
+    }
+
+    private ReactorMongoEventStore routedStoreOn(RoutingDatabaseFactory routing) {
+        return new ReactorMongoEventStore(new ReactiveMongoTemplate(routing), config("events", new ReactiveMongoTransactionManager(routing, SNAPSHOT_AND_MAJORITY)));
+    }
+
+    private long eventsIn(String database) {
+        return requireNonNull(Mono.from(client.getDatabase(database).getCollection("events").countDocuments()).block(TIMEOUT));
+    }
+
+    private static final class RoutingDatabaseFactory extends SimpleReactiveMongoDatabaseFactory {
+        private volatile String database;
+
+        RoutingDatabaseFactory(MongoClient client, String database) {
+            super(client, database);
+            this.database = database;
+        }
+
+        void routeTo(String database) {
+            this.database = database;
+        }
+
+        @Override
+        public Mono<com.mongodb.reactivestreams.client.MongoDatabase> getMongoDatabase() {
+            return getMongoDatabase(database);
+        }
     }
 
     private MongoCollection<Document> eventsCollection() {

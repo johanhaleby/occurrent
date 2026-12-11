@@ -161,8 +161,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     private final MongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
-    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
-    private final DcbTokenProvenance.Owned readOutsideATransaction;
     private final String dcbPositionCollectionName;
     private final String dcbCheckpointCollectionName;
     private final TimeRepresentation timeRepresentation;
@@ -190,7 +188,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getName(), eventStoreCollectionName), mongoTemplate.getMongoDatabaseFactory());
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
         this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionTemplate = config.transactionTemplate;
@@ -321,7 +318,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // With no transaction bound before the read, one the template bound for its first command is the one it read in.
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
         ClientSession after = identifiedCallerTransactionSession();
-        return DcbTokenProvenance.stamped(stream, readOutsideATransaction, generation, after == null ? null : readableTransaction(after));
+        return DcbTokenProvenance.stamped(stream, readOutsideATransaction(), generation, after == null ? null : readableTransaction(after));
+    }
+
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with. Taken per
+    // call from the database the factory resolves now, so a routing factory records the database the read ran against
+    private DcbTokenProvenance.Owned readOutsideATransaction() {
+        org.springframework.data.mongodb.MongoDatabaseFactory factory = mongoTemplate.getMongoDatabaseFactory();
+        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(factory.getMongoDatabase().getName(), eventStoreCollectionName), factory);
     }
 
     // Null only when no transaction is in force for the session the template's commands run in, so a token marked as
@@ -867,7 +871,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority, false), readOutsideATransaction);
+            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, template), this::currentPosition, template, this::majority, false), readOutsideATransaction());
         }
 
         @Override
@@ -949,7 +953,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (condition != null) {
             condition.consistencyToken().ifPresent(token -> {
                 ClientSession session = callerTransactionSession();
-                DcbTokenProvenance.requireUsable(token, readOutsideATransaction, session == null ? null : DcbTokenProvenance.Generation.of(session));
+                DcbTokenProvenance.requireUsable(token, readOutsideATransaction(), session == null ? null : DcbTokenProvenance.Generation.of(session));
             });
         }
     }

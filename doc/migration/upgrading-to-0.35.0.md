@@ -2556,8 +2556,9 @@ A second store over the same client accepts the token.
 
 The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
 between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
-such a switch. The same holds for a database factory that sends one store's commands to different databases, since the
-store records its database name once, when it's created.
+such a switch. A Spring store takes the database name from its database factory on each call, when a read returns its token and
+when an append checks it. A factory that routes to another database between the read and the append makes the append
+throw `IllegalArgumentException`, the same as a token from a store on another database.
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
 committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
@@ -2573,8 +2574,9 @@ This affects code that reads in one transaction and appends in a later one, for 
 `TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
 any transaction of yours.
 
-Through a mongos, a conditional append fails when its own transaction already moved a marker of its criteria with an
-event of its own that doesn't match them. Append the conditional events first in the transaction.
+Through a mongos, a conditional append is refused when its transaction already moved a marker of its criteria with an
+event of its own that doesn't match them, and the marker comparison has to query the events. The store runs that query in
+a snapshot of its own, which can't see what your transaction hasn't committed.
 
 `SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
 `SessionSynchronization.ALWAYS` when they're created. A DCB append, and a DCB `read`, `exists` and `count` in a
@@ -2597,9 +2599,10 @@ read that pages on from that head can return them again. The explicit bounds, di
 `DcbReadOptions` still apply.
 
 On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
-has no transaction. So does a stream `write` and a DCB append, before it reserves a position or writes anything. In 0.34.0
-they wrote with no transaction, so each insert and marker increment committed alone and a refused write could leave part
-of itself stored. Start the transaction on the session before you write, or don't bind the session.
+has no transaction. So does a DCB append, before it reserves a position or writes anything. In 0.34.0 it wrote with no
+transaction, so each insert and marker increment committed alone and a refused append could leave part of itself stored.
+Start the transaction on the session before you append, or don't bind the session. A stream `write` runs in the bound
+session as before.
 
 On `SpringMongoEventStore` and `ReactorMongoEventStore`, a DCB `read` throws `IllegalStateException` before it reads
 when the template's database factory reports a transaction in force, and no Spring transaction is bound to that

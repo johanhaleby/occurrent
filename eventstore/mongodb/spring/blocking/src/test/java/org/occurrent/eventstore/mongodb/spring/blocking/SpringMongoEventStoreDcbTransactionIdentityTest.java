@@ -238,6 +238,54 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
+    void refuses_a_token_read_on_one_database_in_an_append_after_a_routing_factory_switched_to_another_and_appends_nothing() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        SpringMongoEventStore routedStore = routedStoreOn(routing);
+        DcbConsistencyToken readOnA = routedStore.read(BOUNDARY_A).consistencyToken();
+        routing.routeTo("routing-b");
+        assertThat(routedStore.read(BOUNDARY_A).consistencyToken().markers())
+                .as("The control of the refusal below: neither database holds a marker for the boundary, so the markers of the token say the same on both")
+                .isEqualTo(readOnA.markers());
+
+        assertThatThrownBy(() -> routedStore.append(List.of(taggedEventWithId("switched", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnA)))
+                .as("The token was read on the database the factory resolved then, and the append runs on the one it resolves now")
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("wasn't returned by a read on this event store");
+
+        assertThat(eventsIn("routing-b")).as("A refused append stores nothing on the database it was refused on").isZero();
+        assertThat(eventsIn("routing-a")).as("Nor on the database the token was read on").isZero();
+    }
+
+    @Test
+    void appends_with_the_token_of_a_read_on_the_database_a_routing_factory_resolves_when_it_resolved_database_a() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        SpringMongoEventStore routedStore = routedStoreOn(routing);
+        DcbConsistencyToken readOnA = routedStore.read(BOUNDARY_A).consistencyToken();
+
+        assertThatCode(() -> routedStore.append(List.of(taggedEventWithId("on-a", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnA)))
+                .as("The token was read on the database the factory still resolves")
+                .doesNotThrowAnyException();
+
+        assertThat(eventsIn("routing-a")).as("The append stored its event on database A").isEqualTo(1);
+        assertThat(eventsIn("routing-b")).as("And none on database B").isZero();
+    }
+
+    @Test
+    void appends_with_the_token_of_a_read_on_the_database_a_routing_factory_resolves_after_it_switched_to_database_b() {
+        RoutingDatabaseFactory routing = routingFactoryOnDatabase("routing-a");
+        SpringMongoEventStore routedStore = routedStoreOn(routing);
+        routing.routeTo("routing-b");
+        DcbConsistencyToken readOnB = routedStore.read(BOUNDARY_A).consistencyToken();
+
+        assertThatCode(() -> routedStore.append(List.of(taggedEventWithId("on-b", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(readOnB)))
+                .as("The refusal of a token from the other database is not a one-way effect of the switch: this token was read on the database the factory resolves now")
+                .doesNotThrowAnyException();
+
+        assertThat(eventsIn("routing-b")).as("The append stored its event on database B").isEqualTo(1);
+        assertThat(eventsIn("routing-a")).as("And none on database A").isZero();
+    }
+
+    @Test
     void reads_its_own_events_above_the_position_counter_it_read_in_the_transaction() {
         store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT_A)));
 
@@ -658,6 +706,38 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     private SpringMongoEventStore storeOnTemplateBoundTo(ClientSession session) {
         MongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
         return new SpringMongoEventStore(new MongoTemplate(boundToSession), config("events", new MongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+    }
+
+    private RoutingDatabaseFactory routingFactoryOnDatabase(String database) {
+        client.getDatabase("routing-a").drop();
+        client.getDatabase("routing-b").drop();
+        return new RoutingDatabaseFactory(client, database);
+    }
+
+    private SpringMongoEventStore routedStoreOn(RoutingDatabaseFactory routing) {
+        return new SpringMongoEventStore(new MongoTemplate(routing), config("events", new MongoTransactionManager(routing, SNAPSHOT_AND_MAJORITY)));
+    }
+
+    private long eventsIn(String database) {
+        return client.getDatabase(database).getCollection("events").countDocuments();
+    }
+
+    private static final class RoutingDatabaseFactory extends SimpleMongoClientDatabaseFactory {
+        private volatile String database;
+
+        RoutingDatabaseFactory(MongoClient client, String database) {
+            super(client, database);
+            this.database = database;
+        }
+
+        void routeTo(String database) {
+            this.database = database;
+        }
+
+        @Override
+        public com.mongodb.client.MongoDatabase getMongoDatabase() {
+            return getMongoDatabase(database);
+        }
     }
 
     private void committing(Runnable body) {

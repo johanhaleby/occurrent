@@ -201,8 +201,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private final ReactiveMongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
-    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
-    private final DcbTokenProvenance.Owned readOutsideATransaction;
     private final String dcbPositionCollectionName;
     private final String dcbCheckpointCollectionName;
     private final TimeRepresentation timeRepresentation;
@@ -232,7 +230,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().map(com.mongodb.reactivestreams.client.MongoDatabase::getName).block(), "The database name cannot be null"), eventStoreCollectionName), mongoTemplate.getMongoDatabaseFactory());
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
         this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionalOperator = config.transactionalOperator;
@@ -360,7 +357,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         Mono<Optional<DcbTokenProvenance.Generation>> callerTransaction = callerTransactionSession().map(this::readableTransaction).map(Optional::of).defaultIfEmpty(Optional.empty())
                 .doOnNext(found -> DcbTokenProvenance.requireIdentifiedTransaction(found.isPresent(), mongoTemplate.getMongoDatabaseFactory().isTransactionActive()));
         return callerTransaction.flatMap(before -> (options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options))
-                .flatMap(stream -> callerTransaction.map(after -> DcbTokenProvenance.stamped(stream, readOutsideATransaction, before.orElse(null), after.orElse(null)))));
+                .flatMap(stream -> callerTransaction.flatMap(after -> readOutsideATransaction().map(store -> DcbTokenProvenance.stamped(stream, store, before.orElse(null), after.orElse(null))))));
     }
 
     // The session of the transaction bound for this store's database factory in the subscriber's context, which the
@@ -552,13 +549,20 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return ownTransaction.onErrorResume(MarkerVersionsReadFailure.class, failure -> markerVersionsReadFailed(criteria, options, failure.phase, requireNonNull(failure.getCause())));
     }
 
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with. Taken per
+    // call from the database the factory resolves now, so a routing factory records the database the read ran against
+    private Mono<DcbTokenProvenance.Owned> readOutsideATransaction() {
+        org.springframework.data.mongodb.ReactiveMongoDatabaseFactory factory = mongoTemplate.getMongoDatabaseFactory();
+        return factory.getMongoDatabase().map(database -> new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database.getName(), eventStoreCollectionName), factory));
+    }
+
     private Mono<Void> requireUsableToken(@Nullable DcbAppendCondition condition) {
         Optional<DcbConsistencyToken> token = condition == null ? Optional.empty() : condition.consistencyToken();
         if (token.isEmpty()) {
             return Mono.empty();
         }
         return callerTransactionSession().map(DcbTokenProvenance.Generation::of).map(Optional::of).defaultIfEmpty(Optional.empty())
-                .doOnNext(current -> DcbTokenProvenance.requireUsable(token.get(), readOutsideATransaction, current.orElse(null)))
+                .flatMap(current -> readOutsideATransaction().doOnNext(store -> DcbTokenProvenance.requireUsable(token.get(), store, current.orElse(null))))
                 .then();
     }
 
@@ -1326,7 +1330,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             requireNonNull(criteria, "Criteria cannot be null");
             return Mono.defer(() -> {
                 org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope.requirePositionRange(options);
-                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority, false).map(stream -> DcbTokenProvenance.stamped(stream, readOutsideATransaction));
+                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority, false).flatMap(stream -> readOutsideATransaction().map(store -> DcbTokenProvenance.stamped(stream, store)));
             });
         }
 
