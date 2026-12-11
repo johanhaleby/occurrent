@@ -34,6 +34,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -200,6 +201,125 @@ class BlockingHandoverDecidedFailureTest {
                 () -> assertThat(refusedWhileF1Undrained).as("refusal while the drain after F1 was held").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class).cause().hasMessage("F1"),
                 () -> assertThat(refusedOnceF1Recorded).as("refusal once F1 was recorded").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class).cause().hasMessage("F1"),
                 () -> assertThat(refusedPayload).as("refusal of L2").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class).cause().hasMessage("F1"));
+    }
+
+    // A holds the replay turn while its marker is read again, and B's lookup fails during that read, which then finds A
+    // caught up
+    @Test
+    void a_catch_up_whose_second_marker_lookup_outlasts_another_catch_up_failing_is_refused_rather_than_caught_up() throws InterruptedException {
+        // Given
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, Thread::start);
+        AtomicInteger lookupsOfA = new AtomicInteger();
+        CountDownLatch inSecondLookupOfA = new CountDownLatch(1);
+        CountDownLatch releaseSecondLookupOfA = new CountDownLatch(1);
+        ScriptedSource a = new ScriptedSource(() -> {
+            if (lookupsOfA.incrementAndGet() == 1) {
+                return false;
+            }
+            inSecondLookupOfA.countDown();
+            awaitLatch(releaseSecondLookupOfA);
+            return true;
+        }, () -> {
+        }, Stream::empty);
+        ScriptedSource b = new ScriptedSource(() -> {
+            throw new IllegalStateException("F");
+        }, () -> {
+        }, Stream::empty);
+        Call<Boolean> catchingUp = startDaemon(() -> t.catchUp(a), "second-lookup-of-A-held");
+        awaitLatch(inSecondLookupOfA);
+        Call<Boolean> failingLookup = startDaemon(() -> t.catchUp(b), "lookup-throws-F");
+        assertThat(thrownWithin(failingLookup.future())).as("what the catch-up of B threw").hasMessage("F");
+
+        // When
+        releaseSecondLookupOfA.countDown();
+
+        // Then
+        Throwable thrown = thrownWithin(catchingUp.future());
+        assertAll(
+                () -> assertThat(thrown).as("what the catch-up of A threw").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class),
+                () -> assertThat(a.markerWrites).as("markers of A written").hasValue(0));
+    }
+
+    // The fold of H1 overflows the buffer, asks for D and rethrows the overflow, which ends the replay of A. The ask
+    // runs on the thread of A once its call has thrown
+    @Test
+    void a_buffer_overflow_that_ends_a_replay_is_decided_once_so_a_catch_up_asked_after_it_still_runs() throws InterruptedException {
+        // Given
+        AtomicReference<BlockingHandover<String, String>> handover = new AtomicReference<>();
+        CountDownLatch lookedUpForD = new CountDownLatch(1);
+        ScriptedSource d = new ScriptedSource(() -> {
+            lookedUpForD.countDown();
+            return true;
+        }, () -> {
+        }, Stream::empty);
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+            if (!payload.equals("H1")) {
+                return;
+            }
+            BlockingHandover.PreDispatchRefusalException overflow = null;
+            for (int i = 0; overflow == null && i < 3; i++) {
+                try {
+                    handover.get().acceptReportingDelivery("L" + i);
+                } catch (BlockingHandover.PreDispatchRefusalException e) {
+                    overflow = e;
+                }
+            }
+            if (overflow == null) {
+                throw new AssertionError("the buffer of T did not overflow");
+            }
+            handover.get().catchUp(d);
+            throw overflow;
+        }, payload -> payload, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1), "T", null, Thread::start);
+        handover.set(t);
+        ScriptedSource a = new ScriptedSource(() -> false, () -> {
+        }, () -> Stream.of("H1"));
+        long failuresBefore = failuresDecided(t);
+
+        // When
+        Call<Boolean> overflowing = startDaemon(() -> t.catchUp(a), "fold-overflows-buffer");
+
+        // Then
+        Throwable thrown = thrownWithin(overflowing.future());
+        boolean dLookedUp = lookedUpForD.await(5, TimeUnit.SECONDS);
+        long failuresAfter = failuresDecided(t);
+        assertAll(
+                () -> assertThat(thrown).as("what the catch-up of A threw").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class),
+                () -> assertThat(dLookedUp).as("the marker of D looked up by the asked run").isTrue(),
+                () -> assertThat(failuresAfter - failuresBefore).as("failures decided by the overflow").isEqualTo(1));
+    }
+
+    // A's source does not stop for a failure, so its replay runs to the end after B's lookup fails during the fold of H1
+    @Test
+    void a_replay_that_runs_on_past_another_catch_up_failing_is_refused_where_it_completes() throws InterruptedException {
+        // Given
+        CountDownLatch inFoldOfH1 = new CountDownLatch(1);
+        CountDownLatch releaseFoldOfH1 = new CountDownLatch(1);
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+            if (payload.equals("H1")) {
+                inFoldOfH1.countDown();
+                awaitLatch(releaseFoldOfH1);
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, Thread::start);
+        ScriptedSource a = new ScriptedSource(() -> false, () -> {
+        }, () -> Stream.of("H1", "H2"));
+        ScriptedSource b = new ScriptedSource(() -> {
+            throw new IllegalStateException("F");
+        }, () -> {
+        }, Stream::empty);
+        Call<Boolean> replaying = startDaemon(() -> t.catchUp(a), "fold-of-H1-held");
+        awaitLatch(inFoldOfH1);
+        Call<Boolean> failingLookup = startDaemon(() -> t.catchUp(b), "lookup-throws-F");
+        assertThat(thrownWithin(failingLookup.future())).as("what the catch-up of B threw").hasMessage("F");
+
+        // When
+        releaseFoldOfH1.countDown();
+
+        // Then
+        Throwable thrown = thrownWithin(replaying.future());
+        assertAll(
+                () -> assertThat(thrown).as("what the catch-up of A threw").isInstanceOf(BlockingHandover.PreDispatchRefusalException.class),
+                () -> assertThat(a.markerWrites).as("markers of A written").hasValue(0));
     }
 
     // Read through reflection, so the handover keeps no accessor for tests only

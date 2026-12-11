@@ -3387,9 +3387,9 @@ class BlockingHandoverTest {
     }
 
     // A catch-up whose marker lookup throws fails while the replay a live fold asked for runs. The failure came after
-    // the ask, but the replay had taken its turn, so the ask is not refused and the replay goes on to mark caught up.
+    // the replay took its turn, so the replay folds its events, but it is refused where it commits and marks nothing.
     @Test
-    void a_catch_up_failure_while_an_asked_replay_runs_does_not_refuse_its_ask() throws Exception {
+    void a_catch_up_failure_while_an_asked_replay_runs_lets_it_replay_but_not_mark_caught_up() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
         ExecutorService otherThread = Executors.newSingleThreadExecutor();
         FakeSource asked = source(List.of("R1", "R2"), false);
@@ -3415,7 +3415,7 @@ class BlockingHandoverTest {
 
             assertThat(handover.refusesPermanently()).isTrue();
             assertThat(asked.replayCallCount).isEqualTo(1);
-            assertThat(asked.markCaughtUpCallCount()).isEqualTo(1);
+            assertThat(asked.markCaughtUpCallCount()).isEqualTo(0);
             assertThat(log).containsExactly("L1", "R1", "R2");
         } finally {
             otherThread.shutdownNow();

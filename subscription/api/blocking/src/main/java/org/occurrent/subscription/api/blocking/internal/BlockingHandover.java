@@ -396,9 +396,13 @@ public final class BlockingHandover<T, K> {
     // The first failure decided, the cause catchUpFailure is recorded with, so a failure decided later but recorded
     // first does not take its place
     private @Nullable Throwable firstFailureDecided = null;
-    // failuresDecided when the replay holding the replay turn took it. For an asked run it is the count its asks were
-    // made at, since they are taken off the queue only while no failure came after them
+    // failuresDecided when the replay holding the replay turn took it, written only by admitUnderLock(..). It equals the
+    // count a direct call started at, or the one every ask of an asked run was made at, since the turn is taken only
+    // while no failure came after either
     private long failuresWhenReplayTurnTaken = 0;
+    // failuresDecided when the drain running now was claimed, written only by admitUnderLock(..), which compares it
+    // again where the drain goes live
+    private long failuresWhenDrainClaimed = 0;
     // How long after it was made a ready ask held up by an ask not ready in front of it is given up. Each ask has its own
     // deadline, and a later ask moves none. Given up by the thread started for the queue at its deadline, or by the
     // thread that makes the ask in front of it ready, whichever takes the lock first. The same bound as the
@@ -640,16 +644,16 @@ public final class BlockingHandover<T, K> {
                 // nothing is coming to fold it and buffering would just fill up and overflow.
                 notHandled = Answer.STOPPED;
             } else if (buffer.size() >= maxBufferedEvents) {
-                PreDispatchRefusalException overflow = new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents));
-                if (!waitUntilApplied) {
-                    // Nobody redelivers a payload fed without waiting, so going live without it would lose it, and so
-                    // would dropping it before a replay. A replay reads its event from the store, but a recording
-                    // source learns of its append only from this payload, in the drain (ADR 137). The catch-up fails
-                    // instead, writes no marker, and whatever replaces this handover replays the event from the
-                    // store.
-                    bufferOverflow = overflow;
-                    recordFailureUnderLock(overflow, false);
+                if (waitUntilApplied) {
+                    // The caller offers the payload again, so this refuses only its call and is no failure
+                    throw new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents));
                 }
+                // Nobody redelivers a payload fed without waiting, so going live without it would lose it, and so
+                // would dropping it before a replay. A replay reads its event from the store, but a recording source
+                // learns of its append only from this payload, in the drain (ADR 137). The catch-up fails instead,
+                // writes no marker, and whatever replaces this handover replays the event from the store.
+                PreDispatchRefusalException overflow = countedFailureUnderLock(HandoverMessages.bufferOverflow(maxBufferedEvents));
+                bufferOverflow = overflow;
                 throw overflow;
             } else if (!waitUntilApplied) {
                 buffer.add(new Held<>(payload, arrived.orRefuse(), false));
@@ -1148,9 +1152,10 @@ public final class BlockingHandover<T, K> {
             askFromHandoverCode(source, kind);
             return CatchUpOutcome.CAUGHT_UP;
         }
-        // Read before the first marker lookup, the way an ask reads it when it is made, and the only read a direct call
-        // compares against. So a failure decided during that lookup refuses this call, and a failure decided before
-        // the call, on a handover that had already failed, does not. An asked run is decided against its asks
+        // The stamp of a direct call, the count of failures decided when it starts, read before the first marker lookup
+        // the way an ask reads it when it is made and compared wherever the call commits, see admitUnderLock(..). So a
+        // failure decided during a lookup or a wait refuses this call, and a failure decided before the call, on a
+        // handover that had already failed, does not. An asked run is decided against its asks
         long failuresWhenCalled;
         synchronized (lock) {
             failuresWhenCalled = failuresDecided;
@@ -1220,28 +1225,27 @@ public final class BlockingHandover<T, K> {
                             return CatchUpOutcome.INTERRUPTED;
                         }
                     }
-                    if (asked == null && failuresDecided != failuresWhenCalled) {
+                    // A replay that took the turn while this call waited delivers the buffer when it ends, and goes live
+                    // even if it is stopped. An asked run waited it out above. Otherwise the drain is claimed under the
+                    // same lock that read replayRunning and draining, so neither a replay nor a second drain can start
+                    // between the two and deliver into the view next to this drain.
+                    Claim claim = asked == null && (replayRunning || draining) ? Claim.JOIN : Claim.DRAIN;
+                    // Only the asks the marker was read for, so an ask made ready during that read is not answered as
+                    // caught up before its own marker is read
+                    if (!admitUnderLock(claim, failuresWhenCalled, source, asked, kind, false)) {
+                        if (asked != null) {
+                            // Refused without a report, the same as a replay whose every ask was refused
+                            return CatchUpOutcome.STOPPED;
+                        }
                         // Decided during the marker lookup or the wait above, by a catch-up, a drain that throws or a
                         // write that overflows the buffer
                         failedSinceCalled = latestFailureDecided;
-                    }
-                    // Only the asks the marker was read for, so an ask made ready during that read is not answered as
-                    // caught up before its own marker is read
-                    if (asked != null && (source = answerEligibleAsksUnderLock(asked, kind, false)) == null) {
-                        // Refused without a report, the same as a replay whose every ask was refused. Taken off in the
-                        // lock section that claims the drain, so no stop or failure falls between the two.
-                        return CatchUpOutcome.STOPPED;
-                    }
-                    if (failedSinceCalled == null) {
-                        if ((replayRunning || draining) && asked == null) {
-                            // A replay that took the turn while this call waited. It delivers the buffer when it ends,
-                            // and goes live even if it is stopped. An asked run waited it out above.
-                            liveWhenReplayStops = true;
-                            return CatchUpOutcome.CAUGHT_UP;
+                    } else if (claim == Claim.JOIN) {
+                        return CatchUpOutcome.CAUGHT_UP;
+                    } else {
+                        if (asked != null) {
+                            source = Objects.requireNonNull(asked.taken);
                         }
-                        // Claimed under the same lock that read replayRunning and draining, so neither a replay nor a
-                        // second drain can start between the two and deliver into the view next to this drain.
-                        draining = true;
                         // A stop of this drain leaves the handover in the phase it had here.
                         liveWhenReplayStops = live;
                         // A drain this call waited for can have stopped the handover, and the payloads fed during
@@ -1259,7 +1263,6 @@ public final class BlockingHandover<T, K> {
             boolean interrupted = false;
             boolean drainAfterInterrupt = false;
             boolean everyAskRefused = false;
-            Source<T> answering = null;
             Throwable alreadyFailed = null;
             boolean drainAfterRefusal = false;
             synchronized (lock) {
@@ -1292,7 +1295,7 @@ public final class BlockingHandover<T, K> {
                         } else {
                             // Claimed under this lock, so the drain below runs the way a catch-up with nothing to
                             // replay drains, with a replay waiting rather than starting next to it.
-                            draining = true;
+                            admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
                             drainAfterInterrupt = true;
                         }
                     } else if (catchUpsInProgress == 1) {
@@ -1301,32 +1304,33 @@ public final class BlockingHandover<T, K> {
                         // with the payloads after this belonging in its buffer rather than dropped.
                         stopUnderLock();
                     }
-                } else if (asked == null && failuresDecided != failuresWhenCalled) {
-                    // A failure decided since this call started, during its marker lookup or the wait, which leaves
-                    // the handover refusing everything and its caller told to replace it. So this replay does not
-                    // start and fold a history into a view its caller was told to stop using. A caller that asks for
-                    // a catch-up on a handover that had already failed still gets one, which is what it asked for.
-                    alreadyFailed = latestFailureDecided;
-                } else if (asked != null && (answering = answerEligibleAsksUnderLock(asked, kind, true)) == null) {
-                    // Refused without a report, the same as before this call started.
-                    everyAskRefused = true;
-                    if (catchUpFailure != null) {
-                        answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
-                    } else if (wasLive || live) {
-                        // Only a stop refused them. What buffered while live was false above is delivered and the
-                        // handover goes live again, as it was. The wait left no replay or drain running, so this
-                        // claims the drain the way a catch-up with nothing to replay does. A handover that was not
-                        // live is stopped by the last catch-up to return, see the finally below.
-                        draining = true;
-                        drainAfterRefusal = true;
+                } else if (!admitUnderLock(Claim.REPLAY_TURN, failuresWhenCalled, source, asked, kind, true)) {
+                    if (asked == null) {
+                        // A failure decided since this call started leaves the handover refusing everything and its
+                        // caller told to replace it, so this replay does not fold a history into a view its caller was
+                        // told to stop using
+                        alreadyFailed = latestFailureDecided;
+                    } else {
+                        // Refused without a report, the same as before this call started.
+                        everyAskRefused = true;
+                        if (catchUpFailure != null) {
+                            answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+                        } else if (wasLive || live) {
+                            // Only a stop refused them. What buffered while live was false above is delivered and the
+                            // handover goes live again, as it was. The wait left no replay or drain running, so this
+                            // claims the drain the way a catch-up with nothing to replay does. A handover that was not
+                            // live is stopped by the last catch-up to return, see the finally below.
+                            admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
+                            drainAfterRefusal = true;
+                        }
                     }
                 } else {
-                    if (answering != null) {
+                    if (asked != null) {
                         // The source the marker is read again with, and the asks it is read for, the ones made ready
                         // since the first read included. They stay on the queue until that read has returned, see the
                         // lock section after it
                         asked.answered = 0;
-                        source = answering;
+                        source = Objects.requireNonNull(asked.taken);
                     }
                     // Written after the wait rather than before it, because wait() releases this lock, and a
                     // catch-up going live in that window sets live back to true, which would put the replay next to
@@ -1334,11 +1338,6 @@ public final class BlockingHandover<T, K> {
                     liveWhenReplayStops = wasLive || live;
                     live = false;
                     replayRunning = true;
-                    replayTurnHeld = true;
-                    replayTurnsTaken++;
-                    // The count this call started at, or the one every ask it answers was made at, which the check
-                    // above found equal to the current count
-                    failuresWhenReplayTurnTaken = asked == null ? failuresWhenCalled : failuresDecided;
                     holdsReplayTurn = true;
                     // Cleared again here, not only when this call was entered, because the catch-up it waited for can
                     // have stopped in between. The payloads arriving during this replay belong in its buffer, and a
@@ -1371,32 +1370,39 @@ public final class BlockingHandover<T, K> {
             handOffAsksOnOtherHandoversBetweenCalls();
             boolean everyAskRefusedUnderTurn = false;
             boolean goLiveAfterRefusal = false;
+            Throwable failedUnderTurn = null;
             synchronized (lock) {
                 // The asks are taken off the queue here, so a stop or a failure up to this point refuses them. Only the
                 // asks the marker was read for, so an ask made ready during that read waits for a read of its own
-                // rather than being replayed or answered as caught up without one
-                Source<T> taken = asked == null ? source : answerEligibleAsksUnderLock(asked, kind, false);
-                if (taken == null) {
-                    // Refused while the marker was read again. Ends the way a stopped replay ends, without starting
-                    // one. A handover that was not live is stopped by the last catch-up to return.
-                    everyAskRefusedUnderTurn = true;
-                    replayRunning = false;
-                    goLiveAfterRefusal = liveWhenReplayStops;
-                    if (goLiveAfterRefusal) {
-                        draining = true;
+                // rather than being replayed or answered as caught up without one. A turn that replays nothing leaves
+                // the keys and the source of the replay before it
+                Claim claim = caughtUpUnderTurn ? Claim.DRAIN : Claim.REPLAY;
+                if (!admitUnderLock(claim, failuresWhenCalled, source, asked, kind, false)) {
+                    if (asked == null) {
+                        // A failure decided during the marker lookup again, which the catch block below ends with
+                        failedUnderTurn = latestFailureDecided;
+                    } else {
+                        // Refused while the marker was read again. Ends the way a stopped replay ends, without starting
+                        // one. A handover that was not live is stopped by the last catch-up to return.
+                        everyAskRefusedUnderTurn = true;
+                        replayRunning = false;
+                        goLiveAfterRefusal = liveWhenReplayStops;
+                        if (goLiveAfterRefusal) {
+                            admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
+                        }
                     }
-                } else if (caughtUpUnderTurn) {
-                    // Drains the way a catch-up with nothing to replay does, holding the turn until it returns.
-                    replayRunning = false;
-                    draining = true;
                 } else {
-                    // Every key belongs to the source a suppression reports to, so a new replay starts from none.
-                    // Written only now, so a turn that replays nothing leaves the keys and the source of the replay
-                    // before it.
-                    replayedIds.clear();
-                    this.source = taken;
+                    if (caughtUpUnderTurn) {
+                        // Drains the way a catch-up with nothing to replay does, holding the turn until it returns.
+                        replayRunning = false;
+                    }
+                    if (asked != null) {
+                        source = Objects.requireNonNull(asked.taken);
+                    }
                 }
-                source = taken == null ? source : taken;
+            }
+            if (failedUnderTurn != null) {
+                throw refusedForDecidedFailure(failedUnderTurn);
             }
             if (everyAskRefusedUnderTurn) {
                 if (goLiveAfterRefusal) {
@@ -1465,7 +1471,7 @@ public final class BlockingHandover<T, K> {
                     if (goLive) {
                         // Claimed in the lock section that ends the replay, so a catch-up with nothing to replay
                         // arriving now waits for this drain rather than draining next to it.
-                        draining = true;
+                        admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
                     } else {
                         stopUnderLock();
                     }
@@ -1481,9 +1487,18 @@ public final class BlockingHandover<T, K> {
             // buffered is durable before either runs (ADR 110).
             source.replayCompleted();
             replayOpen = false;
+            Throwable failedDuringReplay = null;
             synchronized (lock) {
-                replayRunning = false;
-                draining = true;
+                // Against the count the turn was taken at, so a failure the source did not stop for refuses this call
+                // rather than letting it go live and write the marker
+                if (admitUnderLock(Claim.DRAIN, failuresWhenReplayTurnTaken, source, null, null, false)) {
+                    replayRunning = false;
+                } else {
+                    failedDuringReplay = latestFailureDecided;
+                }
+            }
+            if (failedDuringReplay != null) {
+                throw refusedForDecidedFailure(failedDuringReplay);
             }
             drain = new Drain<>(source, asked, null);
             if (!deliverBufferAndGoLive(drain)) {
@@ -1555,7 +1570,7 @@ public final class BlockingHandover<T, K> {
                     replayRunning = false;
                 }
                 if (deliverBuffer) {
-                    draining = true;
+                    admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
                 }
             }
             // What the run fails with, the throw it caught or what the drain after a stop threw
@@ -2554,7 +2569,13 @@ public final class BlockingHandover<T, K> {
                 }
                 // Released in the lock section that goes live, so draining never stands next to a live handover
                 // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to.
-                live = true;
+                if (!admitUnderLock(Claim.LIVE, failuresWhenDrainClaimed, null, null, null, false)) {
+                    // A failure decided since the drain was claimed. Recorded here, so a caller waiting for this drain
+                    // is refused, and the catch-up that ran the drain ends with the refusal
+                    PreDispatchRefusalException refusal = refusedForDecidedFailure(Objects.requireNonNull(latestFailureDecided));
+                    endDrainUnderLock(drain, drain.failure != null ? drain.failure : refusal);
+                    throw refusal;
+                }
                 endDrainUnderLock(drain, drain.failure);
                 return true;
             }
@@ -2813,6 +2834,64 @@ public final class BlockingHandover<T, K> {
         return refusal;
     }
 
+    // Assumes lock is held. The one way this handover builds a failure it counts and throws onward. Counted and marked
+    // in the same step, so a catch-up it ends refuses for it rather than counting it again
+    private PreDispatchRefusalException countedFailureUnderLock(String message) {
+        PreDispatchRefusalException failure = new PreDispatchRefusalException(this, message);
+        recordFailureUnderLock(failure, false);
+        failure.forDecidedFailure = true;
+        return failure;
+    }
+
+    // What a catch-up commits through admitUnderLock(..)
+    private enum Claim {
+        // Claims the drain
+        DRAIN,
+        // Answers caught up and leaves the buffer to the replay or drain running now, which goes live when it ends
+        JOIN,
+        // Takes the replay turn
+        REPLAY_TURN,
+        // Starts the replay with the source the claim acts through
+        REPLAY,
+        // Takes the handover live at the end of the drain running now
+        LIVE
+    }
+
+    // Assumes lock is held. The only place a catch-up commits, in the lock section that compares the count of failures
+    // decided with the stamp, the count the call started at. An asked run taking its asks off here is compared through
+    // eligibleUnderLock(..) instead. Refused, it commits nothing. A drain for no caller's outcome passes the current
+    // count, so only its going live is compared.
+    private boolean admitUnderLock(Claim claim, long stamp, @Nullable Source<T> source, @Nullable AskedCatchUp<T> asked,
+                                   @Nullable AskKind kind, boolean takeReady) {
+        if (asked != null) {
+            asked.taken = answerEligibleAsksUnderLock(asked, Objects.requireNonNull(kind), takeReady);
+            if (asked.taken == null) {
+                return false;
+            }
+        } else if (stamp != failuresDecided) {
+            return false;
+        }
+        switch (claim) {
+            case DRAIN -> {
+                draining = true;
+                failuresWhenDrainClaimed = failuresDecided;
+            }
+            case JOIN -> liveWhenReplayStops = true;
+            case REPLAY_TURN -> {
+                replayTurnHeld = true;
+                replayTurnsTaken++;
+                failuresWhenReplayTurnTaken = failuresDecided;
+            }
+            case REPLAY -> {
+                // Every key belongs to the source a suppression reports to, so a new replay starts from none
+                replayedIds.clear();
+                this.source = asked != null ? asked.taken : source;
+            }
+            case LIVE -> live = true;
+        }
+        return true;
+    }
+
     // Whether a throw is this handover refusing for a failure it decided already, which a catch-up or a drain it ends
     // propagates without deciding that failure again. The fence of a projection feed throws one, and so does a replay
     // that finds the buffer overflowed. A refusal thrown by another handover counts as a failure of this handover
@@ -2933,6 +3012,9 @@ public final class BlockingHandover<T, K> {
         // Guarded by lock. How many asks, from the first, the last marker lookup of the run on askedOn ran for, the
         // only ones a throw, a stop or a caught-up answer decides for. Never fewer than answered.
         private int chosen;
+        // Guarded by lock. The source the asks admitUnderLock(..) last took off the queue act through, null when it
+        // refused every one of them.
+        private @Nullable Source<T> taken;
         // Guarded by lock. Set by the run on askedOn when an interrupt keeps it from waiting, for the front ask or before
         // its replay takes its turn, and cleared by that run once it has given up its asks.
         private boolean gaveUp;
