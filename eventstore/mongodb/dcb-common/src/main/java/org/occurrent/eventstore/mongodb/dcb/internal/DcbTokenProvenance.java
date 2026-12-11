@@ -48,11 +48,13 @@ import java.util.Objects;
  * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
  * identity, so the append accepts the token. A Spring store asks its database factory for the database once when a DCB
  * read starts, once when a DCB append starts and once when a catch-up read scope opens. Every command of that read,
- * append or scope goes to that database in a session, and the token holds the database's name and the session's
- * client. When the factory answers another database or another client for the append than for the read, the append
- * refuses the token before it writes anything. A Spring read that can't start a session reads without one, and no
- * append accepts its token, since the client it read through isn't known. A token built by hand through this class holds whatever namespace and
- * client it's given.
+ * append or scope runs on that database in a session, and the token holds the database's name and the session's
+ * client. Each command takes its collection as the template's {@code prepareCollection} returns it, and a returned
+ * collection in another database or under another name throws {@code IllegalStateException} before the command runs.
+ * When the factory answers another database or another client for the append than for the read, the append refuses the
+ * token before it writes anything. A Spring read that can't start a session reads without one, and no append accepts
+ * its token, since the client it read through isn't known. A token built by hand through this class holds whatever
+ * namespace and client it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {
