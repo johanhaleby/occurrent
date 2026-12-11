@@ -89,7 +89,7 @@ class RabbitMqDeliveryWorkerShutdownListenerTest {
             // Given
             RabbitMqDeliveryWorker worker = worker();
             Channel channel = channel();
-            RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+            RabbitMqDeliveryWorker.Intake intake = worker.intake(channel, true);
             CountDownLatch headHeld = new CountDownLatch(1);
             AtomicInteger attempts = new AtomicInteger();
 

@@ -70,7 +70,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
     @SuppressWarnings("unchecked")
     @Test
     void a_shutdown_drops_what_the_closed_channel_sent_and_a_delivery_on_the_new_consumer_that_reuses_a_tag_is_handled() throws Exception {
-        Connection connection = mock(Connection.class);
+        Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
         Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         when(channel.isOpen()).thenReturn(true);

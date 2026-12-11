@@ -52,7 +52,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
     private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("held-head-worker", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerHeldHeadTest.class));
 
-    private final RabbitMqDeliveryWorker.Intake intake = worker.intake(mock(Channel.class));
+    private final RabbitMqDeliveryWorker.Intake intake = worker.intake(mock(Channel.class), true);
 
     @AfterEach
     void stopWorker() {
@@ -199,7 +199,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     void a_shutdown_drops_the_held_head_and_those_behind_it_from_the_closed_channel_and_restores_idle() throws Exception {
         Channel channel = mock(Channel.class);
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel, true);
         ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
         verify(channel).addShutdownListener(shutdownListener.capture());
         List<String> attempted = new CopyOnWriteArrayList<>();
@@ -219,7 +219,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
             attempted.add("late-from-the-dead-channel");
             return SETTLED;
         });
-        worker.intake(channel).submit(delivery(4), d -> {
+        worker.intake(channel, true).submit(delivery(4), d -> {
             attempted.add("from-the-recovered-channel");
             return SETTLED;
         });

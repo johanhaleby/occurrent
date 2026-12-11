@@ -8,8 +8,8 @@ Accepted. Part of [#1635](https://github.com/johanhaleby/occurrent/issues/1635),
 "A connection recovery drops what the dead channel left waiting" in the 2026-09-15 amendment of
 [ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md). Supersedes points 1 to 3
 of the decision in [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md)
-where they keep a consumer across a recovery, and its consequences about topology recovery and
-`ConsumerRecoveryListener`.
+where they keep a consumer across a recovery of a `Recoverable` connection, and its consequences about topology
+recovery and `ConsumerRecoveryListener`.
 
 **Scope.** `RabbitMqDeliveryWorker`, `RabbitMqConsumerRecovery`, `RabbitMqCloudEventSource` and
 `RabbitMqDomainEventSource`.
@@ -46,7 +46,9 @@ shuts the connection down, and the recovery starts later on that thread, from `d
 
 ## Decision
 
-Every consumer a source registers hears from one channel instance only.
+On a connection that is `Recoverable`, as the client's own `AutorecoveringConnection` is, every consumer a source
+registers hears from one channel instance only. The source adds a `RecoveryListener` to any such connection, and points
+1 to 4 apply there.
 
 1. **The shutdown listener cancels the consumers.** The source's shutdown listener on the consume channel calls
    `basicCancel` for the consumer it holds and every consumer it retired, before a recovery starts.
@@ -55,16 +57,26 @@ Every consumer a source registers hears from one channel instance only.
    failure at `debug`.
 2. **The source registers a new consumer.** Once the channel is open again and the worker is idle, the poll registers
    a new consumer with a new `Intake`, the same way it does after a recovery with topology recovery off. On the
-   client's own `AutorecoveringConnection` the poll waits for the recovery to end first. A consumer whose
-   `basicConsume` a shutdown overlapped is cancelled as soon as the call returns, and the poll registers another.
-3. **A shutdown ends every intake of its channel.** `intake(Channel)` hands out intakes that share one flag per
-   channel instance, and the worker's shutdown listener sets it. An ended intake drops every delivery it gets, however
+   poll waits for the recovery to end first. The shutdown listener doesn't wait for a `basicConsume` still running,
+   since the client may call it on the thread that reads the connection's frames, and the reply to `basicConsume` needs
+   that thread. The source cancels the consumer such a call returns instead, and the recovery listener waits in
+   `handleTopologyRecoveryStarted` until that cancel is done. The client copies the consumers it registers again right
+   after that, so the copy never holds that consumer. The source holds its lock only around bookkeeping in memory, never
+   across a call to the channel, so no thread that reads a live connection's frames waits for a call the source made.
+3. **A shutdown ends every intake of its channel.** `intake(Channel, true)` hands out intakes that share one flag
+   per channel instance, and the worker's shutdown listener sets it. An ended intake drops every delivery it gets, however
    late the client calls it, and so does the worker for each delivery it holds or has queued from that channel. A
    delivery tag or the order of the callbacks no longer decides anything.
 4. **A consumer registered twice stops the source.** A second `handleConsumeOk` on one consumer object means a
    wrapper dropped the cancel and the recovery registered the consumer again. The next poll logs that at `error` and
    stops the source, and closing the channel puts every delivery it had not acknowledged back on the queue.
-5. **`discardOnRecovery(Channel)` stays.** It shipped in 0.34.0, and it stays as a deprecated method that calls
+5. **A connection that isn't `Recoverable` gets 0.34.0's behaviour.** The source can't see when a recovery of such a
+   connection ends, so it can't tell when registering a consumer is safe. It doesn't cancel its consumer at a shutdown
+   and lets the client recover it, and a second `handleConsumeOk` doesn't stop it. Its intake lasts across
+   shutdowns. A shutdown drops what waited or was held, and the deliveries after it go through, except that on the
+   client's own `AutorecoveringChannel` a late one the closed channel sent is dropped by its tag, as `submit(long,
+   Runnable)` below does. The source logs a `warn` when it's built on such a connection with a channel that recovers.
+6. **`discardOnRecovery(Channel)` stays.** It shipped in 0.34.0, and it stays as a deprecated method that calls
    `discardOnShutdown(Channel)`.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
@@ -75,31 +87,46 @@ on the recovered channel, and RabbitMQ delivers the message again, as before thi
 
 ## Consequences
 
-- A delivery from a closed channel is never handed to the model or feed, on any channel type and however late the
-  client calls it back.
-- With topology recovery on, the source no longer keeps the consumer the client registered again. Each recovery
-  cancels the old consumer and the poll registers a new one, so the queue gets one consumer either way. The source no
-  longer uses `ConsumerRecoveryListener`, which the client marks as not part of its public API.
+- On a `Recoverable` connection, a delivery from a closed channel is never handed to the model or feed, on any channel
+  type and however late the client calls it back.
+- On a `Recoverable` connection with topology recovery on, the source no longer keeps the consumer the client
+  registered again. Each recovery cancels the old consumer and the poll registers a new one, so the queue gets one
+  consumer either way. The source no longer uses `ConsumerRecoveryListener`, which the client marks as not part of its public API.
 - While a handler is blocked across a recovery, the source registers no consumer until the handler returns, since the
   worker isn't idle. With topology recovery on the client used to give the consumer it registered again a new
   `prefetchCount` of deliveries. They now stay on the queue, where another consumer can take them.
-- On a `Connection` that wraps the client's own, the source can't see a recovery, so it registers a new consumer as
-  soon as the channel is open. With topology recovery on, that can come while the client registers its recorded
-  consumers, and the client can then register the new consumer a second time under its tag. RabbitMQ closes the
-  connection with a 530, a second recovery follows, and no event is lost. That is the same race ADR 153 accepts and
-  [#1354](https://github.com/johanhaleby/occurrent/issues/1354) tracks. With topology recovery off, such a source
-  now consumes again after a recovery, where it used to stop.
-- A `Channel` wrapper that drops `basicCancel` stops the source after its first recovery with topology recovery on.
-  The source can't keep apart the deliveries of a consumer that hears from two channels.
+- On a `Connection` that wraps the client's own and isn't `Recoverable`, the source behaves as in 0.34.0. With
+  topology recovery on, the client recovers the consumer. With it off, the source consumes nothing after a recovery.
+  Unless the channel is the client's own `AutorecoveringChannel`, a delivery from the closed channel that reaches the
+  source after the shutdown is handled, and RabbitMQ delivers that message again, so it's handled twice. A wrapper
+  that is `Recoverable` and passes `addRecoveryListener` on avoids both.
+- A `Channel` wrapper that drops `basicCancel` stops the source after its first recovery with topology recovery on, on
+  a `Recoverable` connection. The source can't keep apart the deliveries of a consumer that hears from two channels.
+- A `basicConsume` the client never answers holds up the recovery of the connection that shut down for as long as the
+  channel's RPC timeout, 10 minutes by default. The client never answers one when it gives up waiting on a
+  configured `shutdownExecutor`, and when code outside the source makes a call on the source's channel and the broker
+  closes the channel before answering it. No live connection waits meanwhile.
+- A `Recoverable` wrapper that passes the source's `RecoveryListener` on through an adapter without
+  `handleTopologyRecoveryStarted` skips the wait in point 2. The client may then register a consumer whose
+  `basicConsume` returned after a shutdown a second time, and the source stops as point 4 says.
 - `basicCancel` on an `AutorecoveringChannel` also deletes the record of an auto-delete queue once its last recorded
   consumer is gone. The sources declare a durable queue that isn't auto-delete, so this only matters for a queue
   declared auto-delete through the same connection.
-- `submit(long, Runnable)`, which shipped in 0.34.0 and which neither source calls, has no consumer behind it. It drops
-  what it queued before a shutdown, and it can't tell a late callback from the closed channel, so it starts one.
+- `submit(long, Runnable)`, which shipped in 0.34.0 and which neither source calls, keeps its 0.34.0 contract. It drops
+  what it queued before a shutdown. On the client's own `AutorecoveringChannel` over a `RecoveryAwareChannelN`, the
+  worker's shutdown listener reads the last tag the closed channel issued, and `submit` drops a callback whose tag is
+  at or below it, also one that reaches the worker after the recovery. The replacement numbers its deliveries after
+  that tag, so none of its deliveries is dropped. On any other channel it can't tell a late callback from the closed
+  channel, so it starts one.
 - Code that calls `discardOnRecovery(Channel)` compiles and links unchanged. It now drops deliveries on every shutdown
   of any channel, which is what the upgrade guide for 0.35.0 says.
 - `RabbitMqCloudEventSourceCancelOnChannelShutdownTest`, `RabbitMqCloudEventSourceRegisteredAgainTest` and their
   domain twins run the shutdown, a recovery and a late `handleShutdownSignal` on a fake channel behind a `Proxy`
   wrapper. `RabbitMqCloudEventSourceWrappedConnectionRecoveryTest` and its domain twin close the connections of a
-  RabbitMQ 4.1 broker under a `Proxy` over a real `AutorecoveringConnection` with a quorum queue, and check that the
-  old consumer is gone from the client's records when the recovery starts and that the queue drains.
+  RabbitMQ 4.1 broker under a `Proxy` over a real `AutorecoveringConnection`, with a quorum queue, topology recovery
+  on and a topology recovery slower than the poll. Over a proxy that isn't `Recoverable` they check for one recovery,
+  no 530, every later message received and none left unacknowledged. Over one that is, they check that the source
+  calls `basicConsume` nowhere between the start of the recovery and its end, and that the queue drains.
+  `RabbitMqConsumerRecoveryTest` checks that a consumer a `basicConsume` returns after a shutdown is gone from the
+  client's records when topology recovery copies them, and `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag
+  cutoff of `submit(long, Runnable)` on a real `AutorecoveringChannel`.

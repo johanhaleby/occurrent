@@ -2217,15 +2217,17 @@ and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
 Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
 the source consuming, you can stop doing that. With topology recovery on, the source cancels its consumer when the
-channel shuts down and registers a new one after the recovery, so the queue still gets one consumer from it. The
-reason is in
+channel shuts down and registers a new one after the recovery, so the queue still gets one consumer from it. That
+needs the connection you build the source with to be `Recoverable`, as amqp-client's own `AutorecoveringConnection`
+is. On a `Connection` wrapper that isn't, the source doesn't cancel its consumer and lets the client recover it, as in 0.34.0, and
+logs a warning when it's built. The reason is in
 [ADR 195](../architecture/decisions/0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md).
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
 
 - **A recovery registers its consumer a second time.** That happens when the source's channel is a wrapper that drops
-  `basicCancel` and topology recovery is on. The client then calls the consumer back from the closed channel and the
+  `basicCancel`, its connection is `Recoverable` and topology recovery is on. The client then calls the consumer back from the closed channel and the
   recovered one, and the source can't tell their deliveries apart. A wrapper that passes every call on doesn't do
   this.
 
@@ -6081,6 +6083,10 @@ deliveries waiting for the worker once an automatic recovery of the client's own
 did nothing for any other channel. From 0.35.0 it drops them on every shutdown of the channel, whatever its type, and
 RabbitMQ delivers them again once the channel is recovered. Replace the call with `discardOnShutdown(channel)`. The code
 compiles unchanged, with a deprecation warning.
+
+`submit(long, Runnable)` keeps what it did in 0.34.0. On the client's own `AutorecoveringChannel`, it drops a delivery
+the closed channel sent, also when the client calls it back after the recovery, and runs every delivery from the
+recovered channel.
 
 ## A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup
 

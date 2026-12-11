@@ -16,7 +16,10 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
@@ -25,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.withSettings;
 
 class RabbitMqConsumerRecoveryCallingBackTest {
 
@@ -90,7 +94,8 @@ class RabbitMqConsumerRecoveryCallingBackTest {
     }
 
     @Test
-    void a_second_handleConsumeOk_on_the_same_consumer_reports_it_as_registered_again() {
+    void a_second_handleConsumeOk_on_the_same_consumer_reports_it_as_registered_again_when_the_source_cancels_at_shutdown() {
+        recovery.attachTo(recoverableConnection(), mock(Channel.class));
         consumer.handleConsumeOk(TAG);
 
         consumer.handleConsumeOk(TAG);
@@ -100,12 +105,34 @@ class RabbitMqConsumerRecoveryCallingBackTest {
 
     @Test
     void a_consumer_registered_again_does_not_count_as_one_more_consumer_calling_back() {
+        recovery.attachTo(recoverableConnection(), mock(Channel.class));
         consumer.handleConsumeOk(TAG);
         consumer.handleConsumeOk(TAG);
 
         consumer.handleShutdownSignal(TAG, mock(ShutdownSignalException.class));
 
         assertThat(recovery.isCallingBack()).isFalse();
+    }
+
+    @Test
+    void a_second_handleConsumeOk_is_the_client_recovering_the_consumer_when_the_source_leaves_it_to_the_client() {
+        recovery.attachTo(mock(Connection.class), mock(Channel.class));
+        consumer.handleConsumeOk(TAG);
+
+        consumer.handleConsumeOk(TAG);
+
+        assertThat(recovery.registeredAgain()).isNull();
+    }
+
+    @Test
+    void a_consumer_recovered_by_the_client_is_calling_back_again_after_it_ended() {
+        recovery.attachTo(mock(Connection.class), mock(Channel.class));
+        consumer.handleConsumeOk(TAG);
+        consumer.handleShutdownSignal(TAG, mock(ShutdownSignalException.class));
+
+        consumer.handleConsumeOk(TAG);
+
+        assertThat(recovery.isCallingBack()).isTrue();
     }
 
     @Test
@@ -127,5 +154,9 @@ class RabbitMqConsumerRecoveryCallingBackTest {
         consumer.handleCancelOk("another-tag");
 
         assertThat(recovery.isCallingBack()).isTrue();
+    }
+
+    private static Connection recoverableConnection() {
+        return mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
     }
 }

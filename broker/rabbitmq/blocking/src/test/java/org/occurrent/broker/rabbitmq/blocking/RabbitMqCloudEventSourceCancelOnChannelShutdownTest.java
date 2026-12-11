@@ -17,6 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Recoverable;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel.Registration;
 import org.occurrent.filtermatching.DataFieldReader;
@@ -30,6 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 import static org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel.waitUntil;
 
 /**
@@ -43,7 +45,7 @@ class RabbitMqCloudEventSourceCancelOnChannelShutdownTest {
     void the_shutdown_cancels_the_consumer_before_the_recovery_and_a_delivery_on_the_new_consumer_is_handled_and_acknowledged() throws Exception {
         // Given
         RecordingRecoveringChannel channel = RecordingRecoveringChannel.wrappedPassingEverythingOn();
-        Connection connection = mock(Connection.class);
+        Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel.wrapper()));
         List<String> handled = new CopyOnWriteArrayList<>();
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());

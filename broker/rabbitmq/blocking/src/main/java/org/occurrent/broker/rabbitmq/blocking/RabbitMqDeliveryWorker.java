@@ -19,6 +19,8 @@ package org.occurrent.broker.rabbitmq.blocking;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.slf4j.Logger;
@@ -58,9 +60,9 @@ import static java.util.Objects.requireNonNull;
  * channel drops it, see {@link Settlement}. The broker sends no more than the source's {@code prefetchCount}
  * unacknowledged deliveries to one consumer, the source starts a new consumer only once {@link #isIdle()} and the
  * client has finished calling back the old one, and once the channel signals a shutdown,
- * {@link #discardOnShutdown(Channel)} makes sure no delivery the closed channel sent is started. So this worker holds
- * at most {@code prefetchCount} deliveries from the current channel, however many pauses or recoveries happen while a
- * handler is blocked or a delivery is held.
+ * {@link #discardOnShutdown(Channel)} drops every delivery the closed channel sent that waits or is held. So this
+ * worker holds at most {@code prefetchCount} deliveries from the current channel, however many pauses or recoveries
+ * happen while a handler is blocked or a delivery is held.
  * <p>
  * A delivery this worker never starts, because {@link #stopAcceptingWork()} or {@link #stop(Duration)} ran first or a
  * shutdown of its channel dropped it, is left unacknowledged. RabbitMQ puts every unacknowledged delivery on a closed
@@ -74,6 +76,9 @@ public final class RabbitMqDeliveryWorker {
     private final AtomicInteger unfinishedDeliveries = new AtomicInteger();
     // Raised by every shutdown of a channel passed to discardOnShutdown, for submit(long, Runnable), which has no intake
     private final AtomicLong shutdowns = new AtomicLong();
+    // The highest delivery tag a native AutorecoveringChannel passed to discardOnShutdown had issued when it shut down.
+    // Its replacement numbers its deliveries after it.
+    private final AtomicLong discardUpToDeliveryTag = new AtomicLong();
     // The flag the intakes of each channel share until that channel shuts down. By identity, since a channel that wraps
     // another may answer equals for the one it wraps.
     private final Map<Channel, AtomicBoolean> openChannels = new IdentityHashMap<>();
@@ -111,15 +116,24 @@ public final class RabbitMqDeliveryWorker {
      * it starts, and so is one arriving after {@link #stopAcceptingWork()}. Both stay unacknowledged, and the broker
      * puts them back on the queue when their channel closes.
      * <p>
-     * This method doesn't know which channel a delivery came from, so a delivery the client calls back after the
-     * shutdown is started. {@link Intake#submit(Delivery, Attempt)} drops that one too.
+     * When that channel is the client's own {@code AutorecoveringChannel}, a delivery the client calls back after the
+     * shutdown is dropped too when {@code deliveryTag} is at or below the last tag the closed channel issued. The
+     * channel that replaces it numbers its deliveries after that tag, so none of those is dropped. For any other
+     * channel this method can't tell a late delivery from the closed channel from one the recovered channel sent, and
+     * starts it.
      *
      * @param deliveryTag The delivery {@code work} handles.
      * @param work        Handles the delivery, including acknowledging it, and deals with its own failures. Anything
      *                    escaping it ends this worker's thread, which the executor then replaces.
      */
     public void submit(long deliveryTag, Runnable work) {
+        // Read before the tag is compared, since a shutdown records the tag before it raises shutdowns
         UnorderedDeliveryTask task = new UnorderedDeliveryTask(shutdowns.get(), work);
+        if (deliveryTag <= discardUpToDeliveryTag.get()) {
+            log.debug("Dropping delivery tag {} on queue \"{}\", it came from a channel that has shut down. " +
+                    "RabbitMQ delivers it again once the channel is recovered.", deliveryTag, queue);
+            return;
+        }
         unfinishedDeliveries.incrementAndGet();
         try {
             executor.execute(task);
@@ -142,8 +156,10 @@ public final class RabbitMqDeliveryWorker {
      * acknowledgement was just sent would start while the broker can already have handed it to another consumer.
      * <p>
      * The client can call a consumer back with a delivery it received before the shutdown after this listener has run.
-     * The listener ends every {@link Intake} made for {@code channel} so far, and that intake drops such a delivery, see
-     * {@link #intake(Channel)}.
+     * The listener ends every {@link Intake} made for {@code channel} so far that ends at a shutdown, and that intake
+     * drops such a delivery, see {@link #intake(Channel, boolean)}. When {@code channel} is the client's own
+     * {@code AutorecoveringChannel}, the listener also records the last delivery tag the closed channel issued, and
+     * {@link #submit(long, Runnable)} and an intake that lasts across shutdowns drop a late delivery at or below it.
      * <p>
      * The listener stays on the channel until {@link #stopAcceptingWork()} or {@link #stop(Duration)} runs, which
      * removes it. After that this adds none.
@@ -173,6 +189,10 @@ public final class RabbitMqDeliveryWorker {
 
     // Runs on the client's thread that signals the shutdown
     private void onShutdown(Channel channel) {
+        // The delegate is still the closed channel here, and the client reads no more deliveries for it
+        if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN closed) {
+            discardUpToDeliveryTag.accumulateAndGet(closed.getActiveDeliveryTagOffset() + closed.getMaxSeenDeliveryTag(), Math::max);
+        }
         shutdowns.incrementAndGet();
         AtomicBoolean channelShutDown;
         synchronized (openChannels) {
@@ -219,35 +239,43 @@ public final class RabbitMqDeliveryWorker {
      * A new {@link Intake} for one consumer on {@code channel}. A source makes one for every consumer it registers and
      * hands it every delivery the consumer gets.
      * <p>
-     * When {@code channel} shuts down, the listener {@link #discardOnShutdown(Channel)} added ends every intake made
-     * for it so far, and an ended intake drops every delivery it gets, however late the client calls the consumer back.
-     * An intake made after that shutdown is not ended by it.
+     * With {@code endsAtShutdown}, the listener {@link #discardOnShutdown(Channel)} added ends the intake when
+     * {@code channel} shuts down, and an ended intake drops every delivery it gets, however late the client calls the
+     * consumer back. That is right only when the client calls the consumer back from the one channel instance that was
+     * open when the source registered it. The client's own {@code AutorecoveringChannel} registers a consumer again on
+     * the channel that replaces a closed one, unless the consumer was cancelled first, so a source that passes
+     * {@code true} cancels its consumers from a shutdown listener on {@code channel} and registers a new consumer with a
+     * new intake once the channel is open again.
      * <p>
-     * That is right only when the client calls the consumer back from the one channel instance that was open when the
-     * source registered it. The client's own {@code AutorecoveringChannel} registers a consumer again on the channel
-     * that replaces a closed one, unless the consumer was cancelled first, and the client may then call the same
-     * consumer back from both channels. So a source cancels its consumers from a shutdown listener on {@code channel},
-     * which the client calls before a recovery starts, and registers a new consumer with a new intake once the channel
-     * is open again.
+     * Without it, the intake lasts across shutdowns, for a consumer the source doesn't cancel and the client recovers.
+     * A shutdown drops the deliveries the intake handed over before it, and the intake goes on with the deliveries the
+     * client calls back after it. On the client's own {@code AutorecoveringChannel} it drops a late one from the closed
+     * channel by its tag, see {@link #submit(long, Runnable)}. On any other channel it can't tell a late one from a
+     * delivery from the recovered channel, and handles both.
      */
-    public Intake intake(Channel channel) {
+    public Intake intake(Channel channel, boolean endsAtShutdown) {
         requireNonNull(channel, "channel cannot be null");
-        AtomicBoolean channelShutDown;
+        return new Intake(channel, endsAtShutdown ? channelShutDown(channel) : null);
+    }
+
+    private AtomicBoolean channelShutDown(Channel channel) {
         synchronized (openChannels) {
-            channelShutDown = openChannels.computeIfAbsent(channel, ignored -> new AtomicBoolean());
+            return openChannels.computeIfAbsent(channel, ignored -> new AtomicBoolean());
         }
-        return new Intake(channelShutDown);
     }
 
     /**
-     * Hands the deliveries of one consumer to the worker, see {@link #intake(Channel)}.
+     * Hands the deliveries of one consumer to the worker, see {@link #intake(Channel, boolean)}.
      */
     public final class Intake {
-        // Set by the shutdown of the channel instance the consumer was registered on
-        private final AtomicBoolean channelShutDown;
+        private final Channel channel;
+        // Set by the shutdown of the channel instance the consumer was registered on, null when the intake lasts across
+        // shutdowns
+        private final @Nullable AtomicBoolean endedBy;
 
-        private Intake(AtomicBoolean channelShutDown) {
-            this.channelShutDown = channelShutDown;
+        private Intake(Channel channel, @Nullable AtomicBoolean endedBy) {
+            this.channel = channel;
+            this.endedBy = endedBy;
         }
 
         /**
@@ -260,22 +288,26 @@ public final class RabbitMqDeliveryWorker {
          * and stops again at the next one that is not settled.
          * Nothing here acknowledges, rejects or returns a delivery to the broker. {@code attempt} does all of that.
          * <p>
-         * A delivery whose channel has shut down is dropped, whether it is waiting or held, see
-         * {@link #intake(Channel)}. The broker has already put it back on the queue. The worker checks this before
-         * every attempt, so a delivery is dropped even when the shutdown came while the attempt ahead of it ran.
+         * A delivery submitted before its channel shut down is dropped, whether it is waiting or held. So is one the
+         * client calls back after the shutdown to an ended intake, or with a tag at or below the one the shutdown
+         * recorded, see {@link #intake(Channel, boolean)}. The broker has already put it back on the queue. The worker
+         * checks this before every attempt, so a delivery is dropped even when the shutdown came while the attempt
+         * ahead of it ran.
          */
         public void submit(Delivery delivery, Attempt attempt) {
             requireNonNull(delivery, "delivery cannot be null");
             requireNonNull(attempt, "attempt cannot be null");
             long deliveryTag = delivery.getEnvelope().getDeliveryTag();
-            if (channelShutDown.get()) {
+            // Read before the tag is compared, since a shutdown records the tag before it replaces the flag
+            AtomicBoolean channelShutDown = endedBy == null ? channelShutDown(channel) : endedBy;
+            if (channelShutDown.get() || (endedBy == null && deliveryTag <= discardUpToDeliveryTag.get())) {
                 log.debug("Dropping delivery tag {} on queue \"{}\", it came from a channel that has shut down. " +
                         "RabbitMQ delivers it again once the channel is recovered.", deliveryTag, queue);
                 return;
             }
             unfinishedDeliveries.incrementAndGet();
             try {
-                executor.execute(new OrderedDeliveryTask(new Pending(delivery, attempt, this)));
+                executor.execute(new OrderedDeliveryTask(new Pending(delivery, attempt, channelShutDown)));
             } catch (RejectedExecutionException e) {
                 unfinishedDeliveries.decrementAndGet();
                 log.debug("Delivery tag {} on queue \"{}\" arrived after the source stopped. It stays unacknowledged, " +
@@ -534,9 +566,10 @@ public final class RabbitMqDeliveryWorker {
         }
     }
 
-    private record Pending(Delivery delivery, Attempt attempt, Intake intake) {
+    // channelShutDown is the flag of the channel instance that was open when the delivery was submitted
+    private record Pending(Delivery delivery, Attempt attempt, AtomicBoolean channelShutDown) {
         boolean fromShutDownChannel() {
-            return intake.channelShutDown.get();
+            return channelShutDown.get();
         }
     }
 }

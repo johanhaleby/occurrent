@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -185,6 +186,7 @@ public final class RabbitMqInstrumentedConnection {
         private final List<String> events;
         private final List<String> calls = new CopyOnWriteArrayList<>();
         private final Map<String, Throwable> failures = new ConcurrentHashMap<>();
+        private final Map<String, CountDownLatch> holdBacks = new ConcurrentHashMap<>();
         private final List<Long> acknowledgedTags = new CopyOnWriteArrayList<>();
         private final AtomicInteger shutdownListenersRegistered = new AtomicInteger();
         private final AtomicInteger shutdownListenersRun = new AtomicInteger();
@@ -209,6 +211,10 @@ public final class RabbitMqInstrumentedConnection {
                 Throwable failure = failures.get(name);
                 if (failure != null) {
                     throw failure;
+                }
+                CountDownLatch holdBack = holdBacks.get(name);
+                if (holdBack != null && !holdBack.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("expected the test to release the held back " + name + " on " + this + " within 30 seconds");
                 }
                 if (name.equals("addShutdownListener")) {
                     ShutdownListener listener = (ShutdownListener) args[0];
@@ -254,6 +260,16 @@ public final class RabbitMqInstrumentedConnection {
          */
         public RecordedChannel failing(String method, Throwable failure) {
             failures.put(method, failure);
+            return this;
+        }
+
+        /**
+         * Makes every call to {@code method} wait, before it reaches the real channel, until {@code release} has been
+         * counted down. Lets a test break the channel while a call such as {@code basicConsume} is not in flight, since the
+         * client queues a call made after a broken RPC behind it and never answers it.
+         */
+        public RecordedChannel holdingBack(String method, CountDownLatch release) {
+            holdBacks.put(method, release);
             return this;
         }
 

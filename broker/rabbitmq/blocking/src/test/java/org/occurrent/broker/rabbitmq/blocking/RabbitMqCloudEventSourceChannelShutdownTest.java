@@ -78,7 +78,7 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
     private static final long AFTER_TAG = 3L;
 
     private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
-    private final Connection connection = mock(Connection.class);
+    private final Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
     private final AtomicReference<Consumer> consumer = new AtomicReference<>();
     private final List<ShutdownListener> shutdownListeners = new CopyOnWriteArrayList<>();
     private final List<String> handled = new CopyOnWriteArrayList<>();

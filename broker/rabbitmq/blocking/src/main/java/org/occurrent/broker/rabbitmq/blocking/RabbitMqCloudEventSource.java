@@ -358,8 +358,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         return "RabbitMqCloudEventSource on queue \"" + queue + "\"";
     }
 
-    // Runs on a thread of the client, before a recovery starts. Records the close for the poll to act on, and cancels
-    // the consumers on the closed channel so no recovery registers them again.
+    // Runs on a thread of the client, before a recovery starts. Records the close for the poll to act on, and on a
+    // Recoverable connection cancels the consumers on the closed channel so no recovery registers them again.
     private void onChannelShutdown(ShutdownSignalException cause) {
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
@@ -506,8 +506,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         return true;
     }
 
-    // Under consumeLock. A consumer registered a second time hears from two channels, and this source drops every
-    // delivery it gets once its first channel has shut down. Returns whether this source stopped.
+    // Under consumeLock. A consumer registered a second time after this source cancelled it hears from two channels,
+    // and this source drops every delivery it gets once its first channel has shut down. Returns whether this source
+    // stopped.
     private boolean stopIfRegisteredAgain() {
         String tag = consumerRecovery.registeredAgain();
         if (tag == null) {
@@ -554,11 +555,11 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         }
     }
 
-    // A new intake for every consumer, so the shutdown of the channel the consumer was registered on drops a delivery
-    // the client calls it back with later. The callbacks run on the client's shared consumer thread, so they only hand
-    // the delivery over.
+    // A new intake for every consumer. When the shutdown of the channel the consumer was registered on cancels it, that
+    // shutdown also ends its intake, which drops a delivery the client calls it back with later. The callbacks run on
+    // the client's shared consumer thread, so they only hand the delivery over.
     private Consumer newConsumer() {
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel, consumerRecovery.cancelsAtShutdown());
         return consumerRecovery.consumer((consumerTag, delivery) -> intake.submit(delivery, this::handleDeliveryOrStop),
                 this::handleCancel);
     }

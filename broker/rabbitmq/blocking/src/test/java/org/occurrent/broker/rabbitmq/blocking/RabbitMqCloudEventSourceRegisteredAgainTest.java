@@ -17,6 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Recoverable;
 import org.junit.jupiter.api.Test;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
@@ -27,6 +28,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 import static org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel.waitUntil;
 
 /**
@@ -40,7 +42,7 @@ class RabbitMqCloudEventSourceRegisteredAgainTest {
     void a_consumer_registered_a_second_time_by_a_recovery_stops_the_source_and_closes_its_channel() throws Exception {
         // Given
         RecordingRecoveringChannel channel = RecordingRecoveringChannel.wrappedDroppingBasicCancel();
-        Connection connection = mock(Connection.class);
+        Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel.wrapper()));
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> { });
