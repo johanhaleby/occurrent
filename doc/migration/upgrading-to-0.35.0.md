@@ -2478,8 +2478,9 @@ yours is open, these calls take a second connection from the client's pool:
 
 When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
 of the others gives back. The wait ends after `maxWaitTime`, or after `timeoutMS` when you set it above 0, with a
-`MongoTimeoutException`. A `timeoutMS` of 0 means no limit, so the reservation, the counter reads and `isConfirmed` wait
-for `markerVersionsCommitTimeout` instead, 5 seconds by default.
+`MongoTimeoutException`. A `timeoutMS` of 0 means no limit, so the reservation, `isConfirmed` and the counter read of
+`MongoEventStore` wait for `markerVersionsCommitTimeout` instead, 5 seconds by default. The counter read of the Spring
+stores does the same when a transaction is open on the store's database factory, and otherwise it uses your `timeoutMS`.
 
 The Spring stores throw the exception from the reservation and the counter read translated the way `mongoTemplate`
 translates driver exceptions, and `MongoEventStore` throws it as it is. `isConfirmed` returns `false`.
@@ -2490,8 +2491,10 @@ that long the conditional check refuses its append, and the read reports no mark
 
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well. The store's ordinary commands while it is open run with your `timeoutMS`, so a `timeoutMS` of 0
-waits without limit for a connection. The position reservation, `currentPosition()` and `isConfirmed` still wait for
-`markerVersionsCommitTimeout` when `timeoutMS` is 0, and the read-only check transactions always do.
+waits without limit for a connection. The position reservation and `isConfirmed` still wait for
+`markerVersionsCommitTimeout` when `timeoutMS` is 0, and the read-only check transactions always do. So does
+`currentPosition()` of `MongoEventStore`. `currentPosition()` of the Spring stores uses your `timeoutMS` and waits
+without limit when it is 0.
 
 On a load-balanced deployment, set `maxPoolSize` above the number of connections your threads hold at once, counting
 open transactions and open cursors, plus one for each thread that calls the store while it holds one.
