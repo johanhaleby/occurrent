@@ -60,8 +60,8 @@ registers hears from one channel instance only. The source adds a `RecoveryListe
    poll waits for the recovery to end first. The shutdown listener doesn't wait for a `basicConsume` still running,
    since the client may call it on the thread that reads the connection's frames, and the reply to `basicConsume` needs
    that thread. The source cancels the consumer such a call returns instead, and the recovery listener waits in
-   `handleTopologyRecoveryStarted` until that cancel is done. The client copies the consumers it registers again right
-   after that, so the copy never holds that consumer. The source holds its lock only around bookkeeping in memory, never
+   `handleTopologyRecoveryStarted` until that cancel is done, for 5 seconds at most. The client copies the consumers it
+   registers again right after that, so the copy doesn't hold that consumer unless the wait ran out. The source holds its lock only around bookkeeping in memory, never
    across a call to the channel, so no thread that reads a live connection's frames waits for a call the source made.
 3. **A shutdown ends every intake of its channel.** `intake(Channel, true)` hands out intakes that share one flag
    per channel instance, and the worker's shutdown listener sets it. An ended intake drops every delivery it gets, however
@@ -102,10 +102,16 @@ on the recovered channel, and RabbitMQ delivers the message again, as before thi
   that is `Recoverable` and passes `addRecoveryListener` on avoids both.
 - A `Channel` wrapper that drops `basicCancel` stops the source after its first recovery with topology recovery on, on
   a `Recoverable` connection. The source can't keep apart the deliveries of a consumer that hears from two channels.
-- A `basicConsume` the client never answers holds up the recovery of the connection that shut down for as long as the
-  channel's RPC timeout, 10 minutes by default. The client never answers one when it gives up waiting on a
-  configured `shutdownExecutor`, and when code outside the source makes a call on the source's channel and the broker
-  closes the channel before answering it. No live connection waits meanwhile.
+- A `basicConsume` the client never answers holds up the recovery of every consumer on the connection, those of other
+  sources included, for 5 seconds at most. That is the client's default delay before a recovery,
+  `ConnectionFactory.DEFAULT_NETWORK_RECOVERY_INTERVAL`. The source then logs a `warn` with its queue and the channel
+  number of the call, and the client goes on with the recovery. The client never answers one when it gives up waiting
+  on a configured `shutdownExecutor`, and when code outside the source makes a call on the source's channel and the
+  broker closes the channel before answering it. No live connection waits meanwhile.
+- The client records a consumer only once its call on the closed channel underneath has returned, so when the wait
+  ends it has no record of a call still waiting there. A thread paused for longer than 5 seconds, after the client
+  recorded the consumer and before the source cancelled it, lets the client register that consumer again, and the
+  source stops as point 4 says.
 - A `Recoverable` wrapper that passes the source's `RecoveryListener` on through an adapter without
   `handleTopologyRecoveryStarted` skips the wait in point 2. The client may then register a consumer whose
   `basicConsume` returned after a shutdown a second time, and the source stops as point 4 says.
@@ -129,4 +135,6 @@ on the recovered channel, and RabbitMQ delivers the message again, as before thi
   calls `basicConsume` nowhere between the start of the recovery and its end, and that the queue drains.
   `RabbitMqConsumerRecoveryTest` checks that a consumer a `basicConsume` returns after a shutdown is gone from the
   client's records when topology recovery copies them, and `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag
-  cutoff of `submit(long, Runnable)` on a real `AutorecoveringChannel`.
+  cutoff of `submit(long, Runnable)` on a real `AutorecoveringChannel`. `RabbitMqCloudEventSourceSharedConnectionRecoveryTest`
+  keeps one source's `basicConsume` blocked across a recovery of a RabbitMQ 4.1 connection with quorum queues, and
+  checks that a second source on the same connection receives a message within 25 seconds.

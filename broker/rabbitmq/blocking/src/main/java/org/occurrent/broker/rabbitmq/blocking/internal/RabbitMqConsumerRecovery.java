@@ -21,6 +21,7 @@ import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
@@ -68,14 +69,21 @@ import static java.util.Objects.requireNonNull;
  * No thread that reads the frames of a live connection waits for a call this class makes to the client. The lock is
  * held only while this class updates its own fields, never across a call to the channel. The client also copies the
  * consumers it registers again only after every {@code basicConsume} that started before the recovery has returned,
- * and after the source has cancelled any consumer one of them returned after a shutdown.
+ * and after the source has cancelled any consumer one of them returned after a shutdown, or once
+ * {@link #TOPOLOGY_RECOVERY_WAIT_NANOS} has passed, whichever comes first.
  * <p>
- * A {@code basicConsume} the client never answers holds up the recovery of the connection that shut down, for as long
- * as the channel's RPC timeout. The client never answers one when it gives up waiting on a configured
- * {@code shutdownExecutor}, or when code outside the source makes a call on the channel and the broker closes the
- * channel before answering it. A {@code Recoverable} connection that passes this source's listener on through an
- * adapter without {@code handleTopologyRecoveryStarted} skips that wait, and the client may then register such a
- * consumer again.
+ * The client recovers every consumer on the connection after that copy, those of other sources included. A
+ * {@code basicConsume} the client never answers would hold them all up for as long as the channel's RPC timeout, and
+ * with no end when that timeout is 0, so the wait ends after {@link #TOPOLOGY_RECOVERY_WAIT_NANOS} with a {@code warn}.
+ * The client never answers a {@code basicConsume} when it gives up waiting on a configured {@code shutdownExecutor}, or
+ * when code outside the source makes a call on the channel and the broker closes the channel before answering it.
+ * <p>
+ * The client records a consumer only once its call on the closed channel underneath has returned, so when the wait
+ * ends it has no record of a call still waiting there. A thread paused for longer than the wait, after the client
+ * recorded the consumer and before the source cancelled it, lets the client register that consumer again, and the
+ * source then stops, see {@link #registeredAgain()}. A {@code Recoverable} connection that passes this source's listener
+ * on through an adapter without {@code handleTopologyRecoveryStarted} skips the wait, and the client may then register
+ * such a consumer again.
  * <p>
  * The client calls {@code handleRecovery} on its listeners one after another and stops at the first that throws. A
  * listener that throws from {@code handleTopologyRecoveryStarted} or {@code handleRecovery} stops the client before it
@@ -99,6 +107,9 @@ public final class RabbitMqConsumerRecovery {
     private boolean recovering;
     // From the start of a consume(..) until it holds its tag, or has cancelled it after a shutdown. Under lock.
     private boolean consuming;
+    // The number of the channel the consume(..) in flight runs on, for the warning in handleTopologyRecoveryStarted.
+    // Under lock.
+    private int consumingOnChannel;
     // Whether channelShutDown ran while a consume(..) was in flight, so the consume cancels the tag it gets. Under lock.
     private boolean shutDownWhileConsuming;
     // Consumers the source no longer wants and has not yet seen cancelled. Under lock.
@@ -113,6 +124,13 @@ public final class RabbitMqConsumerRecovery {
     private boolean warnedAboutRecovery;
 
     static final long UNFINISHED_RECOVERY_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
+
+    /**
+     * How long the recovery listener waits in {@code handleTopologyRecoveryStarted} for a {@code basicConsume} that
+     * started before the recovery. It is the client's default delay before it recovers a connection,
+     * {@link ConnectionFactory#DEFAULT_NETWORK_RECOVERY_INTERVAL}.
+     */
+    static final long TOPOLOGY_RECOVERY_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(ConnectionFactory.DEFAULT_NETWORK_RECOVERY_INTERVAL);
 
     /**
      * @param consumerTag The source's consumer tag. The source clears it on its own when it stops.
@@ -322,17 +340,21 @@ public final class RabbitMqConsumerRecovery {
      * The client's own {@code AutorecoveringChannel} records a consumer before {@code basicConsume} returns, so a
      * {@link #channelShutDown(Channel)} during the call finds no tag to cancel. When one ran, this cancels the consumer
      * {@code basicConsume} returns, which deletes the client's record of it. The recovery listener waits in
-     * {@code handleTopologyRecoveryStarted} until this has returned, so the client never registers that consumer
-     * again. The lock is not held while {@code basicConsume} runs.
+     * {@code handleTopologyRecoveryStarted} until this has returned, for {@link #TOPOLOGY_RECOVERY_WAIT_NANOS} at most,
+     * so the client doesn't register that consumer again. A thread paused for longer than that, after the client
+     * recorded the consumer and before this cancelled it, lets the client register the consumer again, and the source
+     * then stops, see {@link #registeredAgain()}. The lock is not held while {@code basicConsume} runs.
      */
     public void consume(Channel channel, Consume basicConsume) throws IOException {
         requireNonNull(channel, "channel cannot be null");
         requireNonNull(basicConsume, "basicConsume cannot be null");
+        int channelNumber = channel.getChannelNumber();
         synchronized (lock) {
             if (recovering || consuming) {
                 return;
             }
             consuming = true;
+            consumingOnChannel = channelNumber;
             shutDownWhileConsuming = false;
         }
         try {
@@ -505,19 +527,35 @@ public final class RabbitMqConsumerRecovery {
         // The client takes its copy of the consumers to register again right after this returns. A consume that
         // started before the recovery may still be in basicConsume on the closed channel, and the client records its
         // consumer before that returns, so this waits until the consume has held or cancelled that consumer. It runs
-        // on the thread of the connection that shut down, which reads no frames any more.
+        // on the thread of the connection that shut down, which reads no frames any more. Every consumer on the
+        // connection waits for this, so the wait ends after TOPOLOGY_RECOVERY_WAIT_NANOS.
         @Override
         public void handleTopologyRecoveryStarted(Recoverable recoverable) {
+            int channelNumber;
             synchronized (lock) {
+                long deadline = System.nanoTime() + TOPOLOGY_RECOVERY_WAIT_NANOS;
                 while (consuming) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) {
+                        break;
+                    }
                     try {
-                        lock.wait();
+                        TimeUnit.NANOSECONDS.timedWait(lock, remaining);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         return;
                     }
                 }
+                if (!consuming) {
+                    return;
+                }
+                channelNumber = consumingOnChannel;
             }
+            log.warn("The source on queue \"{}\" started a basicConsume on channel {} before the connection shut down, and "
+                    + "it still hasn't returned {} ms after the client started recovering the consumers of the connection. "
+                    + "The client now recovers them without waiting for it. If the client recorded that consumer before "
+                    + "this warning, it registers it a second time, and the source stops.", queue, channelNumber,
+                    TimeUnit.NANOSECONDS.toMillis(TOPOLOGY_RECOVERY_WAIT_NANOS));
         }
 
         @Override
