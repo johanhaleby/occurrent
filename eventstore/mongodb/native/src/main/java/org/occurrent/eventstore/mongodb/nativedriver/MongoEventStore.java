@@ -327,6 +327,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         }
 
         rejectDcbTaggedEvents(events);
+        requireTransactionInBoundSession("stream write");
 
         // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
         // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
@@ -719,7 +720,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Set<Tag> placementTags = conditionTags.isEmpty() ? DcbMarkerModel.tagsOf(eventsToAppend) : conditionTags;
         String streamId = requireNonNull(dcbStreamIdGenerator.generateStreamId(placementTags), "DcbStreamIdGenerator returned a null stream id");
 
-        // Before the reservation, so a token this append can't use costs no positions
+        // Before the reservation, so a session or a token this append can't use costs no positions
+        requireTransactionInBoundSession("DCB append");
         requireUsableToken(condition, ClientSessionHolder.get());
         // Reserve the position block once, outside the transaction. The counter findAndModify is a single atomic
         // document update that MongoDB serializes without raising a transaction conflict. The reserved block is reused
@@ -744,6 +746,15 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                 return clientSession.withTransaction(() -> appendInSession(clientSession, streamId, eventsToAppend, condition, firstPosition, lastPosition, appendId), transactionOptions);
             }
         });
+    }
+
+    // Like a DCB read, a write in the bound session needs a transaction in force. It joins the one the executor owns,
+    // so without one each insert and marker increment would commit alone, and a refused write could leave part of itself stored.
+    private static void requireTransactionInBoundSession(String operation) {
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null && !bound.hasActiveTransaction()) {
+            throw new IllegalStateException("A " + operation + " with a ClientSession bound to the thread needs the session to have an active transaction, so the events and the markers are written in one transaction");
+        }
     }
 
     // A token read in a caller's transaction can only be used in that transaction, which the append checks before it reserves

@@ -44,7 +44,8 @@ import java.util.Objects;
  * <p>
  * The client object stands in for the deployment, and it can't tell two deployments apart on its own. A client
  * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
- * identity, so the append accepts the token. A token built by hand through this class holds whatever namespace and
+ * identity, so the append accepts the token. So does a Spring database factory that sends one store's commands to
+ * different databases, since the store records its database name once, when it's created. A token built by hand through this class holds whatever namespace and
  * client it's given.
  */
 @NullMarked

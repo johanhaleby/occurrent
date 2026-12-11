@@ -774,7 +774,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
     private <T> Mono<T> inCallerTransactionOrBindingNothing(BiFunction<ReactiveMongoOperations, Boolean, Mono<T>> commands) {
-        return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty()).flatMap(caller -> {
+        return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty())
+                .doOnNext(caller -> DcbTokenProvenance.requireIdentifiedTransaction(caller.isPresent(), mongoTemplate.getMongoDatabaseFactory().isTransactionActive()))
+                .flatMap(caller -> {
             if (caller.isEmpty()) {
                 return withTemplateBindingNothing(template -> commands.apply(template, false));
             }

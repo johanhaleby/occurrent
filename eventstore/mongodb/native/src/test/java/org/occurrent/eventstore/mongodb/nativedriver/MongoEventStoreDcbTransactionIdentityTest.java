@@ -40,6 +40,7 @@ import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.tck.ConformanceEvents;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -443,6 +444,84 @@ class MongoEventStoreDcbTransactionIdentityTest {
                 }
             }
         };
+    }
+
+    @Test
+    void refuses_an_unconditional_dcb_append_in_a_bound_session_with_no_active_transaction_and_stores_nothing() {
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT_A)));
+        Map<String, ?> markersBefore = store.read(BOUNDARY_A).consistencyToken().markers();
+        long eventsBefore = store.count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        try (ClientSession session = client.startSession()) {
+            ClientSessionHolder.set(session);
+            try {
+                assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("no-transaction", DEPOSITED, ACCOUNT_A))))
+                        .as("Without a transaction in the bound session each insert and marker increment would commit alone")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs the session to have an active transaction");
+            } finally {
+                ClientSessionHolder.remove();
+            }
+        }
+
+        assertThat(store.count(DcbCriteria.all())).as("A refused append stores no event").isEqualTo(eventsBefore);
+        assertThat(store.read(BOUNDARY_A).consistencyToken().markers()).as("A refused append increments no marker").isEqualTo(markersBefore);
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_a_conditional_dcb_append_in_a_bound_session_with_no_active_transaction_and_stores_nothing() {
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT_A)));
+        DcbConsistencyToken token = store.read(BOUNDARY_A).consistencyToken();
+        long eventsBefore = store.count(DcbCriteria.all());
+        long counterBefore = counter();
+
+        try (ClientSession session = client.startSession()) {
+            ClientSessionHolder.set(session);
+            try {
+                assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("no-transaction", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)))
+                        .as("A token read outside a transaction is usable in any append, so it is the session without a transaction that is refused")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs the session to have an active transaction");
+            } finally {
+                ClientSessionHolder.remove();
+            }
+        }
+
+        assertThat(store.count(DcbCriteria.all())).as("A refused append stores no event").isEqualTo(eventsBefore);
+        assertThat(store.read(BOUNDARY_A).consistencyToken().markers()).as("A refused append increments no marker").isEqualTo(token.markers());
+        assertThat(counter()).as("A refused append reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void refuses_a_stream_write_in_a_bound_session_with_no_active_transaction_and_stores_nothing() {
+        long counterBefore = counter();
+
+        try (ClientSession session = client.startSession()) {
+            ClientSessionHolder.set(session);
+            try {
+                assertThatThrownBy(() -> store.write("stream", List.of(ConformanceEvents.event("no-transaction", DEPOSITED))))
+                        .as("Without a transaction in the bound session each insert would commit alone")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs the session to have an active transaction");
+            } finally {
+                ClientSessionHolder.remove();
+            }
+        }
+
+        assertThat(store.count(DcbCriteria.all())).as("A refused write stores no event").isZero();
+        assertThat(store.exists("stream")).as("A refused write creates no stream").isFalse();
+        assertThat(counter()).as("A refused write reserves no position").isEqualTo(counterBefore);
+    }
+
+    @Test
+    void writes_a_stream_in_the_bound_session_with_an_active_transaction_and_stores_it_when_the_transaction_commits() {
+        try (ClientSession session = client.startSession()) {
+            committing(session, () -> store.write("stream", List.of(ConformanceEvents.event("in-transaction", DEPOSITED))));
+        }
+
+        assertThat(store.read("stream").events().map(CloudEvent::getId).toList()).as("The transaction committed its write").containsExactly("in-transaction");
     }
 
     private void committing(ClientSession session, Runnable body) {

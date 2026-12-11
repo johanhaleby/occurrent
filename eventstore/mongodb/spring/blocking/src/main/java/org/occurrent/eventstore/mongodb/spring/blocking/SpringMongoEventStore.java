@@ -655,7 +655,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
     private <T> T inCallerTransactionOrBindingNothing(BiFunction<MongoTemplate, Boolean, T> commands) {
-        ClientSession caller = callerTransactionSession();
+        ClientSession caller = identifiedCallerTransactionSession();
         if (caller != null) {
             readableTransaction(caller);
             return commands.apply(boundTo(caller), true);

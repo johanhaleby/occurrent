@@ -539,6 +539,38 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
+    void an_exists_through_a_template_set_to_session_synchronization_never_on_a_factory_bound_to_a_session_with_a_transaction_in_force_is_refused_when_no_spring_transaction_is_bound() {
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnNeverTemplate = storeOnNeverTemplateBoundTo(session);
+            session.startTransaction();
+            try {
+                assertThatThrownBy(() -> storeOnNeverTemplate.exists(BOUNDARY_A))
+                        .as("The factory reports a transaction but no Spring transaction holds its session, so the check can't tell which transaction it reads in")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("reports a transaction in force");
+            } finally {
+                session.abortTransaction();
+            }
+        }
+    }
+
+    @Test
+    void a_count_through_a_template_set_to_session_synchronization_never_on_a_factory_bound_to_a_session_with_a_transaction_in_force_is_refused_when_no_spring_transaction_is_bound() {
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnNeverTemplate = storeOnNeverTemplateBoundTo(session);
+            session.startTransaction();
+            try {
+                assertThatThrownBy(() -> storeOnNeverTemplate.count(BOUNDARY_A))
+                        .as("The factory reports a transaction but no Spring transaction holds its session, so the count can't tell which transaction it reads in")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("reports a transaction in force");
+            } finally {
+                session.abortTransaction();
+            }
+        }
+    }
+
+    @Test
     void a_read_through_a_template_on_a_factory_bound_to_a_session_with_no_transaction_in_force_reads_and_stamps_a_token_for_use_outside_a_transaction() {
         store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT_A)));
         try (ClientSession session = client.startSession()) {
@@ -612,6 +644,14 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
                 session.abortTransaction();
             }
         }
+    }
+
+    private SpringMongoEventStore storeOnNeverTemplateBoundTo(ClientSession session) {
+        MongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
+        MongoTemplate template = new MongoTemplate(boundToSession);
+        SpringMongoEventStore storeOnBoundTemplate = new SpringMongoEventStore(template, config("events", new MongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+        template.setSessionSynchronization(SessionSynchronization.NEVER);
+        return storeOnBoundTemplate;
     }
 
     // Built before the session starts its transaction, as a template from withSession is in a caller that opens the transaction later

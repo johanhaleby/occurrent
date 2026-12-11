@@ -596,6 +596,38 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     @Test
+    void an_exists_through_a_template_set_to_session_synchronization_never_on_a_factory_bound_to_a_session_with_a_transaction_in_force_is_refused_when_no_spring_transaction_is_bound() {
+        try (ClientSession session = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
+            ReactorMongoEventStore storeOnNeverTemplate = storeOnNeverTemplateBoundTo(session);
+            session.startTransaction();
+            try {
+                assertThatThrownBy(() -> storeOnNeverTemplate.exists(BOUNDARY_A).block(TIMEOUT))
+                        .as("The factory reports a transaction but no Spring transaction holds its session, so the check can't tell which transaction it reads in")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("reports a transaction in force");
+            } finally {
+                Mono.from(session.abortTransaction()).block(TIMEOUT);
+            }
+        }
+    }
+
+    @Test
+    void a_count_through_a_template_set_to_session_synchronization_never_on_a_factory_bound_to_a_session_with_a_transaction_in_force_is_refused_when_no_spring_transaction_is_bound() {
+        try (ClientSession session = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
+            ReactorMongoEventStore storeOnNeverTemplate = storeOnNeverTemplateBoundTo(session);
+            session.startTransaction();
+            try {
+                assertThatThrownBy(() -> storeOnNeverTemplate.count(BOUNDARY_A).block(TIMEOUT))
+                        .as("The factory reports a transaction but no Spring transaction holds its session, so the count can't tell which transaction it reads in")
+                        .isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("reports a transaction in force");
+            } finally {
+                Mono.from(session.abortTransaction()).block(TIMEOUT);
+            }
+        }
+    }
+
+    @Test
     void a_read_through_a_template_on_a_factory_bound_to_a_session_with_no_transaction_in_force_reads_and_stamps_a_token_for_use_outside_a_transaction() {
         append("seed");
         try (ClientSession session = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
@@ -668,6 +700,14 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
     }
 
     // Built before the session starts its transaction, as a template from withSession is in a caller that opens the transaction later
+    private ReactorMongoEventStore storeOnNeverTemplateBoundTo(ClientSession session) {
+        ReactiveMongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
+        ReactiveMongoTemplate template = new ReactiveMongoTemplate(boundToSession);
+        ReactorMongoEventStore storeOnBoundTemplate = new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+        template.setSessionSynchronization(SessionSynchronization.NEVER);
+        return storeOnBoundTemplate;
+    }
+
     private ReactorMongoEventStore storeOnTemplateBoundTo(ClientSession session) {
         ReactiveMongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
         return new ReactorMongoEventStore(new ReactiveMongoTemplate(boundToSession), config("events", new ReactiveMongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));

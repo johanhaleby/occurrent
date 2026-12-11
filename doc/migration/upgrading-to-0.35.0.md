@@ -2451,9 +2451,9 @@ doesn't match a condition's criteria no longer fails it, so you'll see fewer `Dc
 on a busy tag. A condition can still fail with no matching event, for example after a marker was deleted, when a
 0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had written.
 
-Through a mongos, an event that doesn't match the criteria doesn't fail it either. A transaction through a mongos can
-read each shard at another point in time, so the store doesn't query the events in the append's transaction there. It
-starts a read-only transaction of its own on a second session, at read concern `snapshot` and write concern `majority`,
+Through a mongos, an event of another transaction that doesn't match the criteria doesn't fail it either. A transaction
+through a mongos can read each shard at another point in time, so the store doesn't query the events in the append's
+transaction there. It starts a read-only transaction of its own on a second session, at read concern `snapshot` and write concern `majority`,
 reads the markers of the criteria again in it, and queries the events in it. When that snapshot shows a marker under
 another epoch or at an earlier version than the append's transaction read, or when the store can't run that
 transaction, the condition fails with no matching event. It also fails there for the reasons it does on a replica set,
@@ -2483,15 +2483,13 @@ translated the way `mongoTemplate` translates driver exceptions, and `MongoEvent
 `isConfirmed` returns `false`.
 
 When the wait is in a read-only transaction, the conditional check refuses its append. A read that resumes after saved
-marker versions throws `DcbSnapshotInvalidException`, and any other read that asked for marker versions reads again
-without them.
+marker versions throws `DcbSnapshotInvalidException`, and any other read that asked for marker versions and waited in
+a read-only transaction of the store's own reads again without them.
 
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well, and the same bounds apply.
 
-On a load-balanced deployment, one store call can hold more than one connection at once. Through a mongos, a conditional
-append that opens its own transaction can hold that transaction and a read-only transaction, when its check has to query
-events. Leave headroom
+On a load-balanced deployment, a store call can need a connection while your transaction still holds one. Leave headroom
 in `maxPoolSize` beyond the connections your own transactions and cursors hold. With Reactor, the driver aborts a failed
 read's transaction asynchronously, so a connection can stay checked out after its subscription has ended.
 
@@ -2558,7 +2556,8 @@ A second store over the same client accepts the token.
 
 The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
 between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
-such a switch.
+such a switch. The same holds for a database factory that sends one store's commands to different databases, since the
+store records its database name once, when it's created.
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
 committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
@@ -2573,6 +2572,9 @@ A token read outside any transaction of yours works in any transaction on a stor
 This affects code that reads in one transaction and appends in a later one, for example a read in one
 `TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
 any transaction of yours.
+
+Through a mongos, a conditional append fails when its own transaction already moved a marker of its criteria with an
+event of its own that doesn't match them. Append the conditional events first in the transaction.
 
 `SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
 `SessionSynchronization.ALWAYS` when they're created. A DCB append, and a DCB `read`, `exists` and `count` in a
@@ -2595,7 +2597,9 @@ read that pages on from that head can return them again. The explicit bounds, di
 `DcbReadOptions` still apply.
 
 On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
-has no transaction.
+has no transaction. So does a stream `write` and a DCB append, before it reserves a position or writes anything. In 0.34.0
+they wrote with no transaction, so each insert and marker increment committed alone and a refused write could leave part
+of itself stored. Start the transaction on the session before you write, or don't bind the session.
 
 On `SpringMongoEventStore` and `ReactorMongoEventStore`, a DCB `read` throws `IllegalStateException` before it reads
 when the template's database factory reports a transaction in force, and no Spring transaction is bound to that
@@ -2630,8 +2634,8 @@ Where to set them:
 | The Spring Boot starters' transaction manager | Nothing to do. The starters create it with these options. |
 | A `MongoTransactionManager` or `ReactiveMongoTransactionManager` of your own | `new MongoTransactionManager(databaseFactory, options)`, or the same on `CommitRetryingMongoTransactionManager` and the reactive managers |
 
-In 0.34.0 the starters' transaction manager used read concern `majority`, and `NativeMongoTransactionExecutor` used the
-client's defaults.
+In 0.34.0 the blocking starter's transaction manager used read concern `majority`, the reactive starter's used the server
+default, and `NativeMongoTransactionExecutor` used the client's defaults.
 
 ## A DCB append runs no entity callbacks
 
@@ -4179,6 +4183,9 @@ ReactiveMongoTransactionManager transactionManager = new CommitRetryingReactiveM
 
 When your code starts a transaction and the event store joins it, the commit belongs to your transaction manager, so
 that one has to be the new manager for the retry to apply.
+
+A manager of your own also needs read concern `snapshot` for a DCB read in its transactions, see
+[where to set the options](#where-a-token-works-on-mongodb). Pass them as `transactionOptions`.
 
 An append whose commit is still unknown after two minutes fails as before, and it may or may not be saved.
 

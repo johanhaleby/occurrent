@@ -31,7 +31,12 @@ import java.util.Objects;
  * the event write and any synchronous subscription handlers commit atomically within the single transaction the
  * executor controls.
  * <p>
- * A DCB {@code read}, {@code exists} or {@code count} with a session bound reads the markers, the position counter and
+ * A stream {@code write}, a DCB append, a DCB {@code read}, {@code exists} or {@code count} with a session bound needs
+ * the session to have an active transaction, and throws {@link IllegalStateException} before it reads, reserves a
+ * position or writes anything when it has none. The store never starts a transaction on the bound session, since the
+ * executor owns its commit and abort.
+ * <p>
+ * A DCB {@code read}, {@code exists} or {@code count} reads the markers, the position counter and
  * the events in the session's transaction, so the session must have an active transaction that reads from the primary
  * with {@code ReadConcern.SNAPSHOT}, and through a mongos commits with {@code WriteConcern.MAJORITY}. Otherwise it throws
  * {@link IllegalStateException} before it reads anything. The consistency token such a read returns can only be used
