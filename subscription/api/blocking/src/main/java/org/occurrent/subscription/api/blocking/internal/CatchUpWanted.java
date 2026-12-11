@@ -46,7 +46,8 @@ import static java.util.Objects.requireNonNull;
  * whatever thread, a fold or callback of that feed included. Keys are compared by identity and held weakly.
  * <p>
  * A caller that accepts a catch-up now and runs it later on another thread counts the stops when it accepts it, with
- * {@link #countingStopsNow(Object, Runnable)}, so a stop made in between stops that catch-up too.
+ * {@link #countingStopsNow(Object, Runnable)}, so a stop made in between stops that catch-up too, before it reads the
+ * catch-up marker.
  */
 @NullMarked
 public final class CatchUpWanted {

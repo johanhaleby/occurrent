@@ -75,6 +75,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -121,6 +122,9 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicReference<Runnable> DEEPEST_READ_HOOK = new AtomicReference<>(() -> {
     });
     private static final AtomicReference<CountDownLatch> STOPPED_AFTER_MANUAL_START = new AtomicReference<>(new CountDownLatch(0));
+    // Told the bean name of each TwoEagerFeedsConfiguration feed a replay reads
+    private static final AtomicReference<Consumer<String>> TWO_EAGER_FEEDS_READ_HOOK = new AtomicReference<>(feed -> {
+    });
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -911,6 +915,85 @@ class LateBeanAnnotationRegistrationTest {
             LATE_READ_HOOK.set(() -> {
             });
             DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void the_startup_runs_its_second_eager_replay_itself_while_another_thread_registers_a_late_projection() throws Exception {
+        TwoEagerFeedsStartup started = startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(false);
+
+        assertThat(started.secondReplayThread()).describedAs("thread that replayed the second eager feed").isEqualTo(started.startupThread());
+        assertThat(started.startupFailure()).describedAs("startup failure").isNull();
+        assertThat(started.lateBeanFailure()).describedAs("what building the late bean threw").isNull();
+        assertThat(started.lateReplayedWhileHeld()).describedAs("the late bean's own replay ran while the startup replay was held").isTrue();
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_second_eager_replay_fails_the_startup_and_not_a_late_bean_another_thread_builds() throws Exception {
+        TwoEagerFeedsStartup started = startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(true);
+
+        assertThat(started.startupFailure()).describedAs("startup failure once the second eager replay failed").isNotNull();
+        assertThat(NestedExceptionUtils.getMostSpecificCause(started.startupFailure())).describedAs("cause of the startup failure").hasMessage("second eager feed replay failed");
+        assertThat(started.lateBeanFailure()).describedAs("what building the late bean threw").isNull();
+    }
+
+    private record TwoEagerFeedsStartup(String startupThread, String secondReplayThread, Throwable startupFailure,
+                                        Throwable lateBeanFailure, boolean lateReplayedWhileHeld) {
+    }
+
+    // Holds whichever eager replay startup runs first, builds the lazy bean on another thread until its getBean returns
+    // or throws, then releases the held replay and waits for startup
+    private TwoEagerFeedsStartup startTwoEagerFeedsWhileALateBeanIsBuiltElsewhere(boolean failSecondReplay) throws Exception {
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        AtomicReference<String> startupThread = new AtomicReference<>();
+        AtomicReference<String> heldFeed = new AtomicReference<>();
+        AtomicReference<String> secondReplayThread = new AtomicReference<>();
+        CountDownLatch inFirstReplay = new CountDownLatch(1);
+        CountDownLatch releaseFirstReplay = new CountDownLatch(1);
+        CountDownLatch lateReplayed = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        TWO_EAGER_FEEDS_READ_HOOK.set(feed -> {
+            if (feed.equals("lazyOwnFeed")) {
+                lateReplayed.countDown();
+            } else if (heldFeed.compareAndSet(null, feed)) {
+                inFirstReplay.countDown();
+                holdUntil(releaseFirstReplay);
+            } else if (!feed.equals(heldFeed.get())) {
+                secondReplayThread.compareAndSet(null, Thread.currentThread().getName());
+                if (failSecondReplay) {
+                    throw new IllegalStateException("second eager feed replay failed");
+                }
+            }
+        });
+        ExecutorService startingUp = Executors.newSingleThreadExecutor(task -> new Thread(task, "starting-up"));
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor(task -> new Thread(task, "building-late-bean"));
+        try {
+            Future<?> startup = startingUp.submit(() -> {
+                startupThread.set(Thread.currentThread().getName());
+                runner.withUserConfiguration(TwoEagerFeedsConfiguration.class)
+                        .withInitializer(starting::set)
+                        .run(context -> startupFailure.set(context.getStartupFailure()));
+            });
+            assertThat(inFirstReplay.await(20, TimeUnit.SECONDS)).describedAs("startup entered its first eager replay").isTrue();
+            Throwable lateBeanFailure = null;
+            try {
+                buildingElsewhere.submit(() -> starting.get().getBean("lazyOwnProjectionHolder")).get(20, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                lateBeanFailure = e.getCause();
+            }
+            boolean lateReplayedWhileHeld = lateReplayed.getCount() == 0;
+
+            releaseFirstReplay.countDown();
+            startup.get(20, TimeUnit.SECONDS);
+            return new TwoEagerFeedsStartup(startupThread.get(), secondReplayThread.get(), startupFailure.get(), lateBeanFailure, lateReplayedWhileHeld);
+        } finally {
+            releaseFirstReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            TWO_EAGER_FEEDS_READ_HOOK.set(feed -> {
             });
         }
     }
@@ -2283,6 +2366,86 @@ class LateBeanAnnotationRegistrationTest {
         @Lazy
         Marker deepestProjectionHolder() {
             return new DeepestProjectionHolder();
+        }
+    }
+
+    static class TwoEagerProjectionsHolder {
+        @Projection(id = "first-eager-projection", source = Source.PUSH, subscriptionModelName = "firstEagerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> first() {
+            return countingProjection();
+        }
+
+        @Projection(id = "second-eager-projection", source = Source.PUSH, subscriptionModelName = "secondEagerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> second() {
+            return countingProjection();
+        }
+    }
+
+    static class LazyOwnProjectionHolder implements Marker {
+        @Projection(id = "lazy-own-projection", source = Source.PUSH, subscriptionModelName = "lazyOwnFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return countingProjection();
+        }
+    }
+
+    private static org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> countingProjection() {
+        return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                .id(event -> "k")
+                .on(TestEvent.class, (state, event) -> state + 1)
+                .build();
+    }
+
+    // Two eager feeds the startup scan registers, and a lazy bean whose projection reads a feed of its own
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class TwoEagerFeedsConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> firstEagerFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("firstEagerFeed", converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> secondEagerFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("secondEagerFeed", converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> lazyOwnFeed(CloudEventConverter<TestEvent> converter) {
+            return feedTellingTheReadHook("lazyOwnFeed", converter);
+        }
+
+        @Bean
+        TwoEagerProjectionsHolder twoEagerProjectionsHolder() {
+            return new TwoEagerProjectionsHolder();
+        }
+
+        @Bean
+        @Lazy
+        Marker lazyOwnProjectionHolder() {
+            return new LazyOwnProjectionHolder();
+        }
+
+        private static DomainEventFeed<TestEvent> feedTellingTheReadHook(String name, CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                TWO_EAGER_FEEDS_READ_HOOK.get().accept(name);
+                return Stream.empty();
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

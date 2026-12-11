@@ -88,7 +88,7 @@ import static org.occurrent.subscription.StreamSubscriptionFilter.filter;
  * Registers {@code @Projection} factory methods: resolves the read-model store, routes push/domain-push feeds, and
  * subscribes the materialized view. Invoked from the coordinator's {@code afterSingletonsInstantiated}, after all
  * subscription ids are collected. Domain-push feeds registered here are caught up once through
- * {@link #catchUpCollectedFeeds()} after all projections are registered.
+ * the catch-up {@link #collectingCatchUps(Runnable)} answers, after all projections of one scan are registered.
  */
 class ProjectionAnnotationRegistrar {
 
@@ -133,8 +133,8 @@ class ProjectionAnnotationRegistrar {
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
     // catch-up itself and the replay would run into a closing store.
     private volatile boolean closing = false;
-    // Set while a catchUpCollectedFeeds() call outside handover code runs on this thread, and holding the catch-ups
-    // registered on this thread meanwhile, which only that call polls, see catchUpCollectedFeeds()
+    // Set while this thread collects a scan's catch-ups, or runs them outside handover code, and holding the catch-ups
+    // registered on this thread meanwhile, which only that scan's catch-up polls, see collectingCatchUps(..)
     private final ThreadLocal<@Nullable Queue<DomainFeedCatchUp>> catchUpsOwnedByThisThread = new ThreadLocal<>();
 
     // The applied-append recording poll's pacing (ADR 132 decision 7), the timer that fires each projection's due
@@ -354,45 +354,71 @@ class ProjectionAnnotationRegistrar {
     }
 
 
-    // Catch up each domain-push feed once, after every projection is registered.
-    // A call made while an outer call runs on this thread, from a fold that builds a lazy projection, returns at once.
-    // What that fold registered goes to the outer call's own queue, which the outer call polls once the current
-    // catch-up returns and no other thread reads, so startup waits for a replay registered at any depth and rethrows
-    // its failure. A call from handover code with no outer call on its thread runs each catch-up in the background,
-    // since a catch-up there only asks for its replay and returns before it.
-    void catchUpCollectedFeeds() {
+    // Runs registrations and answers the catch-up of the domain-push feeds they registered, for the caller to run once
+    // all of them are registered. Those catch-ups are queued where only that answer polls them, so a call on another
+    // thread never takes one, the startup scan's included, and startup waits for each and rethrows its failure.
+    // Registrations made while this thread collects or catches up already are queued there, and the answer does nothing.
+    Runnable collectingCatchUps(Runnable registrations) {
         if (catchUpsOwnedByThisThread.get() != null) {
+            registrations.run();
+            return () -> {
+            };
+        }
+        Queue<DomainFeedCatchUp> collected = new ArrayDeque<>();
+        catchUpsOwnedByThisThread.set(collected);
+        boolean registered = false;
+        try {
+            registrations.run();
+            registered = true;
+        } finally {
+            catchUpsOwnedByThisThread.remove();
+            // The answer is never run after a throw, so the next catch-up call runs what was registered before it
+            if (!registered) {
+                domainFeedsToCatchUp.addAll(collected);
+            }
+        }
+        return () -> catchUpCollectedFeeds(collected);
+    }
+
+    // Catch up each domain-push feed once, after every projection is registered.
+    // What a fold registers while this runs, by building a lazy projection, goes to collected, which this call polls
+    // once the current catch-up returns, so startup waits for a replay registered at any depth too. A call from
+    // handover code with no outer call on its thread runs each catch-up in the background, since a catch-up there only
+    // asks for its replay and returns before it.
+    private void catchUpCollectedFeeds(Queue<DomainFeedCatchUp> collected) {
+        Queue<DomainFeedCatchUp> outer = catchUpsOwnedByThisThread.get();
+        if (outer != null) {
+            outer.addAll(collected);
             return;
         }
         if (BlockingHandover.calledFromHandoverCode()) {
-            catchUpPolledFeeds(null);
+            catchUpPolledFeeds(collected, false);
             return;
         }
-        Queue<DomainFeedCatchUp> owned = new ArrayDeque<>();
-        catchUpsOwnedByThisThread.set(owned);
+        catchUpsOwnedByThisThread.set(collected);
         try {
-            catchUpPolledFeeds(owned);
+            catchUpPolledFeeds(collected, true);
         } finally {
             catchUpsOwnedByThisThread.remove();
-            // Not empty only when a catch-up threw. Whichever catchUpCollectedFeeds() call comes next runs the rest
-            domainFeedsToCatchUp.addAll(owned);
+            // Not empty only when a catch-up threw. Whichever catch-up call comes next runs the rest
+            domainFeedsToCatchUp.addAll(collected);
         }
     }
 
-    // Queued on the calling thread's outer catchUpCollectedFeeds() call when one runs, otherwise on the shared queue
+    // Queued on what this thread collects or catches up, see collectingCatchUps(..)
     private void queueForCatchUp(DomainFeedCatchUp catchUp) {
         Queue<DomainFeedCatchUp> owned = catchUpsOwnedByThisThread.get();
         (owned != null ? owned : domainFeedsToCatchUp).add(catchUp);
     }
 
-    // owned is null for a call from handover code, which runs everything in the background
-    private void catchUpPolledFeeds(@Nullable Queue<DomainFeedCatchUp> owned) {
+    // A call from handover code runs everything in the background
+    private void catchUpPolledFeeds(Queue<DomainFeedCatchUp> collected, boolean mayWaitOnThisThread) {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
-        while ((polled = owned != null ? pollOwnedFirst(owned) : domainFeedsToCatchUp.poll()) != null) {
+        while ((polled = pollOwnedFirst(collected)) != null) {
             DomainFeedCatchUp pending = polled;
             boolean waitsForCatchUp = pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady());
-            if (waitsForCatchUp && owned != null) {
+            if (waitsForCatchUp && mayWaitOnThisThread) {
                 runTrackedOnThisThread(recordingProgress(pending.id(), pending.feed(), pending.catchUp()),
                         pending.feed()::stopCatchUp);
             } else {
@@ -958,13 +984,13 @@ class ProjectionAnnotationRegistrar {
                 Object registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
                 if (registration != null) {
                     // The stops are counted here, as start(id) counts them, so a stopCatchUp() made after this returns
-                    // stops the catch-up also before catchUpCollectedFeeds() runs it
+                    // stops the catch-up also before catchUpCollectedFeeds(..) runs it
                     queueForCatchUp(new DomainFeedCatchUp(id, feed, waitUntilStarted,
                             CatchUpWanted.countingStopsNow(registration, feed::catchUpAll)));
                 }
             } else {
                 feed.register(id, materializedView, eventFilter);
-                // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(). Live once the startup
+                // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(..). Live once the startup
                 // scan is done, like every other asynchronous start.
                 startupSubscribes.run(() -> {
                     feed.goLive(id);
@@ -995,7 +1021,7 @@ class ProjectionAnnotationRegistrar {
                     return false;
                 }
                 // A start(id) from inside handover code runs the catch-up the way a background one runs, since there it
-                // would only be asked for and reported live before its replay, see catchUpCollectedFeeds()
+                // would only be asked for and reported live before its replay, see catchUpCollectedFeeds(..)
                 if (waitUntilStarted && !BlockingHandover.calledFromHandoverCode()
                         && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can

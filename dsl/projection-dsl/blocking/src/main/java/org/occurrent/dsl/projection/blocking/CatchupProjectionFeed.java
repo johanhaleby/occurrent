@@ -512,6 +512,11 @@ public final class CatchupProjectionFeed<E> {
         if (!stillWanted.getAsBoolean()) {
             return;
         }
+        // A stop made since a caller accepted this catch-up on another thread ends it here, before the handover reads
+        // the marker, so a stopped catch-up a caller queued touches no storage
+        if (stops.get() != stopsWhenAsked) {
+            return;
+        }
         BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
             // Set right before the view is told the replay started, which happens only after the wait in
             // replayStarted(). Before the call, so a view that throws from it is told the replay was abandoned
