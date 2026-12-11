@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -226,6 +227,79 @@ class BlockingHandoverAskEligibilityTest {
                 () -> assertThat(batch.t.refusesPermanently()).as("T refuses for good").isFalse(),
                 () -> assertThat(batch.t.isReadyForLiveDelivery()).as("T live").isFalse(),
                 () -> assertThat(batch.marker).as("marker stored").isFalse());
+    }
+
+    // The replay fails with F1, and while the drain after it folds L1 a marker lookup on another thread fails with F2.
+    // The fold asks after both were decided, so recording F1 once the drain ends refuses no ask made since
+    @Test
+    void a_catch_up_asked_during_the_drain_of_a_failed_replay_after_another_failure_was_decided_is_run_once_the_replay_failure_is_recorded() throws InterruptedException {
+        // Given
+        CountDownLatch inFoldOfL1 = new CountDownLatch(1);
+        CountDownLatch releaseFoldOfL1 = new CountDownLatch(1);
+        CountDownLatch lookedUpForC = new CountDownLatch(1);
+        AtomicBoolean firstFoldOfL1 = new AtomicBoolean(true);
+        AtomicReference<BlockingHandover<String, String>> handover = new AtomicReference<>();
+        BlockingHandover.Source<String> c = new FailingSource(() -> {
+            lookedUpForC.countDown();
+            return true;
+        }, () -> Stream.of("H1"));
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+            if (payload.equals("L1") && firstFoldOfL1.compareAndSet(true, false)) {
+                inFoldOfL1.countDown();
+                awaitLatch(releaseFoldOfL1);
+                handover.get().catchUp(c);
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, Thread::start);
+        handover.set(t);
+        assertThat(t.goLive()).as("T went live").isTrue();
+        CountDownLatch inReplayOfA = new CountDownLatch(1);
+        CountDownLatch l1Buffered = new CountDownLatch(1);
+        BlockingHandover.Source<String> a = new FailingSource(() -> false, () -> {
+            inReplayOfA.countDown();
+            awaitLatch(l1Buffered);
+            throw new IllegalStateException("F1");
+        });
+        BlockingHandover.Source<String> b = new FailingSource(() -> {
+            throw new IllegalStateException("F2");
+        }, Stream::empty);
+        Call<Boolean> failingReplay = startDaemon(() -> t.catchUp(a), "replay-throws-F1");
+        awaitLatch(inReplayOfA);
+        assertThat(t.acceptReportingDelivery("L1")).as("L1 buffered during the replay of A").isTrue();
+        l1Buffered.countDown();
+        awaitLatch(inFoldOfL1);
+        Call<Boolean> failingLookup = startDaemon(() -> t.catchUp(b), "lookup-throws-F2");
+        assertThat(thrownWithin(failingLookup.future())).as("what the catch-up of B threw").hasMessage("F2");
+
+        // When
+        releaseFoldOfL1.countDown();
+
+        // Then
+        assertThat(thrownWithin(failingReplay.future())).as("what the catch-up of A threw").hasMessage("F1");
+        assertThat(lookedUpForC.await(5, TimeUnit.SECONDS)).as("the marker of C looked up by the asked run").isTrue();
+    }
+
+    private static final class FailingSource implements BlockingHandover.Source<String> {
+        private final BooleanSupplier lookup;
+        private final Supplier<Stream<String>> history;
+
+        FailingSource(BooleanSupplier lookup, Supplier<Stream<String>> history) {
+            this.lookup = lookup;
+            this.history = history;
+        }
+
+        @Override
+        public boolean isAlreadyCaughtUp() {
+            return lookup.getAsBoolean();
+        }
+
+        @Override
+        public Stream<String> replay() {
+            return history.get();
+        }
+
+        @Override
+        public void markCaughtUp() {
+        }
     }
 
     // A cold T and a live A whose one fold asks T for a catch-up through the fresh source and then through the stale

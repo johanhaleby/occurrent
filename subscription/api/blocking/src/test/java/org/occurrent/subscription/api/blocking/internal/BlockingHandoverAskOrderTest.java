@@ -34,8 +34,10 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -682,6 +684,85 @@ class BlockingHandoverAskOrderTest {
         assertThat(foldedByT).as("what T folded, the history of the held catch-up and nothing from the go-live").containsExactly("H1");
         assertThat(held.replays).as("replays of the history of the held catch-up").hasValue(1);
         assertThat(running.replays).as("replays of the history of the catch-up whose marker said caught up").hasValue(0);
+    }
+
+    // The run a stop ended is held after its catch-up returned and before it lets go of its asks, while a fold on
+    // another thread makes a catch-up ready that fails. The thread that made it ready finds the queue still held by
+    // that run, so the run replays it once it lets go and records the failure
+    @Test
+    void a_catch_up_made_ready_while_the_run_before_it_has_not_let_go_of_its_asks_records_its_failure() throws InterruptedException, TimeoutException {
+        // Given
+        assertThat(t.goLive()).as("T went live").isTrue();
+        CountDownLatch inLookupOfA = new CountDownLatch(1);
+        CountDownLatch releaseLookupOfA = new CountDownLatch(1);
+        releasedAfterTheTest.add(releaseLookupOfA);
+        BlockingHandover.Source<String> stoppedDuringItsLookup = new BlockingHandover.Source<>() {
+            @Override
+            public boolean isAlreadyCaughtUp() {
+                inLookupOfA.countDown();
+                await(releaseLookupOfA, 10);
+                return false;
+            }
+
+            @Override
+            public Stream<String> replay() {
+                return Stream.empty();
+            }
+
+            @Override
+            public void markCaughtUp() {
+            }
+        };
+        CountDownLatch runHeld = new CountDownLatch(1);
+        CountDownLatch releaseRun = new CountDownLatch(1);
+        releasedAfterTheTest.add(releaseRun);
+        AtomicBoolean firstLetGo = new AtomicBoolean(true);
+        t.runBeforeAskedRunLetsGo(() -> {
+            if (firstLetGo.compareAndSet(true, false)) {
+                runHeld.countDown();
+                await(releaseRun, 10);
+            }
+        });
+        CountDownLatch readyToRelease = new CountDownLatch(1);
+        History failing = new History();
+        failing.onReplayStarted = readyToRelease::countDown;
+        failing.onReplay = () -> {
+            Thread runner = runnersOfT.first();
+            if (Thread.currentThread() != runner) {
+                // So the held run lets go before the throw, the way it does when the replay outlasts it
+                try {
+                    runner.join(Duration.ofSeconds(5));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            throw new IllegalStateException("boom");
+        };
+        onFoldOfT.put("p1", payload -> t.catchUp(stoppedDuringItsLookup));
+        onFoldOfT.put("p2", payload -> t.catchUp(failing));
+        FutureTask<Boolean> handingOff = startDaemon(new FutureTask<>(() -> t.acceptIfLive("p1")), "feeds-p1");
+        assertThat(handingOff).as("acceptIfLive of p1").succeedsWithin(Duration.ofSeconds(5));
+        await(inLookupOfA, 5);
+        t.stopIfNotCatchingUp();
+        releaseLookupOfA.countDown();
+        await(runHeld, 5);
+
+        // When
+        FutureTask<Void> makingReady = startDaemon(new FutureTask<>(() -> {
+            t.accept("p2");
+            readyToRelease.countDown();
+        }, null), "feeds-p2");
+        await(readyToRelease, 5);
+        releaseRun.countDown();
+
+        // Then
+        // What accept of p2 throws is not the point, only that it ended
+        try {
+            makingReady.get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException ignored) {
+        }
+        runnersOfT.awaitEachEnded(10);
+        assertThat(t.refusesPermanently()).as("T refuses for good after the replay of the catch-up asked by p2's fold threw").isTrue();
     }
 
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {

@@ -511,10 +511,6 @@ public final class CatchupProjectionFeed<E> {
         if (!stillWanted.getAsBoolean()) {
             return;
         }
-        // A catch-up asked for on a feed whose catch-up had already failed still replays, the way the handover runs
-        // one, so only a failure recorded during the wait ends it, such as one of a catchUp() on another thread whose
-        // marker lookup throws
-        boolean refusedWhenAsked = handover.refusesPermanently();
         BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
             // Set right before the view is told the replay started, which happens only after the wait in
             // replayStarted(). Before the call, so a view that throws from it is told the replay was abandoned
@@ -533,7 +529,7 @@ public final class CatchupProjectionFeed<E> {
                 // Waits here rather than before handover.catchUp(..), so a catch-up asked for from code any feed is
                 // running is deferred by the handover before anything waits. The history then ends no earlier than what reaches
                 // the broker queue once it is bound (ADR 189).
-                if (!awaitLiveFeedReady(refusedWhenAsked)) {
+                if (!awaitLiveFeedReady()) {
                     return;
                 }
                 viewToldReplayStarted = true;
@@ -546,9 +542,7 @@ public final class CatchupProjectionFeed<E> {
             public Stream<Delivered<E>> replay() {
                 if (!viewToldReplayStarted) {
                     // The wait in replayStarted() ended without the fence opening
-                    if (!refusedWhenAsked) {
-                        handover.throwIfRefusesPermanently();
-                    }
+                    handover.throwIfFailedSinceRunningReplayTookItsTurn();
                     // The stop that ended the wait is newer than every call in this replay, so keepReplaying() answers
                     // false for each and nothing is marked
                     return Stream.empty();
@@ -599,15 +593,16 @@ public final class CatchupProjectionFeed<E> {
         }
     }
 
-    // False when a stop newer than every catchUp() call in this replay ends the wait, or a failure recorded during it
-    // unless the handover had already failed when the catch-up was asked for. The handover runs the calls it deferred
+    // False when a stop newer than every catchUp() call in this replay ends the wait, or a failure of the handover after
+    // this replay took its turn. A failure from before then ends nothing, so a catchUp() asked for during the drain of a
+    // failed replay replays. The handover runs the calls it deferred
     // from code any feed is running as one replay, through the replayStarted() of the call made last, which can be
     // older than another call in it, so the handover is asked rather than this call. A call waiting for a later turn
     // isn't in this replay, and waits at the fence in a replay of its own. A stop made while the thread is parked is seen once
     // the fence opens, since awaitPass asks once more then.
-    private boolean awaitLiveFeedReady(boolean refusedWhenAsked) {
+    private boolean awaitLiveFeedReady() {
         try {
-            return liveFeedFence.awaitPass(() -> handover.runningReplayKeepsReplaying() && (refusedWhenAsked || !handover.refusesPermanently()),
+            return liveFeedFence.awaitPass(handover::runningReplayKeepsReplaying,
                     LiveFeedFence.WARNING_INTERVAL,
                     () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
                             + "nothing until it is called. The RabbitMQ and Kafka sources call it on the "
