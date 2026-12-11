@@ -378,7 +378,7 @@ other sections compile fine and behave differently, so read them first.
 
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
-  in three cases where it kept running in 0.34.0. Two log lines of `RabbitMqDeliveryFailureAction` change their text.
+  in two cases where it kept running in 0.34.0. Two log lines of `RabbitMqDeliveryFailureAction` change their text.
   Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
@@ -2216,20 +2216,22 @@ once the recovery has finished and consumes again. The reason is in
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
 Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
-the source consuming, you can stop doing that. With topology recovery on, the source cancels its consumer when the
-channel shuts down and registers a new one after the recovery, so the queue still gets one consumer from it. That
-needs the connection you build the source with to be `Recoverable`, as amqp-client's own `AutorecoveringConnection`
-is. On a `Connection` wrapper that isn't, the source doesn't cancel its consumer and lets the client recover it, as in 0.34.0, and
-logs a warning when it's built. The reason is in
+the source consuming, you can stop doing that. Who registers the consumer after a recovery depends on the connection
+you build the source with:
+
+- On amqp-client's own `AutorecoveringConnection`, the source cancels its consumer when the channel shuts down and
+  registers a new one after the recovery, with topology recovery on or off. The queue still gets one consumer from it.
+- On another `Recoverable` connection, a wrapper around amqp-client's own say, the source keeps its consumer as in
+  0.34.0, and with topology recovery on the client registers it again. After a recovery without topology recovery, the
+  source registers a new one.
+- On a `Connection` wrapper that isn't `Recoverable`, the source doesn't cancel its consumer and lets the client
+  recover it, as in 0.34.0, and logs a warning when it's built.
+
+The reason is in
 [ADR 195](../architecture/decisions/0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md).
 
-A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
+A source now stops, with a line at `error`, in two cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
-
-- **A recovery registers its consumer a second time.** That happens when the source's channel is a wrapper that drops
-  `basicCancel`, its connection is `Recoverable` and topology recovery is on. The client then calls the consumer back from the closed channel and the
-  recovered one, and the source can't tell their deliveries apart. A wrapper that passes every call on doesn't do
-  this.
 
 - **An acknowledgement fails with an `IOException` on a connection with automatic
   recovery, and a poll interval later the connection still hasn't dropped.** A `TrafficListener` or `MetricsCollector`

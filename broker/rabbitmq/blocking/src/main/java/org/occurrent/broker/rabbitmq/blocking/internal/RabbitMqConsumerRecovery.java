@@ -21,7 +21,6 @@ import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
@@ -31,17 +30,21 @@ import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.QueueRecoveryListener;
+import com.rabbitmq.client.impl.recovery.RecordedQueue;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
@@ -50,50 +53,35 @@ import static java.util.Objects.requireNonNull;
 /**
  * Registers and cancels the consumer of {@code RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource}.
  * <p>
- * On a connection that is {@link Recoverable}, every consumer a source registers is called back from one channel
- * instance only. When that channel shuts down, {@link #channelShutDown(Channel)} cancels every consumer the source
- * registered on it, from a shutdown listener the client calls before a recovery starts. On the client's own
- * {@code AutorecoveringChannel} that cancel removes the client's record of the consumer even though the channel is
- * closed, so no recovery registers the consumer again. The source registers a new consumer once the channel is open
- * again.
+ * How the source keeps its consumer across a connection recovery depends on the connection it was built with:
+ * <ul>
+ *     <li>The client's own {@link AutorecoveringConnection}. {@link #consume(Channel, Consume)} registers the consumer
+ *     on the channel underneath the {@code AutorecoveringChannel}, {@code getDelegate()}. The client keeps no record of
+ *     that consumer, so no recovery registers it again. {@link #channelShutDown(Channel)} cancels it when the channel
+ *     shuts down, and the source registers a new one once the recovery has ended, with topology recovery on or off.</li>
+ *     <li>Any other {@link Recoverable} connection, a wrapper say. The source keeps its consumer as 0.34.0 did, and
+ *     with topology recovery on the client registers it again. After a recovery that ran no topology recovery, and
+ *     after a {@code basicConsume} that a shutdown overlapped, the source can't tell whether the client registered its
+ *     consumer again. It retires that consumer, cancels it once the recovery has ended, and registers a new one.</li>
+ *     <li>A connection that isn't {@code Recoverable}. The source can't tell when a recovery ends, and keeps its
+ *     consumer as 0.34.0 did, see {@link #attachTo(Connection, Channel)}.</li>
+ * </ul>
  * <p>
- * On a connection that isn't {@code Recoverable} the source can't tell when a recovery ends, so it does what 0.34.0
- * did. It doesn't cancel its consumer and lets the client recover it, and the client may then call that consumer back
- * from the closed channel and from the recovered one, see {@link #attachTo(Connection, Channel)}.
+ * On a {@code Recoverable} connection the client calls {@link RecoveryListener#handleRecoveryStarted(Recoverable)},
+ * then recovers its channels, then its topology, and only then calls
+ * {@link RecoveryListener#handleRecovery(Recoverable)}. Topology recovery registers every consumer the client has a
+ * record of, so {@link #consume(Channel, Consume)} and {@link #cancelRetired(Channel)} do nothing from the start of a
+ * recovery to its end.
  * <p>
- * The client calls a connection's {@link RecoveryListener#handleRecoveryStarted(Recoverable)}, then recovers its
- * channels, then its topology, and only then calls {@link RecoveryListener#handleRecovery(Recoverable)}. Topology
- * recovery registers every consumer the client has a record of, so one the source registered on the recovered channel
- * before that step would be registered a second time with the same tag. {@link #consume(Channel, Consume)} and
- * {@link #cancelRetired(Channel)} therefore do nothing from the start of a recovery to its end.
+ * The client drops its record of an auto-delete queue when the last consumer it recorded on that queue is cancelled,
+ * and renames the consumers it recorded on a server-named queue that a recovery declares under a new name. On an
+ * {@code AutorecoveringConnection} the source's consumer has no record, so the source does both itself. When the last
+ * source on the connection that consumes the queue stops, {@link #detach()} drops the record of an auto-delete queue
+ * unless the client still has a consumer recorded on it. A {@code QueueRecoveryListener} gives every source on the
+ * connection the new name of its queue.
  * <p>
  * No thread that reads the frames of a live connection waits for a call this class makes to the client. The lock is
  * held only while this class updates its own fields, never across a call to the channel.
- * <p>
- * On the client's own {@code AutorecoveringChannel}, {@link #consume(Channel, Consume)} registers the consumer on the
- * channel underneath it, {@code getDelegate()}. The client never records that consumer, so no recovery registers it
- * again, and the recovery listener never waits for it.
- * <p>
- * Any other channel on a {@code Recoverable} connection, a {@code Channel} wrapper say, may record the consumer before
- * {@code basicConsume} returns. The client copies the consumers it registers again right after
- * {@code handleTopologyRecoveryStarted}, so the recovery listener waits there until every {@code basicConsume} that
- * started before the recovery has returned, and the source has cancelled any consumer one of them returned after a
- * shutdown. It waits until {@link #TOPOLOGY_RECOVERY_WAIT_NANOS} after the client called
- * {@code handleRecoveryStarted}, at most. Every source on one connection counts from that call, so their waits overlap
- * instead of adding up.
- * <p>
- * The client recovers every consumer on the connection after that copy, those of other sources included. A
- * {@code basicConsume} the client never answers would hold them all up for as long as the channel's RPC timeout, and
- * with no end when that timeout is 0, so the wait ends with a {@code warn}. The client never answers a
- * {@code basicConsume} when it gives up waiting on a configured {@code shutdownExecutor}, or when code outside the
- * source makes a call on the channel and the broker closes the channel before answering it.
- * <p>
- * The client records a consumer only once its call on the closed channel underneath has returned, so when the wait
- * ends it has no record of a call still waiting there. On a channel that isn't the client's own
- * {@code AutorecoveringChannel}, a thread paused past the end of the wait, after the client recorded the consumer and
- * before the source cancelled it, lets the client register that consumer again, and the source then stops, see
- * {@link #registeredAgain()}. A {@code Recoverable} connection that passes this source's listener on through an adapter
- * without {@code handleTopologyRecoveryStarted} skips the wait, and the client may then register such a consumer again.
  * <p>
  * The client calls {@code handleRecovery} on its listeners one after another and stops at the first that throws. A
  * listener that throws from {@code handleTopologyRecoveryStarted} or {@code handleRecovery} stops the client before it
@@ -105,33 +93,34 @@ import static java.util.Objects.requireNonNull;
 public final class RabbitMqConsumerRecovery {
 
     private final AtomicReference<@Nullable String> consumerTag;
-    private final String queue;
+    // The name of the queue, which a recovery changes for a server-named queue, see renameQueue(..)
+    private volatile String queue;
     private final Logger log;
     private final LongSupplier nanoTime;
     private final Object lock = new Object();
     private boolean detached;
     private @Nullable Runnable removal;
-    // Whether attachTo added the recovery listener, and channelShutDown cancels the held consumer. Written under lock.
+    // Whether attachTo added the recovery listener to the client's own AutorecoveringConnection, and channelShutDown
+    // cancels the held consumer. Written under lock.
     private volatile boolean cancelsAtShutdown;
+    // The connection whose record of the queue this source keeps up, when cancelsAtShutdown. Under lock.
+    private @Nullable AutorecoveringConnection unrecordedOn;
     // From the start of a recovery of the connection to its end. Under lock.
     private boolean recovering;
-    // How long after the start of the current recovery handleTopologyRecoveryStarted stops waiting. Under lock.
-    private long topologyRecoveryWaitEndsNanos;
-    // From the start of a consume(..) until it holds its tag, or has cancelled it after a shutdown. Under lock.
+    // Whether the client called handleTopologyRecoveryStarted during the current recovery. Under lock.
+    private boolean topologyRecovered;
+    // From the start of a consume(..) until it holds its tag, or has cancelled or retired it after a shutdown. Under
+    // lock.
     private boolean consuming;
-    // The number of the channel the consume(..) in flight runs on, for the warning in handleTopologyRecoveryStarted.
-    // Under lock.
+    // The number of the channel the consume(..) in flight runs on, for the warning in handleRecovery. Under lock.
     private int consumingOnChannel;
-    // Whether the consume(..) in flight runs on the channel underneath an AutorecoveringChannel, which records no
-    // consumer. Under lock.
-    private boolean consumingUnrecorded;
-    // Whether channelShutDown ran while a consume(..) was in flight, so the consume cancels the tag it gets. Under lock.
+    // Whether channelShutDown ran while a consume(..) was in flight, so the consume doesn't hold the tag it gets. Under
+    // lock.
     private boolean shutDownWhileConsuming;
     // Consumers the source no longer wants and has not yet seen cancelled. Under lock.
     private final Set<String> retired = new LinkedHashSet<>();
     // Consumers the client may still call back with a delivery, see consumer(..)
     private final Set<String> calledBack = ConcurrentHashMap.newKeySet();
-    private volatile @Nullable String registeredAgain;
     // When cancelRetired first found the channel open during the current recovery, and whether it has warned about
     // that recovery. Under lock.
     private boolean openDuringRecovery;
@@ -140,17 +129,13 @@ public final class RabbitMqConsumerRecovery {
 
     static final long UNFINISHED_RECOVERY_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
 
-    /**
-     * How long after {@code handleRecoveryStarted} the recovery listener stops waiting in
-     * {@code handleTopologyRecoveryStarted} for a {@code basicConsume} that started before the recovery, on a channel
-     * that isn't the client's own {@code AutorecoveringChannel}. It is the client's default delay before it recovers a
-     * connection, {@link ConnectionFactory#DEFAULT_NETWORK_RECOVERY_INTERVAL}.
-     */
-    static final long TOPOLOGY_RECOVERY_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(ConnectionFactory.DEFAULT_NETWORK_RECOVERY_INTERVAL);
+    // The sources whose consumer the client has no record of, by connection, see SourcesOnConnection
+    private static final Object SOURCES_LOCK = new Object();
+    private static final Map<AutorecoveringConnection, SourcesOnConnection> SOURCES = new WeakHashMap<>();
 
     /**
      * @param consumerTag The source's consumer tag. The source clears it on its own when it stops.
-     * @param queue       The queue the source consumes from, only used in log messages.
+     * @param queue       The queue the source consumes from, see {@link #queue()}.
      * @param log         The source's own logger.
      */
     public RabbitMqConsumerRecovery(AtomicReference<@Nullable String> consumerTag, String queue, Logger log) {
@@ -165,11 +150,22 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
+     * The queue the source consumes from. It is the queue the source was built with, until a recovery of an
+     * {@link AutorecoveringConnection} declares that server-named queue again under a new name.
+     */
+    public String queue() {
+        return queue;
+    }
+
+    /**
      * Starts following the recoveries of {@code connection}, which has to be {@link Recoverable}, as the client's own
-     * {@link AutorecoveringConnection} is. From then on {@link #channelShutDown(Channel)} cancels the source's
-     * consumer. Does nothing after {@link #detach()}. It has to be the connection the source was built with. The one a
-     * channel reports through {@link Channel#getConnection()} is the plain connection underneath, which never calls a
-     * recovery listener.
+     * {@link AutorecoveringConnection} is. Does nothing after {@link #detach()}. It has to be the connection the source
+     * was built with. The one a channel reports through {@link Channel#getConnection()} is the plain connection
+     * underneath, which never calls a recovery listener.
+     * <p>
+     * When {@code connection} is an {@code AutorecoveringConnection} and {@code channel} is its
+     * {@code AutorecoveringChannel}, {@link #channelShutDown(Channel)} cancels the source's consumer from then on. On
+     * any other {@code Recoverable} connection the source keeps its consumer across a recovery, as 0.34.0 did.
      * <p>
      * On a connection that isn't {@code Recoverable} this adds no listener, and the source doesn't cancel its consumer
      * and lets the client recover it, as 0.34.0 did. When {@code channel} recovers, as a channel from a
@@ -195,6 +191,7 @@ public final class RabbitMqConsumerRecovery {
             }
             return;
         }
+        AutorecoveringConnection unrecorded;
         synchronized (lock) {
             if (detached || removal != null) {
                 return;
@@ -202,14 +199,21 @@ public final class RabbitMqConsumerRecovery {
             RecoveryListener created = new Registration();
             recoverable.addRecoveryListener(created);
             removal = () -> recoverable.removeRecoveryListener(created);
-            cancelsAtShutdown = true;
+            unrecorded = connection instanceof AutorecoveringConnection autorecovering
+                    && channel instanceof AutorecoveringChannel ? autorecovering : null;
+            unrecordedOn = unrecorded;
+            cancelsAtShutdown = unrecorded != null;
+        }
+        if (unrecorded != null) {
+            SourcesOnConnection.join(unrecorded, this);
         }
     }
 
     /**
      * Whether {@link #channelShutDown(Channel)} cancels the source's consumer, which it does once
-     * {@link #attachTo(Connection, Channel)} has added its listener to a {@link Recoverable} connection. Otherwise the
-     * client recovers that consumer, and the source keeps handing over its deliveries after a shutdown.
+     * {@link #attachTo(Connection, Channel)} has added its listener to the client's own
+     * {@link AutorecoveringConnection}. Otherwise the source keeps that consumer across a shutdown, and keeps handing
+     * over its deliveries after one.
      */
     public boolean cancelsAtShutdown() {
         return cancelsAtShutdown;
@@ -217,13 +221,27 @@ public final class RabbitMqConsumerRecovery {
 
     /**
      * Stops following recoveries. Safe to call more than once, and before {@link #attachTo(Connection, Channel)}.
+     * <p>
+     * On an {@link AutorecoveringConnection}, when no other source on it consumes the queue, this drops the client's
+     * record of an auto-delete queue that no consumer the client recorded is left on, as the client does when it cancels
+     * the last consumer it recorded on that queue. So no later recovery declares the queue again. When a recovery runs
+     * at the time, this drops it again once that recovery has ended, since the client may have taken its copy of the
+     * queues before.
      */
     public void detach() {
         Runnable toRun;
+        AutorecoveringConnection unrecorded;
         synchronized (lock) {
             detached = true;
-            toRun = removal;
-            removal = null;
+            unrecorded = unrecordedOn;
+            // A recovery that runs now may declare the queue again, so its end drops the record once more
+            toRun = recovering && unrecorded != null ? null : removal;
+            if (toRun != null) {
+                removal = null;
+            }
+        }
+        if (unrecorded != null) {
+            SourcesOnConnection.leave(unrecorded, this);
         }
         if (toRun != null) {
             toRun.run();
@@ -235,7 +253,7 @@ public final class RabbitMqConsumerRecovery {
      * shutdown listener on {@code channel}, which the client calls before it starts a recovery. It doesn't wait for a
      * {@link #consume(Channel, Consume)} still in {@code basicConsume}, since the client may call it on the thread
      * that reads the connection's frames, and that call may need that thread for its reply. It marks the consume
-     * instead, and the consume cancels the consumer it gets.
+     * instead, and the consume cancels or retires the consumer it gets.
      * <p>
      * Until {@link #cancelsAtShutdown()}, this cancels only the retired consumers, and the source keeps holding its
      * consumer for the client to recover.
@@ -252,7 +270,7 @@ public final class RabbitMqConsumerRecovery {
             if (held != null) {
                 toCancel.add(held);
             }
-            if (cancelsAtShutdown && consuming) {
+            if (removal != null && consuming) {
                 shutDownWhileConsuming = true;
             }
             toCancel.addAll(retired);
@@ -284,21 +302,15 @@ public final class RabbitMqConsumerRecovery {
      * {@code handleCancel} or {@code handleShutdownSignal}, the consumer has handed over every delivery it got.
      * {@code basicCancel} returns before that, as soon as the reply arrives.
      * <p>
-     * Once {@link #cancelsAtShutdown()}, a second {@code handleConsumeOk} means the consumer was registered again after
-     * {@link #channelShutDown(Channel)} cancelled it, and {@link #registeredAgain()} reports it. Before that, a second
-     * {@code handleConsumeOk} is the client recovering the consumer, and the consumer goes on handing over deliveries.
+     * A second {@code handleConsumeOk} is the client registering the consumer again in a recovery, and the consumer
+     * goes on handing over deliveries.
      */
     public Consumer consumer(DeliverCallback onDelivery, CancelCallback onCancel) {
         requireNonNull(onDelivery, "onDelivery cannot be null");
         requireNonNull(onCancel, "onCancel cannot be null");
-        AtomicBoolean registered = new AtomicBoolean();
         return new Consumer() {
             @Override
             public void handleConsumeOk(String consumerTag) {
-                if (!registered.compareAndSet(false, true) && cancelsAtShutdown) {
-                    registeredAgain = consumerTag;
-                    return;
-                }
                 calledBack.add(consumerTag);
             }
 
@@ -330,16 +342,6 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * The tag of a consumer from {@link #consumer(DeliverCallback, CancelCallback)} that was registered a second time,
-     * or {@code null}. A {@code Channel} that wraps the client's own {@code AutorecoveringChannel} and doesn't pass
-     * {@code basicCancel} on does that in a recovery. The client may then call that consumer back from the closed
-     * channel and the recovered one, and the source can't tell their deliveries apart.
-     */
-    public @Nullable String registeredAgain() {
-        return registeredAgain;
-    }
-
-    /**
      * Whether the client may still call back a consumer from {@link #consumer(DeliverCallback, CancelCallback)} with a
      * delivery. A source that cancelled its consumer starts a new one only once this is {@code false}, since a delivery
      * the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
@@ -359,13 +361,11 @@ public final class RabbitMqConsumerRecovery {
      * recovery registers it again. Acknowledgements and cancels sent on the {@code AutorecoveringChannel} go to the
      * same channel underneath. Any other channel is passed as it is.
      * <p>
-     * A {@link #channelShutDown(Channel)} during the call finds no tag to cancel. When one ran, this cancels the
-     * consumer {@code basicConsume} returns. On a channel that isn't the client's own {@code AutorecoveringChannel},
-     * that cancel deletes the client's record of the consumer, and the recovery listener waits in
-     * {@code handleTopologyRecoveryStarted} until this has returned, for at most {@link #TOPOLOGY_RECOVERY_WAIT_NANOS}
-     * after the recovery started. A thread paused past the end of that wait, after the client recorded the consumer and
-     * before this cancelled it, lets the client register the consumer again, and the source then stops, see
-     * {@link #registeredAgain()}.
+     * A {@link #channelShutDown(Channel)} during the call finds no tag to cancel. When one ran on a {@link Recoverable}
+     * connection, this doesn't hold the consumer {@code basicConsume} returns. Once {@link #cancelsAtShutdown()}, it
+     * cancels it on the closed channel underneath. On any other channel the client may have registered the consumer
+     * again in the recovery, or not, so this retires it, and {@link #cancelRetired(Channel)} cancels it once the
+     * recovery has ended. Until then the source handles and acknowledges what the client calls it back with.
      */
     public void consume(Channel channel, Consume basicConsume) throws IOException {
         requireNonNull(channel, "channel cannot be null");
@@ -380,16 +380,18 @@ public final class RabbitMqConsumerRecovery {
                     ? recoveringChannel.getDelegate() : channel;
             consuming = true;
             consumingOnChannel = channelNumber;
-            consumingUnrecorded = consumeOn != channel;
             shutDownWhileConsuming = false;
         }
         try {
             String tag = basicConsume.consume(consumeOn);
-            boolean cancel;
+            boolean cancel = false;
             synchronized (lock) {
-                cancel = shutDownWhileConsuming;
-                if (!cancel) {
+                if (!shutDownWhileConsuming) {
                     consumerTag.set(tag);
+                } else if (consumeOn != channel) {
+                    cancel = true;
+                } else {
+                    retired.add(tag);
                 }
             }
             if (cancel) {
@@ -399,7 +401,6 @@ public final class RabbitMqConsumerRecovery {
             synchronized (lock) {
                 consuming = false;
                 shutDownWhileConsuming = false;
-                lock.notifyAll();
             }
         }
     }
@@ -546,51 +547,108 @@ public final class RabbitMqConsumerRecovery {
         public void handleRecoveryStarted(Recoverable recoverable) {
             synchronized (lock) {
                 recovering = true;
-                topologyRecoveryWaitEndsNanos = System.nanoTime() + TOPOLOGY_RECOVERY_WAIT_NANOS;
+                topologyRecovered = false;
                 startWatchingRecovery();
             }
         }
 
-        // The client takes its copy of the consumers to register again right after this returns. A consume on a
-        // channel that isn't the client's own AutorecoveringChannel may still be in basicConsume on the closed channel,
-        // and the client may record its consumer before that returns, so this waits until the consume has held or
-        // cancelled that consumer. It runs on the thread of the connection that shut down, which reads no frames any
-        // more. Every consumer on the connection waits for this, so the wait ends TOPOLOGY_RECOVERY_WAIT_NANOS after
-        // the recovery started, the same moment for every source on the connection.
         @Override
         public void handleTopologyRecoveryStarted(Recoverable recoverable) {
-            int channelNumber;
             synchronized (lock) {
-                while (consuming && !consumingUnrecorded) {
-                    long remaining = topologyRecoveryWaitEndsNanos - System.nanoTime();
-                    if (remaining <= 0) {
-                        break;
-                    }
-                    try {
-                        TimeUnit.NANOSECONDS.timedWait(lock, remaining);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-                if (!consuming || consumingUnrecorded) {
-                    return;
-                }
-                channelNumber = consumingOnChannel;
+                topologyRecovered = true;
             }
-            log.warn("The source on queue \"{}\" started a basicConsume on channel {} before the connection shut down, and "
-                    + "it still hasn't returned {} ms after the client started recovering the connection. The client "
-                    + "now recovers the consumers of the connection without waiting for it. If the client recorded "
-                    + "that consumer before this warning, it registers it a second time, and the source stops.", queue,
-                    channelNumber,
-                    TimeUnit.NANOSECONDS.toMillis(TOPOLOGY_RECOVERY_WAIT_NANOS));
         }
 
+        // The client runs topology recovery, and registers again the consumers it has a record of, exactly when it
+        // calls handleTopologyRecoveryStarted. Without that call it registered none, and a held consumer hears nothing.
         @Override
         public void handleRecovery(Recoverable recoverable) {
+            int consumingOn;
+            Runnable toRun = null;
+            AutorecoveringConnection unrecorded = null;
             synchronized (lock) {
                 recovering = false;
                 startWatchingRecovery();
+                if (!topologyRecovered) {
+                    String held = consumerTag.getAndSet(null);
+                    if (held != null) {
+                        retired.add(held);
+                    }
+                }
+                consumingOn = consuming ? consumingOnChannel : -1;
+                if (detached) {
+                    toRun = removal;
+                    removal = null;
+                    unrecorded = unrecordedOn;
+                }
+            }
+            if (consumingOn >= 0) {
+                log.warn("The source on queue \"{}\" started a basicConsume on channel {} before the connection shut down, "
+                        + "and it still hasn't returned now that the client has recovered the connection. The source "
+                        + "registers no consumer until that basicConsume returns, which takes as long as the channel's RPC "
+                        + "timeout, and has no end when that timeout is 0.", queue, consumingOn);
+            }
+            if (unrecorded != null) {
+                SourcesOnConnection.dropRecordUnlessConsumed(unrecorded, queue);
+            }
+            if (toRun != null) {
+                toRun.run();
+            }
+        }
+    }
+
+    /**
+     * The sources on one {@link AutorecoveringConnection} whose consumer the client has no record of. The client keeps
+     * an auto-delete queue in its recovery while it has a consumer recorded on it, and these sources count as such a
+     * consumer from {@link #attachTo(Connection, Channel)} until {@link #detach()}. A {@link QueueRecoveryListener}
+     * gives each of them the new name of a server-named queue that a recovery declared again.
+     */
+    private static final class SourcesOnConnection {
+        private final Set<RabbitMqConsumerRecovery> sources = new HashSet<>();
+        private final QueueRecoveryListener renames = (oldName, newName) -> {
+            synchronized (SOURCES_LOCK) {
+                for (RabbitMqConsumerRecovery source : sources) {
+                    if (source.queue.equals(oldName)) {
+                        source.queue = newName;
+                    }
+                }
+            }
+        };
+
+        static void join(AutorecoveringConnection connection, RabbitMqConsumerRecovery source) {
+            synchronized (SOURCES_LOCK) {
+                SourcesOnConnection on = SOURCES.get(connection);
+                if (on == null) {
+                    on = new SourcesOnConnection();
+                    SOURCES.put(connection, on);
+                    connection.addQueueRecoveryListener(on.renames);
+                }
+                on.sources.add(source);
+            }
+        }
+
+        static void leave(AutorecoveringConnection connection, RabbitMqConsumerRecovery source) {
+            synchronized (SOURCES_LOCK) {
+                SourcesOnConnection on = SOURCES.get(connection);
+                if (on != null && on.sources.remove(source) && on.sources.isEmpty()) {
+                    SOURCES.remove(connection);
+                    connection.removeQueueRecoveryListener(on.renames);
+                }
+                dropRecordUnlessConsumed(connection, source.queue);
+            }
+        }
+
+        // The client's excludeQueueFromRecovery keeps the record while the client has a consumer recorded on the queue
+        static void dropRecordUnlessConsumed(AutorecoveringConnection connection, String queue) {
+            synchronized (SOURCES_LOCK) {
+                SourcesOnConnection on = SOURCES.get(connection);
+                if (on != null && on.sources.stream().anyMatch(source -> source.queue.equals(queue))) {
+                    return;
+                }
+                RecordedQueue recorded = connection.getRecordedQueues().get(queue);
+                if (recorded != null && recorded.isAutoDelete()) {
+                    connection.excludeQueueFromRecovery(queue, true);
+                }
             }
         }
     }

@@ -22,6 +22,8 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -59,14 +61,17 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
  * Whatever the type of the channel, its shutdown drops the deliveries the worker held or buffered for it, since the
- * broker puts them back on the queue. A delivery that arrives after the shutdown, on the
- * consumer the source registers once the closed channel's consumer was signalled, is handled.
+ * broker puts them back on the queue. On a {@code Recoverable} wrapper the source keeps its consumer across the
+ * shutdown, and a delivery that arrives after it on that consumer is handled. On the client's own
+ * {@code AutorecoveringChannel} the source cancels its consumer at the shutdown, and a delivery the client calls back
+ * after it is dropped.
  */
 @DisplayName("RabbitMqDomainEventSourceChannelShutdown")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
@@ -114,8 +119,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
-            Consumer first = consumer.get();
-            shutdownListeners.addAll(capturedShutdownListeners());
+            shutdownListeners.addAll(capturedShutdownListeners(channel));
             deliver(HEAD_TAG, "head");
             assertThat(headAckThrew.await(5, TimeUnit.SECONDS)).isTrue();
 
@@ -124,8 +128,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             // The client signals the consumer after the closed channel's last delivery
             consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
             recover();
-            // The consumer registered before the shutdown drops what it gets, so the next delivery comes to a new one
-            await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != first);
+            // The source keeps its consumer across the shutdown, and the client calls it back with the next delivery
             deliver(LATER_TAG, "later");
 
             // Then
@@ -133,7 +136,8 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             assertThat(laterAcknowledged.await(5, TimeUnit.SECONDS)).as("the delivery after the shutdown was acknowledged").isTrue();
             assertAll(
                     () -> assertThat(handled).containsExactly("head", "later"),
-                    () -> assertThat(acknowledged).containsExactly(LATER_TAG)
+                    () -> assertThat(acknowledged).containsExactly(LATER_TAG),
+                    () -> verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class))
             );
         }
     }
@@ -172,8 +176,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
-            Consumer first = consumer.get();
-            shutdownListeners.addAll(capturedShutdownListeners());
+            shutdownListeners.addAll(capturedShutdownListeners(channel));
             deliver(HEAD_TAG, "head");
             assertThat(headEntered.await(5, TimeUnit.SECONDS)).isTrue();
             deliver(BEHIND_TAG, "behind");
@@ -183,8 +186,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             assertThat(headAckReturned.await(5, TimeUnit.SECONDS)).isTrue();
             // The client signals the consumer after the closed channel's last delivery
             consumer.get().handleShutdownSignal("consumer-tag", connectionDropped());
-            // The consumer registered before the shutdown drops what it gets, so the next delivery comes to a new one
-            await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != first);
+            // The source keeps its consumer across the shutdown, and the client calls it back with the next delivery
             deliver(AFTER_TAG, "after");
 
             // Then
@@ -192,7 +194,8 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             assertThat(afterHandled.await(5, TimeUnit.SECONDS)).as("the delivery after the shutdown reached the handler").isTrue();
             assertAll(
                     () -> assertThat(handled).containsExactly("head", "after"),
-                    () -> assertThat(acknowledged).containsExactly(HEAD_TAG, AFTER_TAG)
+                    () -> assertThat(acknowledged).containsExactly(HEAD_TAG, AFTER_TAG),
+                    () -> verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class))
             );
         }
     }
@@ -210,17 +213,26 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
     }
 
     @Test
-    void a_delivery_the_client_had_buffered_before_a_plain_channel_shut_down_and_calls_back_after_it_is_neither_handled_nor_acknowledged() throws Exception {
+    void a_delivery_the_client_had_buffered_before_its_own_channel_shut_down_and_calls_back_after_it_is_neither_handled_nor_acknowledged() throws Exception {
         // Given
-        stubChannel();
+        AutorecoveringConnection recovering = mock(AutorecoveringConnection.class);
+        AutorecoveringChannel clientsOwn = mock(AutorecoveringChannel.class);
+        Channel underneath = mock(Channel.class);
+        when(recovering.openChannel()).thenReturn(Optional.of(clientsOwn));
+        when(clientsOwn.isOpen()).thenReturn(true);
+        when(clientsOwn.getDelegate()).thenReturn(underneath);
+        when(underneath.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            consumer.set(invocation.getArgument(2));
+            return "consumer-tag";
+        });
         DomainEventFeed<String> feed = feed(cloudEvent -> handled.add(cloudEvent.getId()));
 
-        try (RabbitMqDomainEventSource<String> ignored = RabbitMqDomainEventSource.builder(connection, feed, "queue")
+        try (RabbitMqDomainEventSource<String> ignored = RabbitMqDomainEventSource.builder(recovering, feed, "queue")
                 .declareTopology(false)
                 .pollInterval(Duration.ofSeconds(10))
                 .build()) {
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
-            shutdownListeners.addAll(capturedShutdownListeners());
+            shutdownListeners.addAll(capturedShutdownListeners(clientsOwn));
 
             // When
             shutDown();
@@ -231,9 +243,10 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
             // Then
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).isEmpty());
             assertAll(
-                    () -> verify(channel, never()).basicAck(anyLong(), anyBoolean()),
-                    () -> verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean()),
-                    () -> verify(channel, never()).basicReject(anyLong(), anyBoolean())
+                    () -> verify(clientsOwn, never()).basicAck(anyLong(), anyBoolean()),
+                    () -> verify(clientsOwn, never()).basicNack(anyLong(), anyBoolean(), anyBoolean()),
+                    () -> verify(clientsOwn, never()).basicReject(anyLong(), anyBoolean()),
+                    () -> verify(underneath, never()).basicAck(anyLong(), anyBoolean())
             );
         }
     }
@@ -248,7 +261,7 @@ class RabbitMqDomainEventSourceChannelShutdownTest {
     }
 
     // The source registers a listener of its own besides the worker's, and the client calls every one of them
-    private List<ShutdownListener> capturedShutdownListeners() {
+    private static List<ShutdownListener> capturedShutdownListeners(Channel channel) {
         ArgumentCaptor<ShutdownListener> captor = ArgumentCaptor.forClass(ShutdownListener.class);
         verify(channel, atLeastOnce()).addShutdownListener(captor.capture());
         return captor.getAllValues();

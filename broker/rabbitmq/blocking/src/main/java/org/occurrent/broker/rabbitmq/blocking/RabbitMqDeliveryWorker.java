@@ -242,10 +242,10 @@ public final class RabbitMqDeliveryWorker {
      * With {@code endsAtShutdown}, the listener {@link #discardOnShutdown(Channel)} added ends the intake when
      * {@code channel} shuts down, and an ended intake drops every delivery it gets, however late the client calls the
      * consumer back. That is right only when the client calls the consumer back from the one channel instance that was
-     * open when the source registered it. The client's own {@code AutorecoveringChannel} registers a consumer again on
-     * the channel that replaces a closed one, unless the consumer was cancelled first, so a source that passes
-     * {@code true} cancels its consumers from a shutdown listener on {@code channel} and registers a new consumer with a
-     * new intake once the channel is open again.
+     * open when the source registered it. It does for a consumer registered on the channel underneath the client's own
+     * {@code AutorecoveringChannel}, which the client keeps no record of and no recovery registers again. A source that
+     * passes {@code true} cancels its consumers from a shutdown listener on {@code channel} and registers a new consumer
+     * with a new intake once the channel is open again.
      * <p>
      * Without it, the intake lasts across shutdowns, for a consumer the source doesn't cancel and the client recovers.
      * A shutdown drops the deliveries the intake handed over before it, and the intake goes on with the deliveries the

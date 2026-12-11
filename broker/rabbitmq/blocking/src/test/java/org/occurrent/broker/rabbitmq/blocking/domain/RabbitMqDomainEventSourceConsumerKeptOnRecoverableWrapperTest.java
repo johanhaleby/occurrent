@@ -22,14 +22,18 @@ import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel;
+import org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel.Registration;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -37,20 +41,20 @@ import static org.mockito.Mockito.withSettings;
 import static org.occurrent.broker.rabbitmq.blocking.RecordingRecoveringChannel.waitUntil;
 
 /**
- * A channel wrapper that drops {@code basicCancel} lets a recovery register the source's consumer a second time, and
- * the client may then call it back from the closed channel and the recovered one. The source can't tell those
- * deliveries apart, so it stops and closes its channel.
+ * On a {@code Recoverable} wrapper of the client's connection the source keeps its consumer across a channel shutdown
+ * and lets the client recover it. The client then registers that consumer again on the recovered channel, which is not
+ * a reason for the source to stop, and the source registers no other consumer.
  */
-class RabbitMqDomainEventSourceRegisteredAgainTest {
+class RabbitMqDomainEventSourceConsumerKeptOnRecoverableWrapperTest {
 
     @Test
-    void a_consumer_registered_a_second_time_by_a_recovery_stops_the_source_and_closes_its_channel() throws Exception {
+    void a_consumer_the_client_registers_again_on_a_recoverable_wrapper_keeps_the_source_consuming_and_registers_no_other_consumer() throws Exception {
         // Given
-        RecordingRecoveringChannel channel = RecordingRecoveringChannel.wrappedDroppingBasicCancel();
+        RecordingRecoveringChannel channel = RecordingRecoveringChannel.wrappedPassingEverythingOn();
         Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel.wrapper()));
-        DomainEventFeed<String> feed = feed(cloudEvent -> {
-        });
+        List<String> handled = new CopyOnWriteArrayList<>();
+        DomainEventFeed<String> feed = feed(cloudEvent -> handled.add(cloudEvent.getId()));
 
         try (RabbitMqDomainEventSource<String> source = RabbitMqDomainEventSource.builder(connection, feed, "queue")
                 .declareTopology(false)
@@ -58,16 +62,22 @@ class RabbitMqDomainEventSourceRegisteredAgainTest {
                 .pollInterval(Duration.ofMillis(100))
                 .build()) {
             assertThat(waitUntil(() -> channel.registrations().size() == 1)).as("the source registered its consumer").isTrue();
+            Registration registration = channel.registrations().get(0);
 
             // When
             channel.shutDown();
             channel.recover();
             channel.signalConsumersOfTheClosedChannel();
-            waitUntil(() -> source.status() == RabbitMqSourceStatus.STOPPED);
+            long deliveryTag = channel.deliver(registration, "after-the-recovery");
 
             // Then
-            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
-            assertThat(channel.events()).as("calls on the channel").containsSubsequence("recovery", "close");
+            assertThat(waitUntil(() -> channel.acknowledged().contains(deliveryTag))).as("the delivery after the recovery was acknowledged").isTrue();
+            await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(source.status()).as("status of the source").isNotEqualTo(RabbitMqSourceStatus.STOPPED);
+                assertThat(channel.registrations()).as("consumers registered by the source").hasSize(1);
+            });
+            assertThat(handled).contains("after-the-recovery");
+            assertThat(channel.events()).as("calls on the channel").doesNotContain("close").noneMatch(event -> event.startsWith("cancel:"));
         }
     }
 

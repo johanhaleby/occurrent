@@ -23,9 +23,10 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
-import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
@@ -54,9 +55,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 /**
+ * On the client's own {@code AutorecoveringChannel} the source cancels its consumer at a shutdown and registers a new
+ * one once the channel is open again.
+ * <p>
  * Drives the shutdown listeners of the source and its worker by hand over a mocked channel, since a real broker gives
  * no way to hold a projection blocked while deciding exactly which deliveries arrive before and after a shutdown.
  * Real recoveries are covered for the CloudEvent-level source in {@code RabbitMqCloudEventSourceConnectionRecoveryTest}.
@@ -70,13 +73,15 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
     @SuppressWarnings("unchecked")
     @Test
     void a_shutdown_drops_what_the_closed_channel_sent_and_a_delivery_on_the_new_consumer_that_reuses_a_tag_is_handled() throws Exception {
-        Connection connection = mock(Connection.class, withSettings().extraInterfaces(Recoverable.class));
-        Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
+        AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Channel underneath = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         when(channel.isOpen()).thenReturn(true);
+        when(channel.getDelegate()).thenReturn(underneath);
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
         AtomicReference<Consumer> consumer = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
+        when(underneath.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
                     Consumer registered = invocation.getArgument(2);
                     deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
@@ -107,7 +112,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<ShutdownListener> shutdownListeners = ArgumentCaptor.forClass(ShutdownListener.class);
             verify(channel, atLeastOnce()).addShutdownListener(shutdownListeners.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+            verify(underneath, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
             // Mockito records the call before the stub's answer runs, so the callback is not necessarily stored yet.
             await().atMost(Duration.ofSeconds(2)).until(() -> deliverCallback.get() != null);
 

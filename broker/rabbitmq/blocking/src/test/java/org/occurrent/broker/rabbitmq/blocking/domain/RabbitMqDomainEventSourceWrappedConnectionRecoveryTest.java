@@ -30,6 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
@@ -51,7 +52,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
@@ -63,9 +63,8 @@ import static org.awaitility.Awaitility.await;
  * wrapped channels, consumes from a quorum queue after a recovery with topology recovery on, although the client's
  * topology recovery takes longer than the source's poll interval.
  * <p>
- * When the wrapper is not {@code Recoverable}, the source can't tell when a recovery ends. It leaves its consumer for the
- * client to recover, and registers no second one. When the wrapper is {@code Recoverable}, the source follows the
- * recovery, and registers its consumer only once the recovery has ended.
+ * Whether the wrapper is {@code Recoverable} or not, the source leaves its consumer for the client to recover, and
+ * registers no second one.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker.
  */
@@ -161,7 +160,7 @@ class RabbitMqDomainEventSourceWrappedConnectionRecoveryTest {
     }
 
     @Test
-    void a_source_that_follows_the_recovery_registers_no_consumer_until_the_recovery_has_ended_and_the_queue_drains() throws Exception {
+    void a_source_on_a_recoverable_wrapper_leaves_its_consumer_for_the_client_to_recover_and_the_queue_drains() throws Exception {
         // Given
         List<String> received = new CopyOnWriteArrayList<>();
         DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
@@ -170,9 +169,7 @@ class RabbitMqDomainEventSourceWrappedConnectionRecoveryTest {
 
         try (Connection sourceConnection = recoveringConnectionFactory().newConnection()) {
             AutorecoveringConnection recovering = (AutorecoveringConnection) sourceConnection;
-            AtomicLong recoveryEndedAt = new AtomicLong(System.nanoTime());
             CountDownLatch recovered = new CountDownLatch(1);
-            // Before the source's own listener, so the source can't register a consumer after the recovery ended and before this noted it
             recovering.addRecoveryListener(new RecoveryListener() {
                 @Override
                 public void handleRecoveryStarted(Recoverable recoverable) {
@@ -180,52 +177,38 @@ class RabbitMqDomainEventSourceWrappedConnectionRecoveryTest {
 
                 @Override
                 public void handleRecovery(Recoverable recoverable) {
-                    recoveryEndedAt.set(System.nanoTime());
                     recovered.countDown();
                 }
             });
+            recovering.addRecoveryListener(slowTopologyRecovery());
             List<Long> consumeCalls = new CopyOnWriteArrayList<>();
 
-            try (RabbitMqDomainEventSource<TestOrderPlaced> ignored = RabbitMqDomainEventSource.builder(wrapping(sourceConnection, true, consumeCalls), feed, queue)
+            try (RabbitMqDomainEventSource<TestOrderPlaced> source = RabbitMqDomainEventSource.builder(wrapping(sourceConnection, true, consumeCalls), feed, queue)
                     .declareTopology(false)
                     .pollInterval(POLL_INTERVAL)
                     .build()) {
-                AtomicLong recoveryStartedAt = new AtomicLong(System.nanoTime());
-                // After the source's own listener, so the source has stopped registering consumers when this notes the start
-                recovering.addRecoveryListener(new RecoveryListener() {
-                    @Override
-                    public void handleRecoveryStarted(Recoverable recoverable) {
-                        recoveryStartedAt.set(System.nanoTime());
-                    }
-
-                    @Override
-                    public void handleRecovery(Recoverable recoverable) {
-                    }
-                });
-                recovering.addRecoveryListener(slowTopologyRecovery());
                 publish("before");
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(received).contains("before"));
+                assertThat(recovering.getRecordedConsumers()).as("consumers recorded before the recovery").hasSize(1);
+                String oldTag = recovering.getRecordedConsumers().keySet().iterator().next();
 
                 // When
                 forceCloseAllConnectionsOrFail();
                 assertThat(recovered.await(30, TimeUnit.SECONDS)).as("connection recovered").isTrue();
-                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(consumeCalls.stream().filter(at -> at - recoveryEndedAt.get() > 0))
-                        .as("consumers the source registered after the recovery").isNotEmpty());
                 List<String> ids = IntStream.rangeClosed(1, MESSAGES).mapToObj(i -> "after-" + i).toList();
                 for (String id : ids) {
                     publish(id);
                 }
 
                 // Then
-                List<Long> duringTheRecovery = consumeCalls.stream()
-                        .filter(at -> at - recoveryStartedAt.get() >= 0 && at - recoveryEndedAt.get() <= 0)
-                        .toList();
-                assertThat(duringTheRecovery).as("basicConsume calls between the start and the end of the recovery").isEmpty();
                 await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).containsAll(ids));
-                await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+                    assertThat(source.status()).as("status of the source").isNotEqualTo(RabbitMqSourceStatus.STOPPED);
                     assertThat(unacknowledged()).as("unacknowledged messages").isZero();
                     assertThat(consumerCount()).as("consumers").isOne();
                 });
+                assertThat(consumeCalls).as("basicConsume calls of the source").hasSize(1);
+                assertThat(recovering.getRecordedConsumers()).as("consumers recorded after the recovery").containsOnlyKeys(oldTag);
             }
         }
     }

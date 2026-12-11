@@ -87,23 +87,6 @@ class RabbitMqConsumerRecoveryCallingBackTest {
     }
 
     @Test
-    void a_consumer_registered_once_is_not_registered_again() {
-        consumer.handleConsumeOk(TAG);
-
-        assertThat(recovery.registeredAgain()).isNull();
-    }
-
-    @Test
-    void a_second_handleConsumeOk_on_the_same_consumer_reports_it_as_registered_again_when_the_source_cancels_at_shutdown() {
-        recovery.attachTo(recoverableConnection(), mock(Channel.class));
-        consumer.handleConsumeOk(TAG);
-
-        consumer.handleConsumeOk(TAG);
-
-        assertThat(recovery.registeredAgain()).isEqualTo(TAG);
-    }
-
-    @Test
     void a_consumer_registered_again_does_not_count_as_one_more_consumer_calling_back() {
         recovery.attachTo(recoverableConnection(), mock(Channel.class));
         consumer.handleConsumeOk(TAG);
@@ -115,13 +98,16 @@ class RabbitMqConsumerRecoveryCallingBackTest {
     }
 
     @Test
-    void a_second_handleConsumeOk_is_the_client_recovering_the_consumer_when_the_source_leaves_it_to_the_client() {
-        recovery.attachTo(mock(Connection.class), mock(Channel.class));
+    void a_second_handleConsumeOk_from_a_recoverable_wrapper_keeps_the_consumer_calling_back() {
+        // Given
+        recovery.attachTo(recoverableConnection(), mock(Channel.class));
         consumer.handleConsumeOk(TAG);
 
+        // When
         consumer.handleConsumeOk(TAG);
 
-        assertThat(recovery.registeredAgain()).isNull();
+        // Then
+        assertThat(recovery.isCallingBack()).isTrue();
     }
 
     @Test
@@ -133,18 +119,6 @@ class RabbitMqConsumerRecoveryCallingBackTest {
         consumer.handleConsumeOk(TAG);
 
         assertThat(recovery.isCallingBack()).isTrue();
-    }
-
-    @Test
-    void two_consumers_registered_once_each_are_not_registered_again() {
-        Consumer second = recovery.consumer((tag, delivery) -> {
-        }, tag -> {
-        });
-
-        consumer.handleConsumeOk("first");
-        second.handleConsumeOk("second");
-
-        assertThat(recovery.registeredAgain()).isNull();
     }
 
     @Test
