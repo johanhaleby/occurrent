@@ -177,6 +177,14 @@ is for, and what it is allowed to cost.
   the second is tempting, build it where its first real use lands.
   <br>Everything added this way still needs tests, unless testing it is genuinely disproportionate in effort or runtime.
   Tests are how a capability with no in-repo caller stays honest.
+- **Before making a type or method `public`, name the user who calls it or implements it.** When the only caller is
+  another Occurrent module or package, put it in that module's `internal` package, whose `package-info.java` says it is
+  not part of the public API. Helpers that the two RabbitMQ sources share across the `domain` subpackage belong in
+  `org.occurrent.broker.rabbitmq.blocking.internal`, not next to the sources. A new public method that does what an
+  existing one already does fails the same test. `startGateOnly()` did exactly what the released `start(false)` does,
+  so the capability became a promise about `start(false)` instead of a second way to start. The rule above keeps what a
+  user needs, and this rule keeps out what no user needs. Taking a released type back costs a migration section, as the
+  five Spring Boot starter types moved to an internal package in 0.35.0 did.
 - Nullness uses JSpecify (`@NullMarked`, `@Nullable`) in newer APIs, not uniformly across older code.
 - Validate nulls and invalid arguments eagerly, with `Objects.requireNonNull` or `IllegalArgumentException`.
 - **Several modules independently derive things from a domain event `Class`, so check the others before adding a
