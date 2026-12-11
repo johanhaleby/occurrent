@@ -71,10 +71,15 @@ class CatchupSubscriptionModelStartRaceAndFailedStartTest {
         model = new CatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
     }
 
+    // Set when threads of a test are left deadlocked, whose model lock a shutdown would wait for forever
+    private volatile boolean leftDeadlocked;
+
     @AfterEach
     void shut_down() {
         try {
-            model.shutdown();
+            if (!leftDeadlocked) {
+                model.shutdown();
+            }
         } finally {
             inMemory.shutdown();
         }
@@ -161,6 +166,87 @@ class CatchupSubscriptionModelStartRaceAndFailedStartTest {
         };
         model.subscribe("late", null, StartAtTime.beginningOfTime(), event -> deliveredToTheLateSubscription.add(event.getId()));
         assertThatTheHistoricalSubscriptionGetsNothing();
+    }
+
+    @Test
+    @Timeout(40)
+    void a_dynamic_start_at_of_a_subscribe_made_on_the_wrapped_model_that_stops_the_replay_while_a_start_waits_for_the_gate_lets_both_return() throws Exception {
+        // Given
+        CountDownLatch startAtAsked = new CountDownLatch(1);
+        CountDownLatch gateEntered = new CountDownLatch(1);
+        CountDownLatch bothReturned = new CountDownLatch(2);
+        List<Throwable> thrown = new CopyOnWriteArrayList<>();
+        wrapped.beforeStart = gateEntered::countDown;
+        runOnADaemonThread("subscribe-on-the-wrapped-model", thrown, bothReturned, () -> inMemory.subscribe("direct", null, StartAt.dynamic(() -> {
+            startAtAsked.countDown();
+            HookedSubscriptionModel.awaitLatch(gateEntered);
+            stopTheReplayOfEachChild();
+            return StartAt.now();
+        }), event -> {
+        }));
+        HookedSubscriptionModel.awaitLatch(startAtAsked);
+
+        // When
+        runOnADaemonThread("start-while-the-start-at-is-asked", thrown, bothReturned, () -> model.start(false));
+
+        // Then
+        boolean returned = bothReturned.await(10, TimeUnit.SECONDS);
+        leftDeadlocked = !returned;
+        assertThat(returned).as("whether the subscribe and the start both returned").isTrue();
+        assertThat(thrown).as("what the subscribe and the start threw").isEmpty();
+    }
+
+    @Test
+    @Timeout(40)
+    void a_start_whose_gate_throws_after_a_stop_replay_while_a_resume_of_the_wrapped_model_returns_leaves_the_replay_stopped_so_a_historical_subscription_replays_nothing() {
+        // Given
+        model.subscribe("existing", null, StartAt.now(), event -> {
+        });
+        write();
+        stopTheReplayOfEachChild();
+        CountDownLatch resumeInTheWrappedModel = new CountDownLatch(1);
+        CountDownLatch resumeMayGoOn = new CountDownLatch(1);
+        CountDownLatch resumeReturned = new CountDownLatch(1);
+        List<Throwable> thrown = new CopyOnWriteArrayList<>();
+        wrapped.beforeResume = () -> {
+            resumeInTheWrappedModel.countDown();
+            HookedSubscriptionModel.awaitLatch(resumeMayGoOn);
+            // Paused only now, so the resume of the wrapped model returns and counts as one
+            inMemory.pauseSubscription("existing");
+        };
+        runOnADaemonThread("resume-during-the-start", thrown, resumeReturned, () -> model.resumeSubscription("existing"));
+        HookedSubscriptionModel.awaitLatch(resumeInTheWrappedModel);
+        // The resume returns after the start began and before the start undoes it
+        wrapped.beforeStart = () -> {
+            resumeMayGoOn.countDown();
+            HookedSubscriptionModel.awaitLatch(resumeReturned);
+            throw new IllegalStateException("gate refused");
+        };
+
+        // When
+        assertThatThrownBy(() -> model.start(true)).as("what the start threw when its gate threw").hasMessageContaining("gate refused");
+
+        // Then
+        assertThat(thrown).as("what the resume made during the start threw").isEmpty();
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start threw").isTrue();
+        wrapped.beforeStart = () -> {
+        };
+        model.subscribe("late", null, StartAtTime.beginningOfTime(), event -> deliveredToTheLateSubscription.add(event.getId()));
+        assertThatTheHistoricalSubscriptionGetsNothing();
+    }
+
+    private static void runOnADaemonThread(String name, List<Throwable> thrown, CountDownLatch returned, Runnable call) {
+        Thread thread = new Thread(() -> {
+            try {
+                call.run();
+            } catch (Throwable e) {
+                thrown.add(e);
+            } finally {
+                returned.countDown();
+            }
+        }, name);
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void assertThatTheHistoricalSubscriptionGetsNothing() {

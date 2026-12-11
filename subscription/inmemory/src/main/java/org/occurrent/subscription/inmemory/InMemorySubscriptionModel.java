@@ -144,7 +144,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     }
 
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, false);
     }
 
@@ -153,7 +153,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * this model once {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)} resumes it.
      */
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, true);
     }
 
@@ -178,10 +178,18 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         final Predicate<CloudEvent> matcher = SubscriptionFilterMatcher.matcherFor(filter, dataFieldReader);
 
         InMemorySubscription subscription = new InMemorySubscription(subscriptionId, queueSupplier.get(), action, matcher, retryStrategy);
-        subscriptions.put(subscriptionId, subscription);
-
-        if (!running || holdPaused) {
-            pausedSubscriptions.put(subscriptionId, true);
+        // The caller's StartAt, filter and queue supplier run above without the monitor, since one of them can wait for a
+        // thread that waits for stop, start or startGateOnly
+        synchronized (this) {
+            if (shutdown) {
+                throw new IllegalStateException("Cannot subscribe when shutdown");
+            } else if (isKnown(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
+            subscriptions.put(subscriptionId, subscription);
+            if (!running || holdPaused) {
+                pausedSubscriptions.put(subscriptionId, true);
+            }
         }
         cloudEventDispatcher.execute(subscription);
         return subscription;
@@ -303,8 +311,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return Set.copyOf(subscriptions.keySet());
     }
 
-    // Synchronized like subscribe, and so are start and startGateOnly, so a subscribe made while the model stops or
-    // starts is paused by the stop or resumed by a start(true), and never misses both
+    // Synchronized like the publish in subscribe, and so are start and startGateOnly, so a subscribe made while the model
+    // stops or starts is paused by the stop or resumed by a start(true), and never misses both
     @Override
     public synchronized void stop() {
         running = false;

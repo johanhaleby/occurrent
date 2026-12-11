@@ -7535,7 +7535,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link #stopReplay()} the replays stay stopped and a resume of the live delegate doesn't let them run, see
      * {@link #liveDelegateResumed()}. When the gate doesn't run, the model is stopped as
      * {@link #undoStart(StartAttempt, boolean, Throwable)} stops it. Nothing changes once another start or stop of this
-     * model, or a resume of the live delegate, came since.
+     * model came since. A stop that a failed start made doesn't come back either once a resume of the live delegate
+     * came since, as that resume would have cleared it. Any other stop, such as a {@link #stopReplay()}, comes back
+     * whatever the live delegate resumed.
      *
      * @param liveDelegateRuns Whether the live delegate's gate runs, asked before this is called, so the lifecycle lock is
      *                         never held while the delegate is called
@@ -7550,7 +7552,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return;
         }
         synchronized (lifecycleLock) {
-            if (attempt.generation() != lifecycleGeneration || attempt.liveDelegateResumes() != liveDelegateResumes) {
+            // A resume of the live delegate clears only a stop that a failed start made, see liveDelegateResumed(), so it
+            // doesn't keep any other stop from being put back
+            if (attempt.generation() != lifecycleGeneration
+                    || (attempt.wasStoppedByFailedStart() && attempt.liveDelegateResumes() != liveDelegateResumes)) {
                 return;
             }
             stopped = true;
