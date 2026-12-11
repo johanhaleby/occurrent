@@ -2490,7 +2490,8 @@ A transaction the store can't see, for example one on another `MongoDatabaseFact
 connection as well, and the same bounds apply.
 
 On a load-balanced deployment, one store call can hold more than one connection at once. Through a mongos, a conditional
-append that opens its own transaction holds that transaction and the read-only transaction of its check. Leave headroom
+append that opens its own transaction can hold that transaction and a read-only transaction, when its check has to query
+events. Leave headroom
 in `maxPoolSize` beyond the connections your own transactions and cursors hold. With Reactor, the driver aborts a failed
 read's transaction asynchronously, so a connection can stay checked out after its subscription has ended.
 
