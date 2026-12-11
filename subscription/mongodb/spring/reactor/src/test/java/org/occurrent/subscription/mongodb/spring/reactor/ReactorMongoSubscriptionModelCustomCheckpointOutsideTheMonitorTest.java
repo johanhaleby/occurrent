@@ -30,6 +30,7 @@ import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionModelShutdownException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
@@ -41,10 +42,13 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -122,6 +126,39 @@ class ReactorMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(malformed), __ -> Mono.empty())).isInstanceOf(JsonParseException.class);
     }
 
+    @Test
+    void a_subscribe_with_an_id_that_is_taken_throws_duplicate_subscription_id_without_reading_a_custom_checkpoint_that_waits() {
+        // Given a subscription with the id, and a checkpoint that is not one of the library's own and waits on a latch when it is asked for its string
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> Mono.empty()).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        CheckpointThatWaitsOnALatch custom = new CheckpointThatWaitsOnALatch();
+
+        // When, and then the id is refused without the checkpoint's string having been asked for
+        refusesWithoutReadingTheCheckpoint(custom, () -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> Mono.empty()), DuplicateSubscriptionIdException.class);
+    }
+
+    @Test
+    void a_subscribe_after_shutdown_throws_subscription_model_shutdown_without_reading_a_custom_checkpoint_that_waits() {
+        // Given a model that has shut down, and a checkpoint that is not one of the library's own and waits on a latch when it is asked for its string
+        subscriptionModel.shutdown();
+        CheckpointThatWaitsOnALatch custom = new CheckpointThatWaitsOnALatch();
+
+        // When, and then the model's shutdown is refused without the checkpoint's string having been asked for
+        refusesWithoutReadingTheCheckpoint(custom, () -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(custom), __ -> Mono.empty()), SubscriptionModelShutdownException.class);
+    }
+
+    private <T> void refusesWithoutReadingTheCheckpoint(CheckpointThatWaitsOnALatch custom, Supplier<T> subscribe, Class<? extends Throwable> expected) {
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            CompletableFuture<T> called = CompletableFuture.supplyAsync(subscribe, callers);
+
+            assertThat(called).as("the subscribe is refused while the checkpoint's string would wait").failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isExactlyInstanceOf(expected);
+            assertThat(custom.asStringInvoked).as("the checkpoint's string was asked for").isFalse();
+        } finally {
+            custom.release.countDown();
+            callers.shutdownNow();
+        }
+    }
+
     private void subscriptionIdsReturnsWhileTheCallWaits(CheckpointThatWaitsOnALock custom, Supplier<Subscription> call) {
         ExecutorService callers = Executors.newCachedThreadPool();
         try {
@@ -174,6 +211,23 @@ class ReactorMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
+            }
+            return "custom-position";
+        }
+    }
+
+    // A checkpoint that is not one of the library's own. Asked for its string it records that and waits for the test to release it.
+    private static final class CheckpointThatWaitsOnALatch implements Checkpoint {
+        final AtomicBoolean asStringInvoked = new AtomicBoolean();
+        final CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        public String asString() {
+            asStringInvoked.set(true);
+            try {
+                release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
             return "custom-position";
         }

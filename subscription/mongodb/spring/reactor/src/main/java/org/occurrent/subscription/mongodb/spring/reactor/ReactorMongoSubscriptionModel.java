@@ -350,13 +350,24 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
         requireNonNull(cancelled, "cancelled cannot be null");
 
-        // The start position is checked here rather than inside the run. A checkpoint this model cannot parse would fail
-        // there, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never answers and
-        // isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason checkStartPosition
-        // documents. Both calls read a custom checkpoint with its asString(), which is caller code, so they run before
-        // the monitor is taken and the code under it reads nothing from the checkpoint. What they throw waits for the
-        // monitor, so a cancelled, duplicate or shut down model and a filter this model cannot apply are refused first,
-        // as they were before the read moved out.
+        // A refusal that is already decided is thrown first, so a custom checkpoint whose asString() waits can't hold it up
+        synchronized (this) {
+            if (cancelled.getAsBoolean()) {
+                if (shutdown) {
+                    throw new SubscriptionModelShutdownException();
+                }
+                return null;
+            }
+            if (runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
+            if (shutdown) {
+                throw new SubscriptionModelShutdownException();
+            }
+        }
+
+        // Read outside the monitor and checked here rather than in the run, where a checkpoint this model can't parse is
+        // retried forever. What it throws waits for the checks under the monitor, which run again.
         RuntimeException startPositionRefusal;
         try {
             MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));

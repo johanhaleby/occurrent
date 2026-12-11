@@ -250,17 +250,28 @@ public final class ChangeStreamSubscriptions {
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
 
-        // The start position is checked here rather than on the executor thread. A checkpoint the model cannot parse
-        // would fail there, where the retry wrapper throws it again forever and the caller holds a subscription whose
-        // latch never counts down. A dynamic position is a no-op in there, for a reason checkStartPosition documents.
-        // Both calls read a custom checkpoint with its asString(), which is caller code, so they run before the model's
-        // monitor is taken and the code under it reads nothing from the checkpoint. What they throw waits for the
-        // monitor, so a duplicate id and a filter the model cannot apply are refused first, as they were before the read
-        // moved out.
+        // A refusal that is already decided is thrown first, so a custom checkpoint whose asString() waits can't hold it up.
+        // The checkpoint is then read outside the monitor, and what it throws is thrown after the same checks as before.
+        List<Bson> changeStreamPipeline;
+        synchronized (monitor) {
+            if (isKnown(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
+            // Built here so a filter the model cannot apply is refused to the caller, not on the executor thread
+            changeStreamPipeline = pipeline.get();
+            refuseWhenShutDown();
+        }
+
         RuntimeException startPositionRefusal = refusalOfStartPosition(startAt);
 
         synchronized (monitor) {
-            return subscribeHoldingTheMonitor(subscriptionId, pipeline, startAt, startPositionRefusal, action, holdPaused);
+            return subscribeHoldingTheMonitor(subscriptionId, changeStreamPipeline, startAt, startPositionRefusal, action, holdPaused);
+        }
+    }
+
+    private void refuseWhenShutDown() {
+        if (shutdown || model.executorIsShutDown()) {
+            throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
         }
     }
 
@@ -274,22 +285,16 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
-    private Subscription subscribeHoldingTheMonitor(String subscriptionId, Supplier<List<Bson>> pipeline, StartAt startAt, @Nullable RuntimeException startPositionRefusal, Consumer<CloudEvent> action, boolean holdPaused) {
+    private Subscription subscribeHoldingTheMonitor(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, @Nullable RuntimeException startPositionRefusal, Consumer<CloudEvent> action, boolean holdPaused) {
         if (isKnown(subscriptionId)) {
             throw new DuplicateSubscriptionIdException(subscriptionId);
         }
-
-        // Built here rather than on the executor thread, so a filter the model cannot apply is refused to the caller
-        // instead of failing where nobody is listening
-        List<Bson> changeStreamPipeline = pipeline.get();
 
         if (startPositionRefusal != null) {
             throw startPositionRefusal;
         }
 
-        if (shutdown || model.executorIsShutDown()) {
-            throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
-        }
+        refuseWhenShutDown();
 
         FirstStart firstStart = new FirstStart();
         StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
