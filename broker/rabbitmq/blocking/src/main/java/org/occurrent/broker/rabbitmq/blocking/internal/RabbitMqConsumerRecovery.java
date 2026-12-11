@@ -61,9 +61,10 @@ import static java.util.Objects.requireNonNull;
  * could not tell the two cases apart.
  * <p>
  * Topology recovery registers every consumer the client has a record of when the recovery reaches its consumers, after
- * the channels have recovered, including one the source cancels while the recovery runs. So {@link #consume(Consume)}
- * and {@link #cancelRetired(Channel)} do nothing from the start of a recovery to its end, and a consumer the source no
- * longer wants stays retired until a cancel that no recovery overlapped has removed it.
+ * the channels have recovered, including one the source cancels while the recovery runs. So
+ * {@link #consume(Consumer, Consume)} and {@link #cancelRetired(Channel)} do nothing from the start of a recovery to its
+ * end, and a consumer the source no longer wants stays retired until a cancel that no recovery overlapped has removed
+ * it.
  * <p>
  * The client calls {@code handleRecovery} on its listeners one after another and stops at the first that throws. A
  * listener that throws from {@code handleTopologyRecoveryStarted} or {@code handleRecovery} stops the client before it
@@ -86,6 +87,8 @@ public final class RabbitMqConsumerRecovery {
     private final Set<String> retired = new LinkedHashSet<>();
     // Consumers the client may still call back with a delivery, see consumer(..)
     private final Set<String> calledBack = ConcurrentHashMap.newKeySet();
+    // Consumers consume(..) has registered or is registering whose handleConsumeOk has not run yet. Equal by identity
+    private final Set<Consumer> awaitingConsumeOk = ConcurrentHashMap.newKeySet();
     // When cancelRetired first found the channel open during the current recovery, and whether it has warned about
     // that recovery. Under lock.
     private boolean openDuringRecovery;
@@ -179,7 +182,8 @@ public final class RabbitMqConsumerRecovery {
      * The client calls one channel's consumers back one at a time, in the order the frames arrived. A {@code CancelOk}
      * follows every delivery sent to that consumer before it, so once the client has called {@code handleCancelOk},
      * {@code handleCancel} or {@code handleShutdownSignal}, the consumer has handed over every delivery it got.
-     * {@code basicCancel} returns before that, as soon as the reply arrives.
+     * {@code basicCancel} returns before that, as soon as the reply arrives, and {@code basicConsume} can return before
+     * the client has called {@code handleConsumeOk}. So the consumer counts from {@link #consume(Consumer, Consume)} on.
      * <p>
      * A second {@code handleConsumeOk} is the client registering the consumer again in a recovery, and the consumer
      * goes on handing over deliveries.
@@ -190,7 +194,9 @@ public final class RabbitMqConsumerRecovery {
         return new Consumer() {
             @Override
             public void handleConsumeOk(String consumerTag) {
+                // Added before the removal, so isCallingBack() never reads false in between
                 calledBack.add(consumerTag);
+                awaitingConsumeOk.remove(this);
             }
 
             @Override
@@ -200,8 +206,12 @@ public final class RabbitMqConsumerRecovery {
 
             @Override
             public void handleCancel(String consumerTag) throws IOException {
-                calledBack.remove(consumerTag);
-                onCancel.handle(consumerTag);
+                // After onCancel, so the source drops what the consumer handed over before a new consumer can start
+                try {
+                    onCancel.handle(consumerTag);
+                } finally {
+                    calledBack.remove(consumerTag);
+                }
             }
 
             @Override
@@ -227,19 +237,23 @@ public final class RabbitMqConsumerRecovery {
      * {@code prefetchCount} of its own.
      */
     public boolean isCallingBack() {
-        return !calledBack.isEmpty();
+        return !calledBack.isEmpty() || !awaitingConsumeOk.isEmpty();
     }
 
     /**
-     * Registers the source's consumer by calling {@code basicConsume}, and holds the tag it returns. Does nothing while
-     * a recovery runs. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
+     * Registers {@code consumer}, which came from {@link #consumer(DeliverCallback, CancelCallback)}, by calling
+     * {@code basicConsume}, and holds the tag it returns. Does nothing while a recovery runs. {@link #isCallingBack()}
+     * counts {@code consumer} from before the call until the client has called its {@code handleConsumeOk}, or until
+     * the call fails. A call that timed out may still have registered it, and its {@code handleConsumeOk} counts it
+     * again. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
      * the call. With topology recovery on, the client may then replay the new consumer's tag on the same channel. The
      * broker answers with a 530 connection close and a second recovery registers a consumer again. Unacknowledged
      * deliveries go back on their queues and are delivered again, and no event is lost. The source does not hold the
      * tag in that case. It retires it, and the next {@link #cancelRetired(Channel)} cancels it. Holding the lock
      * across the call would avoid the close, see issue 1354.
      */
-    public void consume(Consume basicConsume) throws IOException {
+    public void consume(Consumer consumer, Consume basicConsume) throws IOException {
+        requireNonNull(consumer, "consumer cannot be null");
         requireNonNull(basicConsume, "basicConsume cannot be null");
         long before;
         synchronized (lock) {
@@ -248,7 +262,14 @@ public final class RabbitMqConsumerRecovery {
             }
             before = recoveryCount;
         }
-        String tag = basicConsume.consume();
+        awaitingConsumeOk.add(consumer);
+        String tag;
+        try {
+            tag = basicConsume.consume();
+        } catch (Throwable e) {
+            awaitingConsumeOk.remove(consumer);
+            throw e;
+        }
         synchronized (lock) {
             if (recoveryCount == before) {
                 consumerTag.set(tag);
@@ -414,7 +435,7 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * The {@code basicConsume} call {@link #consume(Consume)} makes.
+     * The {@code basicConsume} call {@link #consume(Consumer, Consume)} makes.
      */
     @FunctionalInterface
     public interface Consume {

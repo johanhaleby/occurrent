@@ -474,8 +474,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // Waits for the worker to settle what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle
                 if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
                         && consumeChannel.isOpen() && !consumerRecovery.isCallingBack() && worker.isIdle()) {
-                    consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false,
-                            newConsumer()));
+                    Consumer consumer = newConsumer();
+                    consumerRecovery.consume(consumer, () -> consumeChannel.basicConsume(queue, false, consumer));
                 }
             } finally {
                 consumeLock.unlock();
@@ -546,7 +546,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return true;
     }
 
-    private void handleCancel(String cancelledConsumerTag) {
+    // RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived consumer_timeout and requeues its deliveries
+    // on a channel that stays open, so another consumer can get them while this source still holds them
+    private void handleCancel(RabbitMqDeliveryWorker.Intake intake, String cancelledConsumerTag) {
+        intake.dropHandedOver();
         consumeLock.lock();
         try {
             // The client keeps its record of a consumer the broker cancelled, and a recovery with topology recovery on
@@ -562,7 +565,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private Consumer newConsumer() {
         RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel);
         return consumerRecovery.consumer((consumerTag, delivery) -> intake.submit(delivery, this::handleDeliveryOrStop),
-                this::handleCancel);
+                cancelledConsumerTag -> handleCancel(intake, cancelledConsumerTag));
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,

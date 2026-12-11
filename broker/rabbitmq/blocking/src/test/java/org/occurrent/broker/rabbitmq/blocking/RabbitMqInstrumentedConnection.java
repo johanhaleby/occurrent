@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * A {@link Connection} in front of a real one that hands out {@link RecordedChannel}s, so a test can count and park
@@ -190,6 +191,7 @@ public final class RabbitMqInstrumentedConnection {
         private final List<Long> acknowledgedTags = new CopyOnWriteArrayList<>();
         private final AtomicInteger shutdownListenersRegistered = new AtomicInteger();
         private final AtomicInteger shutdownListenersRun = new AtomicInteger();
+        private volatile UnaryOperator<com.rabbitmq.client.Consumer> consumerWrapper = UnaryOperator.identity();
 
         private RecordedChannel(Channel delegate, int number, List<String> events) {
             this.delegate = delegate;
@@ -227,6 +229,14 @@ public final class RabbitMqInstrumentedConnection {
                         }
                     }};
                 }
+                if (name.equals("basicConsume") && args != null) {
+                    args = args.clone();
+                    for (int i = 0; i < args.length; i++) {
+                        if (args[i] instanceof com.rabbitmq.client.Consumer consumer) {
+                            args[i] = consumerWrapper.apply(consumer);
+                        }
+                    }
+                }
                 if (name.equals("basicAck")) {
                     acknowledgedTags.add((Long) args[0]);
                 }
@@ -260,6 +270,15 @@ public final class RabbitMqInstrumentedConnection {
          */
         public RecordedChannel failing(String method, Throwable failure) {
             failures.put(method, failure);
+            return this;
+        }
+
+        /**
+         * Registers what {@code wrap} returns in place of every consumer the source passes to {@code basicConsume}, so a
+         * test can see when the client has called that consumer back.
+         */
+        public RecordedChannel wrappingConsumers(UnaryOperator<com.rabbitmq.client.Consumer> wrap) {
+            consumerWrapper = wrap;
             return this;
         }
 

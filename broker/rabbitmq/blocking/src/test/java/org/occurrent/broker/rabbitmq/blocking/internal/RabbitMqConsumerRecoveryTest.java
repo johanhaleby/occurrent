@@ -22,6 +22,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -270,7 +271,7 @@ class RabbitMqConsumerRecoveryTest {
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
 
-        recovery.consume(() -> {
+        recovery.consume(aConsumer(), () -> {
             recoveryListener.handleRecoveryStarted(connection);
             return "tag-registered-as-the-recovery-started";
         });
@@ -287,7 +288,7 @@ class RabbitMqConsumerRecoveryTest {
     void consume_holds_the_tag_when_no_recovery_overlapped_it() throws Exception {
         recovery.attachTo(connection, channel);
 
-        recovery.consume(() -> "tag-1");
+        recovery.consume(aConsumer(), () -> "tag-1");
 
         assertThat(consumerTag.get()).isEqualTo("tag-1");
     }
@@ -297,7 +298,7 @@ class RabbitMqConsumerRecoveryTest {
         recovery.attachTo(connection, channel);
         capturedRecoveryListener().handleRecoveryStarted(connection);
 
-        recovery.consume(() -> {
+        recovery.consume(aConsumer(), () -> {
             throw new AssertionError("registered a consumer while a recovery ran");
         });
 
@@ -696,7 +697,7 @@ class RabbitMqConsumerRecoveryTest {
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleRecovery(connection);
 
-        recovery.consume(() -> "tag-1");
+        recovery.consume(aConsumer(), () -> "tag-1");
 
         assertThat(consumerTag.get()).isEqualTo("tag-1");
     }
@@ -737,6 +738,12 @@ class RabbitMqConsumerRecoveryTest {
         ArgumentCaptor<RecoveryListener> captor = ArgumentCaptor.forClass(RecoveryListener.class);
         verify(connection).addRecoveryListener(captor.capture());
         return captor.getValue();
+    }
+
+    private Consumer aConsumer() {
+        return recovery.consumer((tag, delivery) -> {
+        }, tag -> {
+        });
     }
 
     private ConsumerRecoveryListener capturedConsumerRecoveryListener() {

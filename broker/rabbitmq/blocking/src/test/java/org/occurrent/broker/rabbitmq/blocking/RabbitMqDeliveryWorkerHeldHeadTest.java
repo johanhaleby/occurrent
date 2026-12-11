@@ -84,6 +84,75 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     }
 
     @Test
+    void a_stopped_worker_holds_neither_its_held_head_nor_the_deliveries_waiting_behind_it() {
+        AtomicInteger headAttempts = new AtomicInteger();
+        intake.submit(delivery(1), d -> {
+            headAttempts.incrementAndGet();
+            return HELD;
+        });
+        intake.submit(delivery(2), d -> SETTLED);
+        intake.submit(delivery(3), d -> SETTLED);
+        // The retry is queued behind the two followers, so they wait behind the head once it runs
+        await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
+        worker.retryHeld();
+        await().atMost(TIMEOUT).until(() -> headAttempts.get() == 2);
+        assertThat(worker.isIdle()).as("worker idle while the head is held").isFalse();
+
+        boolean stopped = worker.stop(TIMEOUT);
+
+        assertThat(stopped).as("worker thread exited").isTrue();
+        assertThat(worker.isIdle()).as("worker idle once stopped").isTrue();
+    }
+
+    @Test
+    void a_stopped_worker_is_idle_once_the_deliveries_queued_behind_a_running_attempt_have_run() throws Exception {
+        CountDownLatch attemptEntered = new CountDownLatch(1);
+        CountDownLatch attemptMayFinish = new CountDownLatch(1);
+        intake.submit(delivery(1), d -> {
+            attemptEntered.countDown();
+            awaitQuietly(attemptMayFinish);
+            return SETTLED;
+        });
+        intake.submit(delivery(2), d -> SETTLED);
+        intake.submit(delivery(3), d -> SETTLED);
+        assertThat(attemptEntered.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).as("first attempt running").isTrue();
+
+        // Stopped before the release, so the two queued deliveries run after the stop
+        worker.stopAcceptingWork();
+        attemptMayFinish.countDown();
+        boolean stopped = worker.stop(TIMEOUT);
+
+        assertThat(stopped).as("worker thread exited").isTrue();
+        assertThat(worker.isIdle()).as("worker idle once stopped").isTrue();
+    }
+
+    @Test
+    void a_worker_whose_running_attempt_is_interrupted_after_the_stop_gave_up_is_idle_once_it_has_terminated() throws Exception {
+        CountDownLatch attemptEntered = new CountDownLatch(1);
+        CountDownLatch neverReleased = new CountDownLatch(1);
+        intake.submit(delivery(1), d -> {
+            attemptEntered.countDown();
+            try {
+                neverReleased.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return HELD;
+        });
+        intake.submit(delivery(2), d -> SETTLED);
+        intake.submit(delivery(3), d -> SETTLED);
+        assertThat(attemptEntered.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).as("first attempt running").isTrue();
+        assertThat(worker.stop(Duration.ofMillis(100))).as("stop gave up on the running attempt").isFalse();
+
+        worker.interruptRunningWork(Duration.ofMillis(100));
+        // Waits for termination, the attempt ends only on the interrupt
+        boolean terminated = worker.stop(TIMEOUT);
+
+        assertThat(terminated).as("worker thread exited after the interrupt").isTrue();
+        assertThat(worker.isIdle()).as("worker idle once terminated").isTrue();
+    }
+
+    @Test
     void retryHeld_settles_the_head_and_drains_the_rest_in_order() {
         List<String> order = new CopyOnWriteArrayList<>();
         AtomicBoolean headSettles = new AtomicBoolean();

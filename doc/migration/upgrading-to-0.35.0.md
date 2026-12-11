@@ -2235,8 +2235,8 @@ delivery back on the queue.
   acknowledgement again on the next poll, and left a delivery whose acknowledgement never went out unanswered, so at
   the default `prefetchCount` of one the broker sent the source nothing further.
 - **Its channel is closed for good.** The broker closed the channel on its own, for example with
-  `406 PRECONDITION_FAILED` after a delivery outlived `consumer_timeout`, or a connection without automatic recovery
-  closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
+  `406 PRECONDITION_FAILED` after a delivery outlived `consumer_timeout` on RabbitMQ 4.2 or older, or a connection
+  without automatic recovery closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
   application closed the channel or its connection, the line is at `warn`. On a channel that wraps the client's own and
   isn't `Recoverable`, a connection close that amqp-client's default recovery-triggering condition accepts doesn't stop
@@ -6035,9 +6035,15 @@ delivery too, and the source tries the park again on the next poll.
 - **A delivery that never succeeds holds up the queue.** Nothing after it is applied until it succeeds or is parked.
   Each failed attempt logs a line at `warn` and calls `RabbitMqSourceListener#retained`, which the starter counts as
   `occurrent.rabbitmq.source.retained`. Use `PARK` when a failing event must not hold up the ones after it.
-- **The broker's `consumer_timeout` still applies.** When a delivery stays unacknowledged past it, 30 minutes by
-  default, the broker closes the channel. That stops the source and hands every unacknowledged delivery back to the
-  queue, which on a quorum queue counts toward the delivery limit.
+- **The broker's `consumer_timeout` still applies.** It's the broker setting for how long a consumer may keep a
+  delivery unacknowledged, 30 minutes by default. Up to RabbitMQ 4.2 the broker closes the channel when a delivery
+  outlives it. That stops the source and hands every unacknowledged delivery back to the queue, which on a quorum
+  queue counts toward the delivery limit.
+- **RabbitMQ 4.3 cancels the consumer instead, on a quorum queue.** The channel stays open, and the broker puts the
+  consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The source drops the
+  delivery it holds and every one waiting behind it without handing them to your handler, and registers a new consumer
+  on a later poll. A handler that is already running when the cancel arrives still finishes. RabbitMQ 4.3 doesn't
+  apply `consumer_timeout` to classic queues.
 - **A parked copy is persistent and never expires.** The source publishes it with `deliveryMode` 2 and without the
   original's `expiration`. Bind the parking destination to a durable queue with no message TTL or length limit, since
   a copy that queue drops is gone once the original is acknowledged.

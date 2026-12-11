@@ -107,7 +107,7 @@ class RabbitMqRetiredConsumerDeliveriesTest {
             }, tag -> {
             });
             AtomicReference<String> consumerTag = new AtomicReference<>();
-            recovery.consume(() -> {
+            recovery.consume(consumer, () -> {
                 String tag = channel.basicConsume(queue, false, consumer);
                 consumerTag.set(tag);
                 return tag;

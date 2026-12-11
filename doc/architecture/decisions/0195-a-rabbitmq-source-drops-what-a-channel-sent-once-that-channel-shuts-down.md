@@ -65,16 +65,29 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    its count of recoveries and its checks are the ones ADR 153 describes, and it follows only the client's own
    `AutorecoveringConnection`. With topology recovery off, the source registers a new consumer on its first poll after
    the recovery.
-5. **The poll registers a new consumer only once the old one has handed over every delivery.** The consumer counts as
-   done once the client has called its `handleCancelOk`, `handleCancel` or `handleShutdownSignal`, since the client
-   calls one channel's consumers back in the order the frames arrived. The poll also waits until the worker has no
-   delivery left. Otherwise the deliveries the old consumer still had would wait in memory while the new one got a
-   full `prefetchCount` of its own.
+5. **The poll registers a new consumer only once the old one has handed over every delivery.** The source counts a
+   consumer from just before its `basicConsume` call until the client has called its `handleConsumeOk`, and then its
+   `handleCancelOk`, `handleCancel` or `handleShutdownSignal`. The client calls one channel's consumers back in the
+   order the frames arrived, and `basicConsume` and `basicCancel` can return before it has run those callbacks. The
+   poll also waits until the worker has no delivery left. Otherwise the deliveries the old consumer still had would
+   wait in memory while the new one got a full `prefetchCount` of its own.
 6. **`discardOnRecovery(Channel)` stays.** It shipped in 0.34.0, and it stays as a deprecated method that calls
    `discardOnShutdown(Channel)`.
+7. **A broker cancel drops what the cancelled consumer handed over.** RabbitMQ 4.3 cancels a quorum queue consumer
+   whose delivery outlived `consumer_timeout`, keeps the channel open, and puts the consumer's unacknowledged
+   deliveries back on the queue, where another consumer can get them. The consumer's `handleCancel` calls
+   `Intake#dropHandedOver()`, which drops the delivery held at the head and every one queued or waiting behind it, as a
+   shutdown does in point 1. The broker sends no delivery for a consumer after cancelling it, so a delivery the client
+   hands the same consumer after the cancel comes from a recovery that registered it again, and the worker handles it.
+8. **A stopped worker holds no delivery.** Once the worker thread has exited, the worker drops the delivery held at
+   the head and every one waiting behind it. A stopped source that stays in a Spring context keeps none of their
+   bodies. A delivery still queued for the worker thread when it stops never starts, and the worker counts it as
+   finished, so a stopped worker is idle.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
-on the recovered channel, and RabbitMQ delivers the message again, as before this decision.
+on the recovered channel, and RabbitMQ delivers the message again, as before this decision. A handler already running
+when the broker cancels its consumer finishes too. I haven't checked what a RabbitMQ 4.3 broker does with its
+acknowledgement.
 
 `RabbitMqConsumerRecovery`, `RabbitMqTeardown` and `RabbitMqSourceListenerCalls` move to
 `org.occurrent.broker.rabbitmq.blocking.internal`. None of them shipped in 0.34.0.
@@ -119,6 +132,12 @@ on the recovered channel, and RabbitMQ delivers the message again, as before thi
     left unacknowledged.
   - `RabbitMqCloudEventSourceRecoverableWrapperRecoveryTest` keeps a `basicConsume` behind a `Recoverable` wrapper
     blocked across a recovery, and checks that the recovery takes less than 2.5 seconds and the queue drains.
+  - `RabbitMqCloudEventSourceBrokerCancelWhileHeldTest` deletes the quorum queue while the source holds a failing
+    delivery and 4 more wait behind it, so the broker cancels the consumer on a channel that stays open. It checks
+    that none of the 5 reaches the handler after the cancel. RabbitMQ 4.1 closes the channel on `consumer_timeout`, so
+    the test can't use it.
+  - `RabbitMqCloudEventSourcePauseResumeWhileCallbacksQueuedTest` keeps the client's consumer callbacks waiting across
+    a pause and a resume, and checks that the source calls `basicConsume` once until they have run.
   - `RabbitMqRetiredConsumerDeliveriesTest` checks that a delivery queued behind the one being handled when its
     consumer is retired and cancelled is handled once and acknowledged.
   - `RabbitMqCloudEventSourceAutoDeleteQueueRecordTest` checks, on a classic queue, that a recovery doesn't declare an
@@ -132,6 +151,8 @@ on the recovered channel, and RabbitMQ delivers the message again, as before thi
     queue's `x-delivery-limit` still applies the message, and that the broker never delivers it again.
   - Without a broker, `RabbitMqConsumerRecoveryTest` checks the points of ADR 153 that point 4 keeps,
     `RabbitMqConsumerRecoveryCallingBackTest` checks point 5,
+    `RabbitMqDeliveryWorkerHeldHeadTest` checks point 8 by stopping a worker that holds a delivery with 2 waiting behind
+    it, and one with deliveries still queued behind a running one, both on a plain stop and after an interrupt,
     `RabbitMqDeliveryWorkerShutdownDuringScanTest` checks that the worker starts the next delivery when a shutdown
     during its scan drops the one it holds,
     `RabbitMqCloudEventSourceChannelShutdownTest` and its domain twin check points 1 and 2, and

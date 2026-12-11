@@ -31,6 +31,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
+import org.mockito.stubbing.Answer;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
@@ -44,6 +45,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -52,6 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -76,6 +80,13 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     private static final String CONSUMER_TAG = "consumer-tag-1";
 
     private final Channel channel = mock(Channel.class);
+    // The consumer each tag was registered with, so the mocked channel calls it back the way the client does
+    private final Map<String, com.rabbitmq.client.Consumer> consumers = new ConcurrentHashMap<>();
+    private final Answer<Void> cancelOk = invocation -> {
+        String tag = invocation.getArgument(0);
+        consumers.get(tag).handleCancelOk(tag);
+        return null;
+    };
     private final AtomicBoolean ready = new AtomicBoolean(true);
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
@@ -85,7 +96,13 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     @BeforeEach
     void startConsuming() throws Exception {
         when(channel.isOpen()).thenReturn(true);
-        when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenAnswer(invocation -> {
+            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            consumers.put(CONSUMER_TAG, consumer);
+            consumer.handleConsumeOk(CONSUMER_TAG);
+            return CONSUMER_TAG;
+        });
+        doAnswer(cancelOk).when(channel).basicCancel(anyString());
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenAnswer(invocation -> ready.get());
@@ -128,7 +145,11 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
     @Test
     void a_cancel_that_fails_with_an_io_exception_clears_the_consumer_so_the_next_poll_that_should_consume_registers_another() throws Exception {
-        doThrow(new IOException("Unknown consumerTag")).doNothing().when(channel).basicCancel(CONSUMER_TAG);
+        // The client drops its record of a consumer only on a broker cancel or a completed cancel, so a broker cancel came first
+        doAnswer(invocation -> {
+            consumers.get(CONSUMER_TAG).handleCancel(CONSUMER_TAG);
+            throw new IOException("Unknown consumerTag");
+        }).doAnswer(cancelOk).when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
         poll();
 
@@ -141,7 +162,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
     @Test
     void a_cancel_that_fails_with_a_runtime_exception_is_made_again_before_the_next_poll_that_should_consume_registers_another() throws Exception {
-        doThrow(new IllegalStateException("thrown by a TrafficListener")).doNothing().when(channel).basicCancel(CONSUMER_TAG);
+        doThrow(new IllegalStateException("thrown by a TrafficListener")).doAnswer(cancelOk).when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
         poll();
 
@@ -176,7 +197,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     @Test
     void a_cancel_whose_reply_timed_out_keeps_the_consumer_so_the_next_poll_cancels_it_again_instead_of_registering_another() throws Exception {
         doThrow(new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null))
-                .doNothing().when(channel).basicCancel(CONSUMER_TAG);
+                .doAnswer(cancelOk).when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
         poll();
 
