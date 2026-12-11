@@ -221,7 +221,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         when(channel.isOpen()).thenReturn(true);
         java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
         worker().submit(new com.rabbitmq.client.Delivery(new com.rabbitmq.client.Envelope(1L, false, "exchange", "routingKey"),
-                new com.rabbitmq.client.AMQP.BasicProperties(), new byte[0]), delivery -> attempts.incrementAndGet() > 1);
+                new com.rabbitmq.client.AMQP.BasicProperties(), new byte[0]), delivery -> attempts.incrementAndGet() > 1 ? RabbitMqDeliveryWorker.Settlement.SETTLED : RabbitMqDeliveryWorker.Settlement.HELD);
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> attempts.get() == 1);
         ready.set(false);
 

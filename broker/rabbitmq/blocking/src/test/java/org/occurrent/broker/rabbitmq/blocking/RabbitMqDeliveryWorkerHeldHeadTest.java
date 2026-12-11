@@ -35,6 +35,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.HELD;
+import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.SETTLED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
@@ -57,16 +59,22 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     }
 
     @Test
-    void a_head_whose_attempt_returns_false_blocks_the_deliveries_submitted_after_it() throws Exception {
+    void a_head_whose_attempt_is_held_blocks_the_deliveries_submitted_after_it() throws Exception {
         List<String> settled = new CopyOnWriteArrayList<>();
         AtomicInteger headAttempts = new AtomicInteger();
 
         worker.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
-            return false;
+            return HELD;
         });
-        worker.submit(delivery(2), d -> settled.add("second"));
-        worker.submit(delivery(3), d -> settled.add("third"));
+        worker.submit(delivery(2), d -> {
+            settled.add("second");
+            return SETTLED;
+        });
+        worker.submit(delivery(3), d -> {
+            settled.add("third");
+            return SETTLED;
+        });
 
         await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
         Thread.sleep(200);
@@ -80,10 +88,16 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         AtomicBoolean headSettles = new AtomicBoolean();
         worker.submit(delivery(1), d -> {
             order.add("head");
-            return headSettles.get();
+            return headSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(2), d -> order.add("second"));
-        worker.submit(delivery(3), d -> order.add("third"));
+        worker.submit(delivery(2), d -> {
+            order.add("second");
+            return SETTLED;
+        });
+        worker.submit(delivery(3), d -> {
+            order.add("third");
+            return SETTLED;
+        });
         await().atMost(TIMEOUT).until(() -> order.size() == 1);
 
         headSettles.set(true);
@@ -97,12 +111,18 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     void a_second_delivery_whose_attempt_does_not_settle_becomes_the_next_head() {
         List<String> order = new CopyOnWriteArrayList<>();
         AtomicBoolean secondSettles = new AtomicBoolean();
-        worker.submit(delivery(1), d -> order.add("first"));
+        worker.submit(delivery(1), d -> {
+            order.add("first");
+            return SETTLED;
+        });
         worker.submit(delivery(2), d -> {
             order.add("second");
-            return secondSettles.get();
+            return secondSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(3), d -> order.add("third"));
+        worker.submit(delivery(3), d -> {
+            order.add("third");
+            return SETTLED;
+        });
         await().atMost(TIMEOUT).until(() -> order.size() == 2);
 
         secondSettles.set(true);
@@ -118,7 +138,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         AtomicInteger headAttempts = new AtomicInteger();
         worker.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
-            return false;
+            return HELD;
         });
         await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
         // Occupies the worker thread, so the retries below are queued before any of them can start
@@ -143,7 +163,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         AtomicInteger attempts = new AtomicInteger();
         worker.submit(delivery(1), d -> {
             attempts.incrementAndGet();
-            return true;
+            return SETTLED;
         });
         await().atMost(TIMEOUT).until(worker::isIdle);
 
@@ -161,9 +181,9 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
 
         worker.submit(delivery(1), d -> {
             headAttempts.incrementAndGet();
-            return headSettles.get();
+            return headSettles.get() ? SETTLED : HELD;
         });
-        worker.submit(delivery(2), d -> true);
+        worker.submit(delivery(2), d -> SETTLED);
         await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
 
         assertThat(worker.isIdle()).as("the head is held and one waits behind it").isFalse();
@@ -187,15 +207,24 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         List<String> attempted = new CopyOnWriteArrayList<>();
         worker.submit(delivery(1), d -> {
             attempted.add("held-from-the-dead-channel");
-            return false;
+            return HELD;
         });
-        worker.submit(delivery(2), d -> attempted.add("behind-the-held-one"));
+        worker.submit(delivery(2), d -> {
+            attempted.add("behind-the-held-one");
+            return SETTLED;
+        });
         await().atMost(TIMEOUT).until(() -> attempted.size() == 1);
         assertThat(worker.isIdle()).isFalse();
 
         recoveryListener.getValue().handleRecoveryStarted(channel);
-        worker.submit(delivery(3), d -> attempted.add("late-from-the-dead-channel"));
-        worker.submit(delivery(4), d -> attempted.add("from-the-recovered-channel"));
+        worker.submit(delivery(3), d -> {
+            attempted.add("late-from-the-dead-channel");
+            return SETTLED;
+        });
+        worker.submit(delivery(4), d -> {
+            attempted.add("from-the-recovered-channel");
+            return SETTLED;
+        });
         worker.retryHeld();
 
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("held-from-the-dead-channel", "from-the-recovered-channel"));

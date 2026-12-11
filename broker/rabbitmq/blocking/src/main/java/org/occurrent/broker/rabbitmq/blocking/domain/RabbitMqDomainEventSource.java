@@ -33,6 +33,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
@@ -460,9 +461,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 }
                 boolean shouldConsume = feed.hasProjection() && readyForLiveDelivery;
                 // Before anything here can throw, so a cancel that keeps failing never stops a held delivery's retries.
-                // Not while an acknowledgement's fate is unknown, since trying the delivery again would acknowledge
-                // the same tag twice, nor while the channel is down, since the recovery drops what it held.
-                if (!unexplainedFailure && consumeChannel.isOpen()) {
+                // Not while the channel is down, since the recovery drops what it held. A delivery whose
+                // acknowledgement failed is held as UNCERTAIN, which the worker never tries again, whenever this runs.
+                if (consumeChannel.isOpen()) {
                     worker.retryHeld();
                 }
                 String tag = consumerTag.get();
@@ -573,14 +574,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // projection was interrupted or close() has stopped waiting for it, and at warn otherwise, since nothing else
     // reports it then. An interrupt is passed on to the thread. Not rethrown, since rethrowing would only end the
     // worker thread.
-    // Returns whether the delivery was settled, see RabbitMqDeliveryWorker.Attempt. One that failed here is not, so the
-    // deliveries after it keep waiting until a recovery drops them or a stop closes the channel.
-    private boolean handleDeliveryOrStop(Delivery delivery) {
+    // Returns how the delivery was settled, see RabbitMqDeliveryWorker.Attempt. One that failed here is not, so the
+    // deliveries after it keep waiting until a recovery drops them or a stop closes the channel. One whose
+    // acknowledgement failed on a recovering connection is UNCERTAIN, since the broker has either taken it or sends it
+    // again, and trying it again would run the projection a second time and could acknowledge the same tag twice.
+    private Settlement handleDeliveryOrStop(Delivery delivery) {
         long deliveryTag = delivery.getEnvelope().getDeliveryTag();
         // Before the acknowledgement, and after the delivery arrived, see awaitConnectionDrop
         long dropsBeforeAcknowledging = connectionDrops.get();
         try {
-            return handleDelivery(delivery);
+            return handleDelivery(delivery) ? Settlement.SETTLED : Settlement.HELD;
         } catch (Throwable e) {
             if (permanentlyStopped) {
                 boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
@@ -595,14 +598,14 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                             + "policy after this source had stopped. Closing its channel puts that delivery back on the "
                             + "queue.", deliveryTag, queue, e);
                 }
-                return false;
+                return Settlement.HELD;
             }
             if (failureAction.isLostToConnectionRecovery(e) && e instanceof ShutdownSignalException) {
                 log.warn("The connection under queue \"{}\" dropped before delivery tag {} could be acknowledged or "
                         + "rejected. RabbitMQ puts it back on the queue, and this source receives it again once a "
                         + "consumer is registered on the recovered channel.",
                         queue, deliveryTag, e);
-                return false;
+                return Settlement.UNCERTAIN;
             }
             if (failureAction.isLostToConnectionRecovery(e)) {
                 log.warn("Acknowledging or rejecting delivery tag {} on queue \"{}\" failed with an IOException, which a "
@@ -615,13 +618,13 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 } finally {
                     consumeLock.unlock();
                 }
-                return false;
+                return Settlement.UNCERTAIN;
             }
             log.error("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure policy. "
                     + "Stopping this source and closing its channel, which puts that delivery back on the queue.",
                     deliveryTag, queue, e);
             stopPermanently();
-            return false;
+            return Settlement.HELD;
         }
     }
 

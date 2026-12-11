@@ -56,8 +56,9 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. A delivery the
  * source can't settle yet stays held at the head through {@link #submit(Delivery, Attempt)}, and every later one waits
- * behind it, unacknowledged and unhandled, until {@link #retryHeld()} settles it. The broker sends no more than the
- * source's {@code prefetchCount} unacknowledged deliveries to one consumer, the source starts a new consumer only once
+ * behind it, unacknowledged and unhandled, until {@link #retryHeld()} settles it or a recovery drops it, see
+ * {@link Settlement}. The broker sends no more than the source's {@code prefetchCount} unacknowledged deliveries to
+ * one consumer, the source starts a new consumer only once
  * {@link #isIdle()} and the client has finished calling back the old one, and once an automatic connection recovery
  * starts, {@link #discardOnRecovery(Channel)} makes sure no delivery from the channel that died is started. So this
  * worker holds at most {@code prefetchCount} deliveries from the current channel, however many pauses or recoveries
@@ -77,10 +78,10 @@ public final class RabbitMqDeliveryWorker {
     private volatile @Nullable Thread thread;
     private volatile boolean stopped;
     private final List<Runnable> recoveryListenerRemovals = new ArrayList<>();
-    // Deliveries from submit(Delivery, Attempt) not yet settled, in the order they were submitted. When headHeld is
-    // set, the first one was attempted and kept, and the rest wait for retryHeld(). Worker thread only.
+    // Deliveries from submit(Delivery, Attempt) not yet settled, in the order they were submitted. When held is set,
+    // the first one was attempted and kept, and the rest wait for retryHeld(). Worker thread only.
     private final Deque<Pending> inOrder = new ArrayDeque<>();
-    private boolean headHeld;
+    private @Nullable Settlement held;
     private final AtomicBoolean retryQueued = new AtomicBoolean();
 
     /**
@@ -227,12 +228,15 @@ public final class RabbitMqDeliveryWorker {
      * and returns without waiting. Called from the RabbitMQ client's consumer callback.
      * <p>
      * A delivery {@code attempt} does not settle stays at the head. Every delivery submitted after it waits behind it,
-     * unacknowledged and not handed to {@code attempt}, until {@link #retryHeld()} settles the head. The worker then
-     * hands the waiting deliveries to their attempts in order, and stops again at the next one that is not settled.
+     * unacknowledged and not handed to {@code attempt}, until {@link #retryHeld()} settles the head or a recovery drops
+     * it. The worker then hands the waiting deliveries to their attempts in order, and stops again at the next one that
+     * is not settled.
      * Nothing here acknowledges, rejects or returns a delivery to the broker. {@code attempt} does all of that.
      * <p>
      * A delivery from a channel a recovery has replaced is dropped, whether it is waiting or held, the same way
-     * {@link #submit(long, Runnable)} drops one. The broker has already put it back on the queue.
+     * {@link #submit(long, Runnable)} drops one. The broker has already put it back on the queue. The worker checks
+     * this before every attempt, so a delivery is dropped even when the recovery started while the attempt ahead of it
+     * ran.
      */
     public void submit(Delivery delivery, Attempt attempt) {
         requireNonNull(delivery, "delivery cannot be null");
@@ -257,7 +261,7 @@ public final class RabbitMqDeliveryWorker {
      * Tries the held head of {@link #submit(Delivery, Attempt)} once more on the worker thread, and returns without
      * waiting. Settling it hands the deliveries waiting behind it to their attempts in order. Calls made while an
      * earlier one has not started yet are one call, so the head is tried at most once per call however long an
-     * attempt takes. Does nothing when nothing is held.
+     * attempt takes. Does nothing when nothing is held, or when the head is held as {@link Settlement#UNCERTAIN}.
      */
     public void retryHeld() {
         if (stopped || isIdle() || !retryQueued.compareAndSet(false, true)) {
@@ -270,26 +274,31 @@ public final class RabbitMqDeliveryWorker {
         }
     }
 
-    // Worker thread only. retry tries a held head again. Otherwise a held head keeps everything behind it waiting.
+    // Worker thread only. retry tries a head held as HELD once more, never one held as UNCERTAIN. Otherwise a held head
+    // keeps everything behind it waiting.
     private void advanceInOrder(boolean retry) {
-        dropReplacedInOrder();
-        if (retry) {
-            headHeld = false;
-        }
-        Pending head;
-        while (!stopped && !headHeld && (head = inOrder.peekFirst()) != null) {
-            boolean settled;
+        boolean retrying = retry;
+        while (!stopped) {
+            // Before every attempt rather than once per call, since a recovery can start while an earlier attempt runs
+            dropReplacedInOrder();
+            Pending head = inOrder.peekFirst();
+            if (head == null || (held != null && !(retrying && held == Settlement.HELD))) {
+                return;
+            }
+            retrying = false;
+            held = null;
+            Settlement settlement;
             try {
-                settled = head.attempt.settle(head.delivery);
+                settlement = requireNonNull(head.attempt.settle(head.delivery), "settlement cannot be null");
             } catch (Throwable e) {
-                headHeld = true;
+                held = Settlement.HELD;
                 throw e;
             }
-            if (settled) {
+            if (settlement == Settlement.SETTLED) {
                 inOrder.pollFirst();
                 unfinishedDeliveries.decrementAndGet();
             } else {
-                headHeld = true;
+                held = settlement;
             }
         }
     }
@@ -299,7 +308,7 @@ public final class RabbitMqDeliveryWorker {
         long replacedUpTo = discardUpToDeliveryTag.get();
         Pending head = inOrder.peekFirst();
         if (head != null && head.delivery.getEnvelope().getDeliveryTag() <= replacedUpTo) {
-            headHeld = false;
+            held = null;
         }
         int dropped = 0;
         for (Iterator<Pending> pending = inOrder.iterator(); pending.hasNext(); ) {
@@ -321,10 +330,32 @@ public final class RabbitMqDeliveryWorker {
     @FunctionalInterface
     public interface Attempt {
         /**
-         * @return {@code true} once the delivery is acknowledged or parked, so the worker moves on to the next one, and
-         * {@code false} to keep it unacknowledged at the head, ahead of every delivery after it.
+         * @return What the worker does with the delivery next, see {@link Settlement}.
          */
-        boolean settle(Delivery delivery);
+        Settlement settle(Delivery delivery);
+    }
+
+    /**
+     * What an {@link Attempt} did with its delivery.
+     */
+    public enum Settlement {
+        /**
+         * The delivery is acknowledged or parked, so the worker moves on to the next one.
+         */
+        SETTLED,
+        /**
+         * The delivery stays unacknowledged at the head, ahead of every delivery after it, and {@link #retryHeld()}
+         * tries it again.
+         */
+        HELD,
+        /**
+         * The acknowledgement for the delivery failed on a connection that is recovering, so the broker may have taken
+         * it, or has put it back on the queue when the channel dropped. The delivery stays at the head like
+         * {@link #HELD}, and nothing tries it again, since that would run the handler a second time for a delivery the
+         * broker has either taken or sends again, and could acknowledge the same tag twice. Only a recovery that
+         * replaces its channel, or a stop, lets the deliveries behind it go on.
+         */
+        UNCERTAIN
     }
 
     /**
