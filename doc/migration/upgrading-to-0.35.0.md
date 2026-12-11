@@ -2489,10 +2489,10 @@ without them.
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well, and the same bounds apply.
 
-On a load-balanced deployment, leave room in `maxPoolSize`, beyond the connections your own transactions and cursors
-hold, for 2 connections for each store call that runs at the same time. Through a mongos, a conditional append that
-opens its own transaction can hold 2 at once, its transaction and the read-only transaction of its check. With
-Reactor, count subscriptions, not threads.
+On a load-balanced deployment, one store call can hold more than one connection at once. Through a mongos, a conditional
+append that opens its own transaction holds that transaction and the read-only transaction of its check. Leave headroom
+in `maxPoolSize` beyond the connections your own transactions and cursors hold. With Reactor, the driver aborts a failed
+read's transaction asynchronously, so a connection can stay checked out after its subscription has ended.
 
 The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position taken while the append was
 refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own
