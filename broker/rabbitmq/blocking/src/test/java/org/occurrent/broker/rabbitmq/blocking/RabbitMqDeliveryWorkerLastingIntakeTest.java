@@ -42,8 +42,8 @@ import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Sett
 import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.SETTLED;
 
 /**
- * An intake that does not end at a shutdown is for a consumer the source leaves for the client to recover. A shutdown
- * drops what the intake handed over before it, and the intake goes on with what comes after.
+ * An intake lasts across shutdowns, for a consumer the client recovers. A shutdown drops what the intake handed over
+ * before it, and the intake goes on with what comes after.
  */
 @DisplayName("RabbitMqDeliveryWorkerLastingIntake")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
@@ -63,7 +63,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_held_delivery_and_the_one_behind_it_are_dropped_by_a_shutdown() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel, false);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         intake.submit(delivery(1), d -> {
             attempted.add("held");
@@ -88,7 +88,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_delivery_submitted_after_the_shutdown_is_attempted() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel, false);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         intake.submit(delivery(1), d -> {
             attempted.add("before-the-shutdown");
@@ -111,7 +111,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_delivery_submitted_after_a_second_shutdown_is_attempted_too() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel, false);
+        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         shutDown();
         shutDown();

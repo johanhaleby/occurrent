@@ -15,9 +15,10 @@ Accepted. Resolves [#1066](https://github.com/johanhaleby/occurrent/issues/1066)
 it records for a connection with topology recovery turned off.
 
 Superseded in part by [ADR 195](0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md). A
-source cancels its consumer when the channel shuts down and registers a new one after every recovery, also with
-topology recovery on, instead of keeping the consumer the client registers again as points 1 to 3 below say. It no
-longer adds a `ConsumerRecoveryListener`.
+source still keeps the consumer the client registers again, but it tells that the client did so by whether the
+recovery ran topology recovery, and no longer adds a `ConsumerRecoveryListener`. It follows the recoveries of any
+`Recoverable` connection, not only an `AutorecoveringConnection`. A consumer the poll registered while a recovery
+started is held, as in 0.34.0, instead of retired as point 3 below says.
 
 ## Context
 

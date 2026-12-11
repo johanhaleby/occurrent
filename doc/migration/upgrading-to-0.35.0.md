@@ -2219,11 +2219,9 @@ Nothing in your code changes. If you restart the source after a recovery, or tur
 the source consuming, you can stop doing that. Who registers the consumer after a recovery depends on the connection
 you build the source with:
 
-- On amqp-client's own `AutorecoveringConnection`, the source cancels its consumer when the channel shuts down and
-  registers a new one after the recovery, with topology recovery on or off. The queue still gets one consumer from it.
-- On another `Recoverable` connection, a wrapper around amqp-client's own say, the source keeps its consumer as in
-  0.34.0, and with topology recovery on the client registers it again. After a recovery without topology recovery, the
-  source registers a new one.
+- On a `Recoverable` connection, amqp-client's own `AutorecoveringConnection` or a wrapper around it that is
+  `Recoverable`, the source keeps its consumer as in 0.34.0, and with topology recovery on the client registers it
+  again. After a recovery without topology recovery, the source registers a new one.
 - On a `Connection` wrapper that isn't `Recoverable`, the source doesn't cancel its consumer and lets the client
   recover it, as in 0.34.0, and logs a warning when it's built.
 

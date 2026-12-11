@@ -1445,9 +1445,9 @@ check that anyone followed it, so isolation would rest on a setting nobody finds
 connection whose shared executor has one thread, block the handler in one source, and assert that the other source's
 event arrives before the block is released. Both fail against the old callback, where the healthy source never
 receives its event. `RabbitMqCloudEventSourceConnectionRecoveryTest` blocks a handler across two forced recoveries and
-asserts the message is handled twice rather than three times, and `RabbitMqDomainEventSourceRecoveryDiscardTest` calls
-the domain source's recovery listener by hand to check the same thing, including a callback from the dead channel that
-arrives after the recovery started. `RabbitMqCloudEventSourceWorkerThreadTest` also checks that under `PARK` a
+asserts the message is handled twice rather than three times, and `RabbitMqDomainEventSourceChannelShutdownTest` shuts
+the domain source's channel down by hand to check the same thing, including a callback from the dead channel that
+arrives after the shutdown. `RabbitMqCloudEventSourceWorkerThreadTest` also checks that under `PARK` a
 delivery whose handler `close()` interrupted is neither parked nor acknowledged.
 `RabbitMqCloudEventSourceConnectionRecoveryTest` and `RabbitMqDomainEventSourceConnectionRecoveryTest` each give a
 connection a recovery interval of five seconds, let a handler finish after the connection drops and before the

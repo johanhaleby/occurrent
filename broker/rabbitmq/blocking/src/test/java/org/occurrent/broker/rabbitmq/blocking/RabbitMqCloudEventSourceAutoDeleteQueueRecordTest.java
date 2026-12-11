@@ -53,10 +53,11 @@ import static org.awaitility.Awaitility.await;
 /**
  * An application declares a classic auto-delete queue on the same {@code AutorecoveringConnection} the source is built
  * with, and the source consumes it. The client keeps the queue in its recovery while a consumer it recorded is on it,
- * and it has no record of the source's consumer.
+ * and it records the source's consumer.
  * <p>
  * Once the last source on that queue has stopped and the broker has deleted the queue, no recovery declares it again.
- * While another source still consumes it, a recovery declares it again and that source goes on consuming.
+ * While a source still consumes it, a recovery declares it again and that source goes on consuming, also after another
+ * source or the application's own consumer on the queue was cancelled.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker.
  */
@@ -160,6 +161,46 @@ class RabbitMqCloudEventSourceAutoDeleteQueueRecordTest {
                     assertThat(unacknowledged()).as("unacknowledged messages").isZero();
                     assertThat(consumerCount()).as("consumers").isOne();
                 });
+            }
+        }
+    }
+
+    @Test
+    void an_auto_delete_queue_a_source_still_consumes_is_declared_again_by_a_recovery_after_the_application_cancelled_its_own_consumer() throws Exception {
+        // Given
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        List<String> received = new CopyOnWriteArrayList<>();
+        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> received.add(ce.getId()));
+
+        try (Connection sourceConnection = recoveringConnectionFactory().newConnection()) {
+            AutorecoveringConnection recovering = (AutorecoveringConnection) sourceConnection;
+            RecoveryEnd recoveryEnd = new RecoveryEnd();
+            recovering.addRecoveryListener(recoveryEnd);
+            Channel application = recovering.createChannel();
+            declareClassicAutoDeleteQueue(application);
+            String applicationsConsumer = application.basicConsume(queue, true, (consumerTag, delivery) -> { }, consumerTag -> { });
+
+            try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(sourceConnection, model, queue)
+                    .declareTopology(false)
+                    .pollInterval(POLL_INTERVAL)
+                    .build()) {
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(consumerCount()).as("consumers").isEqualTo(2));
+                application.basicCancel(applicationsConsumer);
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(consumerCount()).as("consumers").isOne());
+
+                // When
+                forceCloseAllConnectionsOrFail();
+                assertThat(recoveryEnd.recovered.await(30, TimeUnit.SECONDS)).as("connection recovered").isTrue();
+                List<String> ids = IntStream.rangeClosed(1, MESSAGES).mapToObj(i -> "after-" + i).toList();
+                for (String id : ids) {
+                    publish(id);
+                }
+
+                // Then
+                assertThat(queueExists()).as("the queue exists after the recovery").isTrue();
+                await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).containsAll(ids));
+                await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                        assertThat(source.status()).as("status of the source").isNotEqualTo(RabbitMqSourceStatus.STOPPED));
             }
         }
     }

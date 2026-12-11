@@ -24,6 +24,7 @@ import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -67,10 +68,10 @@ import static org.mockito.Mockito.withSettings;
 
 /**
  * Whatever the type of the channel, its shutdown drops the deliveries the worker held or buffered for it, since the
- * broker puts them back on the queue. On a {@code Recoverable} wrapper the source keeps its consumer across the
- * shutdown, and a delivery that arrives after it on that consumer is handled. On the client's own
- * {@code AutorecoveringChannel} the source cancels its consumer at the shutdown, and a delivery the client calls back
- * after it is dropped.
+ * broker puts them back on the queue. The source keeps its consumer across the shutdown. On a {@code Recoverable}
+ * wrapper a delivery that arrives after the shutdown on that consumer is handled. On the client's own
+ * {@code AutorecoveringChannel} a delivery the closed channel sent, which the client calls back after the shutdown, is
+ * dropped by its tag.
  */
 @DisplayName("RabbitMqCloudEventSourceChannelShutdown")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
@@ -206,11 +207,12 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
         // Given
         AutorecoveringConnection recovering = mock(AutorecoveringConnection.class);
         AutorecoveringChannel clientsOwn = mock(AutorecoveringChannel.class);
-        Channel underneath = mock(Channel.class);
+        RecoveryAwareChannelN closed = mock(RecoveryAwareChannelN.class);
+        when(closed.getMaxSeenDeliveryTag()).thenReturn(HEAD_TAG);
         when(recovering.openChannel()).thenReturn(Optional.of(clientsOwn));
         when(clientsOwn.isOpen()).thenReturn(true);
-        when(clientsOwn.getDelegate()).thenReturn(underneath);
-        when(underneath.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+        when(clientsOwn.getDelegate()).thenReturn(closed);
+        when(clientsOwn.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
             consumer.set(invocation.getArgument(2));
             return "consumer-tag";
         });
@@ -235,8 +237,7 @@ class RabbitMqCloudEventSourceChannelShutdownTest {
             assertAll(
                     () -> verify(clientsOwn, never()).basicAck(anyLong(), anyBoolean()),
                     () -> verify(clientsOwn, never()).basicNack(anyLong(), anyBoolean(), anyBoolean()),
-                    () -> verify(clientsOwn, never()).basicReject(anyLong(), anyBoolean()),
-                    () -> verify(underneath, never()).basicAck(anyLong(), anyBoolean())
+                    () -> verify(clientsOwn, never()).basicReject(anyLong(), anyBoolean())
             );
         }
     }

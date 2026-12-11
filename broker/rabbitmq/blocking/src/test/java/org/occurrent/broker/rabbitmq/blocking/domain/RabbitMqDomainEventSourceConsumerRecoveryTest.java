@@ -53,8 +53,8 @@ import static org.awaitility.Awaitility.await;
 /**
  * A {@link RabbitMqDomainEventSource} consumes again after its connection has recovered automatically, whether or not
  * the client's topology recovery is turned on. With it turned off the client does not register the consumer on the
- * recovered channel, so the source has to register a new one itself. With it turned on the client would register the old one
- * again, so the source cancels it when its channel shuts down and registers a new one, and the recovery adds none. This is the domain-feed twin of
+ * recovered channel, so the source has to register a new one itself. With it turned on the client registers the
+ * source's consumer again, and the source keeps it. This is the domain-feed twin of
  * {@code RabbitMqCloudEventSourceConsumerRecoveryTest}.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker. The
@@ -88,12 +88,12 @@ class RabbitMqDomainEventSourceConsumerRecoveryTest {
     }
 
     @Test
-    void a_source_registers_one_new_consumer_and_the_recovery_none_when_topology_recovery_is_on() throws Exception {
+    void a_source_keeps_the_consumer_the_recovery_registers_again_when_topology_recovery_is_on() throws Exception {
         consumesAgainAfterForcedRecovery(true);
     }
 
     @Test
-    void a_source_registers_one_new_consumer_after_each_of_two_recoveries_when_topology_recovery_is_on() throws Exception {
+    void a_source_keeps_its_consumer_across_two_recoveries_when_topology_recovery_is_on() throws Exception {
         consumesAgainAfterForcedRecoveries(true, 2);
     }
 
@@ -143,10 +143,13 @@ class RabbitMqDomainEventSourceConsumerRecoveryTest {
             }
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5))
                     .untilAsserted(() -> assertThat(consumerCount()).isOne());
-            // The client records no consumer of the source, so no recovery registers one again
             String tagAfter = consumerTag(source);
-            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).isEmpty();
-            assertThat(tagAfter).as("the consumer registered after the last recovery").isNotEqualTo(tagBefore);
+            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).as("consumers the client records").containsOnlyKeys(tagAfter);
+            if (topologyRecovery) {
+                assertThat(tagAfter).as("the consumer after the last recovery").isEqualTo(tagBefore);
+            } else {
+                assertThat(tagAfter).as("the consumer registered after the last recovery").isNotEqualTo(tagBefore);
+            }
         }
     }
 
