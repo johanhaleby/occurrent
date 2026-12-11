@@ -396,6 +396,9 @@ public final class BlockingHandover<T, K> {
     // thread that makes the ask in front of it ready, whichever takes the lock first. The same bound as the
     // LIFECYCLE_WAIT of the catch-up subscription models
     static final Duration ASK_WAIT = Duration.ofSeconds(10);
+    // Guarded by lock. How many asks giveUpAsksHeldUpPastTheirWaitUnderLock(..) has looked at, for the test that counts
+    // them.
+    private long asksLookedAtForTheirWait = 0;
     // How many times stopIfNotCatchingUp() has been called. Written under lock and read outside it by the keepReplaying()
     // of an asked run, so an ask a stop came after neither revives this handover nor goes on replaying.
     private volatile long stopsAsked = 0;
@@ -438,6 +441,13 @@ public final class BlockingHandover<T, K> {
     // before the catch-up starts.
     void runAfterDrainStopped(Runnable hook) {
         this.afterDrainStopped = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the test that counts how many asks the calls that make asks ready look at.
+    long asksLookedAtForTheirWait() {
+        synchronized (lock) {
+            return asksLookedAtForTheirWait;
+        }
     }
 
     /**
@@ -1826,7 +1836,37 @@ public final class BlockingHandover<T, K> {
         // Gives up the asks past their wait before the asks of this thread stop holding them up, so such an ask is given
         // up whether this thread or the one started for the queue takes the lock first
         giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
-        if (asked.notReady.removeIf(ask -> ask.askedBy() == current)) {
+        boolean madeReady = false;
+        long firstMadeReadyAt = 0;
+        long lastMadeReadyAt = 0;
+        boolean leftNotReady = false;
+        long firstLeftNotReadyAt = 0;
+        Iterator<Ask<T>> notReady = asked.notReady.iterator();
+        while (notReady.hasNext()) {
+            Ask<T> ask = notReady.next();
+            long askedAt = ask.askedAt();
+            if (ask.askedBy() == current) {
+                notReady.remove();
+                firstMadeReadyAt = !madeReady || askedAt - firstMadeReadyAt < 0 ? askedAt : firstMadeReadyAt;
+                lastMadeReadyAt = !madeReady || askedAt - lastMadeReadyAt > 0 ? askedAt : lastMadeReadyAt;
+                madeReady = true;
+            } else if (eligibleUnderLock(ask)) {
+                firstLeftNotReadyAt = !leftNotReady || askedAt - firstLeftNotReadyAt < 0 ? askedAt : firstLeftNotReadyAt;
+                leftNotReady = true;
+            }
+        }
+        if (!leftNotReady) {
+            // Only an ask not ready holds up the asks behind it
+            asked.mayHoldUp = false;
+        } else if (madeReady && firstLeftNotReadyAt - lastMadeReadyAt <= 0) {
+            // An ask made ready may now be held up by an ask made before it, and is given up from its own deadline on
+            long deadline = firstMadeReadyAt + ASK_WAIT.toNanos();
+            if (!asked.mayHoldUp || deadline - asked.heldUpUntil < 0) {
+                asked.heldUpUntil = deadline;
+                asked.mayHoldUp = true;
+            }
+        }
+        if (madeReady) {
             lock.notifyAll();
         }
         return frontWasNotReady && !asked.notReady.contains(asked.asks.get(0));
@@ -1994,7 +2034,7 @@ public final class BlockingHandover<T, K> {
                 asked.askedOn = null;
                 return null;
             }
-            long left = giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
+            long left = asked.notReady.size() == asked.asks.size() ? 0 : giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
             if (left == 0) {
                 // No ready ask is left to wait for, and the thread that makes one ready runs it
                 asked.askedOn = null;
@@ -2017,16 +2057,26 @@ public final class BlockingHandover<T, K> {
 
     // Assumes lock is held. Gives up each ready ask held up by an ask not ready in front of it once ASK_WAIT has passed
     // since it was made, and not before, so a later ask moves no deadline, and logs them. An ask not ready yet is never
-    // given up, and a refused ask holds up nothing. Returns the nanoseconds until the next held-up ask is given up, or 0
-    // when no ready ask is held up.
+    // given up, and a refused ask holds up nothing. Returns the nanoseconds until the next held-up ask may be given up,
+    // or 0 when no ready ask is held up.
     private long giveUpAsksHeldUpPastTheirWaitUnderLock(AskedCatchUp<T> asked) {
+        // The queue is looked at only once the earliest deadline kept has passed, so a call with no ask past its wait
+        // costs the same however long the queue is
+        if (!asked.mayHoldUp) {
+            return 0;
+        }
         long now = System.nanoTime();
-        long left = 0;
+        long left = asked.heldUpUntil - now;
+        if (left > 0) {
+            return left;
+        }
+        left = 0;
         int givenUp = 0;
         boolean heldUp = false;
         Iterator<Ask<T>> waiting = asked.asks.subList(asked.chosen, asked.asks.size()).iterator();
         while (waiting.hasNext()) {
             Ask<T> ask = waiting.next();
+            asksLookedAtForTheirWait++;
             if (!eligibleUnderLock(ask)) {
                 continue;
             }
@@ -2042,6 +2092,8 @@ public final class BlockingHandover<T, K> {
                 }
             }
         }
+        asked.mayHoldUp = left != 0;
+        asked.heldUpUntil = now + left;
         if (givenUp > 0) {
             log.error("{} catch-up or go-live calls that handover code made on the {} waited {} ms for the code "
                     + "that made a call before them to return, and are given up. That code may be waiting for "
@@ -2772,6 +2824,12 @@ public final class BlockingHandover<T, K> {
         // Guarded by lock. Set by the run on askedOn when it fails on an interrupted thread, and cleared by that run
         // once it has left its asks for the next thread.
         private boolean left;
+        // Guarded by lock. Whether a ready ask may be held up, and if so a deadline no later than the earliest one of
+        // the asks held up, see giveUpAsksHeldUpPastTheirWaitUnderLock(..). Only an ask made ready can start to be held
+        // up, see markAsksOfThisThreadReadyUnderLock(), since an ask is made at the back, the chosen asks are ready and a
+        // refusal is final. The asks are in the order of askedAt, so an ask made before another sits in front of it.
+        private boolean mayHoldUp;
+        private long heldUpUntil;
     }
 
     private record Ask<T>(Source<T> source, AskKind kind, Thread askedBy, @Nullable RecordedFailure failureWhenAsked, long stopsWhenAsked,

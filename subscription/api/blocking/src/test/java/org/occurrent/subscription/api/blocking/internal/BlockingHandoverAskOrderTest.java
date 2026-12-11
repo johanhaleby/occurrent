@@ -527,6 +527,79 @@ class BlockingHandoverAskOrderTest {
         assertThat(front.replays).as("replays of T's history").hasValue(1);
     }
 
+    // T's runner is in a marker lookup that does not return, and 200 catch-ups are asked behind it, each made ready when
+    // its fold returns. No ask is held up, so the calls that make them ready look at no more asks than were made, rather
+    // than at every earlier ask each time.
+    @Test
+    void asks_made_ready_while_the_marker_lookup_in_front_runs_are_looked_at_for_their_wait_in_linear_work() {
+        // Given
+        int asks = 200;
+        CountDownLatch releaseLookup = new CountDownLatch(1);
+        MarkerSource inFront = new MarkerSource(1, releaseLookup, true);
+        onFoldOfA.put("ask-lookup-in-front", () -> t.catchUp(inFront));
+        assertThat(feed(a, "ask-lookup-in-front")).as("A's fold that asked the catch-up whose marker lookup does not return").succeedsWithin(Duration.ofSeconds(5));
+        await(inFront.inBlockedLookup, 5);
+        for (int i = 0; i < asks; i++) {
+            String payload = "ask-catch-up-" + i;
+            String history = "h" + i;
+            onFoldOfA.put(payload, () -> t.catchUp(new LookupSource(history)));
+            assertThat(feed(a, payload)).as("A's fold that asked catch-up " + i + " behind the lookup").succeedsWithin(Duration.ofSeconds(5));
+        }
+
+        // When
+        long asksLookedAt = t.asksLookedAtForTheirWait();
+        releaseLookup.countDown();
+        runnersOfT.awaitEachEnded(30);
+
+        // Then
+        assertThat(asksLookedAt).as("asks looked at for their wait while the asks were made ready").isLessThanOrEqualTo(asks);
+        awaitLive(t);
+        assertThat(foldedByT).as("what T folded, the history of the last catch-up asked behind the lookup, which the catch-ups made ready together replay").containsExactly("h" + (asks - 1));
+        assertThat(inFront.replays).as("replays of the history of the ask whose marker said caught up").hasValue(0);
+    }
+
+    // A catch-up is asked and T's runner takes it, and blocks in its marker lookup. A second catch-up is asked and its fold
+    // does not return, and a go-live is asked behind it. The fold returns after the go-live's bound has passed while the
+    // run is still going, so the go-live is given up by the thread that made the second catch-up ready, and the catch-ups
+    // are replayed without it.
+    @Test
+    void a_go_live_past_its_bound_is_given_up_by_the_thread_that_makes_the_catch_up_in_front_ready_while_a_run_is_going() {
+        // Given
+        CountDownLatch releaseLookup = new CountDownLatch(1);
+        MarkerSource running = new MarkerSource(1, releaseLookup, true);
+        History held = new History("H1");
+        CountDownLatch heldAsked = new CountDownLatch(1);
+        onFoldOfA.put("ask-running-catch-up", () -> t.catchUp(running));
+        onFoldOfA.put("ask-held-catch-up", () -> {
+            t.catchUp(held);
+            heldAsked.countDown();
+            await(releaseHeldFold, 40);
+        });
+        onFoldOfA.put("ask-go-live", t::goLive);
+        assertThat(feed(a, "ask-running-catch-up")).as("A's fold that asked the catch-up T's runner takes").succeedsWithin(Duration.ofSeconds(5));
+        await(running.inBlockedLookup, 5);
+        FutureTask<Void> askingHeld = feed(a, "ask-held-catch-up");
+        await(heldAsked, 5);
+        assertThat(feed(a, "ask-go-live")).as("A's fold that asked the go-live behind the held catch-up").succeedsWithin(Duration.ofSeconds(5));
+        long goLiveAsked = System.nanoTime();
+        letTimePassUntil(goLiveAsked + BlockingHandover.ASK_WAIT.toNanos() + Duration.ofMillis(1500).toNanos());
+
+        // When
+        releaseHeldFold.countDown();
+        assertThat(askingHeld).as("A's fold that asked the held catch-up").succeedsWithin(Duration.ofSeconds(5));
+        releaseLookup.countDown();
+        runnersOfT.awaitEachEnded(5);
+
+        // Then
+        awaitLive(t);
+        assertThat(logged.list).as("ERROR events saying asks were given up")
+                .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .hasSize(1);
+        assertThat(foldedByT).as("what T folded, the history of the held catch-up and nothing from the go-live").containsExactly("H1");
+        assertThat(held.replays).as("replays of the history of the held catch-up").hasValue(1);
+        assertThat(running.replays).as("replays of the history of the catch-up whose marker said caught up").hasValue(0);
+    }
+
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {
         return startDaemon(new FutureTask<>(() -> handover.accept(payload), null), "feeds-" + payload);
     }
@@ -684,7 +757,7 @@ class BlockingHandoverAskOrderTest {
             int lookup = lookups.incrementAndGet();
             if (lookup == blockedLookup) {
                 inBlockedLookup.countDown();
-                await(release, 10);
+                await(release, 40);
             }
             return answers[Math.min(lookup, answers.length) - 1];
         }
