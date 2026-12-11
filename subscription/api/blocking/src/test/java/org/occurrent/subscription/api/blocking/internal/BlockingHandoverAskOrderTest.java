@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -688,7 +689,7 @@ class BlockingHandoverAskOrderTest {
 
     // The run a stop ended is held after its catch-up returned and before it lets go of its asks, while a fold on
     // another thread makes a catch-up ready that fails. The thread that made it ready finds the queue still held by
-    // that run, so the run replays it once it lets go and records the failure
+    // that run, so the run replays it once it lets go and records the failure. The replay runs on that run's thread
     @Test
     void a_catch_up_made_ready_while_the_run_before_it_has_not_let_go_of_its_asks_records_its_failure() throws InterruptedException, TimeoutException {
         // Given
@@ -726,7 +727,9 @@ class BlockingHandoverAskOrderTest {
         CountDownLatch readyToRelease = new CountDownLatch(1);
         History failing = new History();
         failing.onReplayStarted = readyToRelease::countDown;
+        AtomicReference<Thread> replayedOn = new AtomicReference<>();
         failing.onReplay = () -> {
+            replayedOn.set(Thread.currentThread());
             Thread runner = runnersOfT.first();
             if (Thread.currentThread() != runner) {
                 // So the held run lets go before the throw, the way it does when the replay outlasts it
@@ -763,6 +766,7 @@ class BlockingHandoverAskOrderTest {
         }
         runnersOfT.awaitEachEnded(10);
         assertThat(t.refusesPermanently()).as("T refuses for good after the replay of the catch-up asked by p2's fold threw").isTrue();
+        assertThat(replayedOn.get()).as("thread that replayed the catch-up asked by p2's fold").isSameAs(runnersOfT.first());
     }
 
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {

@@ -237,6 +237,8 @@ public final class BlockingHandover<T, K> {
         // Set where it comes out of a handler call that a live accept or a drain ran, or out of an alreadyDeliveredByReplay call
         // that a live accept ran. Read further up the same thread's stack
         private boolean leftOwnCode;
+        // Set on a refusal for a failure the owner had already decided, see refusedForDecidedFailure(..)
+        private boolean forDecidedFailure;
 
         PreDispatchRefusalException(BlockingHandover<?, ?> owner, String message) {
             super(message);
@@ -348,11 +350,10 @@ public final class BlockingHandover<T, K> {
     // rather than going live or writing a marker without it. Before a replay too, since a replay that reads its event
     // from the store still records nothing for its append.
     private @Nullable Throwable bufferOverflow = null;
-    // Replaced on every recorded failure, not only the first, so a call waiting for a replay can tell a catch-up failed
-    // while it waited on a handover that had already failed before. Asks are decided against failuresDecided instead.
-    // A catch-up refusing because another one failed does not replace it, so a later waiter gets that failure rather
-    // than the refusal wrapping it.
-    private @Nullable RecordedFailure latestFailure = null;
+    // Replaced on every decided failure, not only the first, so a catch-up refused for a failure decided since it was
+    // called is refused with that failure. A refusal for a failure already decided decides nothing, so a later call
+    // gets that failure rather than the refusal wrapping it.
+    private @Nullable Throwable latestFailureDecided = null;
     // The source whose replay filled replayedIds, so a live payload that replay already delivered can reach it, since
     // accept(..) is handed no source of its own. Written when a replay starts rather than by every catchUp(Source), so
     // a catch-up that replays nothing leaves it in place, and cleared with replayedIds when a replay is abandoned.
@@ -609,7 +610,7 @@ public final class BlockingHandover<T, K> {
                 }
             }
             if (catchUpFailure != null) {
-                throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), catchUpFailure);
+                throw refusedForDecidedFailure(catchUpFailure);
             }
             if (live) {
                 K key = arrived.orRefuse();
@@ -689,7 +690,7 @@ public final class BlockingHandover<T, K> {
             }
         }
         if (held.answer == Answer.REFUSED) {
-            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), held.failure);
+            throw refusedForDecidedFailure(held.failure);
         }
         if (held.answer == Answer.RECORDING_FAILED) {
             throw new PreDispatchRefusalException(this, HandoverMessages.alreadyAppliedNotRecorded(noun), held.failure);
@@ -728,7 +729,7 @@ public final class BlockingHandover<T, K> {
         boolean landed;
         synchronized (lock) {
             if (catchUpFailure != null) {
-                throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), catchUpFailure);
+                throw refusedForDecidedFailure(catchUpFailure);
             }
             if (!live) {
                 // Refuse without buffering, unlike acceptReportingDelivery. Covers "never started", "still
@@ -828,7 +829,7 @@ public final class BlockingHandover<T, K> {
             failure = catchUpFailure;
         }
         if (failure != null) {
-            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
+            throw refusedForDecidedFailure(failure);
         }
     }
 
@@ -1123,7 +1124,7 @@ public final class BlockingHandover<T, K> {
     /**
      * Throws when this handover failed after the replay holding the replay turn took it, which is when
      * {@link #runningReplayKeepsReplaying()} answers {@code false} for a failure, and does nothing otherwise. Thrown
-     * the way a payload refused for the failure is.
+     * the way a payload refused for the failure is, so the catch-up it ends counts no failure of its own.
      *
      * @throws PreDispatchRefusalException with the first failure of this handover as its cause.
      */
@@ -1133,7 +1134,7 @@ public final class BlockingHandover<T, K> {
             failure = replayTurnHeld && failuresDecided != failuresWhenReplayTurnTaken ? firstFailureDecided : null;
         }
         if (failure != null) {
-            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
+            throw refusedForDecidedFailure(failure);
         }
     }
 
@@ -1147,7 +1148,12 @@ public final class BlockingHandover<T, K> {
             askFromHandoverCode(source, kind);
             return CatchUpOutcome.CAUGHT_UP;
         }
+        // Read before the first marker lookup, the way an ask reads it when it is made, and the only read a direct call
+        // compares against. So a failure decided during that lookup refuses this call, and a failure decided before
+        // the call, on a handover that had already failed, does not. An asked run is decided against its asks
+        long failuresWhenCalled;
         synchronized (lock) {
+            failuresWhenCalled = failuresDecided;
             // A fresh catch-up revives a handover a previous one stopped, so stopping is recoverable by replaying
             // again rather than only by building a new one. An asked run revives it only where it claims the drain or
             // the replay turn for asks still eligible, since a stop can refuse every one of them before then.
@@ -1164,9 +1170,6 @@ public final class BlockingHandover<T, K> {
         boolean holdsReplayTurn = false;
         // Set once enterOwnCall() returns, so the finally below takes back only a depth this call added.
         boolean enteredOwnCall = false;
-        // Set when this call refuses because another catch-up failed, so the catch block below does not record that
-        // refusal as a failure of its own.
-        boolean refusedForAnotherFailure = false;
         // Set while a drain runs, which decides in the lock section that ends it whether a throw ends an asked run as a
         // stop, and records a failure it ends with. A drain given no asked run never ends as a stop, so a throw out of
         // it records a failure and the run ends with it
@@ -1179,7 +1182,7 @@ public final class BlockingHandover<T, K> {
             // An ask the marker read made starts before this call waits, reads or folds anything else
             handOffAsksOnOtherHandoversBetweenCalls();
             if (alreadyCaughtUp) {
-                Throwable failedWhileWaiting = null;
+                Throwable failedSinceCalled = null;
                 synchronized (lock) {
                     // This thread is outside every handover's code, so the replay and the drain waited for here
                     // cannot be waiting for it.
@@ -1188,7 +1191,6 @@ public final class BlockingHandover<T, K> {
                         // so this call does not report the handover live while acceptIfLive(..) still refuses, or
                         // while that catch-up can still record a failure. The turn outlasts its replay, its drain,
                         // its marker and its failure handling, where replayRunning ends before the drain.
-                        RecordedFailure failureBeforeWaiting = latestFailure;
                         boolean waited = true;
                         if (asked != null) {
                             // Sets no flag for another replay to read, since a stop can make these asks stale after
@@ -1217,11 +1219,11 @@ public final class BlockingHandover<T, K> {
                             }
                             return CatchUpOutcome.INTERRUPTED;
                         }
-                        if (asked == null && latestFailure != null && latestFailure != failureBeforeWaiting) {
-                            // Published in the lock section that records it, by a drain that throws and by a write
-                            // that overflows the buffer as much as by a catch-up
-                            failedWhileWaiting = latestFailure.cause();
-                        }
+                    }
+                    if (asked == null && failuresDecided != failuresWhenCalled) {
+                        // Decided during the marker lookup or the wait above, by a catch-up, a drain that throws or a
+                        // write that overflows the buffer
+                        failedSinceCalled = latestFailureDecided;
                     }
                     // Only the asks the marker was read for, so an ask made ready during that read is not answered as
                     // caught up before its own marker is read
@@ -1230,7 +1232,7 @@ public final class BlockingHandover<T, K> {
                         // lock section that claims the drain, so no stop or failure falls between the two.
                         return CatchUpOutcome.STOPPED;
                     }
-                    if (failedWhileWaiting == null) {
+                    if (failedSinceCalled == null) {
                         if ((replayRunning || draining) && asked == null) {
                             // A replay that took the turn while this call waited. It delivers the buffer when it ends,
                             // and goes live even if it is stopped. An asked run waited it out above.
@@ -1247,9 +1249,8 @@ public final class BlockingHandover<T, K> {
                         stopped = false;
                     }
                 }
-                if (failedWhileWaiting != null) {
-                    refusedForAnotherFailure = true;
-                    throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failedWhileWaiting);
+                if (failedSinceCalled != null) {
+                    throw refusedForDecidedFailure(failedSinceCalled);
                 }
                 drain = new Drain<>(source, asked, null);
                 return deliverBufferAndGoLive(drain) ? CatchUpOutcome.CAUGHT_UP : CatchUpOutcome.STOPPED;
@@ -1271,9 +1272,6 @@ public final class BlockingHandover<T, K> {
                         return CatchUpOutcome.STOPPED;
                     }
                 }
-                // Read before the wait, so the check after it asks whether a catch-up failed while this call waited
-                // rather than whether the handover had already failed when the caller asked for this one.
-                Throwable failureBeforeWaiting = catchUpFailure;
                 boolean wasLive = live;
                 // Stops a further live delivery from starting, which is what the wait below waits out.
                 live = false;
@@ -1303,12 +1301,12 @@ public final class BlockingHandover<T, K> {
                         // with the payloads after this belonging in its buffer rather than dropped.
                         stopUnderLock();
                     }
-                } else if (asked == null && catchUpFailure != null && catchUpFailure != failureBeforeWaiting) {
-                    // The catch-up this call waited for failed, which leaves the handover refusing everything and its
-                    // caller told to replace it. So this replay does not start and fold a history into a view its
-                    // caller was told to stop using. A caller that asks for a catch-up on a handover that had already
-                    // failed still gets one, which is what it asked for.
-                    alreadyFailed = catchUpFailure;
+                } else if (asked == null && failuresDecided != failuresWhenCalled) {
+                    // A failure decided since this call started, during its marker lookup or the wait, which leaves
+                    // the handover refusing everything and its caller told to replace it. So this replay does not
+                    // start and fold a history into a view its caller was told to stop using. A caller that asks for
+                    // a catch-up on a handover that had already failed still gets one, which is what it asked for.
+                    alreadyFailed = latestFailureDecided;
                 } else if (asked != null && (answering = answerEligibleAsksUnderLock(asked, kind, true)) == null) {
                     // Refused without a report, the same as before this call started.
                     everyAskRefused = true;
@@ -1338,7 +1336,9 @@ public final class BlockingHandover<T, K> {
                     replayRunning = true;
                     replayTurnHeld = true;
                     replayTurnsTaken++;
-                    failuresWhenReplayTurnTaken = failuresDecided;
+                    // The count this call started at, or the one every ask it answers was made at, which the check
+                    // above found equal to the current count
+                    failuresWhenReplayTurnTaken = asked == null ? failuresWhenCalled : failuresDecided;
                     holdsReplayTurn = true;
                     // Cleared again here, not only when this call was entered, because the catch-up it waited for can
                     // have stopped in between. The payloads arriving during this replay belong in its buffer, and a
@@ -1354,8 +1354,7 @@ public final class BlockingHandover<T, K> {
                 return CatchUpOutcome.STOPPED;
             }
             if (alreadyFailed != null) {
-                refusedForAnotherFailure = true;
-                throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), alreadyFailed);
+                throw refusedForDecidedFailure(alreadyFailed);
             }
             if (interrupted) {
                 if (drainAfterInterrupt) {
@@ -1512,6 +1511,9 @@ public final class BlockingHandover<T, K> {
             // below. One that is not live, including one whose drain the interrupt failed, is stopped once the last
             // catch-up returns, which answers every payload a caller waits on as not applied and keeps the rest for
             // the drain after the next replay.
+            // A refusal for a failure decided already, because another catch-up failed since this call started or since
+            // its replay took the turn, or because the buffer overflowed, so the failure is not decided a second time
+            boolean refusedForAnotherFailure = refusesForDecidedFailure(e);
             boolean failedOnInterrupt = !refusedForAnotherFailure && isInterruption();
             // Whether a drain already recorded the failure the run ends with, in the lock section that ended it
             boolean failureRecorded = drain != null && drain.failureRecorded;
@@ -1630,9 +1632,11 @@ public final class BlockingHandover<T, K> {
                     replayRunning = false;
                 }
                 if (refusedForAnotherFailure) {
-                    // The failure this call refuses for is recorded already, and a refusal wrapping it is not a failure
-                    // of its own, so it is not published as the latest
-                    answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+                    // A refusal wrapping a failure decided already is not a failure of its own, so nothing is recorded
+                    // for it. One decided and not yet recorded refuses the callers in the buffer when it is recorded
+                    if (catchUpFailure != null) {
+                        answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+                    }
                 } else if (!failureRecorded) {
                     // Decided in the lock section after the throw, unless the throw ended as a stop and this is what
                     // the drain after it threw
@@ -2468,7 +2472,7 @@ public final class BlockingHandover<T, K> {
     // Assumes lock is held.
     private void throwIfBufferOverflowedUnderLock() {
         if (bufferOverflow != null) {
-            throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), bufferOverflow);
+            throw refusedForDecidedFailure(bufferOverflow);
         }
     }
 
@@ -2777,26 +2781,43 @@ public final class BlockingHandover<T, K> {
     // Assumes lock is held. The only place a failure is recorded. Every payload fed from then on is refused, and no
     // drain runs for the ones already in the buffer, so a caller waiting on one of them is refused here. A failure
     // decided in an earlier lock section was counted there, and one decided here is counted now. The first failure
-    // decided stays the cause of every refusal, so a later one does not hide it
+    // decided stays the cause of every refusal, so a later one does not hide it. A refusal for a failure already
+    // decided is counted nowhere
     private void recordFailureUnderLock(Throwable failure, boolean decidedEarlier) {
-        if (!decidedEarlier) {
+        if (!decidedEarlier && !refusesForDecidedFailure(failure)) {
             decideFailureUnderLock(failure);
         }
         if (catchUpFailure == null) {
             catchUpFailure = firstFailureDecided;
         }
-        latestFailure = new RecordedFailure(failure);
         answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
     }
 
     // Assumes lock is held. Counts a failure in the lock section that decides it, which refuses every ask made before
-    // it, and wakes a runner waiting for the front ask so it looks again.
+    // it, and wakes a runner waiting for the front ask so it looks again. Called once per failure, never for a refusal
+    // of this handover for a failure it decided already, see refusesForDecidedFailure(..)
     private void decideFailureUnderLock(Throwable failure) {
         failuresDecided++;
         if (firstFailureDecided == null) {
             firstFailureDecided = failure;
         }
+        latestFailureDecided = failure;
         lock.notifyAll();
+    }
+
+    // Every refusal for a failure is for one this handover decided already, the buffer overflow included, since a
+    // failure is decided before anything refuses for it
+    private PreDispatchRefusalException refusedForDecidedFailure(Throwable failure) {
+        PreDispatchRefusalException refusal = new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), failure);
+        refusal.forDecidedFailure = true;
+        return refusal;
+    }
+
+    // Whether a throw is this handover refusing for a failure it decided already, which a catch-up or a drain it ends
+    // propagates without deciding that failure again. The fence of a projection feed throws one, and so does a replay
+    // that finds the buffer overflowed. A refusal thrown by another handover counts as a failure of this handover
+    private boolean refusesForDecidedFailure(Throwable thrown) {
+        return thrown instanceof PreDispatchRefusalException refusal && refusal.owner == this && refusal.forDecidedFailure;
     }
 
     // Assumes lock is held. Nothing drains a stopped handover's buffer until the next catch-up, so a caller waiting
@@ -2897,10 +2918,6 @@ public final class BlockingHandover<T, K> {
                 lock.notifyAll();
             }
         }
-    }
-
-    // A new instance per failure, so two failures of the same exception can still be told apart.
-    private record RecordedFailure(Throwable cause) {
     }
 
     private static final class AskedCatchUp<T> {
