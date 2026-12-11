@@ -73,6 +73,7 @@ import org.springframework.data.repository.CrudRepository;
 
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -132,8 +133,9 @@ class ProjectionAnnotationRegistrar {
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
     // catch-up itself and the replay would run into a closing store.
     private volatile boolean closing = false;
-    // Set while a catchUpCollectedFeeds() call outside handover code runs on this thread, see catchUpCollectedFeeds()
-    private final ThreadLocal<@Nullable Boolean> catchingUpCollectedFeedsOnThisThread = new ThreadLocal<>();
+    // Set while a catchUpCollectedFeeds() call outside handover code runs on this thread, and holding the catch-ups
+    // registered on this thread meanwhile, which only that call polls, see catchUpCollectedFeeds()
+    private final ThreadLocal<@Nullable Queue<DomainFeedCatchUp>> catchUpsOwnedByThisThread = new ThreadLocal<>();
 
     // The applied-append recording poll's pacing (ADR 132 decision 7), the timer that fires each projection's due
     // tick, and the executor that actually runs one. All three created lazily on the first recordAppliedAppends =
@@ -150,7 +152,8 @@ class ProjectionAnnotationRegistrar {
     private @Nullable ScheduledExecutorService recordingPollScheduler;
     private @Nullable ExecutorService recordingTickExecutor;
 
-    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted) {
+    // catchUp compares against the stops the feed had counted when the projection was registered, see CatchUpWanted
+    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted, Runnable catchUp) {
     }
 
     private record BackgroundCatchUp(Future<?> task, Runnable stop) {
@@ -353,33 +356,44 @@ class ProjectionAnnotationRegistrar {
 
     // Catch up each domain-push feed once, after every projection is registered.
     // A call made while an outer call runs on this thread, from a fold that builds a lazy projection, returns at once.
-    // The outer call polls the feeds it registered once the current catch-up returns, so startup waits for a replay
-    // registered at any depth and rethrows its failure. A call from handover code with no outer call on its thread
-    // runs each catch-up in the background, since a catch-up there only asks for its replay and returns before it.
+    // What that fold registered goes to the outer call's own queue, which the outer call polls once the current
+    // catch-up returns and no other thread reads, so startup waits for a replay registered at any depth and rethrows
+    // its failure. A call from handover code with no outer call on its thread runs each catch-up in the background,
+    // since a catch-up there only asks for its replay and returns before it.
     void catchUpCollectedFeeds() {
-        if (catchingUpCollectedFeedsOnThisThread.get() != null) {
+        if (catchUpsOwnedByThisThread.get() != null) {
             return;
         }
         if (BlockingHandover.calledFromHandoverCode()) {
-            catchUpPolledFeeds(true);
+            catchUpPolledFeeds(null);
             return;
         }
-        catchingUpCollectedFeedsOnThisThread.set(Boolean.TRUE);
+        Queue<DomainFeedCatchUp> owned = new ArrayDeque<>();
+        catchUpsOwnedByThisThread.set(owned);
         try {
-            catchUpPolledFeeds(false);
+            catchUpPolledFeeds(owned);
         } finally {
-            catchingUpCollectedFeedsOnThisThread.remove();
+            catchUpsOwnedByThisThread.remove();
+            // Not empty only when a catch-up threw. Whichever catchUpCollectedFeeds() call comes next runs the rest
+            domainFeedsToCatchUp.addAll(owned);
         }
     }
 
-    private void catchUpPolledFeeds(boolean fromHandoverCode) {
+    // Queued on the calling thread's outer catchUpCollectedFeeds() call when one runs, otherwise on the shared queue
+    private void queueForCatchUp(DomainFeedCatchUp catchUp) {
+        Queue<DomainFeedCatchUp> owned = catchUpsOwnedByThisThread.get();
+        (owned != null ? owned : domainFeedsToCatchUp).add(catchUp);
+    }
+
+    // owned is null for a call from handover code, which runs everything in the background
+    private void catchUpPolledFeeds(@Nullable Queue<DomainFeedCatchUp> owned) {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
-        while ((polled = domainFeedsToCatchUp.poll()) != null) {
+        while ((polled = owned != null ? pollOwnedFirst(owned) : domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
             boolean waitsForCatchUp = pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady());
-            if (waitsForCatchUp && !fromHandoverCode) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), pending.feed(), () -> pending.feed().catchUpAll()),
+            if (waitsForCatchUp && owned != null) {
+                runTrackedOnThisThread(recordingProgress(pending.id(), pending.feed(), pending.catchUp()),
                         pending.feed()::stopCatchUp);
             } else {
                 // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
@@ -388,9 +402,15 @@ class ProjectionAnnotationRegistrar {
                 // A call from handover code that no outer call waits for runs its catch-ups here too.
                 runInBackground("occurrent-domain-feed-catchup", pending.id(),
                         recordingProgress(pending.id(), pending.feed(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
-                                pending.feed()::catchUpAll)), pending.feed()::stopCatchUp, true);
+                                pending.catchUp())), pending.feed()::stopCatchUp, true);
             }
         }
+    }
+
+    // The outer call's own queue before the shared one
+    private @Nullable DomainFeedCatchUp pollOwnedFirst(Queue<DomainFeedCatchUp> owned) {
+        DomainFeedCatchUp polled = owned.poll();
+        return polled != null ? polled : domainFeedsToCatchUp.poll();
     }
 
     // Run catch-up work on a virtual thread this registrar owns, recording a failure where the application can see it.
@@ -935,8 +955,12 @@ class ProjectionAnnotationRegistrar {
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             if (catchesUp) {
                 // Refused once close() has begun, as a manual start is, see registeredForCatchUp
-                if (registeredForCatchUp(feed, id, materializedView, eventFilter) != null) {
-                    domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted));
+                Object registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                if (registration != null) {
+                    // The stops are counted here, as start(id) counts them, so a stopCatchUp() made after this returns
+                    // stops the catch-up also before catchUpCollectedFeeds() runs it
+                    queueForCatchUp(new DomainFeedCatchUp(id, feed, waitUntilStarted,
+                            CatchUpWanted.countingStopsNow(registration, feed::catchUpAll)));
                 }
             } else {
                 feed.register(id, materializedView, eventFilter);

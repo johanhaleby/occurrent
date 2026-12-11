@@ -109,6 +109,9 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicInteger INTERFACE_PROJECTION_FACTORY_INVOCATIONS = new AtomicInteger();
     private static final AtomicInteger FAILING_PROJECTION_FACTORY_CALLS = new AtomicInteger();
     private static final AtomicBoolean DRAIN_TRIGGERED = new AtomicBoolean();
+    // Run on the startup replay right after it built the lazy projection
+    private static final AtomicReference<Runnable> AFTER_DRAIN_BUILT_HOOK = new AtomicReference<>(() -> {
+    });
     private static final AtomicInteger LATE_FEED_READS = new AtomicInteger();
     private static final AtomicReference<CountDownLatch> LATE_REPLAY_FAILED = new AtomicReference<>(new CountDownLatch(0));
     private static final AtomicBoolean LIVE_FOLD_TRIGGERED = new AtomicBoolean();
@@ -793,6 +796,147 @@ class LateBeanAnnotationRegistrationTest {
             releaseLateReplay.countDown();
             startingUp.shutdownNow();
             LATE_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void the_startup_waits_for_a_replay_its_own_replay_asked_for_while_another_thread_registers_a_late_projection() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        CountDownLatch lateProjectionBuilt = new CountDownLatch(1);
+        CountDownLatch releaseStartupReplay = new CountDownLatch(1);
+        AtomicBoolean startupReplayReleased = new AtomicBoolean();
+        CountDownLatch inHeldLateReplay = new CountDownLatch(1);
+        CountDownLatch releaseLateReplay = new CountDownLatch(1);
+        CountDownLatch deepestReplayed = new CountDownLatch(1);
+        CountDownLatch startupReturned = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            lateProjectionBuilt.countDown();
+            holdUntil(releaseStartupReplay);
+        });
+        // Held only once the startup replay is released, so a late replay another thread runs before that returns
+        LATE_READ_HOOK.set(() -> {
+            if (startupReplayReleased.get()) {
+                inHeldLateReplay.countDown();
+                holdUntil(releaseLateReplay);
+            }
+        });
+        DEEPEST_READ_HOOK.set(deepestReplayed::countDown);
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        startupFailure.set(context.getStartupFailure());
+                        startupReturned.countDown();
+                    }));
+            assertThat(lateProjectionBuilt.await(20, TimeUnit.SECONDS)).describedAs("the startup replay built the late projection").isTrue();
+            buildingElsewhere.submit(() -> starting.get().getBean("deepestProjectionHolder")).get(20, TimeUnit.SECONDS);
+            assertThat(deepestReplayed.await(20, TimeUnit.SECONDS)).describedAs("the other thread's late registration replayed the projection it built").isTrue();
+
+            startupReplayReleased.set(true);
+            releaseStartupReplay.countDown();
+            // Long enough for a startup that does not wait for the late replay to return
+            boolean returnedWhileLateReplayHeld = startupReturned.await(2, TimeUnit.SECONDS);
+            boolean lateReplayHeld = inHeldLateReplay.getCount() == 0;
+            releaseLateReplay.countDown();
+
+            assertThat(returnedWhileLateReplayHeld).describedAs("the startup returned while the late replay was held").isFalse();
+            assertThat(lateReplayHeld).describedAs("the late replay ran after the startup replay was released").isTrue();
+            startup.get(20, TimeUnit.SECONDS);
+            assertThat(startupFailure.get()).describedAs("startup failure once the late replay was released").isNull();
+        } finally {
+            releaseStartupReplay.countDown();
+            releaseLateReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            });
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_replay_the_startup_replay_asked_for_fails_the_startup_while_another_thread_registers_a_late_projection() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        CountDownLatch lateProjectionBuilt = new CountDownLatch(1);
+        CountDownLatch releaseStartupReplay = new CountDownLatch(1);
+        AtomicBoolean startupReplayReleased = new AtomicBoolean();
+        CountDownLatch deepestReplayed = new CountDownLatch(1);
+        AtomicReference<Throwable> startupFailure = new AtomicReference<>();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            lateProjectionBuilt.countDown();
+            holdUntil(releaseStartupReplay);
+        });
+        // Fails only once the startup replay is released, so a late replay another thread runs before that succeeds
+        LATE_READ_HOOK.set(() -> {
+            if (startupReplayReleased.get()) {
+                throw new IllegalStateException("late feed replay failed");
+            }
+        });
+        DEEPEST_READ_HOOK.set(deepestReplayed::countDown);
+        ExecutorService startingUp = Executors.newSingleThreadExecutor();
+        ExecutorService buildingElsewhere = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> startup = startingUp.submit(() -> runner.withUserConfiguration(ThreeDeepCatchUpConfiguration.class)
+                    .withInitializer(starting::set)
+                    .run(context -> startupFailure.set(context.getStartupFailure())));
+            assertThat(lateProjectionBuilt.await(20, TimeUnit.SECONDS)).describedAs("the startup replay built the late projection").isTrue();
+            buildingElsewhere.submit(() -> starting.get().getBean("deepestProjectionHolder")).get(20, TimeUnit.SECONDS);
+            assertThat(deepestReplayed.await(20, TimeUnit.SECONDS)).describedAs("the other thread's late registration replayed the projection it built").isTrue();
+
+            startupReplayReleased.set(true);
+            releaseStartupReplay.countDown();
+            startup.get(20, TimeUnit.SECONDS);
+
+            assertThat(startupFailure.get()).describedAs("startup failure once the late replay failed").isNotNull();
+            assertThat(NestedExceptionUtils.getMostSpecificCause(startupFailure.get())).describedAs("cause of the startup failure").hasMessage("late feed replay failed");
+        } finally {
+            releaseStartupReplay.countDown();
+            startingUp.shutdownNow();
+            buildingElsewhere.shutdownNow();
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
+            });
+            LATE_READ_HOOK.set(() -> {
+            });
+            DEEPEST_READ_HOOK.set(() -> {
+            });
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_projection_whose_feed_is_stopped_right_after_the_startup_replay_built_it_is_not_replayed() {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicReference<ConfigurableApplicationContext> starting = new AtomicReference<>();
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        AFTER_DRAIN_BUILT_HOOK.set(() -> starting.get().getBean("lateFeed", DomainEventFeed.class).stopCatchUp());
+        try {
+            runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
+                    .withBean(PushCatchupStatusImpl.class, () -> status)
+                    .withInitializer(starting::set)
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(DRAIN_TRIGGERED).describedAs("the startup replay built the late projection").isTrue();
+
+                        assertThat(LATE_FEED_READS).describedAs("reads of the late feed stopped before its replay started").hasValue(0);
+                        assertThat(status.of("drain-added-projection")).describedAs("status of the projection whose feed was stopped before its replay").isNotInstanceOf(PushCatchupStatus.Live.class);
+                        assertThat(context.getBean("lateFeed", DomainEventFeed.class).isReadyForLiveDelivery()).describedAs("the stopped late feed takes live events").isFalse();
+                    });
+        } finally {
+            AFTER_DRAIN_BUILT_HOOK.set(() -> {
             });
         }
     }
@@ -1948,6 +2092,7 @@ class LateBeanAnnotationRegistrationTest {
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     if (DRAIN_TRIGGERED.compareAndSet(false, true)) {
                         context.getBean("drainAddedProjectionHolder");
+                        AFTER_DRAIN_BUILT_HOOK.get().run();
                     }
                     return Stream.empty();
                 }
@@ -2138,6 +2283,14 @@ class LateBeanAnnotationRegistrationTest {
         @Lazy
         Marker deepestProjectionHolder() {
             return new DeepestProjectionHolder();
+        }
+    }
+
+    private static void holdUntil(CountDownLatch release) {
+        try {
+            release.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
