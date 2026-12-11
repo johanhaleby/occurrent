@@ -121,7 +121,7 @@ class RabbitMqConsumerRecoveryTest {
     void consume_holds_the_tag_when_no_shutdown_overlapped_it() throws Exception {
         recovery.attachTo(connection, channel);
 
-        recovery.consume(channel, () -> "tag-1");
+        recovery.consume(channel, ignored -> "tag-1");
 
         assertAll(
                 () -> assertThat(consumerTag.get()).isEqualTo("tag-1"),
@@ -133,7 +133,7 @@ class RabbitMqConsumerRecoveryTest {
         recovery.attachTo(connection, channel);
         capturedRecoveryListener().handleRecoveryStarted(connection);
 
-        recovery.consume(channel, () -> {
+        recovery.consume(channel, ignored -> {
             throw new AssertionError("registered a consumer while a recovery ran");
         });
 
@@ -147,7 +147,7 @@ class RabbitMqConsumerRecoveryTest {
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleRecovery(connection);
 
-        recovery.consume(channel, () -> "tag-1");
+        recovery.consume(channel, ignored -> "tag-1");
 
         assertThat(consumerTag.get()).isEqualTo("tag-1");
     }
@@ -158,7 +158,7 @@ class RabbitMqConsumerRecoveryTest {
         consumerTag.set("tag-1");
         recovery.channelShutDown(channel);
 
-        recovery.consume(channel, () -> "tag-2");
+        recovery.consume(channel, ignored -> "tag-2");
 
         assertAll(
                 () -> assertThat(consumerTag.get()).isEqualTo("tag-2"),
@@ -193,7 +193,7 @@ class RabbitMqConsumerRecoveryTest {
         AtomicReference<Set<String>> snapshot = new AtomicReference<>();
         Thread consuming = new Thread(() -> {
             try {
-                recovery.consume(channel, () -> {
+                recovery.consume(channel, ignored -> {
                     clientRecords.add("t1");
                     registering.countDown();
                     try {
@@ -687,7 +687,7 @@ class RabbitMqConsumerRecoveryTest {
     private ShutdownDuringConsume consumeWhileTheChannelShutsDown(String tag) throws Exception {
         AtomicBoolean finishedWhileConsuming = new AtomicBoolean();
         Thread shutdown = new Thread(() -> recovery.channelShutDown(channel), "channel-shutdown");
-        recovery.consume(channel, () -> {
+        recovery.consume(channel, ignored -> {
             shutdown.start();
             try {
                 shutdown.join(TimeUnit.SECONDS.toMillis(5));

@@ -454,7 +454,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 // Waits for the worker to settle what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle
                 if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
                         && consumeChannel.isOpen() && !consumerRecovery.isCallingBack() && worker.isIdle()) {
-                    consumerRecovery.consume(consumeChannel, () -> consumeChannel.basicConsume(queue, false,
+                    consumerRecovery.consume(consumeChannel, channel -> channel.basicConsume(queue, false,
                             newConsumer()));
                 }
             } finally {

@@ -143,9 +143,9 @@ class RabbitMqDomainEventSourceConsumerRecoveryTest {
             }
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5))
                     .untilAsserted(() -> assertThat(consumerCount()).isOne());
-            // A record left behind would hold this source's callbacks and be registered again by a later recovery
+            // The client records no consumer of the source, so no recovery registers one again
             String tagAfter = consumerTag(source);
-            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).containsOnlyKeys(tagAfter);
+            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).isEmpty();
             assertThat(tagAfter).as("the consumer registered after the last recovery").isNotEqualTo(tagBefore);
         }
     }
