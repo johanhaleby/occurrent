@@ -152,6 +152,14 @@ import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFin
  * A new subscription can also receive events written up to 16 seconds before the moment, plus the time the reply to
  * {@code hello} took to reach the client. The events the same {@code MongoClient} wrote reach back at most a second,
  * plus that time.
+ * <p>
+ * Each lifecycle call reads and changes the model's subscriptions in one step under the model's monitor. A custom
+ * checkpoint's {@code asString()} is read before that step, so it never runs under the monitor. Two calls for the same id
+ * can therefore take the monitor in either order. A {@code cancelSubscription(id)} that overlaps a
+ * {@code subscribe(id, ..)} can run first, so the subscription is registered after the cancel returned. A delayed
+ * {@code resumeSubscription(id, startAt)} applies to whichever subscription holds the id when it takes the monitor.
+ * {@code ReactorDurableSubscriptionModel} handles the cancel case, since it asks this model to refuse a subscribe that was
+ * cancelled, and the model asks that under its monitor.
  */
 @NullMarked
 public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, QuietPositionReportingSubscriptions,
@@ -346,9 +354,17 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // there, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never answers and
         // isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason checkStartPosition
         // documents. Both calls read a custom checkpoint with its asString(), which is caller code, so they run before
-        // the monitor is taken and the code under it reads nothing from the checkpoint.
-        MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
-        MongoCommons.refuseCatchupPosition(startAt);
+        // the monitor is taken and the code under it reads nothing from the checkpoint. What they throw waits for the
+        // monitor, so a cancelled, duplicate or shut down model and a filter this model cannot apply are refused first,
+        // as they were before the read moved out.
+        RuntimeException startPositionRefusal;
+        try {
+            MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+            MongoCommons.refuseCatchupPosition(startAt);
+            startPositionRefusal = null;
+        } catch (RuntimeException e) {
+            startPositionRefusal = e;
+        }
         RunStart runStart;
         synchronized (this) {
             // Under the monitor that cancelSubscription(..) takes, so a cancel either finds the subscription or keeps it
@@ -370,6 +386,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             // NativeMongoSubscriptionModel does the same. The plain Flux subscribe(filter, startAt) stays lazy on purpose,
             // since a cold publisher delivers its failure to the subscriber.
             ApplyFilterToChangeStreamOptionsBuilder.applyFilter(timeRepresentation, filter, ChangeStreamOptions.builder());
+            if (startPositionRefusal != null) {
+                throw startPositionRefusal;
+            }
             AtomicBoolean opened = new AtomicBoolean();
             StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(startAt, subscriptionId, opened::get);
             InternalSubscription internalSubscription = new InternalSubscription(subscriptionId, filter, new AtomicReference<>(subscribedAt), new AtomicReference<>(presentNow()), opened, new AtomicReference<>(), action);

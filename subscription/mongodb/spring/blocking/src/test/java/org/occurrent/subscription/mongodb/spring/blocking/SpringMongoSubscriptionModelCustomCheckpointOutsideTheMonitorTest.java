@@ -19,6 +19,7 @@ package org.occurrent.subscription.mongodb.spring.blocking;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import org.bson.json.JsonParseException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -27,7 +28,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -35,9 +38,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -47,6 +53,7 @@ import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A checkpoint that is not one of the library's own is read with its {@code asString()}, which is application code that
@@ -101,6 +108,54 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         subscriptionIdsReturnsWhileTheCallWaits(custom, () -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(custom)));
     }
 
+    @Test
+    void a_subscribe_with_an_id_that_is_taken_throws_duplicate_subscription_id_even_when_the_custom_checkpoint_cannot_be_parsed() {
+        // Given a subscription with the id, and a checkpoint that is not one of the library's own and names a resume token it does not contain
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then the id is refused before the checkpoint
+        assertThatThrownBy(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(malformed), __ -> {
+        })).isExactlyInstanceOf(DuplicateSubscriptionIdException.class);
+    }
+
+    @Test
+    void a_subscribe_with_a_new_id_throws_the_parse_error_of_a_custom_checkpoint_that_cannot_be_parsed() {
+        // Given a checkpoint that is not one of the library's own and names a resume token it does not contain
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(malformed), __ -> {
+        })).isInstanceOf(JsonParseException.class);
+    }
+
+    @Test
+    void a_resume_at_a_custom_checkpoint_that_waits_while_the_model_shuts_down_throws_unknown_subscription() {
+        // Given a paused subscription, and a checkpoint that is not one of the library's own and waits inside the resume until the model has shut down
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        CheckpointThatWaitsInsideTheResume custom = new CheckpointThatWaitsInsideTheResume();
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            // When the resume has passed its own checks and waits for the checkpoint's string, and the model shuts down meanwhile
+            CompletableFuture<Subscription> resumed = CompletableFuture.supplyAsync(() -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(custom)), callers);
+            assertThat(custom.waiting.await(10, TimeUnit.SECONDS)).as("the resume waits for the checkpoint's string").isTrue();
+            assertThat(CompletableFuture.runAsync(subscriptionModel::shutdown, callers)).as("shutdown() returns while the resume waits").succeedsWithin(Duration.ofSeconds(10));
+            custom.shutDown.countDown();
+
+            // Then the resume answers as one that came after the shutdown does
+            assertThat(resumed).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isExactlyInstanceOf(UnknownSubscriptionException.class);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        } finally {
+            custom.shutDown.countDown();
+            callers.shutdownNow();
+        }
+    }
+
     private void subscriptionIdsReturnsWhileTheCallWaits(CheckpointThatWaitsOnALock custom, Supplier<Subscription> call) {
         ExecutorService callers = Executors.newCachedThreadPool();
         try {
@@ -150,6 +205,28 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
                 readsWaiting.release();
                 try {
                     readsAllowed.tryAcquire(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return "custom-position";
+        }
+    }
+
+    // Waits only for a read made from inside ChangeStreamSubscriptions.resumeSubscription, which is after the model's own
+    // shutdown check and before it takes its monitor. The test lets it go on once shutdown() has returned.
+    private static final class CheckpointThatWaitsInsideTheResume implements Checkpoint {
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final CountDownLatch shutDown = new CountDownLatch(1);
+
+        @Override
+        public String asString() {
+            boolean insideTheResume = Arrays.stream(Thread.currentThread().getStackTrace())
+                    .anyMatch(frame -> frame.getClassName().endsWith("ChangeStreamSubscriptions") && frame.getMethodName().equals("resumeSubscription"));
+            if (insideTheResume) {
+                waiting.countDown();
+                try {
+                    shutDown.await(30, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }

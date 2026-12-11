@@ -70,6 +70,14 @@ import static java.util.Objects.requireNonNull;
  * <a href="https://occurrent.org/docs/layer-0/blocking-subscriptions/#blocking-subscription-checkpoint-storage">checkpoint storage implementation</a>
  * or use the {@code DurableSubscriptionModel} utility from the {@code org.occurrent:durable-subscription}
  * module.
+ * <p>
+ * Each lifecycle call reads and changes the model's subscriptions in one step under the model's monitor. A custom
+ * checkpoint's {@code asString()} is read before that step, so it never runs under the monitor. Two calls for the same id
+ * can therefore take the monitor in either order. A {@code cancelSubscription(id)} that overlaps a
+ * {@code subscribe(id, ..)} can run first, so the subscription is registered after the cancel returned. A delayed
+ * {@code resumeSubscription(id, startAt)} applies to whichever subscription holds the id when it takes the monitor.
+ * {@code ManualStartSubscriptionModel} handles the cancel case, by cancelling a subscription that registered after its own
+ * {@code cancelSubscription(id)}.
  */
 @NullMarked
 public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {

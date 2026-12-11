@@ -19,6 +19,7 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
+import org.bson.json.JsonParseException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -48,6 +50,7 @@ import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A checkpoint that is not one of the library's own is read with its {@code asString()}, which is application code that
@@ -98,6 +101,25 @@ class ReactorMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
 
         // When, and then
         subscriptionIdsReturnsWhileTheCallWaits(custom, () -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(custom)));
+    }
+
+    @Test
+    void a_subscribe_with_an_id_that_is_taken_throws_duplicate_subscription_id_even_when_the_custom_checkpoint_cannot_be_parsed() {
+        // Given a subscription with the id, and a checkpoint that is not one of the library's own and names a resume token it does not contain
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> Mono.empty()).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then the id is refused before the checkpoint
+        assertThatThrownBy(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(malformed), __ -> Mono.empty())).isExactlyInstanceOf(DuplicateSubscriptionIdException.class);
+    }
+
+    @Test
+    void a_subscribe_with_a_new_id_throws_the_parse_error_of_a_custom_checkpoint_that_cannot_be_parsed() {
+        // Given a checkpoint that is not one of the library's own and names a resume token it does not contain
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(malformed), __ -> Mono.empty())).isInstanceOf(JsonParseException.class);
     }
 
     private void subscriptionIdsReturnsWhileTheCallWaits(CheckpointThatWaitsOnALock custom, Supplier<Subscription> call) {

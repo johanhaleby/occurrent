@@ -75,6 +75,14 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * each subscription's change stream on a thread of its own from the configured executor.
  * This Subscription doesn't maintain the checkpoint, you need to store it yourself in order to continue the stream
  * from where it's left off on application restart/crash etc.
+ * <p>
+ * Each lifecycle call reads and changes the model's subscriptions in one step under the model's monitor. A custom
+ * checkpoint's {@code asString()} is read before that step, so it never runs under the monitor. Two calls for the same id
+ * can therefore take the monitor in either order. A {@code cancelSubscription(id)} that overlaps a
+ * {@code subscribe(id, ..)} can run first, so the subscription is registered after the cancel returned. A delayed
+ * {@code resumeSubscription(id, startAt)} applies to whichever subscription holds the id when it takes the monitor.
+ * {@code ManualStartSubscriptionModel} handles the cancel case, by cancelling a subscription that registered after its own
+ * {@code cancelSubscription(id)}.
  */
 @NullMarked
 public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
@@ -260,6 +268,11 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
         @Override
         public void cancelSubscription(String subscriptionId) {
             SpringMongoSubscriptionModel.this.cancelSubscription(subscriptionId);
+        }
+
+        @Override
+        public RuntimeException refusalWhenShutDown(String subscriptionId) {
+            return new UnknownSubscriptionException(subscriptionId);
         }
     }
 
