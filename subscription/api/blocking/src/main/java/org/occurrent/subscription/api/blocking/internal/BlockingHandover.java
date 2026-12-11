@@ -370,8 +370,8 @@ public final class BlockingHandover<T, K> {
     // After an interrupt made the runner give up or leave it, the next thread that returns from a call into this
     // handover takes it over, and so does an ask from outside this handover's code. A run answers the ready asks from
     // the front up to the first one of the other kind or the first one not ready, taken off where it takes the replay
-    // turn or claims the drain, see answerEligibleAsksUnderLock(..). A front ask that is not ready holds up the asks
-    // behind it, see awaitReadyFrontUnderLock(..).
+    // turn or claims the drain, see answerEligibleAsksUnderLock(..). An ask that is not ready holds up the asks behind
+    // it, see awaitReadyFrontUnderLock(..) and giveUpAsksHeldUpPastTheirWaitUnderLock(..).
     //
     // An ask is a catch-up or a go-live, fixed by the call that made it, catchUp(..) or goLive(), and never read off
     // the marker. So a go-live never answers a catch-up asked before it whose history is unread, and two catch-ups
@@ -391,9 +391,10 @@ public final class BlockingHandover<T, K> {
     // The failure a catch-up decided on and records once the drain after it ends. Written in the lock section that
     // decides it, so an ask made during that drain is made against it, see failureGenerationUnderLock().
     private @Nullable RecordedFailure failureDecided = null;
-    // How long after it was made a ready ask held up by the front ask is given up by a thread started for the queue. Each
-    // ask has its own deadline, and a later ask moves none. The same bound as the LIFECYCLE_WAIT of the catch-up
-    // subscription models
+    // How long after it was made a ready ask held up by an ask not ready in front of it is given up. Each ask has its own
+    // deadline, and a later ask moves none. Given up by the thread started for the queue at its deadline, or by the
+    // thread that makes the ask in front of it ready, whichever takes the lock first. The same bound as the
+    // LIFECYCLE_WAIT of the catch-up subscription models
     static final Duration ASK_WAIT = Duration.ofSeconds(10);
     // How many times stopIfNotCatchingUp() has been called. Written under lock and read outside it by the keepReplaying()
     // of an asked run, so an ask a stop came after neither revives this handover nor goes on replaying.
@@ -1822,6 +1823,9 @@ public final class BlockingHandover<T, K> {
             return false;
         }
         boolean frontWasNotReady = asked.notReady.contains(asked.asks.get(0));
+        // Gives up the asks past their wait before the asks of this thread stop holding them up, so such an ask is given
+        // up whether this thread or the one started for the queue takes the lock first
+        giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
         if (asked.notReady.removeIf(ask -> ask.askedBy() == current)) {
             lock.notifyAll();
         }
@@ -1968,8 +1972,10 @@ public final class BlockingHandover<T, K> {
     // thread that may wait waits for the front ask while a ready ask is behind it. Code that never returns would hold
     // those asks for good, so the thread gives up each ready ask once ASK_WAIT has passed since that ask was made, and
     // logs an error the way the catch-up subscription models log a lifecycle call held up by an action that did not
-    // return. Once no ready ask is left, it returns, and the thread that makes the front ask ready runs it. Null when
-    // there is nothing to run now, with the record gone when no ask is left.
+    // return. Once no ready ask is left, it returns, and the thread that makes the front ask ready runs it. No ask that
+    // waited past ASK_WAIT behind the front ask is left once the front ask is ready, since the thread that made it ready
+    // gave them up first, see markAsksOfThisThreadReadyUnderLock(). Null when there is nothing to run now, with the
+    // record gone when no ask is left.
     private @Nullable Ask<T> awaitReadyFrontUnderLock(AskedCatchUp<T> asked, boolean mayWait) {
         while (true) {
             // Refused asks are dropped before they reach the run, ready or not, so the counts below are of asks still
@@ -1988,40 +1994,14 @@ public final class BlockingHandover<T, K> {
                 asked.askedOn = null;
                 return null;
             }
-            // Each ready ask is given up once ASK_WAIT has passed since it was made, and not before, so a later ask moves
-            // no deadline. An ask not ready yet is never given up here
-            long now = System.nanoTime();
-            long nextDeadline = 0;
-            boolean waitsForADeadline = false;
-            int expired = 0;
-            Iterator<Ask<T>> behind = asked.asks.iterator();
-            while (behind.hasNext()) {
-                Ask<T> ask = behind.next();
-                if (asked.notReady.contains(ask)) {
-                    continue;
-                }
-                long deadline = ask.askedAt() + ASK_WAIT.toNanos();
-                if (deadline - now <= 0) {
-                    behind.remove();
-                    expired++;
-                } else if (!waitsForADeadline || deadline - nextDeadline < 0) {
-                    nextDeadline = deadline;
-                    waitsForADeadline = true;
-                }
-            }
-            if (expired > 0) {
-                log.error("{} catch-up or go-live calls that handover code made on the {} waited {} ms for the code "
-                        + "that made a call before them to return, and are given up. That code may be waiting for "
-                        + "them. Don't wait inside a fold or a callback for a catch-up asked for on another thread. "
-                        + "Call catchUp or goLive again.", expired, describe(), ASK_WAIT.toMillis());
-            }
-            if (!waitsForADeadline) {
+            long left = giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
+            if (left == 0) {
                 // No ready ask is left to wait for, and the thread that makes one ready runs it
                 asked.askedOn = null;
                 return null;
             }
             try {
-                lock.wait(Math.max(1, (nextDeadline - now) / 1_000_000));
+                lock.wait(Math.max(1, left / 1_000_000));
             } catch (InterruptedException e) {
                 // Gives up its own asks the way a run interrupted where it has to wait does, see letGoOfAnswered(..)
                 Thread.currentThread().interrupt();
@@ -2033,6 +2013,42 @@ public final class BlockingHandover<T, K> {
                 return null;
             }
         }
+    }
+
+    // Assumes lock is held. Gives up each ready ask held up by an ask not ready in front of it once ASK_WAIT has passed
+    // since it was made, and not before, so a later ask moves no deadline, and logs them. An ask not ready yet is never
+    // given up, and a refused ask holds up nothing. Returns the nanoseconds until the next held-up ask is given up, or 0
+    // when no ready ask is held up.
+    private long giveUpAsksHeldUpPastTheirWaitUnderLock(AskedCatchUp<T> asked) {
+        long now = System.nanoTime();
+        long left = 0;
+        int givenUp = 0;
+        boolean heldUp = false;
+        Iterator<Ask<T>> waiting = asked.asks.subList(asked.chosen, asked.asks.size()).iterator();
+        while (waiting.hasNext()) {
+            Ask<T> ask = waiting.next();
+            if (!eligibleUnderLock(ask)) {
+                continue;
+            }
+            if (asked.notReady.contains(ask)) {
+                heldUp = true;
+            } else if (heldUp) {
+                long leftForAsk = ask.askedAt() + ASK_WAIT.toNanos() - now;
+                if (leftForAsk <= 0) {
+                    waiting.remove();
+                    givenUp++;
+                } else if (left == 0 || leftForAsk < left) {
+                    left = leftForAsk;
+                }
+            }
+        }
+        if (givenUp > 0) {
+            log.error("{} catch-up or go-live calls that handover code made on the {} waited {} ms for the code "
+                    + "that made a call before them to return, and are given up. That code may be waiting for "
+                    + "them. Don't wait inside a fold or a callback for a catch-up asked for on another thread. "
+                    + "Call catchUp or goLive again.", givenUp, describe(), ASK_WAIT.toMillis());
+        }
+        return left;
     }
 
     // Assumes lock is held. Drops the refused asks the run chose and answers whether no ask of the kind is left to take,

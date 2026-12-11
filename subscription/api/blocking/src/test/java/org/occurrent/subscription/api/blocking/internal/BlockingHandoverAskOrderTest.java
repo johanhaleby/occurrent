@@ -87,6 +87,7 @@ class BlockingHandoverAskOrderTest {
     @AfterEach
     void releaseHeldFoldAndLog() {
         releaseHeldFold.countDown();
+        runnersOfT.releaseHeldThreads();
         handoverLog.detachAppender(logged);
         logged.stop();
         handoverLog.setAdditive(additiveBefore);
@@ -490,6 +491,42 @@ class BlockingHandoverAskOrderTest {
         assertThat(foldedByT).as("what T folded, the history of the catch-up asked last, which runs for the catch-ups before it too").containsExactly("C9");
     }
 
+    // A fold of A asks T to catch up and a go-live asked behind it is ready. The fold returns after the go-live's bound
+    // has passed and before T's runner gets the lock, so the go-live is given up by the thread that made the front ask
+    // ready and does not run.
+    @Test
+    void a_go_live_past_its_bound_is_given_up_when_the_fold_returns_before_the_runner_takes_the_lock() {
+        // Given
+        runnersOfT.holdStartedThreads();
+        History front = new History("H1");
+        CountDownLatch frontAsked = new CountDownLatch(1);
+        onFoldOfA.put("ask-front-catch-up", () -> {
+            t.catchUp(front);
+            frontAsked.countDown();
+            await(releaseHeldFold, 40);
+        });
+        onFoldOfA.put("ask-go-live", t::goLive);
+        FutureTask<Void> askingFront = feed(a, "ask-front-catch-up");
+        await(frontAsked, 5);
+        assertThat(feed(a, "ask-go-live")).as("A's fold that asked the go-live behind the front ask").succeedsWithin(Duration.ofSeconds(5));
+        long goLiveAsked = System.nanoTime();
+        letTimePassUntil(goLiveAsked + BlockingHandover.ASK_WAIT.toNanos() + Duration.ofMillis(1500).toNanos());
+
+        // When
+        releaseHeldFold.countDown();
+        assertThat(askingFront).as("A's fold that asked the front catch-up").succeedsWithin(Duration.ofSeconds(5));
+        runnersOfT.releaseHeldThreads();
+        runnersOfT.awaitEachEnded(5);
+
+        // Then
+        awaitLive(t);
+        assertThat(logged.list).as("ERROR events saying asks were given up")
+                .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .hasSize(1);
+        assertThat(foldedByT).as("what T folded").containsExactly("H1");
+        assertThat(front.replays).as("replays of T's history").hasValue(1);
+    }
+
     private static FutureTask<Void> feed(BlockingHandover<String, String> handover, String payload) {
         return startDaemon(new FutureTask<>(() -> handover.accept(payload), null), "feeds-" + payload);
     }
@@ -666,11 +703,30 @@ class BlockingHandoverAskOrderTest {
     // The threads a handover starts to run the asks made from handover code
     private static final class Runners implements Consumer<Thread> {
         private final List<Thread> started = new CopyOnWriteArrayList<>();
+        private final List<Thread> held = new CopyOnWriteArrayList<>();
+        private volatile boolean holding;
 
         @Override
         public void accept(Thread thread) {
             started.add(thread);
-            thread.start();
+            if (holding) {
+                held.add(thread);
+            } else {
+                thread.start();
+            }
+        }
+
+        // The threads handed to it from now on are not started until releaseHeldThreads
+        void holdStartedThreads() {
+            holding = true;
+        }
+
+        void releaseHeldThreads() {
+            holding = false;
+            for (Thread thread : List.copyOf(held)) {
+                held.remove(thread);
+                thread.start();
+            }
         }
 
         Thread first() {
