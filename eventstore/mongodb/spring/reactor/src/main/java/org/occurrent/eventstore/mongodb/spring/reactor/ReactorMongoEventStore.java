@@ -143,10 +143,10 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * active and a session already bound, a read with that mark reports no versions. So does a read without it once a store on the same database factory has written in that
  * session, and a read after marker versions is refused there. Without such a write in the bound session, a read
  * without the mark reads in a snapshot transaction of its own. That rests on nothing else writing event or marker
- * documents through the template in that session. The store answers {@link DcbAppendConfirmation} with a majority read on the primary from
- * {@link org.springframework.data.mongodb.ReactiveMongoDatabaseFactory#getMongoDatabase()}, which joins no session. A
- * store built on a template from {@link ReactiveMongoTemplate#withSession(ClientSession)} isn't supported for DCB
- * snapshot deciders.
+ * documents through the template in that session. The store answers {@link DcbAppendConfirmation} with a majority read
+ * on the primary, in a session of its own. On a template from {@link ReactiveMongoTemplate#withSession(ClientSession)}
+ * the store's appends and position reservations never join a transaction started on that session, and such a store
+ * isn't supported for DCB snapshot deciders.
  */
 @NullMarked
 public class ReactorMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
@@ -721,10 +721,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 Filters.eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
                 Filters.gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
                 Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
-        return Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getMongoDatabase())
-                .flatMap(database -> Mono.from(database.getCollection(eventStoreCollectionName)
+        // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
+        return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(database.getCollection(eventStoreCollectionName)
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
-                        .find(filter).projection(Projections.include(ID)).limit(1).first()))
+                        .find(filter).projection(Projections.include(ID)).limit(1).first())))
                 .hasElement()
                 .onErrorResume(e -> {
                     LOGGER.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
@@ -994,13 +994,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Mono<Long> reservePositions(int eventCount) {
-        // The factory's own database instead of mongoTemplate, which would bind the update to a transaction in the
-        // subscriber context. It waits for majority, see DcbMarkerModel.reservationWriteConcern.
-        return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase()
-                .flatMap(database -> Mono.from(reservationCollection(database.getCollection(dcbPositionCollectionName)).findOneAndUpdate(
+        // In a session of the store's own. Through mongoTemplate the update would join a transaction in the subscriber
+        // context, and through the factory of a template from withSession it would join the caller's session. It waits
+        // for majority, see DcbMarkerModel.reservationWriteConcern.
+        return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(reservationCollection(database.getCollection(dcbPositionCollectionName)).findOneAndUpdate(
                         Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                         Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
-                        new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER))))
+                        new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER)))))
                 .map(updated -> ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue() - eventCount + 1)
                 // Translated the way mongoTemplate would, so a caller sees the same exceptions as from the rest of the store
                 .onErrorMap(RuntimeException.class, e -> {
@@ -1011,6 +1011,15 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 // and all but one get a duplicate key. On retry the document exists and the upsert becomes an update.
                 // No transaction holds the upsert, so the retry needs no ownership check.
                 .retryWhen(COLD_START_COUNTER_RETRY);
+    }
+
+    // Runs the commands on the factory's database in a session the store opens and closes, which nothing binds
+    private <T> Mono<T> onDatabaseInSessionOfItsOwn(Function<com.mongodb.reactivestreams.client.MongoDatabase, Mono<T>> commands) {
+        return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
+                clientSession -> mongoTemplate.getMongoDatabaseFactory().withSession(clientSession).getMongoDatabase().flatMap(commands),
+                clientSession -> Mono.fromRunnable(clientSession::close),
+                (clientSession, error) -> Mono.fromRunnable(clientSession::close),
+                clientSession -> Mono.fromRunnable(clientSession::close));
     }
 
     private MongoCollection<Document> reservationCollection(MongoCollection<Document> collection) {

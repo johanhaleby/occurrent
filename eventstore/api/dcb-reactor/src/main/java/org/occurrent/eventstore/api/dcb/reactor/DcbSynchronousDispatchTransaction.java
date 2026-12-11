@@ -35,8 +35,9 @@ import java.util.Optional;
 public interface DcbSynchronousDispatchTransaction {
 
     /**
-     * The transaction in force for this store in the subscriber's context, which only the store can compare, or empty
-     * when none is. The DCB application service subscribes to it outside its transaction executor.
+     * Emits the transaction in force for this store in the subscriber's context, which only the store can compare, or
+     * an empty {@code Optional} when none is. It never completes empty, and the DCB application service fails a command
+     * with an {@link IllegalStateException} when it does. The service subscribes to it outside its transaction executor.
      */
     Mono<Optional<Object>> transactionInForce();
 

@@ -143,9 +143,9 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * store on the same database factory has written in that session, and a read after marker versions is refused there.
  * Without such a write in the bound session, a read without the mark reads in a snapshot transaction of its own. That
  * rests on nothing else writing event or marker documents through the template in that session. The store answers
- * {@link DcbAppendConfirmation} with a majority read on the primary from
- * {@link org.springframework.data.mongodb.MongoDatabaseFactory#getMongoDatabase()}, which joins no session. A store
- * built on a template from {@link MongoTemplate#withSession(ClientSession)} isn't supported for DCB snapshot deciders.
+ * {@link DcbAppendConfirmation} with a majority read on the primary, in a session of its own. On a template from
+ * {@link MongoTemplate#withSession(ClientSession)} the store's appends and position reservations never join a
+ * transaction started on that session, and such a store isn't supported for DCB snapshot deciders.
  */
 @NullMarked
 public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
@@ -586,12 +586,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (appendId.isEmpty()) {
             return false;
         }
-        try {
-            Bson filter = Filters.and(
-                    Filters.eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
-                    Filters.gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
-                    Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
-            return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getCollection(eventStoreCollectionName)
+        Bson filter = Filters.and(
+                Filters.eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
+                Filters.gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
+                Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
+        // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
+        try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
+            return mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(eventStoreCollectionName)
                     .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(filter).projection(Projections.include(ID)).limit(1).first() != null;
         } catch (RuntimeException e) {
@@ -1190,7 +1191,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     /**
      * Reserves a contiguous block of {@code eventCount} DCB positions by incrementing one global counter document. Every
      * DCB append passes through this single document, so it is a serialization point and an inherent throughput ceiling
-     * for the store as a whole under very high append rates. It runs on the database factory's own database, outside
+     * for the store as a whole under very high append rates. It runs in a session of the store's own, outside
      * the append transaction and outside any transaction of the caller (ADR 0021), so it does not turn into transaction
      * conflicts, and so it waits for {@link DcbMarkerModel#reservationWriteConcern majority} for at most
      * {@code markerVersionsCommitTimeout}, or the client's {@code timeoutMS} when that is set and not 0. The global
@@ -1202,11 +1203,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // transaction holds the upsert, so the retry needs no ownership check.
         return COLD_START_COUNTER_RETRY.execute(
                 () -> {
-                    // Not through mongoTemplate, which would bind the update to a transaction open on this thread. Its
-                    // failures are translated the way mongoTemplate would, which the duplicate check of the retry needs.
+                    // In a session of the store's own. Through mongoTemplate the update would join a transaction open on
+                    // this thread, and through the factory of a template from withSession it would join the caller's
+                    // session. Its failures are translated the way mongoTemplate would, which the duplicate check of the
+                    // retry needs.
                     Document updated;
-                    try {
-                        updated = reservationCollection().findOneAndUpdate(
+                    try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
+                        updated = reservationCollection(session).findOneAndUpdate(
                                 Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                 Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
                                 new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
@@ -1219,8 +1222,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 });
     }
 
-    private MongoCollection<Document> reservationCollection() {
-        MongoCollection<Document> collection = mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().getCollection(dcbPositionCollectionName);
+    private MongoCollection<Document> reservationCollection(ClientSession session) {
+        MongoCollection<Document> collection = mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(dcbPositionCollectionName);
         collection = collection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(collection.getWriteConcern(), markerVersionsCommitTimeout));
         Long timeoutMillis = DcbMarkerModel.reservationTimeoutMillis(collection.getTimeout(TimeUnit.MILLISECONDS), markerVersionsCommitTimeout);
         return timeoutMillis == null ? collection : collection.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);

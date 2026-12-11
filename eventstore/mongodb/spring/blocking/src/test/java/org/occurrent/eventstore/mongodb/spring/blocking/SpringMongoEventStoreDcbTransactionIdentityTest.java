@@ -38,6 +38,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
@@ -547,6 +548,43 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
                     .doesNotThrowAnyException();
         }
         assertThat(idsOf(store.read(BOUNDARY_A).events())).containsExactly("seed", "conditional");
+    }
+
+    @Test
+    void keeps_the_position_counter_at_the_positions_it_reserved_when_the_caller_aborts_the_transaction_of_the_session_a_template_from_with_session_is_bound_to() {
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnBoundTemplate = storeOnTemplateBoundTo(session);
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            DcbAppendResult first;
+            try {
+                first = storeOnBoundTemplate.append(List.of(taggedEventWithId("first", DEPOSITED, ACCOUNT_A)));
+            } finally {
+                session.abortTransaction();
+            }
+
+            assertThat(storeOnBoundTemplate.currentPosition()).as("The events are committed, so the counter must not be rolled back below their positions").isGreaterThanOrEqualTo(first.lastSequencePosition());
+
+            DcbAppendResult second = storeOnBoundTemplate.append(List.of(taggedEventWithId("second", DEPOSITED, ACCOUNT_A)));
+            assertThat(second.firstSequencePosition()).as("The next append gets positions after the committed ones").isGreaterThan(first.lastSequencePosition());
+            assertThat(idsOf(store.read(BOUNDARY_A).events())).containsExactly("first", "second");
+        }
+    }
+
+    @Test
+    void confirms_an_append_from_the_committed_state_when_the_transaction_of_the_session_a_template_from_with_session_is_bound_to_has_deleted_its_events() {
+        try (ClientSession session = client.startSession()) {
+            SpringMongoEventStore storeOnBoundTemplate = storeOnTemplateBoundTo(session);
+            DcbAppendResult appended = storeOnBoundTemplate.append(List.of(taggedEventWithId("committed", DEPOSITED, ACCOUNT_A)));
+            assertThat(storeOnBoundTemplate.isConfirmed(appended)).as("The control of the check below: the events are confirmed before the transaction deletes them").isTrue();
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            try {
+                client.getDatabase(databaseFactory.getMongoDatabase().getName()).getCollection("events").deleteMany(session, new Document());
+
+                assertThat(storeOnBoundTemplate.isConfirmed(appended)).as("The events are still committed, only the caller's transaction has deleted them").isTrue();
+            } finally {
+                session.abortTransaction();
+            }
+        }
     }
 
     // Built before the session starts its transaction, as a template from withSession is in a caller that opens the transaction later

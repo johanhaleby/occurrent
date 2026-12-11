@@ -201,7 +201,10 @@ public class GenericDcbApplicationService<E> implements DcbApplicationService<E>
             // token, and a failed condition goes to the retry around this, which can read and decide again.
             // Outside the executor, so the store's check can tell a transaction the executor opened from a caller's it left in force
             Mono<Result<E>> attempt = dispatchTransaction != null
-                    ? dispatchTransaction.transactionInForce().flatMap(before -> transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
+                    ? dispatchTransaction.transactionInForce()
+                    // Completing empty would skip the command and report it as one that wrote nothing
+                    .switchIfEmpty(Mono.error(() -> new IllegalStateException("The event store's transactionInForce() completed empty, so the command can't tell whether a transaction is in force. It must emit an Optional, empty when no transaction is.")))
+                    .flatMap(before -> transactionExecutor.inTransactionTellingIfOpened(scope -> Mono.defer(() -> failureAfterWrite.isHeld()
                             // Before the read, so a run after the stand-in doesn't run the domain function again
                             ? Mono.<Result<E>>empty()
                             // The store's check runs before the read, so a refusal reserves no positions
