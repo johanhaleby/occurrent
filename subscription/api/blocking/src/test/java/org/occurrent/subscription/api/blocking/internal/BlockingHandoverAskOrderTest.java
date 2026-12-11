@@ -564,7 +564,8 @@ class BlockingHandoverAskOrderTest {
     // return asks one behind them, and once ASK_WAIT has passed each of the 100 asks a second catch-up behind that one.
     // Each fold then returns, which makes both its asks ready. Its first ask has nothing not ready in front of it and its
     // second is held up but within its wait, so no ask is given up, and the calls that make them ready look at no more
-    // asks than were made.
+    // asks than were made. The callbacks ask their old catch-up in index order, so returning them in index order makes
+    // each old ask ready with no unready old ask in front of it.
     @Test
     void asks_made_ready_together_by_a_thread_whose_old_ask_is_past_its_wait_are_looked_at_for_their_wait_in_linear_work() {
         // Given
@@ -576,12 +577,17 @@ class BlockingHandoverAskOrderTest {
         assertThat(feed(a, "ask-lookup-in-front")).as("A's fold that asked the catch-up whose marker lookup does not return").succeedsWithin(Duration.ofSeconds(5));
         await(inFront.inBlockedLookup, 5);
         CountDownLatch oldAsked = new CountDownLatch(callbacks);
+        List<CountDownLatch> oldAskedBy = new CopyOnWriteArrayList<>();
+        for (int i = 0; i < callbacks; i++) {
+            oldAskedBy.add(new CountDownLatch(1));
+        }
         CountDownLatch askFresh = new CountDownLatch(1);
         CountDownLatch freshAsked = new CountDownLatch(callbacks);
         releasedAfterTheTest.add(askFresh);
         List<CountDownLatch> returnCallback = new CopyOnWriteArrayList<>();
         List<FutureTask<Void>> callbackFolds = new CopyOnWriteArrayList<>();
         for (int i = 0; i < callbacks; i++) {
+            int index = i;
             String payload = "ask-old-and-fresh-" + i;
             String old = "old" + i;
             String fresh = "fresh" + i;
@@ -589,7 +595,11 @@ class BlockingHandoverAskOrderTest {
             returnCallback.add(returns);
             releasedAfterTheTest.add(returns);
             onFoldOfA.put(payload, () -> {
+                if (index > 0) {
+                    await(oldAskedBy.get(index - 1), 10);
+                }
                 t.catchUp(new LookupSource(old));
+                oldAskedBy.get(index).countDown();
                 oldAsked.countDown();
                 await(askFresh, 40);
                 t.catchUp(new LookupSource(fresh));
