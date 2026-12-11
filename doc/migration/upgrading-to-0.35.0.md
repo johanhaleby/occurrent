@@ -2474,26 +2474,23 @@ yours is open, these calls take a second connection from the client's pool:
   first operation of your transaction.
 
 When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
-of the others gives back. The wait ends after `maxWaitTime`, or after `timeoutMS` when you set it above 0, with a
-`MongoTimeoutException`. A `timeoutMS` of 0 means no limit, but the position reservation, `isConfirmed` and the
-read-only check transactions wait for `markerVersionsCommitTimeout` instead, 5 seconds by default. The event query of a
-read is not among them. It runs with your `timeoutMS`, so with 0 it can wait without limit for a connection when the
-pool is exhausted.
+of the others gives back. Some of these waits end after `markerVersionsCommitTimeout`, 5 seconds by default, and others
+only after `maxWaitTime` or your `timeoutMS`, which with 0 means no limit.
 
-The Spring stores throw the exception from the reservation translated the way `mongoTemplate` translates driver
-exceptions, and `MongoEventStore` throws it as it is. `isConfirmed` returns `false`.
+When the position reservation waits too long, the exception is a `MongoTimeoutException`. The Spring stores throw it
+translated the way `mongoTemplate` translates driver exceptions, and `MongoEventStore` throws it as it is.
+`isConfirmed` returns `false`.
 
-The read-only transactions run with `markerVersionsCommitTimeout` as their timeout whatever `timeoutMS` is. After about
-that long the conditional check refuses its append. A read that resumes after saved marker versions throws
-`DcbSnapshotInvalidException`. Any other read that asked for marker versions reads again without them, and the event
-query of that second read runs with your `timeoutMS`, so with 0 it can wait without limit for a connection when the
-pool is exhausted.
+When the wait is in a read-only transaction, the conditional check refuses its append. A read that resumes after saved
+marker versions throws `DcbSnapshotInvalidException`, and any other read that asked for marker versions reads again
+without them.
 
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
 connection as well, and the same bounds apply.
 
-On a load-balanced deployment, set `maxPoolSize` above the number of connections your threads hold at once, counting
-open transactions and open cursors, plus one for each thread that calls the store while it holds one.
+On a load-balanced deployment, set `maxPoolSize` above the number of connections held at once, counting open
+transactions and open cursors, plus one for each open transaction that calls the store. Count transactions, not
+threads, since with Reactor several subscriptions on one thread can each hold a transaction.
 
 The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position taken while the append was
 refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own
