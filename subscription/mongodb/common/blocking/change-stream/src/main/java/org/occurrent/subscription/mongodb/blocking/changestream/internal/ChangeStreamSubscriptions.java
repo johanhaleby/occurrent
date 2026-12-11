@@ -250,8 +250,8 @@ public final class ChangeStreamSubscriptions {
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
 
-        // A refusal that is already decided is thrown first, so a custom checkpoint whose asString() waits can't hold it up.
-        // The checkpoint is then read outside the monitor, and what it throws is thrown after the same checks as before.
+        // A duplicate id and a filter the model cannot apply are refused before the checkpoint is read, so a checkpoint whose asString() waits can't hold them up.
+        // The checkpoint is read outside the monitor and refused before a shut down model, the order 0.34.0 refused them in.
         List<Bson> changeStreamPipeline;
         synchronized (monitor) {
             if (isKnown(subscriptionId)) {
@@ -259,7 +259,6 @@ public final class ChangeStreamSubscriptions {
             }
             // Built here so a filter the model cannot apply is refused to the caller, not on the executor thread
             changeStreamPipeline = pipeline.get();
-            refuseWhenShutDown();
         }
 
         RuntimeException startPositionRefusal = refusalOfStartPosition(startAt);

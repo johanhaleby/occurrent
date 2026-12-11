@@ -26,10 +26,13 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -129,6 +132,50 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         // When, and then
         assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(malformed), __ -> {
         })).isInstanceOf(JsonParseException.class);
+    }
+
+    @Test
+    void a_subscribe_on_a_shut_down_model_throws_the_parse_error_of_a_custom_checkpoint_that_cannot_be_parsed() {
+        // Given a shut down model, and a checkpoint that is not one of the library's own and names a resume token it does not contain
+        subscriptionModel.shutdown();
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then the checkpoint is refused before the shutdown
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(malformed), __ -> {
+        })).isInstanceOf(JsonParseException.class);
+    }
+
+    @Test
+    void a_subscribe_paused_on_a_shut_down_model_throws_the_parse_error_of_a_custom_checkpoint_that_cannot_be_parsed() {
+        // Given a shut down model, and a checkpoint that is not one of the library's own and names a resume token it does not contain
+        subscriptionModel.shutdown();
+        Checkpoint malformed = () -> "resumeToken";
+
+        // When, and then the checkpoint is refused before the shutdown
+        assertThatThrownBy(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(malformed), __ -> {
+        })).isInstanceOf(JsonParseException.class);
+    }
+
+    @Test
+    void a_subscribe_with_a_filter_on_a_shut_down_model_throws_the_parse_error_of_a_custom_checkpoint_that_cannot_be_parsed() {
+        // Given a shut down model, a supported filter, and a checkpoint that is not one of the library's own and names a resume token it does not contain
+        subscriptionModel.shutdown();
+        Checkpoint malformed = () -> "resumeToken";
+        SubscriptionFilter filter = StreamSubscriptionFilter.filter(Filter.type("Something"));
+
+        // When, and then the checkpoint is refused before the shutdown
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", filter, StartAt.checkpoint(malformed), __ -> {
+        })).isInstanceOf(JsonParseException.class);
+    }
+
+    @Test
+    void a_subscribe_on_a_shut_down_model_throws_illegal_state_when_the_start_position_is_valid() {
+        // Given a shut down model
+        subscriptionModel.shutdown();
+
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.now(), __ -> {
+        })).isExactlyInstanceOf(IllegalStateException.class);
     }
 
     @Test
