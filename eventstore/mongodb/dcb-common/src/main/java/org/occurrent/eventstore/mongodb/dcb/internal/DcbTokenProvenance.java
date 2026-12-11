@@ -51,12 +51,12 @@ import java.util.Objects;
  * append or scope runs on that database in a session, and the token holds the database's name and the session's
  * client. Each command takes its collection as the template's {@code prepareCollection} returns it, and a returned
  * collection in another database or under another name throws {@code IllegalStateException} before the command runs.
- * A returned collection of another client throws it when a command in a session runs on it, and an append checks that
- * before it reserves positions. When the factory answers another database or another client for the append than for
- * the read, the append refuses the token before it writes anything. A Spring read that can't start a session reads
- * without one, and no append accepts its token, since the client it read through isn't known. On a template that
- * overrides {@code prepareCollection} such a read throws {@code IllegalStateException} instead. A token built by hand
- * through this class holds whatever namespace and client it's given.
+ * A returned collection of another client throws it when a command in a session runs on it, and an append refused there
+ * may have reserved positions that stay unused. When the factory answers another database or another client for the
+ * append than for the read, the append refuses the token before it writes anything. A Spring read that can't start a
+ * session reads without one, and no append accepts its token, since the client it read through isn't known. On a
+ * template that overrides {@code prepareCollection} such a read throws {@code IllegalStateException} instead. A token
+ * built by hand through this class holds whatever namespace and client it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {

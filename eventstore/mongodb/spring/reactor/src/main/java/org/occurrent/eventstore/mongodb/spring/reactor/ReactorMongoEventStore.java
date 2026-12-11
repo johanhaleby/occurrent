@@ -101,6 +101,7 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.transaction.NoTransactionException;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
+import org.springframework.util.ClassUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
@@ -229,7 +230,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
     private final QueryMapper queryMapper;
     // ReactiveMongoTemplate's own prepareCollection derives the collection from the one it's given, so only an override
-    // can hand back a collection of another client
+    // can hand back a collection of another client. A Spring class proxy declares a forwarding prepareCollection of its
+    // own, so the class checked is the one the proxy extends
     private final boolean prepareCollectionOverridden;
 
     /**
@@ -242,7 +244,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         requireNonNull(mongoTemplate, ReactiveMongoTemplate.class.getSimpleName() + " cannot be null");
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
-        this.prepareCollectionOverridden = overridesPrepareCollection(mongoTemplate.getClass());
+        this.prepareCollectionOverridden = overridesPrepareCollection(ClassUtils.getUserClass(mongoTemplate));
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
@@ -865,16 +867,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             });
         }
 
-        // A collection of another client with the same names passes collection(name), and the driver refuses it only in
-        // a command that passes this session. A find matching no _id is the cheapest such command.
-        Mono<Void> requireCollectionsOfTheSessionsClient() {
-            ClientSession inSession = requireNonNull(session, "The client of a collection is checked in a session");
-            return Flux.fromIterable(prepared.values())
-                    .concatMap(collection -> Mono.from(collection.find(inSession, Filters.in(ID, List.of())).limit(1).first()))
-                    .onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated)
-                    .then();
-        }
-
         // What an append here compares a token with
         DcbTokenProvenance.Owned owner() {
             return ownedBy(database, requireNonNull(session, "A DCB append runs its commands in a session"));
@@ -1292,9 +1284,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
                         session -> {
                             OneDatabase reservation = database.inSession(session);
-                            // Before the counter moves, so an append given a collection of another client costs no positions
-                            Mono<Void> collectionsOfTheSessionsClient = prepareCollectionOverridden ? Mono.defer(reservation::requireCollectionsOfTheSessionsClient) : Mono.empty();
-                            return requireUsableToken(condition, reservation).then(collectionsOfTheSessionsClient).then(Mono.defer(() -> Mono.from(reservationCollection(reservation.collection(dcbPositionCollectionName)).findOneAndUpdate(session,
+                            return requireUsableToken(condition, reservation).then(Mono.defer(() -> Mono.from(reservationCollection(reservation.collection(dcbPositionCollectionName)).findOneAndUpdate(session,
                                     Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                     Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
                                     new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER)))));

@@ -6015,24 +6015,23 @@ token names the database the factory answered and the event collection the store
 ran on another collection could accept a token read somewhere else. In 0.34.0 every DCB command went through the
 template, so such an override moved them all.
 
-A read throws even when it would have matched no events. An append prepares its event, position and marker
-collections before it reserves positions, so one that throws it writes no event and leaves `currentPosition()` where
-it was. `isConfirmed`
-doesn't throw, and returns `false` instead. `exists`, `count`, `currentPosition` and `readInPositionOrder` on the
-store return no consistency token, and still run through the template on the collection the override returns, except
-that `readInPositionOrder` inside a transaction reads the counter in a session of its own and throws too.
+A read throws even when it would have matched no events. `isConfirmed` doesn't throw, and returns `false` instead.
+`exists`, `count`, `currentPosition` and `readInPositionOrder` on the store return no consistency token, and still run
+through the template on the collection the override returns, except that `readInPositionOrder` inside a transaction
+reads the counter in a session of its own and throws too.
 
 A `prepareCollection` that returns the collection of another `MongoClient` under the same database and collection
 name is refused too. The MongoDB driver doesn't tell which client a collection belongs to, and refuses a command
 whose session comes from another client than the collection. A DCB command with a session runs in a session of the
 store's client, so it throws `IllegalStateException` when it runs on such a collection.
 
-When the template overrides `prepareCollection`, an append runs a `find` that matches nothing on each of its three
-collections, in a session, before it reserves positions. An append refused there leaves `currentPosition()` where it
-was. A DCB read that can't start a session throws `IllegalStateException` instead of reading without one.
+An append refused on its event or marker collection has already reserved its positions, and they stay unused. That
+makes a gap in the positions, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md)
+permits.
 
-A template that doesn't override `prepareCollection` runs neither check, since its collections always belong to the
-store's client.
+A DCB read that can't start a session throws `IllegalStateException` when the template overrides `prepareCollection`,
+instead of reading without one, since only a session lets the driver check the client of a collection. A template that
+doesn't override it reads without a session as in 0.34.0, since its collections always belong to the store's client.
 
 ### Who is affected
 

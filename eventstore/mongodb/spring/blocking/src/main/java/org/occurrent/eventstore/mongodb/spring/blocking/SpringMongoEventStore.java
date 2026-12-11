@@ -102,6 +102,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.ClassUtils;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -193,7 +194,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
     private final QueryMapper queryMapper;
     // MongoTemplate's own prepareCollection derives the collection from the one it's given, so only an override can hand
-    // back a collection of another client
+    // back a collection of another client. A Spring class proxy declares a forwarding prepareCollection of its own, so
+    // the class checked is the one the proxy extends
     private final boolean prepareCollectionOverridden;
 
     /**
@@ -206,7 +208,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(mongoTemplate, MongoTemplate.class.getSimpleName() + " cannot be null");
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
-        this.prepareCollectionOverridden = overridesPrepareCollection(mongoTemplate.getClass());
+        this.prepareCollectionOverridden = overridesPrepareCollection(ClassUtils.getUserClass(mongoTemplate));
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
@@ -1368,10 +1370,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                         // A token the condition holds is checked in the reservation's session, before it reserves
                         OneDatabase reservation = database.inSession(session);
                         requireUsableToken(condition, reservation);
-                        if (prepareCollectionOverridden) {
-                            // Before the counter moves, so an append given a collection of another client costs no positions
-                            reservation.requireCollectionsOfTheSessionsClient();
-                        }
                         updated = reservationCollection(reservation).findOneAndUpdate(session,
                                 Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                 Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
@@ -1478,19 +1476,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 }
                 return collection;
             });
-        }
-
-        // A collection of another client with the same names passes collection(name), and the driver refuses it only in
-        // a command that passes this session. A find matching no _id is the cheapest such command.
-        void requireCollectionsOfTheSessionsClient() {
-            ClientSession inSession = requireNonNull(session, "The client of a collection is checked in a session");
-            for (MongoCollection<Document> collection : prepared.values()) {
-                try {
-                    collection.find(inSession, Filters.in(ID, List.of())).limit(1).first();
-                } catch (RuntimeException e) {
-                    throw translated(e);
-                }
-            }
         }
 
         // What an append here compares a token with
