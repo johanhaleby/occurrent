@@ -86,7 +86,15 @@ The handover runs the asks in the order they were made, from any thread, so a `g
 runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. An ask whose
 fold has not returned holds up the asks behind it. Each of those whose fold has returned is given up and logged once
 10 seconds, the same bound as `LIFECYCLE_WAIT`, have passed since it was made, so a later ask moves no earlier ask's
-deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. A `catchUp()` on another thread waits for the replay before it to
+deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. That
+includes an ask that waits for a live delivery to end. A catch-up takes the feed off live before that wait, so when
+the feed was live, the stop leaves it buffering until the last live delivery that started before the catch-up ends.
+The handover then takes the feed live again on a virtual thread of its own, the same way `goLive()` does, so the
+events it buffered are never delivered while a delivery that can still apply or throw for one of their keys runs. An
+interrupted `catchUp()` on a live feed does the same, and a `goLive()` waits for such a delivery before it delivers
+the buffer. Until it is live again the feed counts as live for a stop, so a stop made in between doesn't stop it. When
+that thread doesn't start, the handover stops the feed instead, and a caller waiting for its event is refused and
+offers it again. A `catchUp()` on another thread waits for the replay before it to
 end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
 own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
