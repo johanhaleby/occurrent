@@ -21,6 +21,9 @@ import com.mongodb.ReadPreference;
 import com.mongodb.client.model.Collation;
 import org.bson.Document;
 import org.jspecify.annotations.Nullable;
+import org.springframework.data.mongodb.MongoExpression;
+import org.springframework.data.mongodb.core.aggregation.Aggregation;
+import org.springframework.data.mongodb.core.aggregation.AggregationExpression;
 import org.springframework.data.mongodb.core.convert.QueryMapper;
 import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Query;
@@ -87,8 +90,7 @@ public record DriverFind(Document filter, Document projection, Document sort, lo
         }
         return new DriverFind(
                 queryMapper.getMappedObject(query.getQueryObject(), (org.springframework.data.mongodb.core.mapping.MongoPersistentEntity<?>) null),
-                // The template sends the projection of a find for Document as the query holds it
-                query.getFieldsObject(),
+                projection(query.getFieldsObject()),
                 queryMapper.getMappedSort(query.getSortObject(), null),
                 query.getSkip(),
                 query.getLimit(),
@@ -103,5 +105,14 @@ public record DriverFind(Document filter, Document projection, Document sort, lo
                 partial,
                 query.hasReadConcern() ? query.getReadConcern() : null,
                 query.hasReadPreference() ? query.getReadPreference() : templateReadPreference);
+    }
+
+    // Each computed field written as its aggregation expression, as the template sends the projection of a find for Document
+    private static Document projection(Document fields) {
+        Document projection = new Document();
+        fields.forEach((field, value) -> projection.put(field, value instanceof MongoExpression expression
+                ? AggregationExpression.from(expression).toDocument(Aggregation.DEFAULT_CONTEXT)
+                : value));
+        return projection;
     }
 }
