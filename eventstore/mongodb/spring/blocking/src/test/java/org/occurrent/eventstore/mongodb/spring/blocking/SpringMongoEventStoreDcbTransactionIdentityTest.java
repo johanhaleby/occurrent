@@ -38,11 +38,13 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
+import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.tck.ConformanceEvents;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
@@ -74,6 +76,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -581,6 +584,30 @@ class SpringMongoEventStoreDcbTransactionIdentityTest {
                 client.getDatabase(databaseFactory.getMongoDatabase().getName()).getCollection("events").deleteMany(session, new Document());
 
                 assertThat(storeOnBoundTemplate.isConfirmed(appended)).as("The events are still committed, only the caller's transaction has deleted them").isTrue();
+            } finally {
+                session.abortTransaction();
+            }
+        }
+    }
+
+    @Test
+    void reads_in_position_order_the_events_written_in_the_transaction_after_its_snapshot_when_the_template_from_with_session_is_set_to_session_synchronization_never() {
+        try (ClientSession session = client.startSession()) {
+            MongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
+            MongoTemplate template = new MongoTemplate(boundToSession);
+            SpringMongoEventStore storeOnBoundTemplate = new SpringMongoEventStore(template, config("events", new MongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+            template.setSessionSynchronization(SessionSynchronization.NEVER);
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            try {
+                storeOnBoundTemplate.write("stream-a", List.of(ConformanceEvents.event("first", DEPOSITED)));
+                storeOnBoundTemplate.write("stream-b", List.of(ConformanceEvents.event("second", DEPOSITED)));
+
+                List<String> read;
+                try (Stream<CloudEvent> events = storeOnBoundTemplate.readInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+                    read = idsOf(events.toList());
+                }
+
+                assertThat(read).as("The read is in the transaction, so it sees the events both writes stored in it").containsExactly("first", "second");
             } finally {
                 session.abortTransaction();
             }

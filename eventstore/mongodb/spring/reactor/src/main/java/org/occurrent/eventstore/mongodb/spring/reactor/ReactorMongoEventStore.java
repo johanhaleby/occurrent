@@ -145,8 +145,9 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * without the mark reads in a snapshot transaction of its own. That rests on nothing else writing event or marker
  * documents through the template in that session. The store answers {@link DcbAppendConfirmation} with a majority read
  * on the primary, in a session of its own. On a template from {@link ReactiveMongoTemplate#withSession(ClientSession)}
- * the store's appends and position reservations never join a transaction started on that session, and such a store
- * isn't supported for DCB snapshot deciders.
+ * whose synchronization is {@code NEVER}, a stream {@code write} joins a transaction started on that session. The
+ * position reservation and the counter read of {@code readInPositionOrder} run in a session of the store's own, and a
+ * DCB append never joins that transaction. Such a store isn't supported for DCB snapshot deciders.
  */
 @NullMarked
 public class ReactorMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
@@ -1177,7 +1178,18 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         if (!writesPosition()) {
             return Flux.error(positionError());
         }
-        return readInPositionOrder(filter, range, currentPosition(), mongoTemplate, queryOptions);
+        // Inside a transaction on a withSession factory the template reads the counter as it was when the transaction
+        // began, which can be below a reservation the store made in a session of its own
+        Mono<Long> head = Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().isTransactionActive() ? positionInSessionOfItsOwn() : currentPosition());
+        return readInPositionOrder(filter, range, head, mongoTemplate, queryOptions);
+    }
+
+    private Mono<Long> positionInSessionOfItsOwn() {
+        return onDatabaseInSessionOfItsOwn(database -> Mono.from(database.getCollection(dcbPositionCollectionName)
+                        .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                        .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
+                .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
+                .defaultIfEmpty(0L);
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own

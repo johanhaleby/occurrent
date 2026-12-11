@@ -2574,7 +2574,9 @@ session yourself. The store can't tell which transaction the read runs in, so it
 used outside that transaction. Build the store on a template whose factory isn't bound to a session, and start the
 transaction with a Spring transaction manager. On a template from `withSession`, an append reserves its positions, and
 `isConfirmed` reads, in a session the store opens itself, so aborting the transaction you started on that session
-doesn't roll the position counter back below the events the append committed.
+doesn't roll the position counter back below the events the append committed. While such a transaction is in force,
+`readInPositionOrder` reads the counter in a session of its own too, so it returns the events you wrote in that
+transaction.
 
 On every MongoDB store, a DCB `read`, `exists` or `count` in a transaction of yours throws `IllegalStateException` unless
 the transaction reads from the primary with read concern `snapshot`. Through a mongos it also needs write concern

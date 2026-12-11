@@ -144,8 +144,10 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * Without such a write in the bound session, a read without the mark reads in a snapshot transaction of its own. That
  * rests on nothing else writing event or marker documents through the template in that session. The store answers
  * {@link DcbAppendConfirmation} with a majority read on the primary, in a session of its own. On a template from
- * {@link MongoTemplate#withSession(ClientSession)} the store's appends and position reservations never join a
- * transaction started on that session, and such a store isn't supported for DCB snapshot deciders.
+ * {@link MongoTemplate#withSession(ClientSession)} whose synchronization is {@code NEVER}, a stream {@code write} joins a
+ * transaction started on that session. The position reservation and the counter read of {@code readInPositionOrder} run
+ * in a session of the store's own, and a DCB append never joins that transaction. Such a store isn't supported for DCB
+ * snapshot deciders.
  */
 @NullMarked
 public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
@@ -1259,7 +1261,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, queryOptions);
+        // Inside a transaction on a withSession factory the template reads the counter as it was when the transaction
+        // began, which can be below a reservation the store made in a session of its own
+        LongSupplier head = mongoTemplate.getMongoDatabaseFactory().isTransactionActive() ? this::positionInSessionOfItsOwn : this::currentPosition;
+        return readInPositionOrder(filter, range, head, mongoTemplate, queryOptions);
+    }
+
+    private long positionInSessionOfItsOwn() {
+        try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
+            Document document = mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase().getCollection(dcbPositionCollectionName)
+                    .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                    .find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+            return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+        }
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own

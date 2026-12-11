@@ -38,12 +38,14 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
+import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.tck.ConformanceEvents;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
@@ -638,6 +640,27 @@ class ReactorMongoEventStoreDcbTransactionIdentityTest {
                 Mono.from(client.getDatabase(databaseFactory.getMongoDatabase().block(TIMEOUT).getName()).getCollection("events").deleteMany(session, new Document())).block(TIMEOUT);
 
                 assertThat(storeOnBoundTemplate.isConfirmed(appended).block(TIMEOUT)).as("The events are still committed, only the caller's transaction has deleted them").isTrue();
+            } finally {
+                Mono.from(session.abortTransaction()).block(TIMEOUT);
+            }
+        }
+    }
+
+    @Test
+    void reads_in_position_order_the_events_written_in_the_transaction_after_its_snapshot_when_the_template_from_with_session_is_set_to_session_synchronization_never() {
+        try (ClientSession session = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
+            ReactiveMongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
+            ReactiveMongoTemplate template = new ReactiveMongoTemplate(boundToSession);
+            ReactorMongoEventStore storeOnBoundTemplate = new ReactorMongoEventStore(template, config("events", new ReactiveMongoTransactionManager(boundToSession, SNAPSHOT_AND_MAJORITY)));
+            template.setSessionSynchronization(SessionSynchronization.NEVER);
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            try {
+                storeOnBoundTemplate.write("stream-a", Flux.just(ConformanceEvents.event("first", DEPOSITED))).block(TIMEOUT);
+                storeOnBoundTemplate.write("stream-b", Flux.just(ConformanceEvents.event("second", DEPOSITED))).block(TIMEOUT);
+
+                List<CloudEvent> read = storeOnBoundTemplate.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).collectList().block(TIMEOUT);
+
+                assertThat(idsOf(requireNonNull(read))).as("The read is in the transaction, so it sees the events both writes stored in it").containsExactly("first", "second");
             } finally {
                 Mono.from(session.abortTransaction()).block(TIMEOUT);
             }
