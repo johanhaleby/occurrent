@@ -58,7 +58,11 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 class BlockingHandoverAskOrderTest {
 
     private final ch.qos.logback.classic.Logger handoverLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(BlockingHandover.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ListAppender<>() {
+        {
+            list = new CopyOnWriteArrayList<>();
+        }
+    };
     private Level levelBefore;
     private boolean additiveBefore;
 
@@ -688,20 +692,23 @@ class BlockingHandoverAskOrderTest {
         assertThat(running.replays).as("replays of the history of the catch-up whose marker said caught up").hasValue(0);
     }
 
-    // A fold of A asks a catch-up and does not return. Another fold asks 500000 catch-ups behind it and does not return
+    // A fold of A asks a catch-up and does not return. Another fold asks 1000000 catch-ups behind it and does not return
     // either, and once ASK_WAIT has passed it returns, which makes the whole burst ready and past its wait at once. The
     // burst is given up in one pass, so the time it takes stays far under what moving the asks behind each one given up
-    // would cost.
+    // would cost. Moving them one at a time takes about a minute at this size against 0.1 s for one pass, so a worker
+    // 10 times slower than a laptop still tells them apart. The poll and the timeout leave room for that slow run to
+    // reach the timing assertion
     @Test
+    @Timeout(400)
     void a_burst_of_ready_asks_all_past_their_wait_behind_an_ask_not_ready_is_given_up_in_linear_time() {
         // Given
-        int burst = 500_000;
+        int burst = 1_000_000;
         History front = new History("H1");
         CountDownLatch frontAsked = new CountDownLatch(1);
         onFoldOfA.put("ask-front-catch-up", () -> {
             t.catchUp(front);
             frontAsked.countDown();
-            await(releaseHeldFold, 90);
+            await(releaseHeldFold, 300);
         });
         History source = new History("B1");
         CountDownLatch burstAsked = new CountDownLatch(1);
@@ -712,19 +719,19 @@ class BlockingHandoverAskOrderTest {
                 t.catchUp(source);
             }
             burstAsked.countDown();
-            await(returnBurstFold, 90);
+            await(returnBurstFold, 300);
         });
         feed(a, "ask-front-catch-up");
         await(frontAsked, 5);
         FutureTask<Void> askingBurst = feed(a, "ask-burst");
-        await(burstAsked, 30);
+        await(burstAsked, 120);
         runnersOfT.awaitEachWaitingOrEnded();
         letTimePassUntil(System.nanoTime() + BlockingHandover.ASK_WAIT.toNanos() + Duration.ofMillis(1500).toNanos());
 
         // When
         long released = System.nanoTime();
         returnBurstFold.countDown();
-        while (loggedGivenUp().isEmpty() && System.nanoTime() - released < Duration.ofSeconds(30).toNanos()) {
+        while (loggedGivenUp().isEmpty() && System.nanoTime() - released < Duration.ofSeconds(200).toNanos()) {
             LockSupport.parkNanos(Duration.ofMillis(1).toNanos());
         }
         Duration elapsed = Duration.ofNanos(System.nanoTime() - released);
@@ -733,7 +740,7 @@ class BlockingHandoverAskOrderTest {
         assertThat(loggedGivenUp()).as("ERROR events saying asks were given up").hasSize(1);
         assertThat(loggedGivenUp().get(0).getFormattedMessage()).as("the ERROR event").startsWith(burst + " catch-up or go-live calls");
         assertThat(elapsed).as("time to give up " + burst + " ready asks past their wait in one pass, moving each ask behind them once and not once per ask given up")
-                .isLessThan(Duration.ofSeconds(2));
+                .isLessThan(Duration.ofMillis(2500));
         assertThat(askingBurst).as("A's fold that asked the burst").succeedsWithin(Duration.ofSeconds(5));
         assertThat(foldedByT).as("what T folded while the front ask is not ready").isEmpty();
     }
