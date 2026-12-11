@@ -25,6 +25,7 @@ import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
 import com.mongodb.MongoException;
 import com.mongodb.client.FindIterable;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.BulkWriteOptions;
@@ -101,6 +102,8 @@ import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -111,6 +114,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import static java.util.Objects.requireNonNull;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_ID;
@@ -262,7 +266,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // there is at least one event.
         final long firstReservedPosition;
         if (writesPosition() && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), events.size());
+            firstReservedPosition = reservePositions(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), events.size(), null);
         } else {
             firstReservedPosition = 0;
         }
@@ -331,13 +335,29 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // With no transaction bound before the read, one bound while it read is the one it read in.
         // The token holds what the caller's transaction saw, so it can only be used in that transaction.
         ClientSession after = identifiedCallerTransactionSession();
-        return DcbTokenProvenance.stamped(stream, ownedBy(database), generation, after == null ? null : readableTransaction(after));
+        return stampedAfterRead(stream, generation, after == null ? null : readableTransaction(after));
+    }
+
+    // A read without a session keeps the provenance it set, which no append accepts
+    private static DcbEventStream stampedAfterRead(DcbEventStream stream, DcbTokenProvenance.@Nullable Generation before, DcbTokenProvenance.@Nullable Generation after) {
+        if (stream.consistencyToken().provenance() instanceof DcbTokenProvenance.ClientUnknown && before == null && after == null) {
+            return stream;
+        }
+        return DcbTokenProvenance.stamped(stream, ownerOf(stream), before, after);
+    }
+
+    // Set on the token by the read that returned it, which knows the session its commands ran in
+    private static DcbTokenProvenance.Owned ownerOf(DcbEventStream stream) {
+        if (!(stream.consistencyToken().provenance() instanceof DcbTokenProvenance.Owned owned)) {
+            throw new IllegalStateException("A DCB read returned a token without the database and client it ran on");
+        }
+        return owned;
     }
 
     // Recorded on a token read outside a caller's transaction, and what an append compares such a token with. Named
     // after the database the read or append took, the one every command of that operation runs on
-    private DcbTokenProvenance.Owned ownedBy(MongoDatabase database) {
-        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database.getName(), eventStoreCollectionName), mongoTemplate.getMongoDatabaseFactory());
+    private DcbTokenProvenance.Owned ownedBy(MongoDatabase database, ClientSession session) {
+        return new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(database.getName(), eventStoreCollectionName), session.getOriginator());
     }
 
     // Null only when no transaction is in force for the session the template's commands run in, so a token marked as
@@ -385,8 +405,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // transaction on another resource gets a session bound the way the template binds one on
     // SessionSynchronization.ALWAYS, whatever the template is set to.
     private ClientSession sessionInTransaction() {
-        MongoDatabaseUtils.getDatabase(mongoTemplate.getMongoDatabaseFactory(), ALWAYS);
         ClientSession session = callerTransactionSession();
+        if (session != null) {
+            return session;
+        }
+        try {
+            MongoDatabaseUtils.getDatabase(mongoTemplate.getMongoDatabaseFactory(), ALWAYS);
+        } catch (RuntimeException e) {
+            // Spring looks a database up after it binds the session. The store doesn't use that database, so its
+            // failure doesn't fail the command once a session is bound.
+            if (callerTransactionSession() == null) {
+                throw e;
+            }
+        }
+        session = callerTransactionSession();
         if (session == null) {
             throw new IllegalStateException("No transaction is in force on the event store's database, so a DCB operation that needs one can't run its commands in it. "
                     + "Give the store a TransactionTemplate whose manager opens or joins a transaction with transaction synchronization on.");
@@ -395,9 +427,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     // Binds a session where the template's session synchronization binds one for its first command, so a read through the
-    // driver runs in the session a read through the template would. Sends no command.
+    // driver runs in the session a read through the template would. Sends no command. The database the template looks up
+    // after binding is dropped, so its failure doesn't fail the read. When nothing gets bound, the read takes a session of
+    // its own.
     private @Nullable ClientSession sessionTheTemplateBinds() {
-        mongoTemplate.execute(database -> null);
+        ClientSession bound = boundSession();
+        if (bound != null) {
+            return bound;
+        }
+        try {
+            mongoTemplate.execute(database -> null);
+        } catch (RuntimeException e) {
+            // Dropped with the database it was looking up
+        }
         return boundSession();
     }
 
@@ -405,21 +447,39 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
         ClientSession caller = callerTransactionSession();
         if (caller != null) {
-            return readInCallerTransaction(new OneDatabase(database, caller, null), criteria, options);
+            return readInCallerTransaction(new OneDatabase(database, caller, false), criteria, options);
         }
-        // Through a mongos without synchronization each command would run in a session of its own, so the read takes one session for all of them
-        if (templateWouldBindASession() || (deployment == MongoDeployment.MONGOS && !TransactionSynchronizationManager.isSynchronizationActive())) {
-            try (ClientSession session = sessionBindingNothing()) {
-                OneDatabase inSession = new OneDatabase(database, session, templateReadPreference());
-                return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, inSession), () -> positionOf(inSession), inSession, queryOptions, false);
-            }
+        // Without synchronization the template binds nothing, and the read takes one session for all its commands, whose
+        // client the token names. So does a read where the template would bind a session and the store doesn't want it to.
+        if (templateWouldBindASession() || !TransactionSynchronizationManager.isSynchronizationActive()) {
+            return readOnSessionOfItsOwn(criteria, options, database);
         }
         ClientSession bound = sessionTheTemplateBinds();
-        if (bound != null && bound.hasActiveTransaction()) {
-            return readInCallerTransaction(new OneDatabase(database, bound, null), criteria, options);
+        if (bound == null) {
+            // Where the template would run without a session
+            return readOnSessionOfItsOwn(criteria, options, database);
         }
-        OneDatabase asTheTemplate = new OneDatabase(database, bound, templateReadPreference());
+        if (bound.hasActiveTransaction()) {
+            return readInCallerTransaction(new OneDatabase(database, bound, false), criteria, options);
+        }
+        OneDatabase asTheTemplate = new OneDatabase(database, bound, true);
         return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, asTheTemplate), () -> positionOf(asTheTemplate), asTheTemplate, queryOptions, false);
+    }
+
+    // At the read preference a read through the template would use. Where no session can start, the read runs without
+    // one, as 0.34.0 did, and no append accepts its token since its client isn't known.
+    private DcbEventStream readOnSessionOfItsOwn(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
+        ClientSession started;
+        try {
+            started = sessionBindingNothing();
+        } catch (RuntimeException e) {
+            OneDatabase withoutSession = new OneDatabase(database, null, true);
+            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, withoutSession), () -> positionOf(withoutSession), withoutSession, queryOptions, false);
+        }
+        try (ClientSession session = started) {
+            OneDatabase inSession = new OneDatabase(database, session, true);
+            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, inSession), () -> positionOf(inSession), inSession, queryOptions, false);
+        }
     }
 
     // With synchronization active and no transaction or session bound for this store's database, a command through the
@@ -436,8 +496,21 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build());
     }
 
-    private @Nullable ReadPreference templateReadPreference() {
-        return mongoTemplate.hasReadPreference() ? mongoTemplate.getReadPreference() : null;
+    // The collection as the template's prepareCollection returns it, which applies the read preference set on the
+    // template and whatever a subclass that overrides it sets. MongoTemplate has no public way to apply it, so this calls
+    // the protected method. It resolves no database and binds no session.
+    private MongoCollection<Document> preparedAsTheTemplate(MongoCollection<Document> collection) {
+        try {
+            Method prepareCollection = MongoTemplate.class.getDeclaredMethod("prepareCollection", MongoCollection.class);
+            prepareCollection.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            MongoCollection<Document> prepared = (MongoCollection<Document>) prepareCollection.invoke(mongoTemplate, collection);
+            return prepared;
+        } catch (InvocationTargetException e) {
+            throw e.getCause() instanceof RuntimeException cause ? cause : new IllegalStateException(e.getCause());
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IllegalStateException("Cannot prepare the event store's collections the way its " + mongoTemplate.getClass().getName() + " does, so a DCB read can't apply the template's collection settings", e);
+        }
     }
 
     // Runs the commands in a session of the store's own that nothing binds
@@ -499,7 +572,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (backward) {
             Collections.reverse(events);
         }
-        return new DcbEventStream(events, highWatermark, readToken);
+        return new DcbEventStream(events, highWatermark, readToken.withProvenance(database.provenance()));
     }
 
     // Markers, counter and events come from one point in time, so an event that commits after it is above the reported
@@ -533,7 +606,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 return markerVersionsUnavailable(criteria, options, database, "The read runs inside a transaction the caller owns, whose writes may still abort", null);
             }
             // Off a replica set nothing has run in the caller's transaction yet, so a snapshot of the store's own misses none of its writes
-            return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(new OneDatabase(database, sessionInTransaction(), null), criteria, options) : readInOwnTransaction(criteria, options, database);
+            return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(new OneDatabase(database, sessionInTransaction(), false), criteria, options) : readInOwnTransaction(criteria, options, database);
         }
         Object boundSession = TransactionSynchronizationManager.isSynchronizationActive() ? TransactionSynchronizationManager.getResource(mongoTemplate.getMongoDatabaseFactory()) : null;
         if (boundSession != null && BOUND_SESSIONS_WRITTEN_IN.contains(boundSession)) {
@@ -559,7 +632,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             DcbEventStream eventStream = null;
             try {
                 clientSession.startTransaction(markerVersionsTransactionOptions);
-                eventStream = readMarkerVersionsWith(new OneDatabase(database, clientSession, null), criteria, options);
+                eventStream = readMarkerVersionsWith(new OneDatabase(database, clientSession, false), criteria, options);
             } catch (DcbSnapshotInvalidException e) {
                 // Closing the session aborts the read-only transaction
                 throw e;
@@ -607,7 +680,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             Collections.reverse(events);
         }
         Optional<DcbMarkerVersions> markerVersions = DcbMarkerVersionsSupport.mayReportVersions(options) ? DcbMarkerVersionsSupport.versionsOf(criteria, markerKeys, observed) : Optional.empty();
-        return new DcbEventStream(events, highWatermark, DcbMarkerVersionsDocuments.consistencyToken(criteria, markers), markerVersions);
+        return new DcbEventStream(events, highWatermark, DcbMarkerVersionsDocuments.consistencyToken(criteria, markers).withProvenance(database.provenance()), markerVersions);
     }
 
     private DcbEventStream markerVersionsReadFailed(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database, String phase, RuntimeException cause) {
@@ -846,17 +919,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // the position counter on the primary, plus one increment, and every replay read is a majority read in the same
     // session, so each of them sees every write that was majority-committed by then. The read concern is set after the
     // configured query options, so they can't lower it, and a read preference they set is kept for the replay reads.
+    // The scope takes its database once, when it opens, and reads the live start, the heads and every replayed range on
+    // it, so a factory that routes can't send the replay to another database. Every read runs in the
+    // scope's session, never the session of a transaction the caller has open, since that transaction may abort.
     private final class SpringCatchupReadScope implements CatchupReadScope, DcbCatchupReadScope {
         private final ClientSession session;
-        private final MongoTemplate template;
+        private final OneDatabase inScope;
         private final @Nullable String liveStart;
 
         SpringCatchupReadScope(@Nullable String notBefore) {
             this.session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build());
             try {
-                this.template = mongoTemplate.withSession(session);
-                // Never the session of a transaction the caller has open, since that transaction may abort
-                this.template.setSessionSynchronization(NEVER);
+                // The scope's reads don't apply the read preference set on the store's template
+                this.inScope = new OneDatabase(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), session, false);
                 if (notBefore != null) {
                     // Advances to just before the live start and not to it, since the cluster time may not have reached it yet
                     // and the replay only needs what committed before it
@@ -872,7 +947,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private @Nullable Document readCounter() {
-            return template.findOne(majorityCounterQuery(), Document.class, dcbPositionCollectionName);
+            return inScope.findOne(majorityCounterQuery(), dcbPositionCollectionName);
         }
 
         private static Query majorityCounterQuery() {
@@ -898,7 +973,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         @Override
         public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             requirePosition();
-            return SpringMongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, template, this::majority);
+            requireNonNull(filter, "Filter cannot be null");
+            requireNonNull(range, "Position range cannot be null");
+            return autoClose(inScope.stream(majority(positionOrderQuery(filter, range, currentPosition())), eventStoreCollectionName))
+                    .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
         }
 
         @Override
@@ -907,7 +985,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             requireNonNull(filter, Filter.class.getSimpleName() + " cannot be null");
             requireNonNull(sortBy, SortBy.class.getSimpleName() + " cannot be null");
             Query query = majority(FilterConverter.convertFilterToQuery(timeRepresentation, filter));
-            return readCloudEvents(query, skip, limit, sortBy, template)
+            return autoClose(inScope.stream(page(query, skip, limit, sortBy), eventStoreCollectionName))
                     .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
         }
 
@@ -917,13 +995,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
             requirePosition();
-            // Every command of the read runs on this database, the one its token names
-            OneDatabase inScope = new OneDatabase(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), session, null);
-            LongSupplier counter = () -> {
-                Document document = inScope.findOne(majorityCounterQuery(), dcbPositionCollectionName);
-                return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
-            };
-            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, inScope), counter, inScope, this::majority, false), ownedBy(inScope.database));
+            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, inScope), this::currentPosition, inScope, this::majority, false);
         }
 
         @Override
@@ -957,15 +1029,15 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         Set<Tag> placementTags = conditionTags.isEmpty() ? DcbMarkerModel.tagsOf(eventsToAppend) : conditionTags;
         String streamId = requireNonNull(dcbStreamIdGenerator.generateStreamId(placementTags), "DcbStreamIdGenerator returned a null stream id");
 
-        // Every command of the append runs on this database, and a token read on another one is refused before the first
+        // Every command of the append runs on this database, and a token read on another database, or through another
+        // client, is refused before the first. The reservation checks it before it reserves, so a token this append can't
+        // use costs no positions.
         MongoDatabase database = mongoTemplate.getMongoDatabaseFactory().getMongoDatabase();
-        // Before the reservation, so a token this append can't use costs no positions
-        requireUsableToken(condition, database);
         // Reserve the position block once, before the transaction body, outside the append's transaction and any
         // caller's. MongoDB serializes the counter findAndModify as one atomic document update without a transaction
         // conflict, and the block is reused across transient-transaction-error retries. A doomed or condition-failed
         // append abandons its block, so position may have gaps (DCB permits this, see ADR 0021).
-        long firstPosition = reservePositions(database, eventsToAppend.size());
+        long firstPosition = reservePositions(database, eventsToAppend.size(), condition);
         long lastPosition = firstPosition + eventsToAppend.size() - 1;
         // A DCB append always persists at least one event (validateDcbEvents above refuses an empty list), so this
         // is minted unconditionally, unlike the stream write path.
@@ -1002,20 +1074,21 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     // A token read in a caller's transaction can only be used in that transaction, which the append checks before it reserves
-    // positions and again in the transaction it writes in, before it writes
-    private void requireUsableToken(@Nullable DcbAppendCondition condition, MongoDatabase database) {
+    // positions and again in the transaction it writes in, before it writes. Compared with the database and the client
+    // the append's commands run on, the client being the one its session came from.
+    private void requireUsableToken(@Nullable DcbAppendCondition condition, OneDatabase database) {
         if (condition != null) {
             condition.consistencyToken().ifPresent(token -> {
                 ClientSession session = callerTransactionSession();
-                DcbTokenProvenance.requireUsable(token, ownedBy(database), session == null ? null : DcbTokenProvenance.Generation.of(session));
+                DcbTokenProvenance.requireUsable(token, database.owner(), session == null ? null : DcbTokenProvenance.Generation.of(session));
             });
         }
     }
 
     private DcbAppendResult appendDcbInTransaction(MongoDatabase database, String streamId, List<CloudEvent> eventsToAppend, @Nullable DcbAppendCondition condition, long firstPosition, long lastPosition, AppendId appendId) {
         return requireNonNull(transactionTemplate.execute(transactionStatus -> {
-            OneDatabase inTransaction = new OneDatabase(database, sessionInTransaction(), null);
-            requireUsableToken(condition, database);
+            OneDatabase inTransaction = new OneDatabase(database, sessionInTransaction(), false);
+            requireUsableToken(condition, inTransaction);
             long currentStreamVersion = currentStreamVersion(streamId, inTransaction);
             // The same stripe for every event and every attempt of this append, since the append id is created once
             int stripe = DcbMarkerModel.stripeOf(appendId, spreadTypeMarkerWrites);
@@ -1131,7 +1204,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private boolean conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent, MongoDatabase database) {
         try (ClientSession snapshotSession = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
             snapshotSession.startTransaction(markerVersionsTransactionOptions);
-            OneDatabase inSnapshotSession = new OneDatabase(database, snapshotSession, null);
+            OneDatabase inSnapshotSession = new OneDatabase(database, snapshotSession, false);
             Map<String, DcbConsistencyToken.MarkerObservation> inSnapshot = DcbMarkerVersionsDocuments.observe(current.keySet(), queryMarkers(criteria, inSnapshotSession));
             boolean conflict = !DcbAppendConditionCheck.snapshotHoldsTheAppendsRead(current, inSnapshot) || inSnapshotSession.exists(matchingEvent, eventStoreCollectionName);
             snapshotSession.commitTransaction();
@@ -1254,7 +1327,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * {@code markerVersionsCommitTimeout}, or the client's {@code timeoutMS} when that is set and not 0. The global
      * monotonic sequence cannot be sharded away.
      */
-    private long reservePositions(MongoDatabase database, int eventCount) {
+    private long reservePositions(MongoDatabase database, int eventCount, @Nullable DcbAppendCondition condition) {
         // Retry the cold-start race: when the counter document does not exist yet, concurrent upserts all try to insert
         // it and all but one get a duplicate key. On retry the document exists, so the upsert becomes an update. No
         // transaction holds the upsert, so the retry needs no ownership check.
@@ -1266,6 +1339,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     // retry needs.
                     Document updated;
                     try (ClientSession session = mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())) {
+                        // A token the condition holds is checked in the reservation's session, before it reserves
+                        requireUsableToken(condition, new OneDatabase(database, session, false));
                         updated = reservationCollection(database).findOneAndUpdate(session,
                                 Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                 Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
@@ -1315,18 +1390,32 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return translated == null ? e : translated;
     }
 
-    // The database one DCB read or append resolved, and the session its commands run in, null for none. The template
-    // resolves the database again for each command, and a factory that routes can answer another one each time. The
-    // commands get the query's options, the read preference given here and the template's exception translation.
+    // The database one DCB read, append or catch-up read scope resolved, and the session its commands run in. The
+    // template resolves the database again for each command, and a factory that routes can answer another one each time.
+    // The driver refuses a command in a session from another client than the database's, so the session's client is
+    // the one the commands ran through. The commands get the query's options and the template's exception translation.
+    // Prepared as the template prepares its collections, they also get what its prepareCollection sets, the read
+    // preference set on the template by default, else the resolved database's.
     private final class OneDatabase {
         private final MongoDatabase database;
+        // Null only for a read that couldn't start a session
         private final @Nullable ClientSession session;
-        private final @Nullable ReadPreference readPreference;
+        private final boolean preparedAsTheTemplate;
 
-        private OneDatabase(MongoDatabase database, @Nullable ClientSession session, @Nullable ReadPreference readPreference) {
+        private OneDatabase(MongoDatabase database, @Nullable ClientSession session, boolean preparedAsTheTemplate) {
             this.database = database;
             this.session = session;
-            this.readPreference = readPreference;
+            this.preparedAsTheTemplate = preparedAsTheTemplate;
+        }
+
+        // What an append here compares a token with
+        DcbTokenProvenance.Owned owner() {
+            return ownedBy(database, requireNonNull(session, "A DCB append runs its commands in a session"));
+        }
+
+        // What a token read here holds
+        DcbTokenProvenance.Mongo provenance() {
+            return session == null ? new DcbTokenProvenance.ClientUnknown(DcbTokenProvenance.namespace(database.getName(), eventStoreCollectionName)) : owner();
         }
 
         List<Document> find(Query query, String collectionName) {
@@ -1345,9 +1434,39 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             }
         }
 
+        // Lazily, closed with the stream, as the template's stream does
+        Stream<Document> stream(Query query, String collectionName) {
+            MongoCursor<Document> cursor;
+            try {
+                cursor = cursor(query, collectionName).cursor();
+            } catch (RuntimeException e) {
+                throw translated(e);
+            }
+            Iterator<Document> translating = new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    try {
+                        return cursor.hasNext();
+                    } catch (RuntimeException e) {
+                        throw translated(e);
+                    }
+                }
+
+                @Override
+                public Document next() {
+                    try {
+                        return cursor.next();
+                    } catch (RuntimeException e) {
+                        throw translated(e);
+                    }
+                }
+            };
+            return StreamSupport.stream(Spliterators.spliteratorUnknownSize(translating, Spliterator.ORDERED), false).onClose(cursor::close);
+        }
+
         // Counts at most one, as the template's exists does
         boolean exists(Query query, String collectionName) {
-            DriverFind find = DriverFind.of(query, queryMapper, readPreference);
+            DriverFind find = DriverFind.of(query, queryMapper, null);
             MongoCollection<Document> collection = collection(collectionName, find);
             CountOptions options = new CountOptions().limit(1).collation(find.collation());
             try {
@@ -1391,7 +1510,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private FindIterable<Document> cursor(Query query, String collectionName) {
-            DriverFind find = DriverFind.of(query, queryMapper, readPreference);
+            DriverFind find = DriverFind.of(query, queryMapper, null);
             MongoCollection<Document> collection = collection(collectionName, find);
             FindIterable<Document> cursor = session == null ? collection.find(find.filter()) : collection.find(session, find.filter());
             if (!find.projection().isEmpty()) {
@@ -1433,7 +1552,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private MongoCollection<Document> collection(String collectionName, DriverFind find) {
-            MongoCollection<Document> collection = database.getCollection(collectionName);
+            MongoCollection<Document> collection = preparedAsTheTemplate ? preparedAsTheTemplate(database.getCollection(collectionName)) : database.getCollection(collectionName);
             if (find.readConcern() != null) {
                 collection = collection.withReadConcern(find.readConcern());
             }
@@ -1460,7 +1579,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // Inside a transaction on a withSession factory the template reads the counter as it was when the transaction
         // began, which can be below a reservation the store made in a session of its own
         LongSupplier head = mongoTemplate.getMongoDatabaseFactory().isTransactionActive() ? this::positionInSessionOfItsOwn : this::currentPosition;
-        return readInPositionOrder(filter, range, head, mongoTemplate, queryOptions);
+        requireNonNull(filter, "Filter cannot be null");
+        requireNonNull(range, "Position range cannot be null");
+        Query query = positionOrderQuery(filter, range, readUpTo(head.getAsLong(), mongoTemplate));
+        // stream() rather than find(): find decodes the entire result into a List before the first element is
+        // consumed, and this read has no limit by default, so a replay from the beginning would hold the whole event
+        // history as decoded documents at once and deliver nothing until it had.
+        return autoClose(mongoTemplate.stream(queryOptions.apply(query), Document.class, eventStoreCollectionName))
+                .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
     }
 
     private long positionInSessionOfItsOwn() {
@@ -1475,25 +1601,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
     }
 
-    // The head, the template and the query options are passed in so a catch-up read scope can read through its own
-    // session at its own read concern
-    private Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range, LongSupplier currentPosition, MongoTemplate template, Function<Query, Query> readQueryOptions) {
-        requireNonNull(filter, "Filter cannot be null");
-        requireNonNull(range, "Position range cannot be null");
-
-        long highWatermark = readUpTo(currentPosition.getAsLong(), template);
+    // The events in range that match the filter, in position order, up to the head read before them
+    private Query positionOrderQuery(Filter filter, PositionRange range, long highWatermark) {
         long upperBound = Math.min(highWatermark, range.upToPosition().orElse(highWatermark));
         long lowerBound = range.afterPosition().orElse(0);
-
         Criteria positionCriteria = where(OccurrentCloudEventExtension.POSITION).gt(lowerBound).lte(upperBound);
         Criteria filterCriteria = FilterConverter.convertFilterToCriteria(null, timeRepresentation, filter);
-        Query mongoQuery = new Query(new Criteria().andOperator(positionCriteria, filterCriteria))
+        return new Query(new Criteria().andOperator(positionCriteria, filterCriteria))
                 .with(Sort.by(Sort.Direction.ASC, OccurrentCloudEventExtension.POSITION));
-        // stream() rather than find(): find decodes the entire result into a List before the first element is
-        // consumed, and this read has no limit by default, so a replay from the beginning would hold the whole event
-        // history as decoded documents at once and deliver nothing until it had.
-        return autoClose(template.stream(readQueryOptions.apply(mongoQuery), Document.class, eventStoreCollectionName))
-                .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
     }
 
     @Override
@@ -1689,16 +1804,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     private Stream<Document> readCloudEvents(Query query, int skip, int limit, SortBy sortBy) {
-        return readCloudEvents(query, skip, limit, sortBy, mongoTemplate);
+        return autoClose(mongoTemplate.stream(page(query, skip, limit, sortBy), Document.class, eventStoreCollectionName));
     }
 
-    private Stream<Document> readCloudEvents(Query query, int skip, int limit, SortBy sortBy, MongoTemplate template) {
+    private static Query page(Query query, int skip, int limit, SortBy sortBy) {
         if (skip != 0 || limit != Integer.MAX_VALUE) {
             query.skip(skip).limit(limit);
         }
-
-        Sort sort = convertToSpringSort(sortBy);
-        return autoClose(template.stream(query.with(sort), Document.class, eventStoreCollectionName));
+        return query.with(convertToSpringSort(sortBy));
     }
 
     private static void initializeEventStore(String eventStoreCollectionName, String dcbPositionCollectionName, String dcbCheckpointCollectionName, Set<EventStoreCapability> eventStoreCapabilities, boolean streamPositionEnabled, MongoTemplate mongoTemplate) {

@@ -39,16 +39,20 @@ import java.util.Objects;
  * It's only safe in that transaction. After the transaction ends, an append in another one could pass with markers read
  * before a matching event was committed outside the transaction. Such a token is bound to the session object, its server
  * session id and its transaction number. A read outside any caller's transaction returns a token bound to the store's
- * namespace and to the client object it reads through, the {@code MongoClient} on the native store and the database
- * factory on a Spring store.
+ * namespace and to the client object it reads through, the {@code MongoClient} on the native store, and on a Spring
+ * store the {@code MongoClient} the session its commands ran in came from, which {@code ClientSession.getOriginator()}
+ * returns. The driver refuses a command in a session from another client than the database's, so that's the client
+ * the commands ran through.
  * <p>
  * The client object stands in for the deployment, and it can't tell two deployments apart on its own. A client
  * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
  * identity, so the append accepts the token. A Spring store asks its database factory for the database once when a DCB
- * read starts and once when a DCB append starts. Every command of that read or append goes to that database, and the
- * token holds its name. When the factory answers another database for the append than for the read, the append refuses
- * the token before it writes anything. A token built by hand through this class holds whatever namespace and client
- * it's given.
+ * read starts, once when a DCB append starts and once when a catch-up read scope opens. Every command of that read,
+ * append or scope goes to that database in a session, and the token holds the database's name and the session's
+ * client. When the factory answers another database or another client for the append than for the read, the append
+ * refuses the token before it writes anything. A Spring read that can't start a session reads without one, and no
+ * append accepts its token, since the client it read through isn't known. A token built by hand through this class holds whatever namespace and
+ * client it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {
@@ -72,8 +76,8 @@ public final class DcbTokenProvenance {
      * over the same one, refuses the token.
      *
      * @param namespace the database and event collection of the store
-     * @param client    what the store reads through, its {@code MongoClient} on the native store and its database factory
-     *                  on a Spring store, compared by identity
+     * @param client    what the store reads through, its {@code MongoClient} on the native store and the {@code MongoClient}
+     *                  its session came from on a Spring store, compared by identity
      */
     public record Owned(String namespace, Object client) implements Mongo {
         public Owned {
@@ -94,6 +98,18 @@ public final class DcbTokenProvenance {
         @Override
         public String toString() {
             return "Owned[namespace=" + namespace + ", client=" + client.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(client)) + "]";
+        }
+    }
+
+    /**
+     * A read a Spring store ran without a session, since it couldn't start one. The client its commands ran through isn't
+     * known, so no conditional append accepts the token.
+     *
+     * @param namespace the database and event collection of the store
+     */
+    public record ClientUnknown(String namespace) implements Mongo {
+        public ClientUnknown {
+            Objects.requireNonNull(namespace, "namespace cannot be null");
         }
     }
 
@@ -330,12 +346,17 @@ public final class DcbTokenProvenance {
      * @param token   the token of the append's condition
      * @param store   the provenance the store that appends records on a read outside a transaction
      * @param current the caller's transaction the append runs in, {@code null} when it runs in one of the store's own
-     * @throws IllegalArgumentException if no read with this store's namespace and client returned the token
+     * @throws IllegalArgumentException if no read with this store's namespace and client returned the token, or a read
+     *                                  without a session did
      * @throws IllegalStateException    if the token was read in a caller's transaction other than {@code current}
      */
     public static void requireUsable(DcbConsistencyToken token, Owned store, @Nullable Generation current) {
         if (!(token.provenance() instanceof Mongo provenance) || !provenance.namespace().equals(store.namespace()) || (provenance instanceof Owned owned && !owned.equals(store))) {
             throw new IllegalArgumentException("The consistency token wasn't returned by a read on this event store (" + store.namespace() + ") through the same client, so it can't be checked. Use the token a read on this store returned.");
+        }
+        if (provenance instanceof ClientUnknown) {
+            throw new IllegalArgumentException("The consistency token was returned by a read on this event store (" + store.namespace() + ") that couldn't start a session, so the client it read through isn't known and the token can't be checked. "
+                    + "Read again, and append with the token of that read.");
         }
         if (provenance instanceof InTransaction inTransaction && !inTransaction.generation().equals(current)) {
             throw new IllegalStateException("The consistency token was read in a caller's transaction (" + inTransaction.generation() + ") and this append runs " + (current == null ? "outside it" : "in another (" + current + ")")

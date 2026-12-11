@@ -2547,8 +2547,9 @@ A MongoDB store throws `IllegalArgumentException` for a token built that way.
 ### Where a token works on MongoDB
 
 A MongoDB store accepts only a token that a read on the same database and event collection returned, through the same
-client. The client is the `MongoClient` on `MongoEventStore`, and the template's database factory on
-`SpringMongoEventStore` and `ReactorMongoEventStore`, compared as the same object.
+client. The client is the `MongoClient` on `MongoEventStore`. On `SpringMongoEventStore` and `ReactorMongoEventStore`
+it's the `MongoClient` of the session the read's commands ran in, which the database factory handed out. Either way
+it's compared as the same object.
 
 The store throws `IllegalArgumentException` for these tokens:
 
@@ -2556,15 +2557,19 @@ The store throws `IllegalArgumentException` for these tokens:
 - a token read from a store on another database or event collection
 - a token read outside a transaction of yours through another client, such as a store over a restored copy with the
   same database and collection names
+- a token from a read on `SpringMongoEventStore` or `ReactorMongoEventStore` that couldn't start a session. The read
+  runs without one and returns its events, as in 0.34.0, but the client it read through isn't known, so read again
+  before a conditional append
 
 A second store over the same client accepts the token.
 
 The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
 between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
-such a switch. A Spring store asks its database factory for the database once when a DCB read starts and once when a DCB
-append starts. Every command of that read or append goes to that database, and the token holds its name. When the factory
-answers another database for the append than for the read, the append throws `IllegalArgumentException` before it
-writes anything, the same as a token from a store on another database.
+such a switch. A Spring store asks its database factory for the database once when a DCB read starts, once when a DCB
+append starts and once when a catch-up read scope opens. Every command of that read, append or scope goes to that
+database in a session, and the token holds the database's name and the session's client. When the factory answers
+another database or another client for the append than for the read, the append throws `IllegalArgumentException`
+before it writes anything, the same as a token from a store on another database.
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
 committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
