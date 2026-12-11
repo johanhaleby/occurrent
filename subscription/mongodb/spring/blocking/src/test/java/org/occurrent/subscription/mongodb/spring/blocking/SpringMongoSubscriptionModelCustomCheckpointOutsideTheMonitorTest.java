@@ -30,10 +30,12 @@ import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
+import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -52,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -176,6 +179,67 @@ class SpringMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         // When, and then
         assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.now(), __ -> {
         })).isExactlyInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_subscribe_on_a_shut_down_model_throws_illegal_state_for_a_global_checkpoint() {
+        // Given a shut down model
+        subscriptionModel.shutdown();
+
+        // When, and then the shutdown is refused before the catch-up position
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(GlobalCheckpoint.of(7)), __ -> {
+        })).isExactlyInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_subscribe_paused_on_a_shut_down_model_throws_illegal_state_for_a_global_checkpoint() {
+        // Given a shut down model
+        subscriptionModel.shutdown();
+
+        // When, and then the shutdown is refused before the catch-up position
+        assertThatThrownBy(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(GlobalCheckpoint.of(7)), __ -> {
+        })).isExactlyInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_subscribe_on_a_shut_down_model_does_not_read_the_live_start_of_a_global_checkpoint() {
+        // Given a shut down model, and a global checkpoint whose live start counts the times it is asked for its string
+        subscriptionModel.shutdown();
+        AtomicInteger liveFromReads = new AtomicInteger();
+        Checkpoint liveFrom = () -> {
+            liveFromReads.incrementAndGet();
+            return "custom-position";
+        };
+        Checkpoint global = GlobalCheckpoint.of(7, liveFrom, 3, 9);
+
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(global), __ -> {
+        })).isExactlyInstanceOf(IllegalStateException.class);
+        assertThat(liveFromReads).as("the number of times the live start was asked for its string").hasValue(0);
+    }
+
+    @Test
+    void a_subscribe_paused_on_a_shut_down_model_does_not_read_the_live_start_of_a_global_checkpoint() {
+        // Given a shut down model, and a global checkpoint whose live start counts the times it is asked for its string
+        subscriptionModel.shutdown();
+        AtomicInteger liveFromReads = new AtomicInteger();
+        Checkpoint liveFrom = () -> {
+            liveFromReads.incrementAndGet();
+            return "custom-position";
+        };
+        Checkpoint global = GlobalCheckpoint.of(7, liveFrom, 3, 9);
+
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribePaused("another-id", null, StartAt.checkpoint(global), __ -> {
+        })).isExactlyInstanceOf(IllegalStateException.class);
+        assertThat(liveFromReads).as("the number of times the live start was asked for its string").hasValue(0);
+    }
+
+    @Test
+    void a_subscribe_on_a_running_model_throws_unsupported_start_at_for_a_global_checkpoint() {
+        // When, and then
+        assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(GlobalCheckpoint.of(7)), __ -> {
+        })).isExactlyInstanceOf(UnsupportedStartAtException.class);
     }
 
     @Test

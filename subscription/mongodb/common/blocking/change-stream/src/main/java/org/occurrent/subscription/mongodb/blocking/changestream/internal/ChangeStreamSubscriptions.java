@@ -251,7 +251,8 @@ public final class ChangeStreamSubscriptions {
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
 
         // A duplicate id and a filter the model cannot apply are refused before the checkpoint is read, so a checkpoint whose asString() waits can't hold them up.
-        // The checkpoint is read outside the monitor and refused before a shut down model, the order 0.34.0 refused them in.
+        // The checkpoint is read outside the monitor. A position the model can't parse is refused before a shut down model and a catch-up position after it,
+        // the order 0.34.0 refused them in, so a shut down model never formats a checkpoint it refuses for another reason.
         List<Bson> changeStreamPipeline;
         synchronized (monitor) {
             if (isKnown(subscriptionId)) {
@@ -261,40 +262,40 @@ public final class ChangeStreamSubscriptions {
             changeStreamPipeline = pipeline.get();
         }
 
-        RuntimeException startPositionRefusal = refusalOfStartPosition(startAt);
+        RuntimeException unparsablePosition = refusalOfUnparsablePosition(startAt);
+        // Asked of a position checkStartPosition accepted, which looked at the same checkpoint in 0.34.0, so it asks nothing more of it
+        boolean catchupPosition = unparsablePosition == null && MongoCommons.isCatchupPosition(startAt);
 
         synchronized (monitor) {
-            return subscribeHoldingTheMonitor(subscriptionId, changeStreamPipeline, startAt, startPositionRefusal, action, holdPaused);
+            if (isKnown(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
+            if (unparsablePosition != null) {
+                throw unparsablePosition;
+            }
+            if (shutdown || model.executorIsShutDown()) {
+                throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
+            }
+            if (!catchupPosition) {
+                return subscribeHoldingTheMonitor(subscriptionId, changeStreamPipeline, startAt, action, holdPaused);
+            }
         }
+
+        // Formats the checkpoint, so it happens outside the monitor
+        MongoCommons.refuseCatchupPosition(startAt);
+        throw new IllegalStateException("A catch-up position was not refused");
     }
 
-    private void refuseWhenShutDown() {
-        if (shutdown || model.executorIsShutDown()) {
-            throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
-        }
-    }
-
-    private @Nullable RuntimeException refusalOfStartPosition(StartAt startAt) {
+    private @Nullable RuntimeException refusalOfUnparsablePosition(StartAt startAt) {
         try {
             MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
-            MongoCommons.refuseCatchupPosition(startAt);
             return null;
         } catch (RuntimeException e) {
             return e;
         }
     }
 
-    private Subscription subscribeHoldingTheMonitor(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, @Nullable RuntimeException startPositionRefusal, Consumer<CloudEvent> action, boolean holdPaused) {
-        if (isKnown(subscriptionId)) {
-            throw new DuplicateSubscriptionIdException(subscriptionId);
-        }
-
-        if (startPositionRefusal != null) {
-            throw startPositionRefusal;
-        }
-
-        refuseWhenShutDown();
-
+    private Subscription subscribeHoldingTheMonitor(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
         FirstStart firstStart = new FirstStart();
         StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
         AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
