@@ -576,6 +576,24 @@ class ProjectionAnnotationRegistrar {
         };
     }
 
+    // Take a catchup = NONE projection live where close() can stop it and wait for it to deliver what its feed buffered.
+    // Called from handover code, such as another feed's fold, goLive(id) only asks, and that delivery runs later on a
+    // thread close() never sees, possibly after the context has closed. So from there a thread of this registrar's own
+    // makes the call, and the delivery runs before that call returns. Live is recorded only once the feed is live.
+    // Answers false once close() has begun, as a catch-up does.
+    private boolean goLiveTracked(DomainEventFeed<?> feed, String id) {
+        Runnable goLive = () -> {
+            feed.goLive(id);
+            if (feed.isReadyForLiveDelivery()) {
+                withPushCatchupStatus(status -> status.recordLive(id));
+            }
+        };
+        if (BlockingHandover.calledFromHandoverCode()) {
+            return runInBackground("occurrent-domain-feed-go-live", id, goLive, feed::stopCatchUp, true);
+        }
+        return runTrackedOnThisThread(goLive, feed::stopCatchUp);
+    }
+
     // ADR 132 decision 9's third case: a composition that can replay and can report its phase, but is wired so it
     // is never asked to (the resolved start position never replays, or the composition has no catch-up layer at
     // all). Recording still proceeds, since decision 9 allows it, but nothing ever clears it automatically.
@@ -1008,10 +1026,7 @@ class ProjectionAnnotationRegistrar {
                 feed.register(id, materializedView, eventFilter);
                 // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(..). Live once the startup
                 // scan is done, like every other asynchronous start.
-                startupSubscribes.run(() -> {
-                    feed.goLive(id);
-                    withPushCatchupStatus(status -> status.recordLive(id));
-                });
+                startupSubscribes.run(() -> goLiveTracked(feed, id));
             }
         } else {
             // register(...) alone puts the feed into buffering mode immediately, so deferring only the catch-up would
@@ -1027,9 +1042,7 @@ class ProjectionAnnotationRegistrar {
                 }
                 if (!catchesUp) {
                     feed.register(id, materializedView, eventFilter);
-                    feed.goLive(id);
-                    withPushCatchupStatus(status -> status.recordLive(id));
-                    return true;
+                    return goLiveTracked(feed, id);
                 }
                 // Checked again before the registration, see registeredForCatchUp
                 Object registration = registeredForCatchUp(feed, id, materializedView, eventFilter);

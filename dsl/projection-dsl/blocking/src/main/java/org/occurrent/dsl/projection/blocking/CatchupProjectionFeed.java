@@ -42,6 +42,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
 /**
@@ -695,9 +696,11 @@ public final class CatchupProjectionFeed<E> {
         handover.stopIfNotCatchingUp();
     }
 
-    // Package-private, DomainEventFeed counts the stops of its registration with it, see CatchUpWanted
-    long stopsSoFar() {
-        return stops.get();
+    // Package-private, DomainEventFeed counts the stops of its registration with it, see CatchUpWanted. Reads the
+    // counter and nothing else, since CatchUpWanted keeps it in a static map. A supplier that reached this feed would
+    // keep the feed, its view and whatever the view holds in memory for good.
+    LongSupplier stopCounter() {
+        return stops::get;
     }
 
     // A null id would collapse every such event to one de-dup key and silently drop deliveries, so fail loud instead.

@@ -113,6 +113,10 @@ public final class CatchUpWanted {
     /**
      * Lets {@link #countingStopsNow(Object, Runnable)} count the stops made so far on the registration that holds
      * {@code key}. {@code DomainEventFeed} calls it for the registration its {@code register(..)} makes.
+     * <p>
+     * {@code stops} is held strongly for as long as {@code key} is reachable, so it must not reach anything that
+     * reaches {@code key}, such as the feed or its view. A supplier that does keeps the key, and so itself, in memory
+     * for good.
      */
     public static void countsStopsWith(Object key, LongSupplier stops) {
         STOPS.put(requireNonNull(key, "key cannot be null"), requireNonNull(stops, "stops cannot be null"));

@@ -198,7 +198,7 @@ public final class DomainEventFeed<E> {
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
         }
-        CatchUpWanted.countsStopsWith(registrationKey, registering::stopsSoFar);
+        CatchUpWanted.countsStopsWith(registrationKey, registering.stopCounter());
     }
 
     /**
