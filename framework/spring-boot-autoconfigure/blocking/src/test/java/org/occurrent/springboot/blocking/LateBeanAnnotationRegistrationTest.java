@@ -26,6 +26,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.awaitility.core.ConditionTimeoutException;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.annotation.Subscription;
@@ -80,6 +81,7 @@ import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -125,6 +127,14 @@ class LateBeanAnnotationRegistrationTest {
     // Told the bean name of each TwoEagerFeedsConfiguration feed a replay reads
     private static final AtomicReference<Consumer<String>> TWO_EAGER_FEEDS_READ_HOOK = new AtomicReference<>(feed -> {
     });
+    // Run in the @Projection method of the outer lazy bean of NestedLazyProjectionsConfiguration
+    private static final AtomicReference<Consumer<ApplicationContext>> NESTED_OUTER_DESCRIPTOR_HOOK = new AtomicReference<>(context -> {
+    });
+    private static final AtomicInteger NESTED_INNER_FOLDS = new AtomicInteger();
+    // Feed of the first descriptor of LeftoverCatchUpHolder to run, whichever method reflection lists first
+    private static final AtomicReference<String> LEFTOVER_REGISTERED_FEED = new AtomicReference<>();
+    private static final AtomicReference<CountDownLatch> LEFTOVER_FOLDED = new AtomicReference<>(new CountDownLatch(0));
+    private static final AtomicBoolean NESTED_INNER_REPLAY_FAILS = new AtomicBoolean();
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -938,6 +948,138 @@ class LateBeanAnnotationRegistrationTest {
         assertThat(started.startupFailure()).describedAs("startup failure once the second eager replay failed").isNotNull();
         assertThat(NestedExceptionUtils.getMostSpecificCause(started.startupFailure())).describedAs("cause of the startup failure").hasMessage("second eager feed replay failed");
         assertThat(started.lateBeanFailure()).describedAs("what building the late bean threw").isNull();
+    }
+
+    @Test
+    @Timeout(60)
+    void a_lazy_projection_a_descriptor_builds_has_replayed_by_the_time_getBean_returns_it() {
+        AtomicInteger foldsWhenInnerReturned = new AtomicInteger(-1);
+        resetNestedLazyProjections();
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            context.getBean("nestedInnerHolder");
+            foldsWhenInnerReturned.set(NESTED_INNER_FOLDS.get());
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                context.getBean("nestedOuterHolder");
+
+                assertThat(foldsWhenInnerReturned.get()).describedAs("events the inner projection had folded when getBean of it returned inside the outer descriptor").isEqualTo(1);
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_failing_replay_of_a_lazy_projection_a_descriptor_builds_fails_that_getBean_and_not_the_one_of_the_descriptor() {
+        AtomicReference<Throwable> innerFailure = new AtomicReference<>();
+        resetNestedLazyProjections();
+        NESTED_INNER_REPLAY_FAILS.set(true);
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            try {
+                context.getBean("nestedInnerHolder");
+            } catch (RuntimeException e) {
+                innerFailure.set(e);
+            }
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable outerFailure = null;
+                try {
+                    context.getBean("nestedOuterHolder");
+                } catch (RuntimeException e) {
+                    outerFailure = e;
+                }
+
+                assertThat(innerFailure.get()).describedAs("what getBean of the inner holder threw inside the outer descriptor").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(innerFailure.get())).describedAs("cause of the inner failure").hasMessage("nested inner replay failed");
+                assertThat(outerFailure).describedAs("what getBean of the outer holder threw").isNull();
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_lazy_projection_a_descriptor_built_goes_live_when_that_descriptor_then_throws() {
+        resetNestedLazyProjections();
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+            context.getBean("nestedInnerHolder");
+            throw new IllegalStateException("outer descriptor failed");
+        });
+        try {
+            runner.withUserConfiguration(NestedLazyProjectionsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable outerFailure = null;
+                try {
+                    context.getBean("nestedOuterHolder");
+                } catch (RuntimeException e) {
+                    outerFailure = e;
+                }
+
+                assertThat(outerFailure).describedAs("what getBean of the outer holder threw").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(outerFailure)).describedAs("cause of the outer failure").hasMessage("outer descriptor failed");
+                DomainEventFeed<?> innerFeed = context.getBean("nestedInnerFeed", DomainEventFeed.class);
+                assertThat(innerFeed.isReadyForLiveDelivery()).describedAs("inner projection's feed went live").isTrue();
+                assertThat(NESTED_INNER_FOLDS.get()).describedAs("events the inner projection folded").isEqualTo(1);
+            });
+        } finally {
+            resetNestedLazyProjections();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void a_projection_a_throwing_scan_registered_before_it_threw_replays_and_goes_live() throws Exception {
+        CountDownLatch folded = new CountDownLatch(1);
+        LEFTOVER_REGISTERED_FEED.set(null);
+        LEFTOVER_FOLDED.set(folded);
+        try {
+            runner.withUserConfiguration(LeftoverCatchUpConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                Throwable failure = null;
+                try {
+                    context.getBean("leftoverHolder");
+                } catch (RuntimeException e) {
+                    failure = e;
+                }
+
+                assertThat(failure).describedAs("what getBean of the holder threw").isNotNull();
+                assertThat(NestedExceptionUtils.getMostSpecificCause(failure)).describedAs("cause of the failure").hasMessage("second descriptor failed");
+                String registeredFeed = LEFTOVER_REGISTERED_FEED.get();
+                assertThat(registeredFeed).describedAs("feed of the projection whose descriptor returned").isNotNull();
+                assertThat(folded.await(10, TimeUnit.SECONDS)).describedAs("registered projection folded its stored event").isTrue();
+                // No latch observes the feed going live, which happens after the replay applied its last event
+                assertThat(awaitsLive(context.getBean(registeredFeed, DomainEventFeed.class))).describedAs("registered projection's feed went live").isTrue();
+            });
+        } finally {
+            LEFTOVER_REGISTERED_FEED.set(null);
+            LEFTOVER_FOLDED.set(new CountDownLatch(0));
+        }
+    }
+
+    private static boolean awaitsLive(DomainEventFeed<?> feed) {
+        try {
+            await().atMost(10, TimeUnit.SECONDS).until(feed::isReadyForLiveDelivery);
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
+    }
+
+    private static void resetNestedLazyProjections() {
+        NESTED_INNER_FOLDS.set(0);
+        NESTED_INNER_REPLAY_FAILS.set(false);
+        NESTED_OUTER_DESCRIPTOR_HOOK.set(context -> {
+        });
     }
 
     private record TwoEagerFeedsStartup(String startupThread, String secondReplayThread, Throwable startupFailure,
@@ -2597,6 +2739,149 @@ class LateBeanAnnotationRegistrationTest {
         @Bean
         MixedDescriptorHolder mixedDescriptorHolder() {
             return new MixedDescriptorHolder();
+        }
+    }
+
+    // The outer lazy bean's @Projection method builds the inner lazy bean, whose projection reads a stored event from a
+    // ready feed and waits for it at startup
+    static class NestedOuterProjectionHolder implements Marker {
+        private final ApplicationContext context;
+
+        NestedOuterProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Projection(id = "nested-outer-projection", source = Source.PUSH, subscriptionModelName = "nestedOuterFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            NESTED_OUTER_DESCRIPTOR_HOOK.get().accept(context);
+            return countingProjection();
+        }
+    }
+
+    static class NestedInnerProjectionHolder implements Marker {
+        @Projection(id = "nested-inner-projection", source = Source.PUSH, subscriptionModelName = "nestedInnerFeed",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> {
+                        NESTED_INNER_FOLDS.incrementAndGet();
+                        return state + 1;
+                    })
+                    .build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class NestedLazyProjectionsConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> nestedOuterFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> nestedInnerFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                if (NESTED_INNER_REPLAY_FAILS.get()) {
+                    throw new IllegalStateException("nested inner replay failed");
+                }
+                return Stream.of(converter.toCloudEvent(new TestEvent()));
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        @Lazy
+        Marker nestedOuterHolder(ApplicationContext context) {
+            return new NestedOuterProjectionHolder(context);
+        }
+
+        @Bean
+        @Lazy
+        Marker nestedInnerHolder() {
+            return new NestedInnerProjectionHolder();
+        }
+    }
+
+    // Two projections on two ready feeds, the second descriptor to run throws after the first registered its catch-up
+    static class LeftoverCatchUpHolder implements Marker {
+        @Projection(id = "leftover-projection-one", source = Source.PUSH, subscriptionModelName = "leftoverFeedOne",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> one() {
+            return descriptor("leftoverFeedOne");
+        }
+
+        @Projection(id = "leftover-projection-two", source = Source.PUSH, subscriptionModelName = "leftoverFeedTwo",
+                startupMode = org.occurrent.annotation.StartupMode.WAIT_UNTIL_STARTED)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> two() {
+            return descriptor("leftoverFeedTwo");
+        }
+
+        private static org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> descriptor(String feed) {
+            if (!LEFTOVER_REGISTERED_FEED.compareAndSet(null, feed)) {
+                throw new IllegalStateException("second descriptor failed");
+            }
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> {
+                        LEFTOVER_FOLDED.get().countDown();
+                        return state + 1;
+                    })
+                    .build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class LeftoverCatchUpConfiguration {
+        private final DrainDuringCatchUpConfiguration shared = new DrainDuringCatchUpConfiguration();
+
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return shared.testEventCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            return shared.viewStateRepository();
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> leftoverFeedOne(CloudEventConverter<TestEvent> converter) {
+            return feedHoldingOneStoredEvent(converter);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> leftoverFeedTwo(CloudEventConverter<TestEvent> converter) {
+            return feedHoldingOneStoredEvent(converter);
+        }
+
+        @Bean
+        @Lazy
+        Marker leftoverHolder() {
+            return new LeftoverCatchUpHolder();
+        }
+
+        private static DomainEventFeed<TestEvent> feedHoldingOneStoredEvent(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> Stream.of(converter.toCloudEvent(new TestEvent()))), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
     }
 
