@@ -2470,18 +2470,23 @@ yours is open, these calls take a second connection from the client's pool:
 
 - The position reservation of a DCB append, and of a stream write that stores a position.
 - `isConfirmed`.
-- The read-only transaction of the conditional append's check.
-- The read of the position counter in `readInPositionOrder`, when a transaction is open on the store's database factory.
+- The read-only transaction of the conditional append's check, and that of a read that asks for marker versions as the
+  first operation of your transaction.
+- `currentPosition()` of `MongoEventStore`, and its read of the position counter in `readInPositionOrder`.
+- The read of the position counter in `readInPositionOrder` of the Spring stores, when a transaction is open on the
+  store's database factory.
 
-The blocking and the reactor Spring stores do this alike. When as many transactions that call the store as `maxPoolSize`
-are open at once, each waits for a connection that none of the others gives back. The wait ends after `maxWaitTime`, or
-after `timeoutMS` when you set it above 0, with a `MongoTimeoutException`. A `timeoutMS` of 0 means no limit, so the
-reservation, the counter read and `isConfirmed` wait for `markerVersionsCommitTimeout` instead, 5 seconds by default.
+When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
+of the others gives back. The wait ends after `maxWaitTime`, or after `timeoutMS` when you set it above 0, with a
+`MongoTimeoutException`. A `timeoutMS` of 0 means no limit, so the reservation, the counter reads and `isConfirmed` wait
+for `markerVersionsCommitTimeout` instead, 5 seconds by default.
 
-The reservation and the counter read throw the exception translated the way `mongoTemplate` translates driver
-exceptions, and `isConfirmed` returns `false`. The conditional check runs its transaction with
-`markerVersionsCommitTimeout` as its timeout whatever `timeoutMS` is, so it fails after about that long and its append
-is refused.
+The Spring stores throw the exception from the reservation and the counter read translated the way `mongoTemplate`
+translates driver exceptions, and `MongoEventStore` throws it as it is. `isConfirmed` returns `false`.
+
+The read-only transactions run with `markerVersionsCommitTimeout` as their timeout whatever `timeoutMS` is. After about
+that long the conditional check refuses its append, and the read reports no marker versions, or throws
+`DcbSnapshotInvalidException` when it resumes after saved ones.
 
 On a load-balanced deployment, set `maxPoolSize` above the number of concurrent transactions that call the store.
 

@@ -627,7 +627,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             Bson filter = and(eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
                     gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
                     lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
-            return eventCollection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+            return boundedWhenUnlimited(eventCollection).withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(filter).projection(Projections.include(ID)).limit(1).first() != null;
         } catch (RuntimeException e) {
             log.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
@@ -851,7 +851,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             conflict = eventCollection.find(clientSession, toDcbBsonQuery(condition.criteria(), 0, Long.MAX_VALUE)).limit(1).first() != null;
         }
         if (conflict) {
-            throw new DcbAppendConditionNotFulfilledException(condition, currentPosition());
+            // Read in the append's session, since a read outside it waits for a pooled connection the session may hold
+            throw new DcbAppendConditionNotFulfilledException(condition, currentPosition(clientSession));
         }
         // Increment a marker per key for the union of the query's keys and the appended events' keys. The increment
         // forces a write-write conflict that serializes concurrent appends sharing a marker, so the loser re-runs
@@ -937,7 +938,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private MongoCollection<Document> reservationCollection() {
-        MongoCollection<Document> collection = dcbPositionCollection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(dcbPositionCollection.getWriteConcern(), markerVersionsCommitTimeout));
+        return boundedWhenUnlimited(dcbPositionCollection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(dcbPositionCollection.getWriteConcern(), markerVersionsCommitTimeout)));
+    }
+
+    // A client with a timeoutMS of 0 waits without limit for a pooled connection, and a call outside a transaction's session
+    // can be waiting for the connection that transaction holds. Such a call gets markerVersionsCommitTimeout instead.
+    private MongoCollection<Document> boundedWhenUnlimited(MongoCollection<Document> collection) {
         Long timeoutMillis = DcbMarkerModel.reservationTimeoutMillis(collection.getTimeout(TimeUnit.MILLISECONDS), markerVersionsCommitTimeout);
         return timeoutMillis == null ? collection : collection.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
@@ -952,7 +958,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public long currentPosition() {
         requirePosition();
-        Document document = dcbPositionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        Document document = boundedWhenUnlimited(dcbPositionCollection).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
         return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
     }
 

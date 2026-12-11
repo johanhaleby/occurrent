@@ -1122,7 +1122,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             conflict = template.exists(toDcbMongoQuery(condition.criteria(), 0, Long.MAX_VALUE), eventStoreCollectionName);
         }
         if (conflict) {
-            throw new DcbAppendConditionNotFulfilledException(condition, currentPosition());
+            // Read in the append's session, since a read outside it waits for a pooled connection the session may hold
+            throw new DcbAppendConditionNotFulfilledException(condition, positionOf(template));
         }
         // Increment a marker per key for the union of the query's keys and the appended events' keys. The increment
         // forces a write-write conflict that serializes concurrent appends sharing a marker, so the loser re-runs
