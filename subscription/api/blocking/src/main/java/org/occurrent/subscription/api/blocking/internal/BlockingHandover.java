@@ -808,6 +808,15 @@ public final class BlockingHandover<T, K> {
     }
 
     /**
+     * Whether the calling thread runs inside the code of any blocking handover, a fold, a callback or a source one of
+     * them calls. A {@link #catchUp(Source)} or {@link #goLive()} called from there only asks for the catch-up and
+     * returns before it has run, so a caller that has to know when it ends calls from another thread.
+     */
+    public static boolean calledFromHandoverCode() {
+        return callsIntoAnyHandover.get() != null;
+    }
+
+    /**
      * Whether this engine refuses every live payload from now on and will go on refusing. True once a
      * {@link #catchUp(Source)} attempt has thrown a failure it records, which is every failure except one on an
      * interrupted thread, or once {@link #acceptReportingDelivery(Object)} has found the live buffer full, and never
@@ -1281,7 +1290,7 @@ public final class BlockingHandover<T, K> {
                 boolean wasLive = live;
                 // Stops a further live delivery from starting, which is what the wait below waits out.
                 live = false;
-                if (!awaitLiveDeliveriesUnderLock()) {
+                if (!awaitLiveDeliveriesUnderLock(asked, kind)) {
                     // The wait was interrupted, so this call gives up rather than replaying next to a delivery it
                     // never waited out. Live is read again for the same reason it is below: a catch-up that went live
                     // during the wait did so for its own caller, and writing the value read before the wait would
@@ -1306,6 +1315,22 @@ public final class BlockingHandover<T, K> {
                         // and while another one is going live or waiting for its turn the handover is that call's,
                         // with the payloads after this belonging in its buffer rather than dropped.
                         stopUnderLock();
+                    }
+                } else if (liveDeliveriesRunningUnderLock()) {
+                    // A stop or a failure refused every ask the run chose while it waited, see
+                    // awaitLiveDeliveriesUnderLock(..). Ends without the replay turn and gives back the live it took
+                    // above, the way an interrupted wait gives it back, so a delivery that hangs keeps neither the
+                    // queue nor the feed. Asks made ready during the wait run once this run returns.
+                    everyAskRefused = true;
+                    if (catchUpFailure != null) {
+                        answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+                    } else if (wasLive || live) {
+                        if (replayRunning || draining) {
+                            liveWhenReplayStops = true;
+                        } else {
+                            admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
+                            drainAfterRefusal = true;
+                        }
                     }
                 } else if (!admitUnderLock(Claim.REPLAY_TURN, failuresWhenCalled, source, asked, kind, true)) {
                     if (asked == null) {
@@ -1718,8 +1743,12 @@ public final class BlockingHandover<T, K> {
     // next to it and thrown away if it stops.
     // Answers false when the wait was interrupted, so a caller shutting this down is not held by a fold that never
     // returns. The interrupt stays on the thread for whoever asked for it.
-    private boolean awaitLiveDeliveriesUnderLock() {
-        while (!inFlight.isEmpty() || replayCallbacksRunning > 0 || draining || replayTurnHeld) {
+    // An asked run also stops waiting once a stop or a failure has refused every ask it chose, since nothing is left to
+    // replay for and the handover is not kept from going live while a delivery hangs. The caller tells the two apart by
+    // liveDeliveriesRunningUnderLock().
+    private boolean awaitLiveDeliveriesUnderLock(@Nullable AskedCatchUp<T> asked, @Nullable AskKind kind) {
+        while (liveDeliveriesRunningUnderLock()
+                && (asked == null || !everyAskRefusedUnderLock(asked, Objects.requireNonNull(kind)))) {
             try {
                 lock.wait();
             } catch (InterruptedException e) {
@@ -1728,6 +1757,11 @@ public final class BlockingHandover<T, K> {
             }
         }
         return true;
+    }
+
+    // Assumes lock is held. What a catch-up waits out before it takes the replay turn
+    private boolean liveDeliveriesRunningUnderLock() {
+        return !inFlight.isEmpty() || replayCallbacksRunning > 0 || draining || replayTurnHeld;
     }
 
     // Assumes lock is held. Releases it while it waits for the catch-up holding the replay turn now to return or

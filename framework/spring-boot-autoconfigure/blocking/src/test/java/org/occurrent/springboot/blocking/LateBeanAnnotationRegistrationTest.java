@@ -39,6 +39,8 @@ import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus;
+import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.springframework.aop.framework.ProxyFactory;
@@ -54,6 +56,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Scope;
 import org.springframework.core.NestedExceptionUtils;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Proxy;
 import java.net.URI;
@@ -61,16 +64,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -100,8 +107,13 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicInteger PROJECTION_FACTORY_INVOCATIONS = new AtomicInteger();
     private static final AtomicInteger INTERFACE_PROJECTION_FACTORY_INVOCATIONS = new AtomicInteger();
     private static final AtomicInteger FAILING_PROJECTION_FACTORY_CALLS = new AtomicInteger();
-    private static final java.util.concurrent.atomic.AtomicBoolean DRAIN_TRIGGERED = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final AtomicBoolean DRAIN_TRIGGERED = new AtomicBoolean();
     private static final AtomicInteger LATE_FEED_READS = new AtomicInteger();
+    private static final AtomicReference<CountDownLatch> LATE_REPLAY_FAILED = new AtomicReference<>(new CountDownLatch(0));
+    private static final AtomicBoolean LIVE_FOLD_TRIGGERED = new AtomicBoolean();
+    private static final AtomicReference<CountDownLatch[]> LIVE_FOLD_LATCHES = new AtomicReference<>();
+    private static final AtomicReference<Runnable> LATE_READ_HOOK = new AtomicReference<>(() -> {
+    });
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -531,20 +543,126 @@ class LateBeanAnnotationRegistrationTest {
     // The catch-up drain polls until the queue is empty rather than iterating it and clearing, so a feed added
     // while the drain is running is still caught up. Iterating and then clearing drops such an entry, and a
     // dropped entry there is a projection that never replays its history. The added feed's catch-up is asked from
-    // inside the first feed's replay, so it runs later on a thread of its own and can end after the context started.
+    // inside the first feed's replay, and the projection counts as live and the startup as done only once that
+    // replay has run.
     @Test
     @Timeout(60)
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
         DRAIN_TRIGGERED.set(false);
         LATE_FEED_READS.set(0);
-        runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class).run(context -> {
-            assertThat(context).hasNotFailed();
+        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        doAnswer(invocation -> {
+            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            return invocation.callRealMethod();
+        }).when(status).recordLive("drain-added-projection");
+        runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
 
-            assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
-            DomainEventFeed<?> lateFeed = context.getBean("lateFeed", DomainEventFeed.class);
-            await("the feed added during the drain to go live").atMost(20, TimeUnit.SECONDS).until(lateFeed::isReadyForLiveDelivery);
-            assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up too").hasValueGreaterThan(0);
+                    assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                    DomainEventFeed<?> lateFeed = context.getBean("lateFeed", DomainEventFeed.class);
+                    assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up when the context started").hasValueGreaterThan(0);
+                    assertThat(lateFeed.isReadyForLiveDelivery()).describedAs("the feed added during the drain is live when the context started").isTrue();
+                });
+    }
+
+    // A replay asked from inside another feed's replay that fails leaves its projection failed, never live, so the
+    // startup does not report it as caught up.
+    @Test
+    @Timeout(60)
+    void a_feed_registered_while_the_catch_up_drain_runs_whose_replay_fails_is_not_reported_live() throws Exception {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        LATE_REPLAY_FAILED.set(new CountDownLatch(1));
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        runner.withUserConfiguration(FailingLateFeedDuringCatchUpConfiguration.class)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .run(context -> {
+                    assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                    assertThat(LATE_REPLAY_FAILED.get().await(20, TimeUnit.SECONDS)).describedAs("the late feed's replay ran and failed").isTrue();
+
+                    assertThat(status.of("drain-added-projection")).describedAs("status of the projection whose replay failed").isNotInstanceOf(PushCatchupStatus.Live.class);
+                });
+    }
+
+    // A catch-up started from inside a fold that is still running reads the store only before close() returns.
+    @Test
+    @Timeout(60)
+    void a_late_catch_up_queued_inside_a_fold_does_not_read_after_the_context_closed() throws Exception {
+        LIVE_FOLD_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        CountDownLatch foldBuiltTheLateProjection = new CountDownLatch(1);
+        CountDownLatch foldMayReturn = new CountDownLatch(1);
+        CountDownLatch lateReadAfterClose = new CountDownLatch(1);
+        AtomicBoolean closed = new AtomicBoolean();
+        LIVE_FOLD_LATCHES.set(new CountDownLatch[]{foldBuiltTheLateProjection, foldMayReturn});
+        AtomicReference<String> readAfterCloseOn = new AtomicReference<>();
+        LATE_READ_HOOK.set(() -> {
+            if (closed.get()) {
+                readAfterCloseOn.compareAndSet(null, Thread.currentThread().getName());
+                lateReadAfterClose.countDown();
+            }
         });
+        runner.withUserConfiguration(LiveFoldBuildsLateProjectionConfiguration.class).run(context -> {
+            assertThat(context).hasNotFailed();
+            @SuppressWarnings("unchecked")
+            DomainEventFeed<TestEvent> triggerFeed = context.getBean("triggerFeed", DomainEventFeed.class);
+            ExecutorService folding = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> fold = folding.submit(() -> triggerFeed.acceptAndWait(new TestEvent()));
+                assertThat(foldBuiltTheLateProjection.await(20, TimeUnit.SECONDS)).describedAs("the live fold built the lazy projection").isTrue();
+
+                context.close();
+                closed.set(true);
+                foldMayReturn.countDown();
+                try {
+                    fold.get(20, TimeUnit.SECONDS);
+                } catch (ExecutionException ignored) {
+                    // A fold refused because the context closed is fine here
+                }
+
+                boolean readAfterClose = lateReadAfterClose.await(5, TimeUnit.SECONDS);
+                assertThat(readAfterClose).describedAs("the late feed's reader was read after close() returned, on %s", readAfterCloseOn.get()).isFalse();
+            } finally {
+                foldMayReturn.countDown();
+                folding.shutdownNow();
+                LATE_READ_HOOK.set(() -> {
+                });
+            }
+        });
+    }
+
+    // Under manual mode a start(id) made from inside another feed's fold counts the projection as live only once its
+    // replay has run.
+    @Test
+    @Timeout(60)
+    void a_manual_start_from_inside_a_fold_records_the_projection_live_only_after_its_replay() throws Exception {
+        LIVE_FOLD_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        doAnswer(invocation -> {
+            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            return invocation.callRealMethod();
+        }).when(status).recordLive("drain-added-projection");
+        runner.withBean(PushCatchupStatusImpl.class, () -> status)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withUserConfiguration(ManualStartFromLiveFoldConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    context.getBean(ManualStartPushSources.class).start("drain-trigger-projection");
+                    @SuppressWarnings("unchecked")
+                    DomainEventFeed<TestEvent> triggerFeed = context.getBean("triggerFeed", DomainEventFeed.class);
+
+                    triggerFeed.acceptAndWait(new TestEvent());
+
+                    assertThat(LIVE_FOLD_TRIGGERED).describedAs("the live fold started the late projection").isTrue();
+                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                });
     }
 
     // A registration refused because its id belongs to something else must not hand that id away on its way out.
@@ -1570,8 +1688,36 @@ class LateBeanAnnotationRegistrationTest {
         org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
             return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
                     .id(event -> "k")
-                    .on(TestEvent.class, (state, event) -> state + 1)
+                    .on(TestEvent.class, (state, event) -> fold(state))
                     .build();
+        }
+
+        Integer fold(Integer state) {
+            return state + 1;
+        }
+    }
+
+    // Builds the lazy projection from inside a live fold, then holds the fold until the test lets it return
+    static class LiveFoldTriggeringProjectionHolder extends DrainTriggeringProjectionHolder {
+        private final ApplicationContext context;
+
+        LiveFoldTriggeringProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Override
+        Integer fold(Integer state) {
+            if (LIVE_FOLD_TRIGGERED.compareAndSet(false, true)) {
+                CountDownLatch[] latches = LIVE_FOLD_LATCHES.get();
+                context.getBean("drainAddedProjectionHolder");
+                latches[0].countDown();
+                try {
+                    latches[1].await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return state + 1;
         }
     }
 
@@ -1648,6 +1794,7 @@ class LateBeanAnnotationRegistrationTest {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     LATE_FEED_READS.incrementAndGet();
+                    LATE_READ_HOOK.get().run();
                     return Stream.empty();
                 }
 
@@ -1667,7 +1814,7 @@ class LateBeanAnnotationRegistrationTest {
         }
 
         @Bean
-        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder() {
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
             return new DrainTriggeringProjectionHolder();
         }
 
@@ -1676,6 +1823,101 @@ class LateBeanAnnotationRegistrationTest {
         Marker drainAddedProjectionHolder() {
             return new DrainAddedProjectionHolder();
         }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class FailingLateFeedDuringCatchUpConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> lateFeed(CloudEventConverter<TestEvent> converter) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(() -> {
+                LATE_FEED_READS.incrementAndGet();
+                LATE_REPLAY_FAILED.get().countDown();
+                throw new IllegalStateException("late feed replay failed");
+            }), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+    }
+
+    // The trigger feed's replay reads nothing, and its live fold is what builds the lazy projection
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class LiveFoldBuildsLateProjectionConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> triggerFeed(CloudEventConverter<TestEvent> converter, ApplicationContext context) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Override
+        @Bean
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
+            return new LiveFoldTriggeringProjectionHolder(context);
+        }
+    }
+
+    // Starts the late projection by id from inside a live fold
+    static class LiveFoldStartsLateProjectionHolder extends DrainTriggeringProjectionHolder {
+        private final ApplicationContext context;
+
+        LiveFoldStartsLateProjectionHolder(ApplicationContext context) {
+            this.context = context;
+        }
+
+        @Override
+        Integer fold(Integer state) {
+            if (LIVE_FOLD_TRIGGERED.compareAndSet(false, true)) {
+                context.getBean(ManualStartPushSources.class).start("drain-added-projection");
+            }
+            return state + 1;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class ManualStartFromLiveFoldConfiguration extends DrainDuringCatchUpConfiguration {
+        @Override
+        @Bean
+        DomainEventFeed<TestEvent> triggerFeed(CloudEventConverter<TestEvent> converter, ApplicationContext context) {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(readerOf(Stream::empty), converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Override
+        @Bean
+        DrainTriggeringProjectionHolder drainTriggeringProjectionHolder(ApplicationContext context) {
+            return new LiveFoldStartsLateProjectionHolder(context);
+        }
+
+        @Override
+        @Bean
+        Marker drainAddedProjectionHolder() {
+            return new DrainAddedProjectionHolder();
+        }
+    }
+
+    private static PositionOrderedReader readerOf(Supplier<Stream<CloudEvent>> read) {
+        return new PositionOrderedReader() {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return read.get();
+            }
+
+            @Override
+            public long currentPosition() {
+                return 0;
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
     }
 
     static class FirstClashingSubscriber implements Marker {

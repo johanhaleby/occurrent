@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,6 +72,73 @@ class BlockingHandoverStoppedAskTest {
         assertThat(foldedByT).as("what T folded").containsExactly("L2");
     }
 
+    @Test
+    void a_stop_of_an_asked_catch_up_waiting_for_a_live_delivery_leaves_the_handover_live_without_that_delivery_returning() throws Exception {
+        // Given
+        CountDownLatch inDeliveryOfL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        List<Thread> askRunners = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> t = new BlockingHandover<>(payload -> {
+            if (payload.equals("L1")) {
+                inDeliveryOfL1.countDown();
+                try {
+                    releaseL1.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, thread -> {
+            askRunners.add(thread);
+            thread.start();
+        });
+        BlockingHandover<String, String> a = new BlockingHandover<>(payload -> t.catchUp(new NotCaughtUp()), payload -> payload,
+                CatchupThenLiveOptions.defaults(), "A", null, Thread::start);
+        assertThat(a.catchUp(new AlreadyCaughtUp())).as("A went live").isTrue();
+        assertThat(t.catchUp(new AlreadyCaughtUp())).as("T went live").isTrue();
+        Thread deliversL1 = new Thread(() -> t.accept("L1"), "delivers-L1");
+        deliversL1.setDaemon(true);
+        try {
+            deliversL1.start();
+            awaitLatch(inDeliveryOfL1);
+            feedOnANewThread(a, "trigger");
+            assertThat(askRunners).as("threads started for the ask").hasSize(1);
+            awaitWaitingForLiveDeliveries(askRunners.get(0));
+
+            // When
+            t.stopIfNotCatchingUp();
+
+            // Then
+            assertThat(becomesTrueWithin(Duration.ofSeconds(5), t::isReadyForLiveDelivery))
+                    .as("T live again after the stop while L1 is still being delivered").isTrue();
+            FutureTask<Boolean> goingLive = new FutureTask<>(t::goLive);
+            Thread goesLive = new Thread(goingLive, "goes-live");
+            goesLive.setDaemon(true);
+            goesLive.start();
+            assertThat(goingLive).as("a go-live after the stop while L1 is still being delivered")
+                    .succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+        } finally {
+            releaseL1.countDown();
+            deliversL1.join(Duration.ofSeconds(5));
+        }
+    }
+
+    private static void awaitWaitingForLiveDeliveries(Thread runner) throws InterruptedException {
+        boolean waiting = becomesTrueWithin(Duration.ofSeconds(5), () -> runner.getState() == Thread.State.WAITING
+                && Stream.of(runner.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitLiveDeliveriesUnderLock")));
+        assertThat(waiting).as(runner.getName() + " waits for the live delivery").isTrue();
+    }
+
+    private static boolean becomesTrueWithin(Duration timeout, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() - deadline > 0) {
+                return false;
+            }
+            Thread.sleep(10);
+        }
+        return true;
+    }
+
     private static void feedOnANewThread(BlockingHandover<String, String> handover, String payload) {
         FutureTask<Void> feeding = new FutureTask<>(() -> handover.accept(payload), null);
         Thread thread = new Thread(feeding, "feeds-" + payload);
@@ -109,6 +177,22 @@ class BlockingHandoverStoppedAskTest {
                 }
                 throw new IllegalStateException("marker lookup failed");
             }
+            return false;
+        }
+
+        @Override
+        public Stream<String> replay() {
+            return Stream.of("H1");
+        }
+
+        @Override
+        public void markCaughtUp() {
+        }
+    }
+
+    private static final class NotCaughtUp implements BlockingHandover.Source<String> {
+        @Override
+        public boolean isAlreadyCaughtUp() {
             return false;
         }
 
