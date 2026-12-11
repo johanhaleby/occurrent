@@ -20,7 +20,8 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Envelope;
-import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import io.cloudevents.CloudEvent;
@@ -44,13 +45,14 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * A recovery that starts while the worker retries the held head must drop the delivery buffered behind it, since it
- * belongs to the replaced channel and the broker puts it back on the queue.
+ * A shutdown of the channel while the worker retries the held head must drop the delivery buffered behind it, since it
+ * belongs to the closed channel and the broker puts it back on the queue.
  */
 class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
 
@@ -58,18 +60,19 @@ class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
 
     private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
     private final AtomicReference<Consumer> consumer = new AtomicReference<>();
-    private final AtomicReference<RecoveryListener> recoveryListener = new AtomicReference<>();
+    private final AtomicReference<List<ShutdownListener>> shutdownListeners = new AtomicReference<>();
     private final AtomicInteger headAttempts = new AtomicInteger();
     private final List<String> handled = new CopyOnWriteArrayList<>();
 
     @Test
-    void a_delivery_buffered_behind_the_head_is_not_handled_when_a_recovery_starts_during_the_retry_of_the_head() throws Exception {
+    void a_delivery_buffered_behind_the_head_is_not_handled_when_the_channel_shuts_down_during_the_retry_of_the_head() throws Exception {
         Connection connection = mock(Connection.class);
-        RecoveryAwareChannelN replacement = mock(RecoveryAwareChannelN.class);
+        RecoveryAwareChannelN closed = mock(RecoveryAwareChannelN.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.getDelegate()).thenReturn(replacement);
-        // The dead channel issued tags 1 and 2, so the replacement numbers its deliveries from 3
-        when(replacement.getActiveDeliveryTagOffset()).thenReturn(2L);
+        when(channel.getDelegate()).thenReturn(closed);
+        // The closed channel issued tags 1 and 2, so the channel replacing it numbers its deliveries from 3
+        when(closed.getActiveDeliveryTagOffset()).thenReturn(0L);
+        when(closed.getMaxSeenDeliveryTag()).thenReturn(2L);
         when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
             consumer.set(invocation.getArgument(2));
@@ -83,7 +86,8 @@ class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
                 if (attempt == 1) {
                     throw new IllegalStateException("the head fails on its first attempt");
                 }
-                recoveryListener.get().handleRecoveryStarted(channel);
+                ShutdownSignalException connectionDropped = new ShutdownSignalException(true, false, null, mock(Connection.class));
+                shutdownListeners.get().forEach(listener -> listener.shutdownCompleted(connectionDropped));
             }
         });
 
@@ -91,9 +95,10 @@ class RabbitMqCloudEventSourceRecoveryWhileHeadIsRetriedTest {
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .build()) {
-            ArgumentCaptor<RecoveryListener> captor = ArgumentCaptor.forClass(RecoveryListener.class);
-            verify(channel).addRecoveryListener(captor.capture());
-            recoveryListener.set(captor.getValue());
+            // The source registers a listener of its own besides the worker's, and the client calls both
+            ArgumentCaptor<ShutdownListener> captor = ArgumentCaptor.forClass(ShutdownListener.class);
+            verify(channel, atLeastOnce()).addShutdownListener(captor.capture());
+            shutdownListeners.set(captor.getAllValues());
             await().atMost(Duration.ofSeconds(5)).until(() -> consumer.get() != null);
 
             deliver(1L, "head");

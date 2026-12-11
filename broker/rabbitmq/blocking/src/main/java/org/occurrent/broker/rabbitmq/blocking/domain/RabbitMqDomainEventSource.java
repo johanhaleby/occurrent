@@ -401,7 +401,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         } catch (IOException e) {
             throw new RabbitMqSourceException("Failed to declare topology for queue \"" + queue + "\"", e);
         }
-        worker.discardOnRecovery(consumeChannel);
+        worker.discardOnShutdown(consumeChannel);
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
@@ -461,7 +461,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 }
                 boolean shouldConsume = feed.hasProjection() && readyForLiveDelivery;
                 // Before anything here can throw, so a cancel that keeps failing never stops a held delivery's retries.
-                // Not while the channel is down, since the recovery drops what it held. A delivery whose
+                // Not while the channel is down, since its shutdown drops what it held. A delivery whose
                 // acknowledgement failed is held as UNCERTAIN, which the worker never tries again, whenever this runs.
                 if (consumeChannel.isOpen()) {
                     worker.retryHeld();
@@ -575,7 +575,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // reports it then. An interrupt is passed on to the thread. Not rethrown, since rethrowing would only end the
     // worker thread.
     // Returns how the delivery was settled, see RabbitMqDeliveryWorker.Attempt. One that failed here is not, so the
-    // deliveries after it keep waiting until a recovery drops them or a stop closes the channel. One whose
+    // deliveries after it keep waiting until the shutdown of their channel drops them or a stop closes it. One whose
     // acknowledgement failed on a recovering connection is UNCERTAIN, since the broker has either taken it or sends it
     // again, and trying it again would run the projection a second time and could acknowledge the same tag twice.
     private Settlement handleDeliveryOrStop(Delivery delivery) {

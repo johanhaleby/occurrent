@@ -43,7 +43,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * Removing a recovery listener is one shutdown step among the others, so its failure must not skip the steps after
+ * Removing a listener is one shutdown step among the others, so its failure must not skip the steps after
  * it. Skipping the consumer cancel and the wait for the worker lets a handler that is still running acknowledge on a
  * channel that is already closed, and RabbitMQ then delivers the message it handled a second time.
  */
@@ -59,11 +59,11 @@ class RabbitMqCloudEventSourceShutdownStepFailureTest {
             null, Duration.ofSeconds(5));
 
     @Test
-    void close_still_cancels_the_consumer_and_waits_for_a_running_handler_when_removing_the_workers_recovery_listener_throws() throws Exception {
+    void close_still_cancels_the_consumer_and_waits_for_a_running_handler_when_removing_the_workers_shutdown_listener_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("channel closed");
         RabbitMqDeliveryWorker worker = field("worker", RabbitMqDeliveryWorker.class);
-        worker.discardOnRecovery(channel);
-        doThrow(removalFailure).when((Recoverable) channel).removeRecoveryListener(any());
+        worker.discardOnShutdown(channel);
+        doThrow(removalFailure).when(channel).removeShutdownListener(any());
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);
         AtomicBoolean handlerFinished = new AtomicBoolean();
         CountDownLatch handlerStarted = new CountDownLatch(1);

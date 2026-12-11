@@ -18,7 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
-import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator;
@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.then;
 import static org.mockito.Mockito.doThrow;
@@ -42,61 +43,61 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.withSettings;
 
-@DisplayName("RabbitMqDeliveryWorkerRecoveryListener")
+@DisplayName("RabbitMqDeliveryWorkerShutdownListener")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
-class RabbitMqDeliveryWorkerRecoveryListenerTest {
+class RabbitMqDeliveryWorkerShutdownListenerTest {
 
     @Nested
-    @DisplayName("when the channel can recover")
-    class When_the_channel_can_recover {
+    @DisplayName("when the channel is any channel")
+    class When_the_channel_is_any_channel {
 
         @Test
-        void discardOnRecovery_adds_exactly_one_recovery_listener() {
+        void discardOnShutdown_adds_exactly_one_recovery_listener() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
+            Channel channel = channel();
 
             // When
-            worker.discardOnRecovery(channel);
+            worker.discardOnShutdown(channel);
 
             // Then
-            then(recoverable(channel)).should(times(1)).addRecoveryListener(any());
+            then(channel).should(times(1)).addShutdownListener(any());
         }
 
         @Test
         void the_listener_stays_on_the_channel_until_the_worker_stops() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
+            Channel channel = channel();
 
             // When
-            worker.discardOnRecovery(channel);
+            worker.discardOnShutdown(channel);
 
             // Then
-            then(recoverable(channel)).should(never()).removeRecoveryListener(any());
+            then(channel).should(never()).removeShutdownListener(any());
         }
 
         @Test
         void stopAcceptingWork_removes_the_very_listener_it_added_once() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
-            worker.discardOnRecovery(channel);
-            RecoveryListener added = addedListener(channel);
+            Channel channel = channel();
+            worker.discardOnShutdown(channel);
+            ShutdownListener added = addedListener(channel);
 
             // When
             worker.stopAcceptingWork();
 
             // Then
-            then(recoverable(channel)).should(times(1)).removeRecoveryListener(added);
+            then(channel).should(times(1)).removeShutdownListener(added);
         }
 
         @Test
         void stopping_again_does_not_remove_the_listener_a_second_time() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
-            worker.discardOnRecovery(channel);
+            Channel channel = channel();
+            worker.discardOnShutdown(channel);
             worker.stopAcceptingWork();
 
             // When
@@ -104,85 +105,85 @@ class RabbitMqDeliveryWorkerRecoveryListenerTest {
             worker.stop(Duration.ofSeconds(1));
 
             // Then
-            then(recoverable(channel)).should(times(1)).removeRecoveryListener(any());
+            then(channel).should(times(1)).removeShutdownListener(any());
         }
 
         @Test
         void stop_removes_the_very_listener_it_added_once() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
-            worker.discardOnRecovery(channel);
-            RecoveryListener added = addedListener(channel);
+            Channel channel = channel();
+            worker.discardOnShutdown(channel);
+            ShutdownListener added = addedListener(channel);
 
             // When
             worker.stop(Duration.ofSeconds(1));
 
             // Then
-            then(recoverable(channel)).should(times(1)).removeRecoveryListener(added);
+            then(channel).should(times(1)).removeShutdownListener(added);
         }
 
         @Test
-        void discardOnRecovery_after_the_worker_stopped_adds_no_listener() {
+        void discardOnShutdown_after_the_worker_stopped_adds_no_listener() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
+            Channel channel = channel();
             worker.stopAcceptingWork();
 
             // When
-            worker.discardOnRecovery(channel);
+            worker.discardOnShutdown(channel);
 
             // Then
-            then(recoverable(channel)).should(never()).addRecoveryListener(any());
+            then(channel).should(never()).addShutdownListener(any());
         }
 
         @Test
         void stop_removes_the_listener_of_each_channel_the_worker_was_given() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel first = recoverableChannel();
-            Channel second = recoverableChannel();
-            worker.discardOnRecovery(first);
-            worker.discardOnRecovery(second);
-            RecoveryListener addedToFirst = addedListener(first);
-            RecoveryListener addedToSecond = addedListener(second);
+            Channel first = channel();
+            Channel second = channel();
+            worker.discardOnShutdown(first);
+            worker.discardOnShutdown(second);
+            ShutdownListener addedToFirst = addedListener(first);
+            ShutdownListener addedToSecond = addedListener(second);
 
             // When
             worker.stop(Duration.ofSeconds(1));
 
             // Then
-            then(recoverable(first)).should(times(1)).removeRecoveryListener(addedToFirst);
-            then(recoverable(second)).should(times(1)).removeRecoveryListener(addedToSecond);
+            then(first).should(times(1)).removeShutdownListener(addedToFirst);
+            then(second).should(times(1)).removeShutdownListener(addedToSecond);
         }
 
         @Test
         void stopAcceptingWork_still_removes_the_second_listener_when_removing_the_first_throws() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel first = recoverableChannel();
-            Channel second = recoverableChannel();
-            worker.discardOnRecovery(first);
-            worker.discardOnRecovery(second);
-            RecoveryListener addedToSecond = addedListener(second);
-            doThrow(new IllegalStateException("channel closed")).when(recoverable(first)).removeRecoveryListener(any());
+            Channel first = channel();
+            Channel second = channel();
+            worker.discardOnShutdown(first);
+            worker.discardOnShutdown(second);
+            ShutdownListener addedToSecond = addedListener(second);
+            doThrow(new IllegalStateException("channel closed")).when(first).removeShutdownListener(any());
 
             // When
             catchThrowable(worker::stopAcceptingWork);
 
             // Then
-            then(recoverable(second)).should(times(1)).removeRecoveryListener(addedToSecond);
+            then(second).should(times(1)).removeShutdownListener(addedToSecond);
         }
 
         @Test
         void stopAcceptingWork_throws_the_failure_of_the_removal_that_failed() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel first = recoverableChannel();
-            Channel second = recoverableChannel();
-            worker.discardOnRecovery(first);
-            worker.discardOnRecovery(second);
+            Channel first = channel();
+            Channel second = channel();
+            worker.discardOnShutdown(first);
+            worker.discardOnShutdown(second);
             IllegalStateException failure = new IllegalStateException("channel closed");
-            doThrow(failure).when(recoverable(first)).removeRecoveryListener(any());
+            doThrow(failure).when(first).removeShutdownListener(any());
 
             // When
             Throwable thrown = catchThrowable(worker::stopAcceptingWork);
@@ -195,10 +196,10 @@ class RabbitMqDeliveryWorkerRecoveryListenerTest {
         void stop_still_waits_for_a_running_delivery_when_removing_a_listener_throws_and_then_throws_that_failure() throws Exception {
             // Given
             RabbitMqDeliveryWorker worker = worker();
-            Channel channel = recoverableChannel();
-            worker.discardOnRecovery(channel);
+            Channel channel = channel();
+            worker.discardOnShutdown(channel);
             IllegalStateException failure = new IllegalStateException("channel closed");
-            doThrow(failure).when(recoverable(channel)).removeRecoveryListener(any());
+            doThrow(failure).when(channel).removeShutdownListener(any());
             CountDownLatch started = new CountDownLatch(1);
             AtomicBoolean finished = new AtomicBoolean();
             worker.submit(1L, () -> {
@@ -222,28 +223,86 @@ class RabbitMqDeliveryWorkerRecoveryListenerTest {
     }
 
     @Nested
+    @DisplayName("when the channel can also recover")
+    class When_the_channel_can_also_recover {
+
+        @Test
+        void discardOnShutdown_adds_a_shutdown_listener_and_no_recovery_listener() {
+            // Given
+            RabbitMqDeliveryWorker worker = worker();
+            Channel channel = recoverableChannel();
+
+            // When
+            worker.discardOnShutdown(channel);
+
+            // Then
+            assertAll(
+                    () -> then(channel).should(times(1)).addShutdownListener(any()),
+                    () -> then(recoverable(channel)).should(never()).addRecoveryListener(any())
+            );
+        }
+
+        @Test
+        void stop_removes_the_shutdown_listener_and_touches_no_recovery_listener() {
+            // Given
+            RabbitMqDeliveryWorker worker = worker();
+            Channel channel = recoverableChannel();
+            worker.discardOnShutdown(channel);
+            ShutdownListener added = addedListener(channel);
+
+            // When
+            worker.stop(Duration.ofSeconds(1));
+
+            // Then
+            assertAll(
+                    () -> then(channel).should(times(1)).removeShutdownListener(added),
+                    () -> then(recoverable(channel)).should(never()).removeRecoveryListener(any())
+            );
+        }
+    }
+
+    @Nested
     @DisplayName("when the channel cannot recover")
     class When_the_channel_cannot_recover {
 
         @Test
-        void discardOnRecovery_adds_nothing_and_stop_still_completes() {
+        void discardOnShutdown_adds_a_shutdown_listener_all_the_same() {
             // Given
             RabbitMqDeliveryWorker worker = worker();
             Channel channel = mock(Channel.class);
 
             // When
-            Throwable thrown = catchThrowable(() -> {
-                worker.discardOnRecovery(channel);
-                worker.stop(Duration.ofSeconds(1));
-            });
+            worker.discardOnShutdown(channel);
 
             // Then
-            assertThat(thrown).isNull();
+            then(channel).should(times(1)).addShutdownListener(any());
+        }
+
+        @Test
+        void stop_removes_that_listener_and_completes() {
+            // Given
+            RabbitMqDeliveryWorker worker = worker();
+            Channel channel = mock(Channel.class);
+            worker.discardOnShutdown(channel);
+            ShutdownListener added = addedListener(channel);
+
+            // When
+            Throwable thrown = catchThrowable(() -> worker.stop(Duration.ofSeconds(1)));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrown).isNull(),
+                    () -> then(channel).should(times(1)).removeShutdownListener(added)
+            );
         }
     }
 
     private static RabbitMqDeliveryWorker worker() {
-        return new RabbitMqDeliveryWorker("recovery-listener-test", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerRecoveryListenerTest.class));
+        return new RabbitMqDeliveryWorker("shutdown-listener-test", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerShutdownListenerTest.class));
+    }
+
+    private static Channel channel() {
+        return mock(Channel.class);
     }
 
     private static Channel recoverableChannel() {
@@ -254,9 +313,9 @@ class RabbitMqDeliveryWorkerRecoveryListenerTest {
         return (Recoverable) channel;
     }
 
-    private static RecoveryListener addedListener(Channel channel) {
-        ArgumentCaptor<RecoveryListener> captor = ArgumentCaptor.forClass(RecoveryListener.class);
-        then(recoverable(channel)).should().addRecoveryListener(captor.capture());
+    private static ShutdownListener addedListener(Channel channel) {
+        ArgumentCaptor<ShutdownListener> captor = ArgumentCaptor.forClass(ShutdownListener.class);
+        then(channel).should().addShutdownListener(captor.capture());
         return captor.getValue();
     }
 }

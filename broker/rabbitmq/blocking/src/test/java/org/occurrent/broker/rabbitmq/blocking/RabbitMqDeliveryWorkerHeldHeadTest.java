@@ -21,7 +21,8 @@ import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
-import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -195,15 +196,16 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     }
 
     @Test
-    void a_recovery_drops_the_held_head_and_those_behind_it_from_the_replaced_channel_and_restores_idle() throws Exception {
+    void a_shutdown_drops_the_held_head_and_those_behind_it_from_the_closed_channel_and_restores_idle() throws Exception {
         AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
-        RecoveryAwareChannelN replacement = mock(RecoveryAwareChannelN.class);
-        when(channel.getDelegate()).thenReturn(replacement);
-        // The dead channel issued tags 1 to 3, so the replacement numbers its deliveries from 4
-        when(replacement.getActiveDeliveryTagOffset()).thenReturn(3L);
-        worker.discardOnRecovery(channel);
-        ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
-        verify(channel).addRecoveryListener(recoveryListener.capture());
+        RecoveryAwareChannelN closed = mock(RecoveryAwareChannelN.class);
+        when(channel.getDelegate()).thenReturn(closed);
+        // The closed channel issued tags 1 to 3, so the channel replacing it numbers its deliveries from 4
+        when(closed.getActiveDeliveryTagOffset()).thenReturn(0L);
+        when(closed.getMaxSeenDeliveryTag()).thenReturn(3L);
+        worker.discardOnShutdown(channel);
+        ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
+        verify(channel).addShutdownListener(shutdownListener.capture());
         List<String> attempted = new CopyOnWriteArrayList<>();
         worker.submit(delivery(1), d -> {
             attempted.add("held-from-the-dead-channel");
@@ -216,7 +218,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
         await().atMost(TIMEOUT).until(() -> attempted.size() == 1);
         assertThat(worker.isIdle()).isFalse();
 
-        recoveryListener.getValue().handleRecoveryStarted(channel);
+        shutdownListener.getValue().shutdownCompleted(mock(ShutdownSignalException.class));
         worker.submit(delivery(3), d -> {
             attempted.add("late-from-the-dead-channel");
             return SETTLED;
