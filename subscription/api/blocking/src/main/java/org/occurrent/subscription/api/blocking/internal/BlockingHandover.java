@@ -396,7 +396,7 @@ public final class BlockingHandover<T, K> {
     // thread that makes the ask in front of it ready, whichever takes the lock first. The same bound as the
     // LIFECYCLE_WAIT of the catch-up subscription models
     static final Duration ASK_WAIT = Duration.ofSeconds(10);
-    // Guarded by lock. How many asks giveUpAsksHeldUpPastTheirWaitUnderLock(..) has looked at, for the test that counts
+    // Guarded by lock. How many asks lookAtAsksHeldUpUnderLock(..) has looked at, for the test that counts
     // them.
     private long asksLookedAtForTheirWait = 0;
     // How many times stopIfNotCatchingUp() has been called. Written under lock and read outside it by the keepReplaying()
@@ -1730,9 +1730,16 @@ public final class BlockingHandover<T, K> {
             if (askedByOwnCode == null) {
                 askedByOwnCode = new AskedCatchUp<>();
             }
+            // Later than every ask in the queue, even within one tick of the clock, so the asks are in the order of
+            // askedAt with no two the same, see placeOfUnderLock(..)
+            List<Ask<T>> asks = askedByOwnCode.asks;
+            long askedAt = System.nanoTime();
+            if (!asks.isEmpty() && askedAt - asks.get(asks.size() - 1).askedAt() <= 0) {
+                askedAt = asks.get(asks.size() - 1).askedAt() + 1;
+            }
             // Each ask answers keepReplaying() and a failure for itself
             Ask<T> ask = new Ask<>(source, kind, Thread.currentThread(), failureGenerationUnderLock(), stopsAsked,
-                    System.nanoTime());
+                    askedAt);
             askedByOwnCode.asks.add(ask);
             askedByOwnCode.notReady.add(ask);
         }
@@ -1836,35 +1843,40 @@ public final class BlockingHandover<T, K> {
         // Gives up the asks past their wait before the asks of this thread stop holding them up, so such an ask is given
         // up whether this thread or the one started for the queue takes the lock first
         giveUpAsksHeldUpPastTheirWaitUnderLock(asked);
+        // The first ask left not ready once this thread's asks are ready, the one every held-up ask is behind
+        Ask<T> firstLeftNotReady = null;
+        for (Ask<T> ask : asked.notReady) {
+            if (ask.askedBy() != current && eligibleUnderLock(ask)
+                && (firstLeftNotReady == null || ask.askedAt() - firstLeftNotReady.askedAt() < 0)) {
+                firstLeftNotReady = ask;
+            }
+        }
         boolean madeReady = false;
-        long firstMadeReadyAt = 0;
-        long lastMadeReadyAt = 0;
-        boolean leftNotReady = false;
-        long firstLeftNotReadyAt = 0;
+        Ask<T> firstHeldUp = null;
         Iterator<Ask<T>> notReady = asked.notReady.iterator();
         while (notReady.hasNext()) {
             Ask<T> ask = notReady.next();
-            long askedAt = ask.askedAt();
             if (ask.askedBy() == current) {
                 notReady.remove();
-                firstMadeReadyAt = !madeReady || askedAt - firstMadeReadyAt < 0 ? askedAt : firstMadeReadyAt;
-                lastMadeReadyAt = !madeReady || askedAt - lastMadeReadyAt > 0 ? askedAt : lastMadeReadyAt;
                 madeReady = true;
-            } else if (eligibleUnderLock(ask)) {
-                firstLeftNotReadyAt = !leftNotReady || askedAt - firstLeftNotReadyAt < 0 ? askedAt : firstLeftNotReadyAt;
-                leftNotReady = true;
+                if (firstLeftNotReady != null && ask.askedAt() - firstLeftNotReady.askedAt() > 0
+                    && (firstHeldUp == null || ask.askedAt() - firstHeldUp.askedAt() < 0)) {
+                    firstHeldUp = ask;
+                }
             }
         }
-        if (!leftNotReady) {
+        if (firstLeftNotReady == null) {
             // Only an ask not ready holds up the asks behind it
             asked.mayHoldUp = false;
-        } else if (madeReady && firstLeftNotReadyAt - lastMadeReadyAt <= 0) {
-            // An ask made ready may now be held up by an ask made before it, and is given up from its own deadline on
-            long deadline = firstMadeReadyAt + ASK_WAIT.toNanos();
-            if (!asked.mayHoldUp || deadline - asked.heldUpUntil < 0) {
-                asked.heldUpUntil = deadline;
-                asked.mayHoldUp = true;
-            }
+        } else if (asked.mayHoldUp && asked.heldUpUntil - ASK_WAIT.toNanos() - firstLeftNotReady.askedAt() < 0) {
+            // The ask whose deadline is kept is in front of every ask left not ready, so nothing holds it up any more,
+            // and the asks are looked at for the deadline of the first one still held up
+            lookAtAsksHeldUpUnderLock(asked);
+        } else if (firstHeldUp != null
+                   && (!asked.mayHoldUp || firstHeldUp.askedAt() + ASK_WAIT.toNanos() - asked.heldUpUntil < 0)) {
+            // Only an ask of this thread behind an ask left not ready starts to be held up here
+            asked.heldUpUntil = firstHeldUp.askedAt() + ASK_WAIT.toNanos();
+            asked.mayHoldUp = true;
         }
         if (madeReady) {
             lock.notifyAll();
@@ -2060,36 +2072,46 @@ public final class BlockingHandover<T, K> {
     // given up, and a refused ask holds up nothing. Returns the nanoseconds until the next held-up ask may be given up,
     // or 0 when no ready ask is held up.
     private long giveUpAsksHeldUpPastTheirWaitUnderLock(AskedCatchUp<T> asked) {
-        // The queue is looked at only once the earliest deadline kept has passed, so a call with no ask past its wait
-        // costs the same however long the queue is
+        // The queue is looked at only once the deadline kept has passed, so a call with no ask past its wait costs the
+        // same however long the queue is
         if (!asked.mayHoldUp) {
             return 0;
         }
+        long left = asked.heldUpUntil - System.nanoTime();
+        return left > 0 ? left : lookAtAsksHeldUpUnderLock(asked);
+    }
+
+    // Assumes lock is held. The asks held up are the ready ones behind the first eligible ask not ready, so the look
+    // starts there. It gives up the held-up asks past their wait, stops at the first one within it and keeps that
+    // ask's deadline, since every ask behind it was made later. A look costs the asks not ready, the asks given up and
+    // one more, however many ready asks are in front.
+    private long lookAtAsksHeldUpUnderLock(AskedCatchUp<T> asked) {
         long now = System.nanoTime();
-        long left = asked.heldUpUntil - now;
-        if (left > 0) {
-            return left;
-        }
-        left = 0;
-        int givenUp = 0;
-        boolean heldUp = false;
-        Iterator<Ask<T>> waiting = asked.asks.subList(asked.chosen, asked.asks.size()).iterator();
-        while (waiting.hasNext()) {
-            Ask<T> ask = waiting.next();
+        Ask<T> firstNotReady = null;
+        for (Ask<T> ask : asked.notReady) {
             asksLookedAtForTheirWait++;
-            if (!eligibleUnderLock(ask)) {
-                continue;
+            if (eligibleUnderLock(ask) && (firstNotReady == null || ask.askedAt() - firstNotReady.askedAt() < 0)) {
+                firstNotReady = ask;
             }
-            if (asked.notReady.contains(ask)) {
-                heldUp = true;
-            } else if (heldUp) {
-                long leftForAsk = ask.askedAt() + ASK_WAIT.toNanos() - now;
-                if (leftForAsk <= 0) {
-                    waiting.remove();
-                    givenUp++;
-                } else if (left == 0 || leftForAsk < left) {
-                    left = leftForAsk;
+        }
+        long left = 0;
+        int givenUp = 0;
+        if (firstNotReady != null) {
+            Iterator<Ask<T>> waiting = asked.asks.subList(placeOfUnderLock(asked, firstNotReady) + 1, asked.asks.size())
+                    .iterator();
+            while (waiting.hasNext()) {
+                Ask<T> ask = waiting.next();
+                asksLookedAtForTheirWait++;
+                if (!eligibleUnderLock(ask) || asked.notReady.contains(ask)) {
+                    continue;
                 }
+                long leftForAsk = ask.askedAt() + ASK_WAIT.toNanos() - now;
+                if (leftForAsk > 0) {
+                    left = leftForAsk;
+                    break;
+                }
+                waiting.remove();
+                givenUp++;
             }
         }
         asked.mayHoldUp = left != 0;
@@ -2101,6 +2123,22 @@ public final class BlockingHandover<T, K> {
                     + "Call catchUp or goLive again.", givenUp, describe(), ASK_WAIT.toMillis());
         }
         return left;
+    }
+
+    // Where an ask is in the queue, found by when it was made, since the asks are in the order of askedAt with no two
+    // the same, see askFromHandoverCode(..)
+    private static <T> int placeOfUnderLock(AskedCatchUp<T> asked, Ask<T> ask) {
+        int low = 0;
+        int high = asked.asks.size() - 1;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (asked.asks.get(middle).askedAt() - ask.askedAt() < 0) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
     }
 
     // Assumes lock is held. Drops the refused asks the run chose and answers whether no ask of the kind is left to take,
@@ -2196,6 +2234,10 @@ public final class BlockingHandover<T, K> {
             if (gaveUp) {
                 Thread current = Thread.currentThread();
                 gaveUpOwnAsks = asked.asks.removeIf(ask -> ask.askedBy() == current);
+                if (gaveUpOwnAsks && asked.mayHoldUp) {
+                    // The ask whose deadline is kept may be one of them
+                    lookAtAsksHeldUpUnderLock(asked);
+                }
                 asked.gaveUp = false;
                 asked.askedOn = null;
             } else if (left) {
@@ -2824,10 +2866,13 @@ public final class BlockingHandover<T, K> {
         // Guarded by lock. Set by the run on askedOn when it fails on an interrupted thread, and cleared by that run
         // once it has left its asks for the next thread.
         private boolean left;
-        // Guarded by lock. Whether a ready ask may be held up, and if so a deadline no later than the earliest one of
-        // the asks held up, see giveUpAsksHeldUpPastTheirWaitUnderLock(..). Only an ask made ready can start to be held
-        // up, see markAsksOfThisThreadReadyUnderLock(), since an ask is made at the back, the chosen asks are ready and a
-        // refusal is final. The asks are in the order of askedAt, so an ask made before another sits in front of it.
+        // Guarded by lock. Whether a ready ask is held up, and if so the deadline of the first one held up, the ready ask
+        // right behind the first eligible ask not ready, see lookAtAsksHeldUpUnderLock(..). Only an ask made ready can
+        // start to be held up, since an ask is made at the back, the chosen asks are ready and a refusal is final. An ask
+        // stops being held up when the asks in front of it are made ready, see markAsksOfThisThreadReadyUnderLock(), or
+        // when its thread gives it up, see letGoOfAnswered(..), and both look at the asks again. A stop or a failure
+        // refuses the asks made before it, and can leave an earlier deadline until the next look or readiness update
+        // sets it again. The asks are in the order of askedAt, so an ask made before another sits in front of it.
         private boolean mayHoldUp;
         private long heldUpUntil;
     }
