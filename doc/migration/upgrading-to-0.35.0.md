@@ -2572,7 +2572,9 @@ when the template's database factory reports a transaction in force, and no Spri
 factory. That's a template on a factory that `withSession` bound to a session, after you started a transaction on that
 session yourself. The store can't tell which transaction the read runs in, so it can't tell whether its token may be
 used outside that transaction. Build the store on a template whose factory isn't bound to a session, and start the
-transaction with a Spring transaction manager.
+transaction with a Spring transaction manager. On a template from `withSession`, an append reserves its positions, and
+`isConfirmed` reads, in a session the store opens itself, so aborting the transaction you started on that session
+doesn't roll the position counter back below the events the append committed.
 
 On every MongoDB store, a DCB `read`, `exists` or `count` in a transaction of yours throws `IllegalStateException` unless
 the transaction reads from the primary with read concern `snapshot`. Through a mongos it also needs write concern
