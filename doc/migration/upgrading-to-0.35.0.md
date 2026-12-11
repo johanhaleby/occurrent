@@ -2489,16 +2489,18 @@ that long the conditional check refuses its append, and the read reports no mark
 `DcbSnapshotInvalidException` when it resumes after saved ones.
 
 A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
-connection as well. The calls the store makes while it is open run like your own commands, with your `timeoutMS`, so
-a `timeoutMS` of 0 waits without limit for a connection.
+connection as well. The store's ordinary commands while it is open run with your `timeoutMS`, so a `timeoutMS` of 0
+waits without limit for a connection. The position reservation, `currentPosition()` and `isConfirmed` still wait for
+`markerVersionsCommitTimeout` when `timeoutMS` is 0, and the read-only check transactions always do.
 
 On a load-balanced deployment, set `maxPoolSize` above the number of connections your threads hold at once, counting
 open transactions and open cursors, plus one for each thread that calls the store while it holds one.
 
-The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position at or above every event the check
-could see, and at or below the event store's current position. 0.34.0 documented it as the position at the time the
-append failed. The MongoDB stores now read the position counter in the append's own session, so after a refusal inside
-your transaction it is at least the last position of the events that transaction appended.
+The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position taken while the append was
+refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own
+current position, so don't resume a read or subscription from it. 0.34.0 documented it as the position at the time the
+append failed. The MongoDB stores now report the last position the refused append reserved for itself, and they read
+nothing to produce it.
 
 A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
 On any deployment, a read whose events are behind its token can do this, for

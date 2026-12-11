@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,8 +59,8 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * The position that a refused conditional append reports is read in the append's own transaction, also when the store's own template is set not to join a transaction
- * (SessionSynchronization.NEVER), which would otherwise read through a connection checkout of its own.
+ * A refused conditional append reports the append's own last reserved position, and reads no position counter to do so, also when the store's own template is set not
+ * to join a transaction (SessionSynchronization.NEVER), where a read would check out a connection of its own.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -75,63 +76,93 @@ class SpringMongoEventStoreRefusedAppendPositionReadTest {
             ReplicaSetReadyMongoDBContainer.withDefaultVersion().withReuse(true);
 
     @Test
-    void reads_the_position_counter_inside_the_transaction_of_a_refused_conditional_append() {
+    void refused_conditional_append_reports_the_position_it_reserved_for_its_own_last_event() {
+        try (MongoClient client = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(client, "dcb-" + UUID.randomUUID());
+            SpringMongoEventStore store = eventStore(factory, new MongoTransactionManager(factory));
+            store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)));
+
+            Throwable refusal = catchThrowable(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1), taggedEventWithId("sold-once-more", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1)));
+            long positionAfterTheRefusedAppend = store.append(List.of(taggedEventWithId("sold-after", TICKET_SOLD, "concert:k2"))).lastSequencePosition() - 1;
+
+            assertThat(refusal).isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+            assertThat(((DcbAppendConditionNotFulfilledException) refusal).currentPosition()).isEqualTo(positionAfterTheRefusedAppend);
+        }
+    }
+
+    @Test
+    void refused_conditional_append_reads_no_position_counter_also_when_the_template_does_not_join_a_transaction() {
         List<BsonDocument> recorded = new CopyOnWriteArrayList<>();
-        CommandListener recorder = new CommandListener() {
-            @Override
-            public void commandStarted(CommandStartedEvent event) {
-                recorded.add(event.getCommand().clone());
-            }
-        };
-        MongoClientSettings settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl())).addCommandListener(recorder).build();
-        List<BsonDocument> commands;
-        try (MongoClient client = MongoClients.create(settings)) {
+        try (MongoClient client = MongoClients.create(recordingSettings(recorded))) {
             SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(client, "dcb-" + UUID.randomUUID());
             MongoTemplate template = new MongoTemplate(factory);
-            SpringMongoEventStore store = new SpringMongoEventStore(template, new EventStoreConfig.Builder()
-                    .eventStoreCollectionName(EVENTS)
-                    .transactionConfig(new MongoTransactionManager(factory))
-                    .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
-                    .eventStoreCapabilities(STREAM, DCB)
-                    .build());
+            SpringMongoEventStore store = new SpringMongoEventStore(template, config(new MongoTransactionManager(factory)));
             template.setSessionSynchronization(SessionSynchronization.NEVER);
             store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)));
             recorded.clear();
 
             assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1)))
                     .isInstanceOf(DcbAppendConditionNotFulfilledException.class);
-            commands = new ArrayList<>(recorded);
         }
 
-        String positions = DcbMarkerModel.positionCollectionName(EVENTS);
-        List<BsonDocument> positionReads = commands.stream().filter(command -> "find".equals(command.getFirstKey()) && positions.equals(command.getString("find").getValue())).toList();
-        assertThat(positionReads).as("the finds of the position collection issued by the refused append").isNotEmpty();
-        assertThat(positionReads).as("the finds of the position collection of the refused append, each of which must run in the append's transaction").allSatisfy(find -> assertThat(find.containsKey("txnNumber")).isTrue());
+        assertThat(commandsOn(recorded, "findAndModify")).as("the append reached its position reservation").isNotEmpty();
+        assertThat(commandsOn(recorded, "find")).as("the finds of the position collection issued by the refused append").isEmpty();
     }
 
     @Test
-    void refused_conditional_append_in_a_joined_transaction_reports_a_position_at_or_above_the_transactions_own_earlier_append() {
-        try (MongoClient client = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+    void refused_conditional_append_in_a_joined_transaction_reports_the_position_it_reserved_for_its_own_last_event_and_reads_no_position_counter() {
+        List<BsonDocument> recorded = new CopyOnWriteArrayList<>();
+        try (MongoClient client = MongoClients.create(recordingSettings(recorded))) {
             SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(client, "dcb-" + UUID.randomUUID());
             MongoTransactionManager transactionManager = new MongoTransactionManager(factory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
-            SpringMongoEventStore store = new SpringMongoEventStore(new MongoTemplate(factory), new EventStoreConfig.Builder()
-                    .eventStoreCollectionName(EVENTS)
-                    .transactionConfig(transactionManager)
-                    .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
-                    .eventStoreCapabilities(STREAM, DCB)
-                    .build());
+            SpringMongoEventStore store = eventStore(factory, transactionManager);
+            AtomicReference<Throwable> refusal = new AtomicReference<>();
+            AtomicReference<List<BsonDocument>> duringTheRefusedAppend = new AtomicReference<>();
 
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                 // A read first pins the transaction snapshot, since the first append reserves its position outside the transaction
                 store.exists(TICKETS_OF_K1);
-                long earlierAppend = store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1))).lastSequencePosition();
+                store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)));
+                recorded.clear();
 
-                Throwable refusal = catchThrowable(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1)));
-
-                assertThat(refusal).isInstanceOf(DcbAppendConditionNotFulfilledException.class);
-                assertThat(((DcbAppendConditionNotFulfilledException) refusal).currentPosition()).isGreaterThanOrEqualTo(earlierAppend);
+                refusal.set(catchThrowable(() -> store.append(List.of(taggedEventWithId("sold-again", TICKET_SOLD, CONCERT_K1), taggedEventWithId("sold-once-more", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(TICKETS_OF_K1))));
+                duringTheRefusedAppend.set(new ArrayList<>(recorded));
                 status.setRollbackOnly();
             });
+            long positionAfterTheRefusedAppend = store.append(List.of(taggedEventWithId("sold-after", TICKET_SOLD, "concert:k2"))).lastSequencePosition() - 1;
+
+            assertThat(refusal.get()).isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+            assertThat(((DcbAppendConditionNotFulfilledException) refusal.get()).currentPosition()).isEqualTo(positionAfterTheRefusedAppend);
+            assertThat(commandsOn(duringTheRefusedAppend.get(), "findAndModify")).as("the append reached its position reservation").isNotEmpty();
+            assertThat(commandsOn(duringTheRefusedAppend.get(), "find")).as("the finds of the position collection issued by the refused append").isEmpty();
         }
+    }
+
+    private static SpringMongoEventStore eventStore(SimpleMongoClientDatabaseFactory factory, MongoTransactionManager transactionManager) {
+        return new SpringMongoEventStore(new MongoTemplate(factory), config(transactionManager));
+    }
+
+    private static EventStoreConfig config(MongoTransactionManager transactionManager) {
+        return new EventStoreConfig.Builder()
+                .eventStoreCollectionName(EVENTS)
+                .transactionConfig(transactionManager)
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM, DCB)
+                .build();
+    }
+
+    private static MongoClientSettings recordingSettings(List<BsonDocument> recorded) {
+        CommandListener recorder = new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+                recorded.add(event.getCommand().clone());
+            }
+        };
+        return MongoClientSettings.builder().applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl())).addCommandListener(recorder).build();
+    }
+
+    private static List<BsonDocument> commandsOn(List<BsonDocument> recorded, String commandName) {
+        String positions = DcbMarkerModel.positionCollectionName(EVENTS);
+        return recorded.stream().filter(command -> commandName.equals(command.getFirstKey()) && positions.equals(command.getString(commandName).getValue())).toList();
     }
 }
