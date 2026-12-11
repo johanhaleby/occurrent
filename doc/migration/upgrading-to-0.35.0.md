@@ -5037,8 +5037,10 @@ starter wraps the catch-up in the competing consumer, which keeps working.
   in 0.34.0 the durable model's `start(true)` went on from the position it had read to.
 - When the live model's start throws, the catch-up throws what it threw and is left as the start found it. A catch-up
   that was stopped stays stopped, even when the live model runs after its start threw. Its replays stay parked and
-  no subscription is resumed. Call `start(..)` again. In 0.34.0 a live model that ran after its start threw kept the
-  catch-up started, though the parked replays stayed parked ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)).
+  no subscription is resumed. A replay that handed over to the live model while its start ran isn't taken back, so
+  that subscription keeps getting events though the catch-up is stopped. Call `start(..)` again. In 0.34.0 a live
+  model that ran after its start threw kept the catch-up started, though the parked replays stayed parked
+  ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)).
 - A `StartAt.dynamic(..)` function that a resume asks, and a `CatchupListener` of a replay that a resume runs again,
   run on that resume's thread. A `stop()` made from either throws `IllegalStateException` and changes nothing. A
   `start(..)` made from either returns at once and runs on a thread of its own, so it hasn't taken effect when it

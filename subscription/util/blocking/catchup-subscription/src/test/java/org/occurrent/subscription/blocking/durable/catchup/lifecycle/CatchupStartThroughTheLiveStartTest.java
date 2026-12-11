@@ -144,12 +144,15 @@ class CatchupStartThroughTheLiveStartTest {
         live.isRunningFailure = liveStartFailure;
 
         // When a start(true) is made
+        int isRunningReadsBefore = live.isRunningReads.get();
         Throwable thrown = catchThrowable(() -> model.start(true));
+        int isRunningReadsByTheStart = live.isRunningReads.get() - isRunningReadsBefore;
         live.isRunningFailure = null;
 
-        // Then it throws that failure as it is, without it added to itself, and resumes nothing
+        // Then it throws that failure as it is, without it added to itself, reads no state from the live delegate, and resumes nothing
         assertThat(thrown).as("what the start threw").isSameAs(liveStartFailure);
         assertThat(thrown.getSuppressed()).as("the failures added to the live start's failure").isEmpty();
+        assertThat(isRunningReadsByTheStart).as("the reads of the live delegate's state by the failing start").isZero();
         assertXStaysPausedBeneath();
     }
 

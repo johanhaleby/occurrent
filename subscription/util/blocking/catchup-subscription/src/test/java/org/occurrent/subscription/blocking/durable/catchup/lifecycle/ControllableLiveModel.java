@@ -70,6 +70,8 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     final AtomicInteger shutdowns = new AtomicInteger();
     // Calls of start(true), the start that resumes, which a catch-up model must never make
     final AtomicInteger resumingStarts = new AtomicInteger();
+    // Calls of isRunning(), the read of the live delegate's state, counted whether it answers or throws
+    final AtomicInteger isRunningReads = new AtomicInteger();
     // How often each id was opened, by a subscribe or by a resume that started it
     final Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
 
@@ -161,6 +163,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public boolean isRunning() {
+        isRunningReads.incrementAndGet();
         RuntimeException failure = isRunningFailure;
         if (failure != null) {
             throw failure;

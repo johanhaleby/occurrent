@@ -32,6 +32,14 @@ import java.util.Optional;
  * doesn't. A model that resumes anything of its own on start, such as a competing consumer that takes back a lease,
  * can't implement it.
  * <p>
+ * The model's {@code start(false)} must not call the catch-up subscription model that wraps it, such as its
+ * {@code start(..)} or {@code stop()}. When such a call and the {@code start(false)} both throw, the catch-up can be
+ * left replaying history for new subscriptions though neither start succeeded.
+ * <p>
+ * When {@code start(false)} throws after it started the model, a catch-up that was stopped before the start stays
+ * stopped. A replay that handed over to this model while {@code start(false)} ran isn't taken back, so that
+ * subscription keeps getting events though the catch-up reports itself stopped.
+ * <p>
  * A catch-up subscription model refuses to start, and so does a resume that would start it, when the model it wraps
  * doesn't implement this. Find it with {@link #findIn(SubscriptionModelCapability)}.
  */

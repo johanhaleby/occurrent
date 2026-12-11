@@ -161,7 +161,8 @@ Four more rows decide what a failure means:
 * A `start(..)` whose wrapped model's start throws puts the model back as the call found it, unless another start or
   stop came since, and the caller gets the wrapped model's exception. A model that was stopped stays stopped, even
   when the wrapped model runs after its start threw. Its replays stay parked, none of its subscriptions is resumed,
-  and a later `start(..)` starts it.
+  and a later `start(..)` starts it. A replay that handed over to the wrapped model while its start ran isn't taken
+  back, so that subscription keeps getting events though the model is stopped.
 * A `resumeSubscription(X)` on a stopped model starts the model first. When the wrapped model throws before it
   started, nothing changes. When it throws after it started, the model runs, X stays as it was, and the caller gets
   the exception.
