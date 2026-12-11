@@ -500,11 +500,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
             AbstractCatchupSubscriptionModel.GateStart gateStart = anyCatchupModel().startTheGate(this, gate, shutdownsBegunBefore);
-            Throwable gateFailure = gateStart.failure();
-            if (gateFailure != null) {
-                // Each child that was stopped stops again, unless the gate runs or a resume of the delegate came in the meantime
-                attempts.forEach((model, attempt) -> model.undoStart(attempt, gateStart.runsAfter(), gateFailure));
-            }
+            attempts.forEach((model, attempt) -> model.undoStart(attempt, gateStart));
             // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
             // after it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after
             // it either. A stopReplay() of a child made there leaves the delegate running, and the resumes go on. A
@@ -514,7 +510,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 return;
             }
             if (resumeSubscriptionsAutomatically) {
-                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweTheParkedReplays(startResumes, model));
+                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweOnceTheGateRuns(startResumes, model));
             }
             startResumes.turnEnds(call, shutdownsBegunBefore);
             gateStart.throwIfFailed();

@@ -1,0 +1,173 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.blocking.durable.catchup;
+
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+
+import java.net.URI;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A {@code start(true)} on a stopped model lists what the live delegate holds paused, starts the live delegate's gate
+ * and resumes what it owes after its turn. A subscribe on another thread doesn't wait for the turn, so it can reach the
+ * stopped live delegate between the listing and the gate, and the in-memory model holds it paused, so the start must
+ * resume it all the same. A {@code stopReplay()} leaves the live delegate running, so a later start that throws, from
+ * its listing or from its gate that ran before and still runs after, must leave the replay stop as it was and a
+ * historical subscription made after it must replay nothing.
+ */
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class StreamCatchupStartRaceAndFailedStartTest {
+
+    private InMemorySubscriptionModel inMemory;
+    private HookedSubscriptionModel wrapped;
+    private InMemoryEventStore eventStore;
+    private StreamCatchupSubscriptionModel model;
+    private final List<String> deliveredToTheNewSubscription = new CopyOnWriteArrayList<>();
+    private final List<String> deliveredToTheLateSubscription = new CopyOnWriteArrayList<>();
+
+    @BeforeEach
+    void create_a_model_over_a_wrapped_model() {
+        inMemory = new InMemorySubscriptionModel();
+        wrapped = new HookedSubscriptionModel(inMemory);
+        eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
+        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
+    }
+
+    @AfterEach
+    void shut_down() {
+        try {
+            model.shutdown();
+        } finally {
+            inMemory.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(40)
+    void a_live_subscribe_on_another_thread_that_reaches_the_stopped_wrapped_model_between_the_listing_and_the_gate_gets_the_events_written_once_the_start_returns() throws Exception {
+        // Given
+        model.stop();
+        assertThat(model.stopped).as("whether the model is stopped before the start").isTrue();
+        CountDownLatch subscribeMayRun = new CountDownLatch(1);
+        CountDownLatch subscribeReturned = new CountDownLatch(1);
+        AtomicReference<@Nullable Throwable> subscribeThrew = new AtomicReference<>();
+        Thread subscriber = new Thread(() -> {
+            try {
+                HookedSubscriptionModel.awaitLatch(subscribeMayRun);
+                model.subscribe("new", null, StartAt.now(), event -> deliveredToTheNewSubscription.add(event.getId()));
+            } catch (Throwable e) {
+                subscribeThrew.set(e);
+            } finally {
+                subscribeReturned.countDown();
+            }
+        }, "subscribe-during-a-start");
+        subscriber.setDaemon(true);
+        subscriber.start();
+        // The gate is started after the start listed what is held paused, so the subscribe falls between the two
+        wrapped.beforeStart = () -> {
+            subscribeMayRun.countDown();
+            HookedSubscriptionModel.awaitLatch(subscribeReturned);
+        };
+
+        // When
+        model.start(true);
+
+        // Then
+        assertThat(subscribeThrew.get()).as("what the subscribe made while the start was between its listing and its gate threw").isNull();
+        assertThat(subscribeReturned.getCount()).as("whether the subscribe returned before the start did").isZero();
+        String written = write();
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(deliveredToTheNewSubscription).as("the events the subscription made during the start got once the start returned").containsExactly(written));
+    }
+
+    @Test
+    @Timeout(40)
+    void a_start_whose_listing_of_the_paused_subscriptions_throws_after_a_stop_replay_leaves_the_replay_stopped_so_a_historical_subscription_replays_nothing() {
+        // Given
+        model.subscribe("existing", null, StartAt.now(), event -> {
+        });
+        write();
+        model.stopReplay();
+        wrapped.beforeIsPaused = id -> {
+            throw new IllegalStateException("isPaused refused");
+        };
+
+        // When
+        assertThatThrownBy(() -> model.start(true)).as("what the start threw when its listing of the paused subscriptions threw").hasMessageContaining("isPaused refused");
+
+        // Then
+        wrapped.beforeIsPaused = id -> {
+        };
+        model.subscribe("late", null, StartAtTime.beginningOfTime(), event -> deliveredToTheLateSubscription.add(event.getId()));
+        assertThatTheHistoricalSubscriptionGetsNothing();
+    }
+
+    @Test
+    @Timeout(40)
+    void a_start_whose_gate_throws_while_it_ran_before_and_still_runs_after_a_stop_replay_leaves_the_replay_stopped_so_a_historical_subscription_replays_nothing() {
+        // Given
+        model.subscribe("existing", null, StartAt.now(), event -> {
+        });
+        write();
+        model.stopReplay();
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs before the start, which a stopReplay() leaves running").isTrue();
+        wrapped.beforeStart = () -> {
+            throw new IllegalStateException("gate refused");
+        };
+
+        // When
+        assertThatThrownBy(() -> model.start(true)).as("what the start threw when its gate threw").hasMessageContaining("gate refused");
+
+        // Then
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start threw").isTrue();
+        wrapped.beforeStart = () -> {
+        };
+        model.subscribe("late", null, StartAtTime.beginningOfTime(), event -> deliveredToTheLateSubscription.add(event.getId()));
+        assertThatTheHistoricalSubscriptionGetsNothing();
+    }
+
+    private void assertThatTheHistoricalSubscriptionGetsNothing() {
+        await().during(Duration.ofSeconds(1)).atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(deliveredToTheLateSubscription).as("the events the historical subscription got while the replay is stopped").isEmpty());
+    }
+
+    private String write() {
+        CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build();
+        eventStore.write(UUID.randomUUID().toString(), List.of(event));
+        return event.getId();
+    }
+}

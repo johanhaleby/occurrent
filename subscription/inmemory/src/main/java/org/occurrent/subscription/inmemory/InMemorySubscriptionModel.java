@@ -303,14 +303,16 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return Set.copyOf(subscriptions.keySet());
     }
 
+    // Synchronized like subscribe, and so are start and startGateOnly, so a subscribe made while the model stops or
+    // starts is paused by the stop or resumed by a start(true), and never misses both
     @Override
-    public void stop() {
+    public synchronized void stop() {
         running = false;
         subscriptions.values().forEach(subscription -> pausedSubscriptions.put(subscription.id(), true));
     }
 
     @Override
-    public void start(boolean resumeSubscriptionsAutomatically) {
+    public synchronized void start(boolean resumeSubscriptionsAutomatically) {
         running = true;
         if (resumeSubscriptionsAutomatically) {
             pausedSubscriptions.clear();
@@ -321,7 +323,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * Marks the model started and resumes nothing, also in a subclass that overrides {@link #start(boolean)}.
      */
     @Override
-    public void startGateOnly() {
+    public synchronized void startGateOnly() {
         running = true;
     }
 
