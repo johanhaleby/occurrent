@@ -41,6 +41,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -685,6 +686,62 @@ class BlockingHandoverAskOrderTest {
         assertThat(foldedByT).as("what T folded, the history of the held catch-up and nothing from the go-live").containsExactly("H1");
         assertThat(held.replays).as("replays of the history of the held catch-up").hasValue(1);
         assertThat(running.replays).as("replays of the history of the catch-up whose marker said caught up").hasValue(0);
+    }
+
+    // A fold of A asks a catch-up and does not return. Another fold asks 500000 catch-ups behind it and does not return
+    // either, and once ASK_WAIT has passed it returns, which makes the whole burst ready and past its wait at once. The
+    // burst is given up in one pass, so the time it takes stays far under what moving the asks behind each one given up
+    // would cost.
+    @Test
+    void a_burst_of_ready_asks_all_past_their_wait_behind_an_ask_not_ready_is_given_up_in_linear_time() {
+        // Given
+        int burst = 500_000;
+        History front = new History("H1");
+        CountDownLatch frontAsked = new CountDownLatch(1);
+        onFoldOfA.put("ask-front-catch-up", () -> {
+            t.catchUp(front);
+            frontAsked.countDown();
+            await(releaseHeldFold, 90);
+        });
+        History source = new History("B1");
+        CountDownLatch burstAsked = new CountDownLatch(1);
+        CountDownLatch returnBurstFold = new CountDownLatch(1);
+        releasedAfterTheTest.add(returnBurstFold);
+        onFoldOfA.put("ask-burst", () -> {
+            for (int i = 0; i < burst; i++) {
+                t.catchUp(source);
+            }
+            burstAsked.countDown();
+            await(returnBurstFold, 90);
+        });
+        feed(a, "ask-front-catch-up");
+        await(frontAsked, 5);
+        FutureTask<Void> askingBurst = feed(a, "ask-burst");
+        await(burstAsked, 30);
+        runnersOfT.awaitEachWaitingOrEnded();
+        letTimePassUntil(System.nanoTime() + BlockingHandover.ASK_WAIT.toNanos() + Duration.ofMillis(1500).toNanos());
+
+        // When
+        long released = System.nanoTime();
+        returnBurstFold.countDown();
+        while (loggedGivenUp().isEmpty() && System.nanoTime() - released < Duration.ofSeconds(30).toNanos()) {
+            LockSupport.parkNanos(Duration.ofMillis(1).toNanos());
+        }
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - released);
+
+        // Then
+        assertThat(loggedGivenUp()).as("ERROR events saying asks were given up").hasSize(1);
+        assertThat(loggedGivenUp().get(0).getFormattedMessage()).as("the ERROR event").startsWith(burst + " catch-up or go-live calls");
+        assertThat(elapsed).as("time to give up " + burst + " ready asks past their wait in one pass, moving each ask behind them once and not once per ask given up")
+                .isLessThan(Duration.ofSeconds(2));
+        assertThat(askingBurst).as("A's fold that asked the burst").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(foldedByT).as("what T folded while the front ask is not ready").isEmpty();
+    }
+
+    private List<ILoggingEvent> loggedGivenUp() {
+        return logged.list.stream()
+                .filter(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("are given up"))
+                .toList();
     }
 
     // The run a stop ended is held after its catch-up returned and before it lets go of its asks, while a fold on

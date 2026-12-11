@@ -2159,7 +2159,7 @@ public final class BlockingHandover<T, K> {
     // Assumes lock is held. The asks held up are the ready ones behind the first eligible ask not ready, so the look
     // starts there. It gives up the held-up asks past their wait, stops at the first one within it and keeps that
     // ask's deadline, since every ask behind it was made later. A look costs the asks not ready, the asks given up and
-    // one more, however many ready asks are in front.
+    // one more, however many ready asks are in front, and moves the asks behind the last one given up once.
     private long lookAtAsksHeldUpUnderLock(AskedCatchUp<T> asked) {
         long now = System.nanoTime();
         Ask<T> firstNotReady = null;
@@ -2172,12 +2172,16 @@ public final class BlockingHandover<T, K> {
         long left = 0;
         int givenUp = 0;
         if (firstNotReady != null) {
-            Iterator<Ask<T>> waiting = asked.asks.subList(placeOfUnderLock(asked, firstNotReady) + 1, asked.asks.size())
-                    .iterator();
-            while (waiting.hasNext()) {
-                Ask<T> ask = waiting.next();
+            // Kept asks move up over the given-up ones and the gap is cut out once, so no ask moves twice
+            List<Ask<T>> asks = asked.asks;
+            int size = asks.size();
+            int next = placeOfUnderLock(asked, firstNotReady) + 1;
+            int kept = next;
+            for (; next < size; next++) {
+                Ask<T> ask = asks.get(next);
                 asksLookedAtForTheirWait++;
                 if (!eligibleUnderLock(ask) || asked.notReady.contains(ask)) {
+                    asks.set(kept++, ask);
                     continue;
                 }
                 long leftForAsk = ask.askedAt() + ASK_WAIT.toNanos() - now;
@@ -2185,8 +2189,10 @@ public final class BlockingHandover<T, K> {
                     left = leftForAsk;
                     break;
                 }
-                waiting.remove();
                 givenUp++;
+            }
+            if (givenUp > 0) {
+                asks.subList(kept, next).clear();
             }
         }
         asked.mayHoldUp = left != 0;
@@ -2230,14 +2236,20 @@ public final class BlockingHandover<T, K> {
     // and a refused ask never runs, whether its code has returned or not. Only after them, since chosen and answered
     // count asks from the first.
     private void dropRefusedAsksUnderLock(AskedCatchUp<T> asked) {
-        Iterator<Ask<T>> waiting = asked.asks.subList(asked.chosen, asked.asks.size()).iterator();
-        while (waiting.hasNext()) {
-            Ask<T> ask = waiting.next();
-            if (!eligibleUnderLock(ask)) {
-                waiting.remove();
+        List<Ask<T>> asks = asked.asks;
+        int size = asks.size();
+        int next = asked.chosen;
+        int kept = next;
+        for (; next < size; next++) {
+            Ask<T> ask = asks.get(next);
+            if (eligibleUnderLock(ask)) {
+                asks.set(kept++, ask);
+            } else {
                 asked.notReady.remove(ask);
             }
         }
+        // One cut, so no ask moves twice
+        asks.subList(kept, size).clear();
     }
 
     // Where an ask is decided against the stops and the failures decided, as it is taken off the queue. Drops every
@@ -2247,21 +2259,25 @@ public final class BlockingHandover<T, K> {
     // ask, otherwise only at the chosen ones, and the asks it answers are the chosen ones after it.
     private @Nullable Source<T> answerEligibleAsksUnderLock(AskedCatchUp<T> asked, AskKind kind, boolean takeReady) {
         asked.answered = 0;
-        int end = takeReady ? asked.asks.size() : asked.chosen;
+        List<Ask<T>> asks = asked.asks;
+        int end = takeReady ? asks.size() : asked.chosen;
         List<Source<T>> sources = new ArrayList<>();
-        while (asked.answered < end) {
-            Ask<T> ask = asked.asks.get(asked.answered);
+        // Answered asks move up over the refused ones and the gap is cut out once, so no ask moves twice
+        int next = 0;
+        while (next < end) {
+            Ask<T> ask = asks.get(next);
             if (!eligibleUnderLock(ask)) {
-                asked.asks.remove(asked.answered);
                 asked.notReady.remove(ask);
-                end--;
+                next++;
             } else if (!asked.notReady.contains(ask) && ask.kind() == kind) {
                 sources.add(new StopBound(ask));
-                asked.answered++;
+                asks.set(asked.answered++, ask);
+                next++;
             } else {
                 break;
             }
         }
+        asks.subList(asked.answered, next).clear();
         asked.chosen = asked.answered;
         if (sources.isEmpty()) {
             return null;
