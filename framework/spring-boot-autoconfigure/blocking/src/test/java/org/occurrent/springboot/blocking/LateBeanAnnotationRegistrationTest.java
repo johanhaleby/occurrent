@@ -636,16 +636,18 @@ class LateBeanAnnotationRegistrationTest {
     }
 
     // Under manual mode a start(id) made from inside another feed's fold counts the projection as live only once its
-    // replay has run.
+    // replay has run. The replay runs on a background thread, so the test waits for the live recording.
     @Test
     @Timeout(60)
     void a_manual_start_from_inside_a_fold_records_the_projection_live_only_after_its_replay() throws Exception {
         LIVE_FOLD_TRIGGERED.set(false);
         LATE_FEED_READS.set(0);
         AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        CountDownLatch recordedLive = new CountDownLatch(1);
         PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
         doAnswer(invocation -> {
             lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            recordedLive.countDown();
             return invocation.callRealMethod();
         }).when(status).recordLive("drain-added-projection");
         runner.withBean(PushCatchupStatusImpl.class, () -> status)
@@ -661,6 +663,7 @@ class LateBeanAnnotationRegistrationTest {
                     triggerFeed.acceptAndWait(new TestEvent());
 
                     assertThat(LIVE_FOLD_TRIGGERED).describedAs("the live fold started the late projection").isTrue();
+                    assertThat(recordedLive.await(20, TimeUnit.SECONDS)).describedAs("the late projection was recorded live within 20 seconds").isTrue();
                     assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
                 });
     }
