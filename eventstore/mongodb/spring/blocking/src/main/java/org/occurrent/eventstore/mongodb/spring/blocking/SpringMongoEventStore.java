@@ -192,6 +192,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
     private final QueryMapper queryMapper;
+    // MongoTemplate's own prepareCollection derives the collection from the one it's given, so only an override can hand
+    // back a collection of another client
+    private final boolean prepareCollectionOverridden;
 
     /**
      * Create a new instance of {@code SpringBlockingMongoEventStore}
@@ -203,6 +206,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(mongoTemplate, MongoTemplate.class.getSimpleName() + " cannot be null");
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
+        this.prepareCollectionOverridden = overridesPrepareCollection(mongoTemplate.getClass());
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
@@ -469,12 +473,16 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     // At the read preference a read through the template would use. Where no session can start, the read runs without
-    // one, as 0.34.0 did, and no append accepts its token since its client isn't known.
+    // one, as 0.34.0 did, and no append accepts its token since its client isn't known. A template that overrides
+    // prepareCollection gets a refusal instead, since only a session lets the driver check its collections' client.
     private DcbEventStream readOnSessionOfItsOwn(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
         ClientSession started;
         try {
             started = sessionBindingNothing();
         } catch (RuntimeException e) {
+            if (prepareCollectionOverridden) {
+                throw NotTheStoresCollection.clientNotCheckable(mongoTemplate, e);
+            }
             OneDatabase withoutSession = new OneDatabase(database, null);
             return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, withoutSession), () -> positionOf(withoutSession), withoutSession, queryOptions, false);
         }
@@ -513,6 +521,18 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         } catch (ReflectiveOperationException | RuntimeException e) {
             throw new IllegalStateException("Cannot prepare the event store's collections the way its " + mongoTemplate.getClass().getName() + " does, so a DCB command can't apply the template's collection settings", e);
         }
+    }
+
+    private static boolean overridesPrepareCollection(Class<?> templateClass) {
+        for (Class<?> type = templateClass; type != null && type != MongoTemplate.class; type = type.getSuperclass()) {
+            try {
+                type.getDeclaredMethod("prepareCollection", MongoCollection.class);
+                return true;
+            } catch (NoSuchMethodException e) {
+                // Not declared on this class
+            }
+        }
+        return false;
     }
 
     // Runs the commands in a session of the store's own that nothing binds
@@ -1348,6 +1368,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                         // A token the condition holds is checked in the reservation's session, before it reserves
                         OneDatabase reservation = database.inSession(session);
                         requireUsableToken(condition, reservation);
+                        if (prepareCollectionOverridden) {
+                            // Before the counter moves, so an append given a collection of another client costs no positions
+                            reservation.requireCollectionsOfTheSessionsClient();
+                        }
                         updated = reservationCollection(reservation).findOneAndUpdate(session,
                                 Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
                                 Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
@@ -1454,6 +1478,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 }
                 return collection;
             });
+        }
+
+        // A collection of another client with the same names passes collection(name), and the driver refuses it only in
+        // a command that passes this session. A find matching no _id is the cheapest such command.
+        void requireCollectionsOfTheSessionsClient() {
+            ClientSession inSession = requireNonNull(session, "The client of a collection is checked in a session");
+            for (MongoCollection<Document> collection : prepared.values()) {
+                try {
+                    collection.find(inSession, Filters.in(ID, List.of())).limit(1).first();
+                } catch (RuntimeException e) {
+                    throw translated(e);
+                }
+            }
         }
 
         // What an append here compares a token with
@@ -2125,8 +2162,17 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             super(template.getClass().getName() + " gives a DCB command a collection of another MongoClient than the session it runs in, and a DCB command must run through the client its consistency token names. Route to another client with a MongoDatabaseFactory instead.", driverRefusal);
         }
 
+        private NotTheStoresCollection(String message, RuntimeException cause) {
+            super(message, cause);
+        }
+
         static @Nullable NotTheStoresCollection ofAnotherClient(MongoTemplate template, RuntimeException e) {
             return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
+        }
+
+        static NotTheStoresCollection clientNotCheckable(MongoTemplate template, RuntimeException sessionFailure) {
+            return new NotTheStoresCollection(template.getClass().getName() + " overrides prepareCollection and no session could start, so the client of the collections a DCB read would run on can't be checked against the store's MongoClient. "
+                                              + "The read is refused instead of returning events from a client its consistency token doesn't name.", sessionFailure);
         }
     }
 }

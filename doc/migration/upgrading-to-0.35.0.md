@@ -2563,7 +2563,8 @@ The store throws `IllegalArgumentException` for these tokens:
   same database and collection names
 - a token from a read on `SpringMongoEventStore` or `ReactorMongoEventStore` that couldn't start a session. The read
   runs without one and returns its events, as in 0.34.0, but the client it read through isn't known, so read again
-  before a conditional append
+  before a conditional append. On a template that overrides `prepareCollection` such a read throws
+  `IllegalStateException` instead
 
 A second store over the same client accepts the token.
 
@@ -6022,16 +6023,16 @@ store return no consistency token, and still run through the template on the col
 that `readInPositionOrder` inside a transaction reads the counter in a session of its own and throws too.
 
 A `prepareCollection` that returns the collection of another `MongoClient` under the same database and collection
-name is refused later. The MongoDB driver doesn't tell which client a collection belongs to, and refuses a command
+name is refused too. The MongoDB driver doesn't tell which client a collection belongs to, and refuses a command
 whose session comes from another client than the collection. A DCB command with a session runs in a session of the
 store's client, so it throws `IllegalStateException` when it runs on such a collection.
 
-That has two limits:
+When the template overrides `prepareCollection`, an append runs a `find` that matches nothing on each of its three
+collections, in a session, before it reserves positions. An append refused there leaves `currentPosition()` where it
+was. A DCB read that can't start a session throws `IllegalStateException` instead of reading without one.
 
-- An append runs its first command on the event and marker collections after it has reserved its positions, so an
-  append refused there leaves a gap in the positions, which DCB permits.
-- A DCB read that can't start a session runs its commands without one, and reads through the other client. No append
-  accepts the token of such a read.
+A template that doesn't override `prepareCollection` runs neither check, since its collections always belong to the
+store's client.
 
 ### Who is affected
 

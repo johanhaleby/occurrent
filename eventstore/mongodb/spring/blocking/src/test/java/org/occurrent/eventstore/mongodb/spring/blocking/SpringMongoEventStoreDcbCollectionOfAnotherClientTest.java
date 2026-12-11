@@ -15,6 +15,7 @@
  */
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.ReadConcern;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -57,6 +59,7 @@ import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,8 +69,8 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedE
 /**
  * The driver refuses a command whose session comes from another client than its collection. A template whose
  * {@code prepareCollection} answers with a collection of a second client, in the same database and under the same name,
- * passes the check of the namespace, so the store has to refuse it where the driver does, and send nothing through the
- * second client.
+ * passes the check of the namespace. The store refuses it where the driver does, and an append before it reserves
+ * positions. A read that can't start a session is refused too. Nothing goes through the second client.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -113,15 +116,56 @@ class SpringMongoEventStoreDcbCollectionOfAnotherClientTest {
     }
 
     @Test
-    void refuses_an_append_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
+    void refuses_an_append_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command_and_reserves_no_position() {
         OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
         SpringMongoEventStore store = new SpringMongoEventStore(template, config(new MongoTransactionManager(databaseFactory)));
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT)));
+        long counterBefore = rawCounter();
+        long positionBefore = store.currentPosition();
         template.answerWithTheOtherClient(Set.of(EVENTS));
         commandsOfTheOtherClient.clear();
 
         assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("another MongoClient");
+
+        assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
+        assertThat(rawCounter()).as("The counter document of the first client").isEqualTo(counterBefore);
+        assertThat(store.currentPosition()).as("The current position").isEqualTo(positionBefore);
+    }
+
+    @Test
+    void refuses_an_append_when_the_template_answers_the_marker_collection_with_one_of_another_client_and_sends_that_client_no_command_and_reserves_no_position() {
+        OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
+        SpringMongoEventStore store = new SpringMongoEventStore(template, config(new MongoTransactionManager(databaseFactory)));
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT)));
+        long counterBefore = rawCounter();
+        long positionBefore = store.currentPosition();
+        template.answerWithTheOtherClient(Set.of(DcbMarkerModel.checkpointCollectionName(EVENTS)));
+        commandsOfTheOtherClient.clear();
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("another MongoClient");
+
+        assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
+        assertThat(rawCounter()).as("The counter document of the first client").isEqualTo(counterBefore);
+        assertThat(store.currentPosition()).as("The current position").isEqualTo(positionBefore);
+    }
+
+    @Test
+    void refuses_a_read_when_no_session_can_start_and_the_template_answers_the_collections_with_ones_of_another_client_and_sends_that_client_no_command() {
+        SessionFailingFactory failingFactory = new SessionFailingFactory(client, database);
+        OtherClientTemplate template = new OtherClientTemplate(failingFactory, otherClient.getDatabase(database));
+        SpringMongoEventStore store = new SpringMongoEventStore(template, config(new MongoTransactionManager(failingFactory)));
+        store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT)));
+        failingFactory.failSessions();
+        template.answerWithTheOtherClient(Set.of(EVENTS, DcbMarkerModel.checkpointCollectionName(EVENTS), DcbMarkerModel.positionCollectionName(EVENTS)));
+        commandsOfTheOtherClient.clear();
+
+        assertThatThrownBy(() -> store.read(DcbCriteria.all()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("no session could start");
 
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
@@ -168,6 +212,12 @@ class SpringMongoEventStoreDcbCollectionOfAnotherClientTest {
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
 
+    private long rawCounter() {
+        Document counter = client.getDatabase(database).getCollection(DcbMarkerModel.positionCollectionName(EVENTS)).find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        assertThat(counter).as("The counter document of the first client").isNotNull();
+        return ((Number) counter.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+    }
+
     private static EventStoreConfig config(MongoTransactionManager transactionManager) {
         return new EventStoreConfig.Builder()
                 .eventStoreCollectionName(EVENTS)
@@ -194,6 +244,26 @@ class SpringMongoEventStoreDcbCollectionOfAnotherClientTest {
         protected MongoCollection<Document> prepareCollection(MongoCollection<Document> collection) {
             String name = collection.getNamespace().getCollectionName();
             return answeredWithTheOtherClient.contains(name) ? sameDatabaseOfTheOtherClient.getCollection(name) : super.prepareCollection(collection);
+        }
+    }
+
+    private static final class SessionFailingFactory extends SimpleMongoClientDatabaseFactory {
+        private final AtomicBoolean failing = new AtomicBoolean();
+
+        SessionFailingFactory(MongoClient client, String database) {
+            super(client, database);
+        }
+
+        void failSessions() {
+            failing.set(true);
+        }
+
+        @Override
+        public ClientSession getSession(ClientSessionOptions options) {
+            if (failing.get()) {
+                throw new IllegalStateException("No session can start");
+            }
+            return super.getSession(options);
         }
     }
 }
