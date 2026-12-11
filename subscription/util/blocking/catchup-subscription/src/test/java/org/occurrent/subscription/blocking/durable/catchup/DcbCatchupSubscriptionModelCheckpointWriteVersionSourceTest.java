@@ -38,7 +38,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -167,7 +167,7 @@ class DcbCatchupSubscriptionModelCheckpointWriteVersionSourceTest {
      * in-memory model only supports {@code now}/{@code default}, and a stub global position is enough for the
      * catch-up to take its normal handover path.
      */
-    private static class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
 
         private CheckpointAwareInMemorySubscriptionModel(InMemorySubscriptionModel delegate) {
@@ -194,11 +194,6 @@ class DcbCatchupSubscriptionModelCheckpointWriteVersionSourceTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

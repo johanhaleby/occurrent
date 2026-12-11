@@ -30,7 +30,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -152,7 +152,7 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
     }
 
     // Runs its hook on the first start(..) only, before its own start, counts every start, and logs the calls a test looks at
-    private static final class ShutsDownInsideItsStartSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class ShutsDownInsideItsStartSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final List<String> calls = new CopyOnWriteArrayList<>();
         final AtomicInteger starts = new AtomicInteger();
@@ -187,15 +187,6 @@ class CatchupSubscriptionModelShutdownFromInsideTheLiveDelegatesStartTest {
                 beforeStart.run();
             }
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            starts.incrementAndGet();
-            if (calledShutdown.compareAndSet(false, true)) {
-                beforeStart.run();
-            }
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

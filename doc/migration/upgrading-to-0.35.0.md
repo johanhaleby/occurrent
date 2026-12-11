@@ -215,9 +215,9 @@ other sections compile fine and behave differently, so read them first.
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
 - [A blocking catch-up needs a live model that can start without resuming](#a-blocking-catch-up-needs-a-live-model-that-can-start-without-resuming).
-  A catch-up over a live model without `GateOnlyStartSubscriptions`, such as a `CompetingConsumerSubscriptionModel`,
+  A catch-up over a live model without `StartWithoutResumingSubscriptions`, such as a `CompetingConsumerSubscriptionModel`,
   throws `UnsupportedOperationException` from `start(..)`. Over a `DurableSubscriptionModel` a subscription that
-  `start(true)` resumes can get an event again. Compiles unchanged.
+  `start(true)` resumes can get an event again. A stopped catch-up whose `start(..)` throws stays stopped. Compiles unchanged.
 - [A dynamic `StartAt.now()` over `ReactorDurableSubscriptionModel` fails when the wrapped model answers nothing](#a-dynamic-startatnow-over-reactordurablesubscriptionmodel-fails-when-the-wrapped-model-answers-nothing).
   `waitUntilStarted()` fails where 0.34.0 started the subscription from wherever the feed had reached. Over
   `ReactorMongoSubscriptionModel` it fails only when MongoDB's reply to `hello` has no `localTime`, where 0.34.0 didn't
@@ -5014,10 +5014,11 @@ model down a second time.
 ## A blocking catch-up needs a live model that can start without resuming
 
 `start(..)` on `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and `CatchupSubscriptionModel` now
-calls `startGateOnly()` of the new `GateOnlyStartSubscriptions` on the live model it wraps, instead of that model's
-`start(..)`. `startGateOnly()` marks the live model started and resumes nothing. With `start(true)` the catch-up then
-resumes each of its own subscriptions, one thread each, as `resumeSubscription(id)` resumes it. So a subscription
-whose replay is about to hand over is opened by that replay, and the live model no longer opens it a second time.
+starts the live model it wraps with `start(false)`, whichever start it was asked for, and only when that model
+implements the new `StartWithoutResumingSubscriptions`, which says that its `start(false)` resumes nothing. With
+`start(true)` the catch-up then resumes each of its own subscriptions, one thread each, as `resumeSubscription(id)`
+resumes it. So a subscription whose replay is about to hand over is opened by that replay, and the live model no
+longer opens it a second time.
 
 `NativeMongoSubscriptionModel`, `SpringMongoSubscriptionModel` and `InMemorySubscriptionModel` implement it, and so
 does a `DurableSubscriptionModel` that wraps one of them. Over any other live model, `start(..)` throws
@@ -5034,10 +5035,10 @@ starter wraps the catch-up in the competing consumer, which keeps working.
 - Over a `DurableSubscriptionModel`, a subscription that was live before is resumed through the durable model's
   resume, which goes on from the checkpoint it stored. The handler can get an event after that checkpoint again, where
   in 0.34.0 the durable model's `start(true)` went on from the position it had read to.
-- When the live model's start throws after it went from stopped to running, the catch-up resumes every subscription,
-  as when the start returns, and then throws what the live model threw. In 0.34.0 it threw at once and left the parked
-  replays parked ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)). When the live model ran already,
-  or the catch-up can't read whether it runs, a start that throws resumes nothing.
+- When the live model's start throws, the catch-up throws what it threw and is left as the start found it. A catch-up
+  that was stopped stays stopped, even when the live model runs after its start threw. Its replays stay parked and
+  no subscription is resumed. Call `start(..)` again. In 0.34.0 a live model that ran after its start threw kept the
+  catch-up started, though the parked replays stayed parked ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)).
 - A `StartAt.dynamic(..)` function that a resume asks, and a `CatchupListener` of a replay that a resume runs again,
   run on that resume's thread. A `stop()` made from either throws `IllegalStateException` and changes nothing. A
   `start(..)` made from either returns at once and runs on a thread of its own, so it hasn't taken effect when it
@@ -5051,14 +5052,15 @@ starter wraps the catch-up in the competing consumer, which keeps working.
   subscriptions.
 - A handler behind a `DurableSubscriptionModel` that can't take an event twice.
 - A `StartAt.dynamic(..)` function or a `CatchupListener` that starts or stops the model.
+- An application that counts on a catch-up being started after its `start(..)` threw.
 
 ### What to do
 
-For a live model of your own, implement `GateOnlyStartSubscriptions`. `startGateOnly()` must mark the model started
+For a live model of your own, implement `StartWithoutResumingSubscriptions`. Its `start(false)` must start the model
 without opening, resuming or calling back any subscription, and `isRunning()` must answer whether it is started. A
-wrapper implements it only by passing the call to a model beneath it that implements it, and answers
-`capability(GateOnlyStartSubscriptions.class)` with nothing when that model doesn't. A model that resumes anything of
-its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
+wrapper implements it only when its `start(false)` passes the call straight to a model beneath it that implements it,
+and answers `capability(StartWithoutResumingSubscriptions.class)` with nothing when that model doesn't. A model that
+resumes anything of its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
 competing consumer. When the model's own `start(true)` waits for the subscriptions it resumes, as the MongoDB models'
 does, implement `waitAsStartDoes(id, resumed)` too, so the catch-up's `start(true)` waits for them and throws what
 that wait throws.
@@ -5067,6 +5069,8 @@ Call `resumeSubscription(id)` on the live model for each subscription you made o
 `start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `stop()` out of a
 `StartAt.dynamic(..)` function or a `CatchupListener`, and don't count on a `start(..)` made from one having taken
 effect when it returns.
+
+Call `start(..)` on the catch-up again after a `start(..)` that threw.
 
 The code compiles unchanged, and there is no OpenRewrite recipe. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).

@@ -29,7 +29,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -157,7 +157,7 @@ class StreamCatchupShutdownDuringAWrappedResumeTest {
      * down, and then throws, as a resume does that finds the model closed. Not repositionable, so a durable model
      * wrapping it resumes it with {@code resumeSubscription(id)}.
      */
-    private static final class ResumeThatBlocksUntilShutdown implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class ResumeThatBlocksUntilShutdown implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private volatile boolean blocksResumes;
         final CountDownLatch insideTheResume = new CountDownLatch(1);
@@ -218,11 +218,6 @@ class StreamCatchupShutdownDuringAWrappedResumeTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

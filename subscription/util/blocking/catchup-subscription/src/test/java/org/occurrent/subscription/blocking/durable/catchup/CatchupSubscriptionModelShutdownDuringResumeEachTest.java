@@ -30,7 +30,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -169,7 +169,7 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
     }
 
     // It reports FIRST and SECOND as paused, in that order, and holds the cancel of CANCELLED until it is released
-    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, GateOnlyStartSubscriptions {
+    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final CountDownLatch cancelEntered = new CountDownLatch(1);
         final List<String> resumed = new CopyOnWriteArrayList<>();
@@ -207,11 +207,6 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

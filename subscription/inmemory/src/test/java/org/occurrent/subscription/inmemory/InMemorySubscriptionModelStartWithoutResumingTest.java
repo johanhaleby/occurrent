@@ -21,12 +21,12 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.occurrent.subscription.StartAt;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
-class InMemorySubscriptionModelGateOnlyStartTest {
+class InMemorySubscriptionModelStartWithoutResumingTest {
 
     private final InMemorySubscriptionModel model = new InMemorySubscriptionModel();
 
@@ -36,7 +36,7 @@ class InMemorySubscriptionModelGateOnlyStartTest {
     }
 
     @Test
-    void the_gate_only_start_starts_a_stopped_model_and_leaves_a_paused_subscription_paused() {
+    void start_false_starts_a_stopped_model_and_leaves_a_paused_subscription_paused() {
         // Given a paused subscription and a running one, in a stopped model
         model.subscribe("paused", null, StartAt.now(), event -> {
         });
@@ -45,12 +45,12 @@ class InMemorySubscriptionModelGateOnlyStartTest {
         });
         model.stop();
 
-        // When the model is started through its gate-only start
-        GateOnlyStartSubscriptions gate = GateOnlyStartSubscriptions.findIn(model).orElseThrow();
-        gate.startGateOnly();
+        // When the model is started with start(false)
+        StartWithoutResumingSubscriptions withoutResuming = StartWithoutResumingSubscriptions.findIn(model).orElseThrow();
+        model.start(false);
 
         // Then the model runs, and both subscriptions stay paused
-        assertThat(gate.isRunning()).as("whether the model runs after the gate-only start").isTrue();
+        assertThat(withoutResuming.isRunning()).as("whether the model runs after start(false)").isTrue();
         assertThat(model.isPaused("paused")).as("whether the subscription paused before the stop stays paused").isTrue();
         assertThat(model.isPaused("running")).as("whether the subscription the stop paused stays paused").isTrue();
     }

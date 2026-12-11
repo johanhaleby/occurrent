@@ -36,7 +36,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -151,7 +151,7 @@ class CompetingConsumerOverACatchupThatReportsNoRefusalsTest {
     }
 
     // A live model without the start refusal capability, whose live subscribe refuses the start the catch-up hands over
-    private static class LiveModelThatRefusesTheLiveSubscribe implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static class LiveModelThatRefusesTheLiveSubscribe implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             throw new UnsupportedStartAtException(startAt, "The live model refuses the start of " + subscriptionId);
@@ -173,10 +173,6 @@ class CompetingConsumerOverACatchupThatReportsNoRefusalsTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
-        }
-
-        @Override
-        public void startGateOnly() {
         }
 
         @Override

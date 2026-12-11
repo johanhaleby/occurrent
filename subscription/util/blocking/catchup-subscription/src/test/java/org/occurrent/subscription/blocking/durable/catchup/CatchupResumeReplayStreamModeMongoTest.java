@@ -60,7 +60,7 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -2421,7 +2421,7 @@ class CatchupResumeReplayStreamModeMongoTest {
      * A wrapper of the model it is made over, whose first cancel runs a step and then throws without reaching that model,
      * so the model still holds the subscription. Every other call, and every later cancel, goes through.
      */
-    private static final class CancelFailingModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private static final class CancelFailingModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         static final String UNAVAILABLE = "The live delegate cannot cancel";
         private final CheckpointAwareSubscriptionModel delegate;
         private final AtomicBoolean failed = new AtomicBoolean();
@@ -2473,11 +2473,6 @@ class CatchupResumeReplayStreamModeMongoTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override
@@ -2542,7 +2537,7 @@ class CatchupResumeReplayStreamModeMongoTest {
      * A wrapper of the model it is made over, whose first subscribe throws without reaching that model. Every other call,
      * and every later subscribe, goes through.
      */
-    private static final class SubscribeFailingModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private static final class SubscribeFailingModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         static final String UNAVAILABLE = "The live delegate cannot subscribe";
         private final CheckpointAwareSubscriptionModel delegate;
         private final AtomicBoolean failed = new AtomicBoolean();
@@ -2577,11 +2572,6 @@ class CatchupResumeReplayStreamModeMongoTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override
@@ -2645,7 +2635,7 @@ class CatchupResumeReplayStreamModeMongoTest {
     /**
      * Passes everything on to the model it is made over, and says nothing about being a wrapper of it.
      */
-    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         final CheckpointAwareSubscriptionModel delegate;
 
         DelegatingModel(CheckpointAwareSubscriptionModel delegate) {
@@ -2670,11 +2660,6 @@ class CatchupResumeReplayStreamModeMongoTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

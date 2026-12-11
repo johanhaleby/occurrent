@@ -158,11 +158,10 @@ The serial result of each call, as one step on that state:
 
 Four more rows decide what a failure means:
 
-* A `start(..)` whose wrapped model throws before it started leaves the model stopped, as if the call never happened.
-  One that throws after it moved the wrapped model from stopped to running leaves everything as a successful
-  `start(..)` would, and the caller still gets the wrapped model's exception, with each distinct later failure added
-  to it as suppressed. One whose wrapped model ran already, or whose state can't be read before or after the call,
-  resumes nothing new.
+* A `start(..)` whose wrapped model's start throws puts the model back as the call found it, unless another start or
+  stop came since, and the caller gets the wrapped model's exception. A model that was stopped stays stopped, even
+  when the wrapped model runs after its start threw. Its replays stay parked, none of its subscriptions is resumed,
+  and a later `start(..)` starts it.
 * A `resumeSubscription(X)` on a stopped model starts the model first. When the wrapped model throws before it
   started, nothing changes. When it throws after it started, the model runs, X stays as it was, and the caller gets
   the exception.
@@ -173,8 +172,9 @@ Four more rows decide what a failure means:
   its live start. This replaces the ADR 146 rule that the resume fails at once
   ([#1269](https://github.com/johanhaleby/occurrent/issues/1269)).
 
-The catch-up starts the wrapped model only through `startGateOnly()` of `GateOnlyStartSubscriptions`, found on the
-wrapped model itself. It opens no subscription, resumes none and calls no code that belongs to one. A `start(..)` over
+The catch-up starts the wrapped model only with that model's `start(false)`, and only when the wrapped model itself
+implements `StartWithoutResumingSubscriptions`, which says that its `start(false)` opens no subscription, resumes none
+and calls no code that belongs to one. A `start(..)` over
 a wrapped model without it, such as a `CompetingConsumerSubscriptionModel`, throws `UnsupportedOperationException`
 before it changes anything, and so does a `resumeSubscription(X)` that would start the model. A subscription made on
 the wrapped model directly, or through another model that wraps it, isn't resumed by the catch-up's `start(true)`, and
@@ -246,12 +246,11 @@ over the same storage, isn't seen, and the turn uses what was read. So no `stop(
 the wrapped model's resume. A resume that was reading when a `stop()` took effect takes effect after that stop, as a
 resume made once the stop had returned would.
 
-A `start(true)` reads nothing before or in its turn. In its turn it starts the wrapped model with `startGateOnly()`,
+A `start(true)` reads nothing before or in its turn. In its turn it starts the wrapped model with `start(false)`,
 which opens and resumes nothing, and lists each subscription made through the catch-up that it is to resume, a parked
 replay or one the wrapped model holds paused, with the registration it has then. Once its turn is over it resumes each
 of them as `resumeSubscription(X)` does, reading first, without the lock, unless a `stop()` or a `shutdown()` came
-after the turn. It does so also when a resume of another one threw, and when the wrapped model's start threw after it
-had moved the wrapped model from stopped to running. After a `stopReplay()` since the
+after the turn. It does so also when a resume of another one threw. After a `stopReplay()` since the
 turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
@@ -270,7 +269,7 @@ resume of X and no other.
 
 The `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none of their
 reads. When a resume has resumed the subscription in the wrapped model, the `start(true)` then waits for that
-subscription without the lock or the claim, by calling `GateOnlyStartSubscriptions.waitAsStartDoes(..)`, the same way
+subscription without the lock or the claim, by calling `StartWithoutResumingSubscriptions.waitAsStartDoes(..)`, the same way
 the wrapped model's own `start(true)` waits for a subscription it resumed. It throws what that wait throws. Over a
 MongoDB model it waits until the subscription has started, and throws a start position the MongoDB model refused after
 the resume returned. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each of

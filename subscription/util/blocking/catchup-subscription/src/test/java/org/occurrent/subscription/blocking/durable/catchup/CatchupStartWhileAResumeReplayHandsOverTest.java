@@ -52,7 +52,7 @@ import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStor
 /**
  * A subscription the catch-up model handed over is paused in the live delegate, and the position stored for it is one
  * a catch-up replays from. Its resume then replays from there and hands it over to the live delegate. A
- * {@code start(true)} made while that replay holds the handover lock starts the live delegate through its gate, so it
+ * {@code start(true)} made while that replay holds the handover lock starts the live delegate with start(false), so it
  * never resumes the subscription in the live delegate beneath the replay. The replay opens it there once, and it gets
  * what is written afterwards.
  */

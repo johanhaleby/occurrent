@@ -37,7 +37,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
@@ -399,7 +399,7 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
     }
 
     // A live model that takes any position the catch-up model hands it and starts from now
-    private static final class LiveModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class LiveModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
 
         private LiveModel(InMemorySubscriptionModel delegate) {
@@ -429,11 +429,6 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

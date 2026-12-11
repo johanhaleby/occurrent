@@ -29,7 +29,12 @@ final class CatchupLifecycleSpec {
         PAUSED
     }
 
-    record State(boolean running, Map<String, Phase> subscriptions) {
+    /**
+     * {@code running} is whether the live model runs, which {@code isRunning()} reads. {@code stoppedAfterAFailedStart}
+     * is whether the catch-up model is stopped though the live model runs, which a start that threw after it took effect
+     * leaves, so a subscribe is parked and nothing is resumed until a later start or resume starts the model.
+     */
+    record State(boolean running, boolean stoppedAfterAFailedStart, Map<String, Phase> subscriptions) {
         State {
             subscriptions = new TreeMap<>(subscriptions);
         }
@@ -37,23 +42,31 @@ final class CatchupLifecycleSpec {
         State with(String id, Phase phase) {
             Map<String, Phase> copy = new TreeMap<>(subscriptions);
             copy.put(id, phase);
-            return new State(running, copy);
+            return new State(running, stoppedAfterAFailedStart, copy);
         }
 
         State without(String id) {
             Map<String, Phase> copy = new TreeMap<>(subscriptions);
             copy.remove(id);
-            return new State(running, copy);
+            return new State(running, stoppedAfterAFailedStart, copy);
         }
 
         State running(boolean running) {
-            return new State(running, subscriptions);
+            return new State(running, false, subscriptions);
+        }
+
+        State putBackStopped() {
+            return new State(true, true, subscriptions);
+        }
+
+        boolean stopped() {
+            return !running || stoppedAfterAFailedStart;
         }
 
         State mapPhases(java.util.function.UnaryOperator<Phase> change) {
             Map<String, Phase> copy = new TreeMap<>();
             subscriptions.forEach((id, phase) -> copy.put(id, change.apply(phase)));
-            return new State(running, copy);
+            return new State(running, stoppedAfterAFailedStart, copy);
         }
     }
 
@@ -75,14 +88,14 @@ final class CatchupLifecycleSpec {
     }
 
     static State initial() {
-        return new State(true, Map.of());
+        return new State(true, false, Map.of());
     }
 
     static Step apply(State state, LifecycleCall call) {
         String id = call.id();
         Phase phase = id == null ? null : state.subscriptions().get(id);
         return switch (call.kind()) {
-            case SUBSCRIBE -> phase != null ? new Step(DUPLICATE, state) : new Step(OK, state.with(id, state.running() ? Phase.REPLAYING : Phase.PARKED));
+            case SUBSCRIBE -> phase != null ? new Step(DUPLICATE, state) : new Step(OK, state.with(id, state.stopped() ? Phase.PARKED : Phase.REPLAYING));
             case CANCEL -> new Step(OK, state.without(id));
             case PAUSE -> {
                 if (phase == null) {
@@ -111,7 +124,7 @@ final class CatchupLifecycleSpec {
             case REPLAYING -> new Step(OK, state);
             case PARKED, PAUSED -> {
                 State started = state;
-                if (!state.running()) {
+                if (state.stopped()) {
                     if (failure == StartFailure.BEFORE_EFFECT) {
                         yield new Step(INJECTED, state);
                     }
@@ -131,12 +144,12 @@ final class CatchupLifecycleSpec {
         }
         State started = state.running(true);
         if (failure == StartFailure.AFTER_EFFECT) {
-            if (state.running()) {
-                // A start that throws on a model that already ran moved nothing from stopped to running, so it resumes nothing
+            if (!state.stopped()) {
+                // A start that throws on a model that already ran found it started, so it changes nothing and resumes nothing
                 return new Step(INJECTED, state);
             }
-            // The exception reaches the caller, and everything else is as after a start(..) that returned
-            return new Step(INJECTED, resumeAutomatically ? started.mapPhases(p -> p == Phase.PARKED ? Phase.REPLAYING : p == Phase.PAUSED ? Phase.RUNNING : p) : started);
+            // The start puts the model back as it found it, stopped, though the live model runs, and resumes nothing
+            return new Step(INJECTED, state.putBackStopped());
         }
         return new Step(OK, resumeAutomatically ? started.mapPhases(p -> p == Phase.PARKED ? Phase.REPLAYING : p == Phase.PAUSED ? Phase.RUNNING : p) : started);
     }

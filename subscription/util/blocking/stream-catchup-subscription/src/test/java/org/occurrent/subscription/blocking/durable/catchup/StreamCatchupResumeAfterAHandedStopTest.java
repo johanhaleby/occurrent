@@ -31,7 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -129,7 +129,7 @@ class StreamCatchupResumeAfterAHandedStopTest {
     }
 
     // Wraps the in-memory model and tells when its stop() has run
-    private static final class StopTellingSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class StopTellingSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final CountDownLatch stopRan;
 
@@ -157,11 +157,6 @@ class StreamCatchupResumeAfterAHandedStopTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            delegate.startGateOnly();
         }
 
         @Override

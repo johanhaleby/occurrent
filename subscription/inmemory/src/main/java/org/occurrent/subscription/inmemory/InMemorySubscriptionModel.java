@@ -33,8 +33,8 @@ import org.occurrent.subscription.SubscriptionFilterMatcher;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.UnsupportedStartAtException;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.internal.ExecutorShutdown;
@@ -54,7 +54,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * An in-memory subscription model
  */
 @NullMarked
-public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, GateOnlyStartSubscriptions, Consumer<List<CloudEvent>> {
+public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, StartWithoutResumingSubscriptions, Consumer<List<CloudEvent>> {
 
     private final ConcurrentMap<String, InMemorySubscription> subscriptions;
     private final ConcurrentMap<String, Boolean> pausedSubscriptions;
@@ -179,7 +179,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
         InMemorySubscription subscription = new InMemorySubscription(subscriptionId, queueSupplier.get(), action, matcher, retryStrategy);
         // The caller's StartAt, filter and queue supplier run above without the monitor, since one of them can wait for a
-        // thread that waits for stop, start or startGateOnly
+        // thread that waits for stop or start
         synchronized (this) {
             if (shutdown) {
                 throw new IllegalStateException("Cannot subscribe when shutdown");
@@ -311,7 +311,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return Set.copyOf(subscriptions.keySet());
     }
 
-    // Synchronized like the publish in subscribe, and so are start and startGateOnly, so a subscribe made while the model
+    // Synchronized like the publish in subscribe, and so is start, so a subscribe made while the model
     // stops or starts is paused by the stop or resumed by a start(true), and never misses both
     @Override
     public synchronized void stop() {
@@ -325,14 +325,6 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         if (resumeSubscriptionsAutomatically) {
             pausedSubscriptions.clear();
         }
-    }
-
-    /**
-     * Marks the model started and resumes nothing, also in a subclass that overrides {@link #start(boolean)}.
-     */
-    @Override
-    public synchronized void startGateOnly() {
-        running = true;
     }
 
     @Override

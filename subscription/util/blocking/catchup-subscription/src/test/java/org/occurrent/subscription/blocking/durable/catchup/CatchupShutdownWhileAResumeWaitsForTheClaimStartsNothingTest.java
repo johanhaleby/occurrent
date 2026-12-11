@@ -33,7 +33,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -217,7 +217,7 @@ class CatchupShutdownWhileAResumeWaitsForTheClaimStartsNothingTest {
 
     // Wraps the in-memory model, which a catch-up model needs to ask for a global checkpoint, and records the resumes
     // and starts asked of it
-    private static final class RecordingSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class RecordingSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final List<String> resumed = new CopyOnWriteArrayList<>();
         private final AtomicInteger starts = new AtomicInteger();
@@ -245,12 +245,6 @@ class CatchupShutdownWhileAResumeWaitsForTheClaimStartsNothingTest {
         public void start(boolean resumeSubscriptionsAutomatically) {
             starts.incrementAndGet();
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            starts.incrementAndGet();
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

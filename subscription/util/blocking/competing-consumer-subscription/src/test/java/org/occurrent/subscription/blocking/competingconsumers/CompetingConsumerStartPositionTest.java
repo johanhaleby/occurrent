@@ -41,7 +41,7 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
@@ -296,7 +296,7 @@ class CompetingConsumerStartPositionTest {
     }
 
     // Records the start position it was handed, since that is the whole subject of these tests.
-    private static final class FakeSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class FakeSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final Set<String> runningIds = new HashSet<>();
         private final Set<String> pausedIds = new HashSet<>();
         private boolean running = true;
@@ -323,11 +323,6 @@ class CompetingConsumerStartPositionTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
-            running = true;
-        }
-
-        @Override
-        public void startGateOnly() {
             running = true;
         }
 

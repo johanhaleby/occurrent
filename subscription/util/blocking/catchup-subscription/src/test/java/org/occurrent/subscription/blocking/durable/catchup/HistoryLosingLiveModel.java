@@ -27,7 +27,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -49,7 +49,7 @@ import java.util.function.Consumer;
  * A loss a listener takes over leaves the subscription paused where it lost the history, and a resume then opens it
  * there again, where it loses the history again if the position has since been aged out.
  */
-final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
 
     private record Open(@Nullable SubscriptionFilter filter, Consumer<CloudEvent> action, StartAt startAt) {
     }
@@ -320,11 +320,6 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
         if (resumeSubscriptionsAutomatically) {
             Set.copyOf(paused.keySet()).forEach(this::resumeSubscription);
         }
-    }
-
-    @Override
-    public void startGateOnly() {
-        running_ = true;
     }
 
     @Override

@@ -465,7 +465,7 @@ class StreamCatchupTakeoverLifecycleTest {
 
         catchup.start(true);
 
-        // The start only starts the live model's gate, so nothing opens or resumes behind the held first open
+        // The start only starts the live model with start(false), so nothing opens or resumes behind the held first open
         assertAll(
                 () -> assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost while the first open is held").isEmpty(),
                 () -> assertThat(liveModel.openedAt).as("the live starts the live model opened while the first open is held").isEmpty(),

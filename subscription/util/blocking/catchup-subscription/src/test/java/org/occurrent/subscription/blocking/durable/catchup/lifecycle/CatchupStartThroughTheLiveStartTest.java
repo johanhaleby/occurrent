@@ -54,14 +54,14 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Owed
 import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.OwedResumeDispatcherFixture.daemonExecutor;
 
 /**
- * A catch-up {@code start(..)} starts its live delegate through the gate, the start that resumes nothing, and then
- * resumes each subscription it holds paused beneath on its own. A gate that throws without moving the delegate from
- * stopped to running gives nothing to resume, a {@code start(false)} gives nothing either, and a subscription made on
- * the live delegate directly is the delegate's own, so no catch-up start resumes it.
+ * A catch-up {@code start(..)} starts its live delegate with {@code start(false)}, the start that resumes nothing, and
+ * then resumes each subscription it holds paused beneath on its own. A live start that throws puts the catch-up model
+ * back as the start found it and resumes nothing, a {@code start(false)} resumes nothing either, and a subscription
+ * made on the live delegate directly is the delegate's own, so no catch-up start resumes it.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(120)
-class CatchupStartThroughTheGateTest {
+class CatchupStartThroughTheLiveStartTest {
 
     private static final String X = "x";
     private static final String Y = "y";
@@ -90,70 +90,72 @@ class CatchupStartThroughTheGateTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("models")
-    void a_gate_that_throws_before_it_took_effect_leaves_the_model_stopped_and_resumes_nothing(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
+    void a_live_start_that_throws_before_it_took_effect_leaves_the_model_stopped_and_resumes_nothing(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
         // Given x handed over to the live delegate, and the model stopped
         model = modelOver.apply(live, history);
         handOver(X);
         model.stop();
 
-        // When a start(true) finds the gate throwing before it took effect
+        // When a start(true) finds the live start throwing before it took effect
         live.failStartOnThisThread.set(StartFailure.BEFORE_EFFECT);
         Throwable thrown = catchThrowable(() -> model.start(true));
         live.failStartOnThisThread.set(StartFailure.NONE);
 
-        // Then it throws the gate's failure, and the model and x stay stopped
+        // Then it throws the live start's failure, and the model and x stay stopped
         assertThat(thrown).as("what the start threw").isInstanceOf(InjectedStartFailure.class);
-        assertThat(model.isRunning()).as("whether the model runs after the gate threw").isFalse();
+        assertThat(model.isRunning()).as("whether the model runs after the live start threw").isFalse();
         assertXStaysPausedBeneath();
     }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("models")
-    void a_gate_whose_state_cannot_be_read_resumes_nothing_and_its_read_failure_is_added_to_the_start_failure(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
-        // Given x handed over to the live delegate, the model stopped, and the gate's state unreadable
+    void a_live_start_that_throws_after_it_took_effect_leaves_the_model_stopped_and_the_start_reads_no_state_from_the_live_delegate(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
+        // Given x handed over to the live delegate, the model stopped, and the live delegate's state unreadable
         model = modelOver.apply(live, history);
         handOver(X);
         model.stop();
-        IllegalStateException unreadable = new IllegalStateException("the gate's state can't be read");
+        IllegalStateException unreadable = new IllegalStateException("the live delegate's state can't be read");
         live.isRunningFailure = unreadable;
 
-        // When a start(true) finds the gate throwing after it took effect
+        // When a start(true) finds the live start throwing after it took effect
         live.failStartOnThisThread.set(StartFailure.AFTER_EFFECT);
         Throwable thrown = catchThrowable(() -> model.start(true));
         live.failStartOnThisThread.set(StartFailure.NONE);
         live.isRunningFailure = null;
 
-        // Then it throws the gate's failure with the read failure added to it, and resumes nothing, since no move from stopped to running is known
+        // Then it throws the live start's failure with nothing added to it, since the start reads no state from the live delegate, and resumes nothing, and the model stays stopped though the live delegate runs
         assertThat(thrown).as("what the start threw").isInstanceOf(InjectedStartFailure.class);
-        // Read before the start and again after it, the same read failure is added once
-        assertThat(thrown.getSuppressed()).as("the failures added to the gate's failure").containsExactly(unreadable);
+        assertThat(thrown.getSuppressed()).as("the failures added to the live start's failure").isEmpty();
+        assertThat(live.isRunning()).as("whether the live delegate runs, since its start took effect").isTrue();
+        model.subscribe(Y, StartAtTime.beginningOfTime(), event -> receivedBy(Y).add(event.getId()));
+        assertThat(model.isPaused(Y)).as("whether y, made on the model after the failed start, is paused since the model is stopped").isTrue();
         assertXStaysPausedBeneath();
     }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("models")
-    void a_gate_failure_that_its_state_read_throws_again_is_thrown_as_it_is_with_only_the_distinct_failures_added(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
-        // Given x handed over to the live delegate, the model stopped, and a gate that throws one failure from its start and from every read of its state
+    void a_live_start_failure_is_thrown_as_it_is_with_nothing_added_to_it(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
+        // Given x handed over to the live delegate, the model stopped, and a live delegate that throws one failure from its start and from every read of its state
         model = modelOver.apply(live, history);
         handOver(X);
         model.stop();
-        IllegalStateException gateFailure = new IllegalStateException("the gate failed");
-        live.startFailureAfterTheEffect = gateFailure;
-        live.isRunningFailure = gateFailure;
+        IllegalStateException liveStartFailure = new IllegalStateException("the live start failed");
+        live.startFailureAfterTheEffect = liveStartFailure;
+        live.isRunningFailure = liveStartFailure;
 
         // When a start(true) is made
         Throwable thrown = catchThrowable(() -> model.start(true));
         live.isRunningFailure = null;
 
         // Then it throws that failure as it is, without it added to itself, and resumes nothing
-        assertThat(thrown).as("what the start threw").isSameAs(gateFailure);
-        assertThat(thrown.getSuppressed()).as("the failures added to the gate's failure").isEmpty();
+        assertThat(thrown).as("what the start threw").isSameAs(liveStartFailure);
+        assertThat(thrown.getSuppressed()).as("the failures added to the live start's failure").isEmpty();
         assertXStaysPausedBeneath();
     }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("models")
-    void a_gate_that_throws_while_the_model_already_runs_leaves_it_running_and_the_replay_a_stop_parked_parked(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
+    void a_live_start_that_throws_while_the_model_already_runs_leaves_it_running_and_the_replay_a_stop_parked_parked(String name, BiFunction<ControllableLiveModel, GatedHistory, SubscriptionModel> modelOver) {
         // Given a replay of x that a stop parked, and the model started again with start(false), which leaves it parked
         model = modelOver.apply(live, history);
         history.gate = new CountDownLatch(1);
@@ -167,14 +169,14 @@ class CatchupStartThroughTheGateTest {
         List<String> receivedBeforeTheStart = List.copyOf(receivedBy(X));
         history.gate = new CountDownLatch(1);
 
-        // When a start(true) finds the gate, which already runs, throwing after it took effect
+        // When a start(true) finds the live delegate, which already runs, throwing after it took effect
         live.failStartOnThisThread.set(StartFailure.AFTER_EFFECT);
         Throwable thrown = catchThrowable(() -> model.start(true));
         live.failStartOnThisThread.set(StartFailure.NONE);
 
-        // Then it throws the gate's own failure, the model runs, and the replay of x stays parked, neither reading nor opening x
+        // Then it throws the live start's own failure, the model runs, and the replay of x stays parked, neither reading nor opening x
         assertThat(thrown).as("what the start threw").isInstanceOf(InjectedStartFailure.class);
-        assertThat(model.isRunning()).as("whether the model runs after the gate threw while running").isTrue();
+        assertThat(model.isRunning()).as("whether the model runs after the live start threw while running").isTrue();
         await().during(LONG_ENOUGH_FOR_A_RESUME_TO_ACT).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> {
             assertThat(model.isPaused(X)).as("whether the replay of x stays parked").isTrue();
             assertThat(history.readsInFlight.get()).as("the reads of the history in flight, which a replay of x run again would make").isZero();

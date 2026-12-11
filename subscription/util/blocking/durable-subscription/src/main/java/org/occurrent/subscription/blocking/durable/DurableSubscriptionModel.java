@@ -269,7 +269,7 @@ import static org.occurrent.subscription.util.predicate.EveryN.everyEvent;
  */
 @NullMarked
 public class DurableSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, PreparedResumeSubscriptions, CommitOrderedSubscriptions,
-        RedeliveringSubscriptions, StartRefusalReportingSubscriptions, GateOnlyStartSubscriptions {
+        RedeliveringSubscriptions, StartRefusalReportingSubscriptions, StartWithoutResumingSubscriptions {
 
     private static final Logger log = LoggerFactory.getLogger(DurableSubscriptionModel.class);
 
@@ -1446,26 +1446,12 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     }
 
     /**
-     * Starts the wrapped model the same way, so nothing is resumed. Only reachable through
-     * {@link #capability(Class)} when the wrapped model itself implements {@link GateOnlyStartSubscriptions}.
-     *
-     * @throws UnsupportedOperationException When the wrapped model has no such start.
-     */
-    @Override
-    public void startGateOnly() {
-        GateOnlyStartSubscriptions.findIn(subscriptionModel)
-                .orElseThrow(() -> new UnsupportedOperationException(subscriptionModel.getClass().getName() + " has no start that resumes nothing, so " +
-                                                                    getClass().getSimpleName() + " can't start without resuming"))
-                .startGateOnly();
-    }
-
-    /**
      * Waits as the wrapped model's own {@code start(true)} waits, since a resume through this model returns the wrapped
-     * model's handle. Waits for nothing when the wrapped model has no {@link GateOnlyStartSubscriptions}.
+     * model's handle. Waits for nothing when the wrapped model has no {@link StartWithoutResumingSubscriptions}.
      */
     @Override
     public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
-        GateOnlyStartSubscriptions.findIn(subscriptionModel).ifPresent(gate -> gate.waitAsStartDoes(subscriptionId, resumed));
+        StartWithoutResumingSubscriptions.findIn(subscriptionModel).ifPresent(wrapped -> wrapped.waitAsStartDoes(subscriptionId, resumed));
     }
 
     @Override
@@ -2338,12 +2324,12 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      * subclass overrides {@link #resumeSubscription(String)} in a class below the one that declares the
      * {@link #resumeAsPrepared(String, PreparedResume)} it inherits, so a model that wraps this model, such as a catch-up
      * subscription model, calls that {@code resumeSubscription(String)} override as it did in 0.34.0. Answers
-     * {@link GateOnlyStartSubscriptions} only when the model it wraps implements it, since the start goes there. Answers
+     * {@link StartWithoutResumingSubscriptions} only when the model it wraps implements it, since {@code start(false)} goes there. Answers
      * every other capability as any model does.
      */
     @Override
     public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
-        if ((type == RepositionableSubscriptions.class || type == RedeliveringSubscriptions.class || type == GateOnlyStartSubscriptions.class) && !subscriptionModel.hasCapability(type)) {
+        if ((type == RepositionableSubscriptions.class || type == RedeliveringSubscriptions.class || type == StartWithoutResumingSubscriptions.class) && !subscriptionModel.hasCapability(type)) {
             return Optional.empty();
         }
         if (type == PreparedResumeSubscriptions.class && !splitsItsResume) {

@@ -31,7 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -100,7 +100,7 @@ class StreamCatchupShutdownEndsAStartStuckInTheWrappedModelTest {
     }
 
     // Its start(..) returns once shutdown() is called, as a model does that waits for its stream to start
-    private static final class StuckUntilShutdownSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class StuckUntilShutdownSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final CountDownLatch startEntered = new CountDownLatch(1);
         private final CountDownLatch shutdownCalled = new CountDownLatch(1);
@@ -133,12 +133,6 @@ class StreamCatchupShutdownEndsAStartStuckInTheWrappedModelTest {
         public void start(boolean resumeSubscriptionsAutomatically) {
             waitForTheShutdown();
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            waitForTheShutdown();
-            delegate.startGateOnly();
         }
 
         private void waitForTheShutdown() {

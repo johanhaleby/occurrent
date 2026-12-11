@@ -49,7 +49,7 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Owed
 
 /**
  * A {@code start(true)} runs the replay of x that a stop parked again. A {@code resumeSubscription(x)} or a nested
- * {@code start(true)} made while that start runs, from inside the live delegate's gate-only start or from the listener
+ * {@code start(true)} made while that start runs, from inside the live delegate's start(false) or from the listener
  * of the replay of x, asks for the same replay. The call must return without waiting for the start it is made from, and
  * x must be opened in the live delegate once, by the one replay that hands it over, so it gets each event once.
  */
@@ -85,12 +85,12 @@ class CatchupReentrantResumeOfAParkedReplayTest {
 
     @ParameterizedTest(name = "{0}, {1}")
     @MethodSource("modelsAndCalls")
-    void a_call_made_from_inside_the_gate_start_that_asks_for_the_parked_replay_of_x_returns_and_x_is_opened_once(String kind, Call call) throws Exception {
-        // Given a replay of x that a stop parked, and a gate start that makes the call
+    void a_call_made_from_inside_the_live_start_that_asks_for_the_parked_replay_of_x_returns_and_x_is_opened_once(String kind, Call call) throws Exception {
+        // Given a replay of x that a stop parked, and a live start that makes the call
         model = create(kind);
         givenAParkedReplayOfX();
         int opensBefore = live.opensOf(X);
-        live.afterTheGateOnlyStart = () -> {
+        live.afterTheStartWithoutResuming = () -> {
             if (armed.compareAndSet(true, false)) {
                 make(call);
             }

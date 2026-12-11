@@ -48,13 +48,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A {@code start(true)} made from inside the live delegate's gate-only start, which runs under the model lock, leaves
+ * A {@code start(true)} made from inside the live delegate's start(false), which runs under the model lock, leaves
  * its resumes until the model lock is free, so it returns before any of them runs and each subscription is then opened
- * in the live delegate once. A pause made after it, still inside the gate, takes the resume of that subscription off.
+ * in the live delegate once. A pause made after it, still inside the live start, takes the resume of that subscription off.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(90)
-class CatchupReentrantCallFromTheGateStartTest {
+class CatchupReentrantCallFromTheLiveStartTest {
 
     private static final String X = "x";
     private static final String Y = "y";
@@ -83,7 +83,7 @@ class CatchupReentrantCallFromTheGateStartTest {
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"stream", "dispatcher"})
-    void a_start_true_made_from_inside_the_gate_start_returns_before_its_resumes_run_and_each_is_resumed_once_the_outer_start_released_the_lock(String kind) throws Exception {
+    void a_start_true_made_from_inside_the_live_start_returns_before_its_resumes_run_and_each_is_resumed_once_the_outer_start_released_the_lock(String kind) throws Exception {
         // Given x and y handed over and paused, and the model stopped
         createTheModel(kind);
         givenHandedOverAndPaused(X);
@@ -91,22 +91,22 @@ class CatchupReentrantCallFromTheGateStartTest {
         model.stop();
         int opensOfXBefore = opensOf(X);
         int opensOfYBefore = opensOf(Y);
-        List<String> resumedInTheGate = new CopyOnWriteArrayList<>();
+        List<String> resumedInTheLiveStart = new CopyOnWriteArrayList<>();
         live.beforeStart = () -> {
             if (armed.compareAndSet(true, false)) {
                 aNestedStartTrue();
-                resumedInTheGate.addAll(live.resumed);
+                resumedInTheLiveStart.addAll(live.resumed);
             }
         };
         armed.set(true);
 
-        // When the model is started with start(false), whose gate start makes a start(true)
+        // When the model is started with start(false), whose live start makes a start(true)
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("start-of-the-model"));
 
         // Then the nested start returned before any subscription was resumed, and each is resumed once the outer start returned
         assertThatTheNestedStartReturned();
         assertThat(start).as("the outer start").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
-        assertThat(resumedInTheGate).as("the subscriptions the live delegate resumed before the nested start returned").isEmpty();
+        assertThat(resumedInTheLiveStart).as("the subscriptions the live delegate resumed before the nested start returned").isEmpty();
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> {
             assertThat(live.isRunning(X)).as("whether x runs in the live delegate").isTrue();
             assertThat(live.isRunning(Y)).as("whether y runs in the live delegate").isTrue();
@@ -125,7 +125,7 @@ class CatchupReentrantCallFromTheGateStartTest {
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"stream", "dispatcher"})
-    void a_pause_of_x_made_from_inside_the_gate_start_after_a_start_true_made_there_takes_the_resume_of_x_off(String kind) throws Exception {
+    void a_pause_of_x_made_from_inside_the_live_start_after_a_start_true_made_there_takes_the_resume_of_x_off(String kind) throws Exception {
         // Given x and y handed over and paused, and the model stopped
         createTheModel(kind);
         givenHandedOverAndPaused(X);
@@ -145,7 +145,7 @@ class CatchupReentrantCallFromTheGateStartTest {
         };
         armed.set(true);
 
-        // When the model is started with start(false), whose gate start makes a start(true) and then pauses x
+        // When the model is started with start(false), whose live start makes a start(true) and then pauses x
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("start-of-the-model"));
 
         // Then the pause takes the resume of x off, so y is resumed and x stays paused and unopened

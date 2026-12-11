@@ -26,7 +26,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -36,11 +36,11 @@ import java.util.function.Consumer;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The durable model has the gate-only start only when the model it wraps has one, since its start goes there. The
- * one it has starts the model it wraps through that model's gate-only start.
+ * The durable model answers the start-without-resuming capability only when the model it wraps does, since its
+ * {@code start(false)} goes there. The one it has starts the model it wraps with {@code start(false)}.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
-class DurableSubscriptionModelGateOnlyStartTest {
+class DurableSubscriptionModelStartWithoutResumingTest {
 
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
 
@@ -50,14 +50,14 @@ class DurableSubscriptionModelGateOnlyStartTest {
     }
 
     @Test
-    void has_no_gate_only_start_over_a_model_without_one() {
+    void has_no_start_without_resuming_over_a_model_without_it() {
         DurableSubscriptionModel durable = new DurableSubscriptionModel(new QuietPositionReportingModel(), new InMemoryCheckpointStorage());
 
-        assertThat(GateOnlyStartSubscriptions.findIn(durable)).as("the gate-only start of a durable model over a model without one").isEmpty();
+        assertThat(StartWithoutResumingSubscriptions.findIn(durable)).as("the start without resuming of a durable model over a model without it").isEmpty();
     }
 
     @Test
-    void has_a_gate_only_start_over_a_model_with_one_that_starts_the_model_and_leaves_a_paused_subscription_paused() {
+    void has_a_start_without_resuming_over_a_model_with_it_that_starts_the_model_and_leaves_a_paused_subscription_paused() {
         // Given a durable model over the in-memory model, with a paused subscription, stopped
         DurableSubscriptionModel durable = new DurableSubscriptionModel(new CheckpointAwareInMemory(inMemory), new InMemoryCheckpointStorage());
         durable.subscribe("x", null, StartAt.now(), event -> {
@@ -65,17 +65,17 @@ class DurableSubscriptionModelGateOnlyStartTest {
         durable.pauseSubscription("x");
         durable.stop();
 
-        // When it is started through its gate-only start
-        GateOnlyStartSubscriptions gate = GateOnlyStartSubscriptions.findIn(durable).orElseThrow();
-        gate.startGateOnly();
+        // When it is started with start(false)
+        StartWithoutResumingSubscriptions withoutResuming = StartWithoutResumingSubscriptions.findIn(durable).orElseThrow();
+        durable.start(false);
 
         // Then the model runs, and x stays paused
-        assertThat(gate.isRunning()).as("whether the model runs after the gate-only start").isTrue();
+        assertThat(withoutResuming.isRunning()).as("whether the model runs after start(false)").isTrue();
         assertThat(durable.isPaused("x")).as("whether x stays paused").isTrue();
     }
 
     // The in-memory model with the checkpoint awareness the durable model needs beneath it, passing every call through
-    private record CheckpointAwareInMemory(InMemorySubscriptionModel delegate) implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private record CheckpointAwareInMemory(InMemorySubscriptionModel delegate) implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         @Override
         public @Nullable Checkpoint globalCheckpoint() {
             return null;
@@ -99,11 +99,6 @@ class DurableSubscriptionModelGateOnlyStartTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            delegate.startGateOnly();
         }
 
         @Override

@@ -91,7 +91,7 @@ class StreamCatchupLifecycleCallBehindAHandedCallHeldUpByCallersCodeThrowsTest {
         };
 
         final String described;
-        // The calls the live delegate gets from this call on a model that only subscribed, and whether the model runs after it. A start(..) always starts the live delegate through its gate
+        // The calls the live delegate gets from this call on a model that only subscribed, and whether the model runs after it. A start(..) always starts the live delegate with start(false)
         final int madeOnASubscribedModel;
         final boolean runsAfter;
 

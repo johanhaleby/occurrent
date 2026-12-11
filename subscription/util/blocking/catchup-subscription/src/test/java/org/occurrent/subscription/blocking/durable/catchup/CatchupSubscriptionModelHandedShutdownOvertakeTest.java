@@ -32,7 +32,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -351,7 +351,7 @@ class CatchupSubscriptionModelHandedShutdownOvertakeTest {
     }
 
     // An in-memory live model that counts the starts, stops and shutdowns it is asked for
-    private static final class CountingLiveModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class CountingLiveModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final AtomicInteger starts = new AtomicInteger();
         final AtomicInteger stops = new AtomicInteger();
@@ -386,12 +386,6 @@ class CatchupSubscriptionModelHandedShutdownOvertakeTest {
         public void start(boolean resumeSubscriptionsAutomatically) {
             starts.incrementAndGet();
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            starts.incrementAndGet();
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

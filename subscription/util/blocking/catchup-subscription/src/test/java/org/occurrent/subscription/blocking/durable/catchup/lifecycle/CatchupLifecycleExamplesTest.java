@@ -100,14 +100,15 @@ class CatchupLifecycleExamplesTest {
     }
 
     @Example
-    void a_start_that_throws_after_it_took_effect_does_not_park_a_later_subscribe() {
+    void a_start_that_throws_after_it_took_effect_leaves_the_model_stopped_so_a_later_subscribe_is_parked() {
         Run run = plainRun();
         try {
             assertThat(InterleavingRunner.execute(run, call(Kind.STOP, "a"))).isEqualTo("ok");
             assertThat(InterleavingRunner.execute(run, new LifecycleCall(Kind.START_TRUE, null, StartFailure.AFTER_EFFECT))).isEqualTo("InjectedStartFailure");
             assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "a"))).isEqualTo("ok");
             InterleavingRunner.quiesce(run);
-            assertThat(run.model.isRunning("a")).isTrue();
+            assertThat(run.model.isRunning("a")).isFalse();
+            assertThat(run.model.isPaused("a")).isTrue();
         } finally {
             run.model.shutdown();
         }
@@ -151,7 +152,7 @@ class CatchupLifecycleExamplesTest {
     }
 
     @Example
-    void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
+    void a_start_true_that_throws_after_it_took_effect_leaves_the_model_stopped_and_the_replay_parked() throws Exception {
         Run run = plainRun();
         try {
             run.history.gate = new CountDownLatch(1);
@@ -163,8 +164,8 @@ class CatchupLifecycleExamplesTest {
             assertThat(run.model.isRunning("a")).isFalse();
             assertThat(InterleavingRunner.execute(run, new LifecycleCall(Kind.START_TRUE, null, StartFailure.AFTER_EFFECT))).isEqualTo("InjectedStartFailure");
             InterleavingRunner.quiesce(run);
-            assertThat(run.model.isRunning()).isTrue();
-            assertThat(run.model.isRunning("a")).as("the parked replay of a runs again").isTrue();
+            assertThat(run.model.isRunning("a")).as("whether the parked replay of a runs again").isFalse();
+            assertThat(run.model.isPaused("a")).as("whether a stays paused").isTrue();
         } finally {
             run.history.gate.countDown();
             run.model.shutdown();

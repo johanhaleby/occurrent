@@ -29,7 +29,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -238,7 +238,7 @@ class CatchupOverDurableResumeAtPositionLockOrderTest {
     /**
      * Tracks running and paused subscriptions as a live model does, and holds the next call of one operation until released.
      */
-    private static final class HoldableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private static final class HoldableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private final Set<String> running = ConcurrentHashMap.newKeySet();
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
         private volatile @Nullable Operation holding = null;
@@ -336,10 +336,6 @@ class CatchupOverDurableResumeAtPositionLockOrderTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
-        }
-
-        @Override
-        public void startGateOnly() {
         }
 
         private static Subscription subscription(String subscriptionId) {

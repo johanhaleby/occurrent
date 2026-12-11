@@ -25,7 +25,6 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
@@ -418,18 +417,18 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     }
 
     // beginStart() rather than a child's own start(), for the same reason stop() uses stopReplay(). The parked replays
-    // run again only once the live delegate's gate is started, so each hands over to a delegate that runs, and only when
-    // resuming automatically. When the gate's start throws, each child that was stopped stops again, unless the gate
-    // runs, or a resume of the delegate came in the meantime. The turn runs alone under the model lock the children
-    // share, and called from inside the action of a live call or a replay it takes effect once the action has returned,
-    // as runInTurn describes. A shutdown under way keeps it from starting the delegate, and one that comes while the
-    // delegate starts doesn't wait for it, as startTheLiveDelegate describes. The gate is asked whether it runs before
-    // and after its start, before any child takes its lock. Each child lists the subscriptions it made whose replay is
+    // run again only once the live delegate's start(false) has returned, so each hands over to a delegate that runs, and
+    // only when resuming automatically. When that start throws, each child is put back as its start found it, as
+    // restoreAfterAFailedStart describes. The turn runs alone under the model lock the children share, and called from
+    // inside the action of a live call or a replay it takes effect once the action has returned, as runInTurn
+    // describes. A shutdown under way keeps it from starting the delegate, and one that comes while the delegate starts
+    // doesn't wait for it, as startTheLiveDelegate describes. Each child lists the subscriptions it made whose replay is
     // parked, that the delegate holds paused, or that a cancel is under way for, and each of those is resumed after the
     // turn as resumeSubscription(..) resumes it, as a child's own start does. The children share the count of cancels
     // started, so each child's list sees a cancel under way while that child reads.
     /**
-     * Starts the live delegate's gate and, when {@code resumeSubscriptionsAutomatically} is {@code true}, resumes the
+     * Starts the live delegate with its {@code start(false)} and, when {@code resumeSubscriptionsAutomatically} is
+     * {@code true}, resumes the
      * subscriptions of every catch-up child this model wired and runs their parked replays again, as
      * {@link AbstractCatchupSubscriptionModel#start(boolean)} describes for one child. A subscription made directly on
      * the live delegate isn't resumed. The whole start runs alone against a start, a stop or a shutdown of any child.
@@ -451,7 +450,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      *                               holds the lock waits for one subscription. Under the lock the call isn't refused for
      *                               that. Nothing was changed when it throws.
      * @throws UnsupportedOperationException when the live delegate has no
-     *                                       {@link org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions},
+     *                                       {@link org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions},
      *                                       as {@link AbstractCatchupSubscriptionModel#start(boolean)} describes.
      *                                       Nothing was changed then.
      */
@@ -480,13 +479,14 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes, long shutdownsBegunBefore,
                                 boolean unlessShutDownSince) {
         // Refused before anything changes, so a refused start leaves every child as it was
-        GateOnlyStartSubscriptions gate = AbstractCatchupSubscriptionModel.gateOf(getWrappedSubscriptionModel(), getClass());
+        AbstractCatchupSubscriptionModel.requireStartWithoutResuming(getWrappedSubscriptionModel(), getClass());
         record Begun(AbstractCatchupSubscriptionModel.LifecycleCall call, Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts) {
         }
         Supplier<Begun> begin = () -> {
+            AbstractCatchupSubscriptionModel.LifecycleCall before = anyCatchupModel().lastCall();
             AbstractCatchupSubscriptionModel.LifecycleCall call = anyCatchupModel().startBegins();
             Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = new LinkedHashMap<>();
-            presentCatchupModels().forEach(model -> attempts.put(model, model.beginStart(call)));
+            presentCatchupModels().forEach(model -> attempts.put(model, model.beginStart(before, call)));
             return new Begun(call, attempts);
         };
         Begun begun = unlessShutDownSince ? anyCatchupModel().beginUnlessShutDownSince(this, shutdownsBegunBefore, begin) : begin.get();
@@ -496,24 +496,20 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
         if (resumeSubscriptionsAutomatically) {
-            AbstractCatchupSubscriptionModel.owePausedBeforeTheGate(startResumes, attempts, gate);
+            AbstractCatchupSubscriptionModel.owePausedBeforeTheLiveStart(startResumes, attempts);
         }
         anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
-            AbstractCatchupSubscriptionModel.GateStart gateStart = anyCatchupModel().startTheGate(this, gate, shutdownsBegunBefore);
-            attempts.forEach((model, attempt) -> model.undoStart(attempt, gateStart));
+            anyCatchupModel().startTheLiveDelegateWithoutResuming(this, attempts, shutdownsBegunBefore);
             // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
             // after it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after
-            // it either. A stopReplay() of a child made there leaves the delegate running, and the resumes go on. A
-            // gate that threw without moving from stopped to running gives no subscription anything to resume
-            if (!gateStart.tookEffect() || anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
-                gateStart.throwIfFailed();
+            // it either. A stopReplay() of a child made there leaves the delegate running, and the resumes go on
+            if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
                 return;
             }
             if (resumeSubscriptionsAutomatically) {
-                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweOnceTheGateRuns(startResumes, model));
+                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweOnceTheLiveDelegateRuns(startResumes, model));
             }
             startResumes.turnEnds(call, shutdownsBegunBefore);
-            gateStart.throwIfFailed();
         });
         return true;
     }
@@ -799,7 +795,6 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         if (resumed == null || anyCatchupModel().shutDownSince(since)) {
             return null;
         }
-        presentCatchupModels().forEach(AbstractCatchupSubscriptionModel::liveDelegateResumed);
         if (owed != null) {
             owed.resumedInTheLiveDelegate(resumed);
         }

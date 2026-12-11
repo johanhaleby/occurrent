@@ -39,7 +39,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
@@ -327,7 +327,7 @@ class StreamCatchupResumeStoresARestartablePositionTest {
     }
 
     // The live model, which answers nothing when asked for its current position once told to
-    private static final class ReadingNoPresentPosition implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private static final class ReadingNoPresentPosition implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private final LiveStartLosingSubscriptionModel delegate;
         private volatile boolean answersNothingForTheCurrentPosition;
 
@@ -387,11 +387,6 @@ class StreamCatchupResumeStoresARestartablePositionTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

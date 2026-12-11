@@ -31,7 +31,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -394,7 +394,7 @@ class CatchupSubscriptionModelStopPropagationTest {
 
     // A permissive live delegate (unlike CatchupSubscriptionModelDualModeLifecycleTest's throwing counting fake)
     // since these tests need a real catch-up replay to run to completion and hand over to it.
-    private static final class PermissiveCheckpointAwareSubscriptionModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class PermissiveCheckpointAwareSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final List<String> subscribeCalls = new CopyOnWriteArrayList<>();
         private final List<Boolean> startCalls = new CopyOnWriteArrayList<>();
 
@@ -416,11 +416,6 @@ class CatchupSubscriptionModelStopPropagationTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             startCalls.add(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            startCalls.add(false);
         }
 
         @Override

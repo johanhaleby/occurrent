@@ -9,7 +9,7 @@ import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.catchup.TimeBasedCheckpoint;
@@ -27,11 +27,11 @@ import java.util.function.Predicate;
 
 /**
  * A change-stream-like live model. A subscribe while the model is stopped is held, a resume starts the model and that
- * subscription, start(true) resumes every held one, and the gate-only start resumes none. A start can fail before it
+ * subscription, start(true) resumes every held one, and start(false) resumes none. A start can fail before it
  * takes effect or after it, and can wait. A failure before the effect leaves the model as it was, running or stopped.
  * Pausing a subscription that is not running throws, as {@code SubscriptionModelLifeCycle#pauseSubscription} says.
  */
-final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
 
     static final class InjectedStartFailure extends RuntimeException {
         InjectedStartFailure(String message) {
@@ -56,9 +56,10 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     // Runs at the start of shutdown(), before it is counted as done, so a test can hold a shutdown in the live model
     volatile Runnable beforeShutdown = () -> {
     };
-    // Runs at the start of resumeSubscription(id) with the id, before beforeResume, so a test can hold the resume of one id
-    volatile Runnable afterTheGateOnlyStart = () -> {
+    // Runs after a start(false) took effect, so a test can act inside the live start of a catch-up model
+    volatile Runnable afterTheStartWithoutResuming = () -> {
     };
+    // Runs at the start of resumeSubscription(id) with the id, before beforeResume, so a test can hold the resume of one id
     volatile Consumer<String> beforeResumeOf = id -> {
     };
     // Thrown by isRunning() while set, so a test can make the model's state unreadable
@@ -67,7 +68,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     volatile @Nullable RuntimeException startFailureAfterTheEffect = null;
     final Map<String, FakeSubscription> subscriptions = new ConcurrentHashMap<>();
     final AtomicInteger shutdowns = new AtomicInteger();
-    // Calls of start(boolean), the start that resumes, which a catch-up model must never make
+    // Calls of start(true), the start that resumes, which a catch-up model must never make
     final AtomicInteger resumingStarts = new AtomicInteger();
     // How often each id was opened, by a subscribe or by a resume that started it
     final Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
@@ -124,14 +125,13 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        resumingStarts.incrementAndGet();
+        if (resumeSubscriptionsAutomatically) {
+            resumingStarts.incrementAndGet();
+        }
         startFailingAsAsked(resumeSubscriptionsAutomatically);
-    }
-
-    @Override
-    public void startGateOnly() {
-        startFailingAsAsked(false);
-        afterTheGateOnlyStart.run();
+        if (!resumeSubscriptionsAutomatically) {
+            afterTheStartWithoutResuming.run();
+        }
     }
 
     private void startFailingAsAsked(boolean resumeSubscriptionsAutomatically) {

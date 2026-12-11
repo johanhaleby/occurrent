@@ -37,7 +37,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -359,7 +359,7 @@ class StreamCatchupResumeRacesTheHandoverTest {
 
     // The live model, which holds the replay the first time it is asked whether it still reaches the live start of the
     // replay, which is after the replay read everything and before it takes the handover lock
-    private final class HoldingTheLiveStartCheck implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, GateOnlyStartSubscriptions {
+    private final class HoldingTheLiveStartCheck implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private final LiveStartLosingSubscriptionModel delegate;
         private final AtomicBoolean held = new AtomicBoolean();
 
@@ -419,11 +419,6 @@ class StreamCatchupResumeRacesTheHandoverTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override

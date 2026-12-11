@@ -36,7 +36,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
@@ -211,7 +211,7 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
 
     // A live model whose first start reports that it runs while it waits for the release, and then throws, after which
     // it reports that it does not run, and whose later starts return
-    private static final class FailingStartLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions, GateOnlyStartSubscriptions {
+    private static final class FailingStartLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions, StartWithoutResumingSubscriptions {
         final CountDownLatch startEntered = new CountDownLatch(1);
         final CountDownLatch releaseTheStart = new CountDownLatch(1);
         final IllegalStateException startFailure = new IllegalStateException("the live delegate failed to start");
@@ -255,26 +255,6 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
-            if (!failTheStart) {
-                running = true;
-                return;
-            }
-            running = true;
-            startEntered.countDown();
-            try {
-                if (!releaseTheStart.await(30, TimeUnit.SECONDS)) {
-                    throw new AssertionError("the test never released the start of the live delegate");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } finally {
-                running = false;
-            }
-            throw startFailure;
-        }
-
-        @Override
-        public void startGateOnly() {
             if (!failTheStart) {
                 running = true;
                 return;

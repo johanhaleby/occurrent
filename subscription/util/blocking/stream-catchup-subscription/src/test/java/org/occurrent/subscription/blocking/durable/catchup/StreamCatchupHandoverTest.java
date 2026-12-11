@@ -31,7 +31,7 @@ import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -300,7 +300,7 @@ class StreamCatchupHandoverTest {
     // A live source whose subscribe replays a fixed, finite list to the delivery consumer the catch-up hands it (which
     // wraps the dedup cache), then returns a started subscription. globalCheckpoint is non-null so the fail-loud
     // handover proceeds.
-    private static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final List<CloudEvent> live;
 
         private FakeLiveModel(List<CloudEvent> live) {
@@ -324,10 +324,6 @@ class StreamCatchupHandoverTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
-        }
-
-        @Override
-        public void startGateOnly() {
         }
 
         @Override

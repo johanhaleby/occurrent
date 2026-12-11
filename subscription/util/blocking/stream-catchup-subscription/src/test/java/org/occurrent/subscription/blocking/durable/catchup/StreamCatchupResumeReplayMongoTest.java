@@ -61,7 +61,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
-import org.occurrent.subscription.api.blocking.GateOnlyStartSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
@@ -2945,14 +2945,6 @@ class StreamCatchupResumeReplayMongoTest {
         }
 
         @Override
-        public void startGateOnly() {
-            if (startFailuresLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
-                throw new IllegalStateException(UNAVAILABLE);
-            }
-            super.startGateOnly();
-        }
-
-        @Override
         public void pauseSubscription(String subscriptionId) {
             pauseCalls.incrementAndGet();
             if (pauseFailuresLeft.getAndUpdate(left -> left > 0 ? left - 1 : 0) > 0) {
@@ -3338,7 +3330,7 @@ class StreamCatchupResumeReplayMongoTest {
      * Passes everything on to the model it is made over, and says nothing about being a wrapper of it, so no
      * capability of that model can be found through it.
      */
-    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, GateOnlyStartSubscriptions {
+    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         final CheckpointAwareSubscriptionModel delegate;
 
         DelegatingModel(CheckpointAwareSubscriptionModel delegate) {
@@ -3363,11 +3355,6 @@ class StreamCatchupResumeReplayMongoTest {
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             delegate.start(resumeSubscriptionsAutomatically);
-        }
-
-        @Override
-        public void startGateOnly() {
-            GateOnlyStartSubscriptions.findIn(delegate).orElseThrow().startGateOnly();
         }
 
         @Override
