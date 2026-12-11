@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover.PreDispatchRefusalException;
@@ -42,9 +43,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
@@ -120,6 +123,89 @@ class BlockingHandoverKeyOnArrivalTest {
                 () -> assertThat(folded).as("what T folded").containsExactly("H1", "L1"),
                 () -> assertThat(t.isReadyForLiveDelivery()).as("T live").isTrue(),
                 () -> assertThat(t.refusesPermanently()).as("T refuses for good").isFalse());
+    }
+
+    @ParameterizedTest(name = "key function {0}")
+    @EnumSource(KeyFailure.class)
+    void a_payload_whose_key_fails_is_refused_alone_when_the_buffer_is_full_and_the_catch_up_delivers_what_buffered_and_goes_live(KeyFailure keyFailure) {
+        // Given
+        RuntimeException keyThrows = new IllegalStateException("no key for BAD");
+        List<String> folded = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> t = new BlockingHandover<>(folded::add, keyFunction(keyFailure, keyThrows),
+                new CatchupThenLiveOptions(100, 2), "T", null, Thread::start);
+        HeldHistory history = new HeldHistory(List.of("H1"));
+        FutureTask<Boolean> catchUp = startDaemon(() -> t.catchUp(history), "catches-up").future();
+        history.replayStarted.awaitReached();
+        assertThat(t.acceptReportingDelivery("L1")).as("L1 buffered").isTrue();
+        assertThat(t.acceptReportingDelivery("L2")).as("L2 buffered").isTrue();
+
+        // When
+        Throwable refused = catchThrowable(() -> t.acceptReportingDelivery("BAD"));
+
+        // Then
+        String message = keyFailure == KeyFailure.THROWS ? HandoverMessages.dedupKeyFailed() : HandoverMessages.dedupKeyRequired();
+        Throwable cause = keyFailure == KeyFailure.THROWS ? keyThrows : null;
+        assertAll(
+                () -> assertThat(refused).as("what feeding BAD threw").isInstanceOfSatisfying(PreDispatchRefusalException.class,
+                        refusal -> assertThat(refusal.refusedCallTo(t)).as("refused by T").isTrue()),
+                () -> assertThat(refused).as("what feeding BAD threw").hasMessage(message),
+                () -> assertThat(refused).as("what feeding BAD threw").extracting(Throwable::getCause).as("its cause").isSameAs(cause),
+                () -> assertThat(t.refusesPermanently()).as("T refuses for good").isFalse());
+        history.replayStarted.release();
+        assertAll(
+                () -> assertThat(catchUp).as("the catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true),
+                () -> assertThat(t.isReadyForLiveDelivery()).as("T live").isTrue(),
+                () -> assertThat(t.acceptReportingDelivery("L3")).as("L3 fed after the catch-up").isTrue(),
+                () -> assertThat(folded).as("what T folded").containsExactly("H1", "L1", "L2", "L3"),
+                () -> assertThat(t.refusesPermanently()).as("T refuses for good").isFalse());
+    }
+
+    @ParameterizedTest(name = "key function {0}")
+    @EnumSource(KeyFailure.class)
+    void a_payload_whose_key_fails_is_refused_with_the_key_failure_and_not_the_overflow_when_the_buffer_is_full_for_a_waiting_feeder(KeyFailure keyFailure) {
+        // Given
+        RuntimeException keyThrows = new IllegalStateException("no key for BAD");
+        List<String> folded = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> t = new BlockingHandover<>(folded::add, keyFunction(keyFailure, keyThrows),
+                new CatchupThenLiveOptions(100, 2), "T", null, Thread::start);
+        HeldHistory history = new HeldHistory(List.of("H1"));
+        FutureTask<Boolean> catchUp = startDaemon(() -> t.catchUp(history), "catches-up").future();
+        history.replayStarted.awaitReached();
+        Call<Object> feedingL1 = startDaemon(() -> Feed.ACCEPT.offer(t, "L1"), "feeds-L1");
+        awaitAnsweredOrWaiting(feedingL1);
+        Call<Object> feedingL2 = startDaemon(() -> Feed.ACCEPT.offer(t, "L2"), "feeds-L2");
+        awaitAnsweredOrWaiting(feedingL2);
+
+        // When
+        Throwable refused = catchThrowable(() -> t.accept("BAD"));
+
+        // Then
+        String message = keyFailure == KeyFailure.THROWS ? HandoverMessages.dedupKeyFailed() : HandoverMessages.dedupKeyRequired();
+        Throwable cause = keyFailure == KeyFailure.THROWS ? keyThrows : null;
+        assertAll(
+                () -> assertThat(refused).as("what feeding BAD threw").isInstanceOfSatisfying(PreDispatchRefusalException.class,
+                        refusal -> assertThat(refusal.refusedCallTo(t)).as("refused by T").isTrue()),
+                () -> assertThat(refused).as("what feeding BAD threw").hasMessage(message),
+                () -> assertThat(refused).as("what feeding BAD threw").extracting(Throwable::getCause).as("its cause").isSameAs(cause),
+                () -> assertThat(t.refusesPermanently()).as("T refuses for good").isFalse());
+        history.replayStarted.release();
+        assertAll(
+                () -> assertThat(catchUp).as("the catch-up").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true),
+                () -> assertThat(thrownWithinFiveSeconds(feedingL1.future())).as("what feeding L1 threw").isNull(),
+                () -> assertThat(thrownWithinFiveSeconds(feedingL2.future())).as("what feeding L2 threw").isNull(),
+                () -> assertThat(folded).as("what T folded").containsExactlyInAnyOrder("H1", "L1", "L2"));
+    }
+
+    private static Function<String, String> keyFunction(KeyFailure keyFailure, RuntimeException keyThrows) {
+        return payload -> {
+            if (!payload.equals("BAD")) {
+                return payload;
+            }
+            if (keyFailure == KeyFailure.THROWS) {
+                throw keyThrows;
+            }
+            return null;
+        };
     }
 
     // The fold of A holds an application lock that T's key function needs, and asks T to go live while T's drain runs.

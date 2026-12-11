@@ -644,6 +644,9 @@ public final class BlockingHandover<T, K> {
                 // nothing is coming to fold it and buffering would just fill up and overflow.
                 notHandled = Answer.STOPPED;
             } else if (buffer.size() >= maxBufferedEvents) {
+                // A key that cannot be had refuses this payload alone, whatever the buffer holds, so it is never the
+                // payload that overflows it.
+                arrived.orRefuse();
                 if (waitUntilApplied) {
                     // The caller offers the payload again, so this refuses only its call and is no failure
                     throw new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents));
