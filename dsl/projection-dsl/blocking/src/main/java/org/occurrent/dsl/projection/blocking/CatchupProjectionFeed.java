@@ -505,18 +505,21 @@ public final class CatchupProjectionFeed<E> {
     }
 
     // Package-private: DomainEventFeed passes whether its registration is still wanted, and the stops counted when a
-    // caller accepted this catch-up on another thread, null to count them here, see CatchUpWanted
-    void catchUp(BooleanSupplier stillWanted, @Nullable Long stopsCounted) {
+    // caller accepted this catch-up on another thread, null to count them here, see CatchUpWanted.
+    // Answers whether this call ran the catch-up to the end and went live. False for one a stop or the withdrawal
+    // refused or ended, and for one asked from handover code, which only asks
+    boolean catchUp(BooleanSupplier stillWanted, @Nullable Long stopsCounted) {
         long stopsWhenAsked = stopsCounted != null ? stopsCounted : stops.get();
+        boolean onlyAsks = BlockingHandover.calledFromHandoverCode();
         // Asked after the count is taken, so code that withdraws the registration before it stops the feed never has its
         // stop missed. Either the withdrawal is seen here or the stop is newer than the count
         if (!stillWanted.getAsBoolean()) {
-            return;
+            return false;
         }
         // A stop made since a caller accepted this catch-up on another thread ends it here, before the handover reads
         // the marker, so a stopped catch-up a caller queued touches no storage
         if (stops.get() != stopsWhenAsked) {
-            return;
+            return false;
         }
         BlockingHandover.CatchUpOutcome outcome = handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
             // Set right before the view is told the replay started, which happens only after the wait in
@@ -598,6 +601,7 @@ public final class CatchupProjectionFeed<E> {
             throw new IllegalStateException("The catch-up of projection feed " + id + " was interrupted before it "
                     + "went live. Call catchUp() again to catch up.");
         }
+        return outcome == BlockingHandover.CatchUpOutcome.CAUGHT_UP && !onlyAsks;
     }
 
     // False when a stop newer than every catchUp() call in this replay ends the wait, or a failure of the handover after
@@ -664,19 +668,21 @@ public final class CatchupProjectionFeed<E> {
 
     // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted. Stops the way
     // catchUp(BooleanSupplier, Long) does, so a stop made after the count is taken ends the drain of what this feed
-    // holds before its next delivery. A direct goLive() call drains the rest through such a stop
-    void goLive(BooleanSupplier stillWanted) {
+    // holds before its next delivery. A direct goLive() call drains the rest through such a stop.
+    // Answers whether this call drained what the feed held and went live, as catchUp(BooleanSupplier, Long) does.
+    // The feed can be live without it, since another call made it live, so isReadyForLiveDelivery() cannot tell
+    boolean goLive(BooleanSupplier stillWanted) {
         long stopsWhenAsked = stops.get();
         // Asked after the count is taken, for the reason catchUp(BooleanSupplier, Long) gives
         if (!stillWanted.getAsBoolean() || stops.get() != stopsWhenAsked) {
-            return;
+            return false;
         }
         if (BlockingHandover.calledFromHandoverCode()) {
             // Only asks, and a stop made after the ask keeps it from going live
             handover.goLive();
-            return;
+            return false;
         }
-        handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
+        return handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
             @Override
             public boolean isAlreadyCaughtUp() {
                 return true;
@@ -696,7 +702,7 @@ public final class CatchupProjectionFeed<E> {
             public void markCaughtUp() {
                 throw new AssertionError("A go-live writes no marker.");
             }
-        });
+        }) == BlockingHandover.CatchUpOutcome.CAUGHT_UP;
     }
 
     /**

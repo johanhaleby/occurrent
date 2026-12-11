@@ -154,7 +154,7 @@ class DomainEventFeedGoLiveStoppedByCloseTest {
         };
     }
 
-    // The feeding waits in the buffer until a drain folds the event, so a waiting thread means the event is buffered
+    // The feeding waits in the buffer until a drain applies the event, so a waiting thread means the event is buffered
     private Future<?> feedAndAwaitBuffered(String eventId) {
         AtomicReference<Thread> feeding = new AtomicReference<>();
         Future<?> future = executor.submit(() -> {

@@ -550,7 +550,10 @@ public final class DomainEventFeed<E> {
         }
 
         private void catchUp() {
-            catchupFeed.catchUp(this::stillWanted, key == null ? null : CatchUpWanted.stopsCountedEarlier(key));
+            boolean completed = catchupFeed.catchUp(this::stillWanted, key == null ? null : CatchUpWanted.stopsCountedEarlier(key));
+            if (completed && key != null) {
+                CatchUpWanted.completed(key);
+            }
         }
 
         // A go-live the Spring Boot starter can withdraw is stopped the way its catch-up is. A direct call on a
@@ -558,8 +561,8 @@ public final class DomainEventFeed<E> {
         private void goLive() {
             if (key == null) {
                 catchupFeed.goLive();
-            } else {
-                catchupFeed.goLive(this::stillWanted);
+            } else if (catchupFeed.goLive(this::stillWanted)) {
+                CatchUpWanted.completed(key);
             }
         }
 

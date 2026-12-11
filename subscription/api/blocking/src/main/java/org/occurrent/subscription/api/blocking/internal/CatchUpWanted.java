@@ -48,6 +48,10 @@ import static java.util.Objects.requireNonNull;
  * A caller that accepts a catch-up now and runs it later on another thread counts the stops when it accepts it, with
  * {@link #countingStopsNow(Object, Runnable)}, so a stop made in between stops that catch-up too, before it reads the
  * catch-up marker.
+ * <p>
+ * A caller that records what its catch-up or go-live did cannot read it off the feed, which can be live because
+ * another call made it live while this call was refused. It runs the call with {@link #completing(Object, Runnable)}
+ * instead, and the feed says with {@link #completed(Object)} when a call it ran for that registration went live.
  */
 @NullMarked
 public final class CatchUpWanted {
@@ -62,7 +66,19 @@ public final class CatchUpWanted {
     // Set while a catch-up countingStopsNow(..) returned runs on this thread, until the first ask about its key
     private static final ThreadLocal<@Nullable CountedStops> COUNTED = new ThreadLocal<>();
 
+    // Set while a call completing(..) was given runs on this thread
+    private static final ThreadLocal<@Nullable Attempt> ATTEMPT = new ThreadLocal<>();
+
     private record CountedStops(Object key, long stops) {
+    }
+
+    private static final class Attempt {
+        private final Object key;
+        private boolean completed;
+
+        private Attempt(Object key) {
+            this.key = key;
+        }
     }
 
     private CatchUpWanted() {
@@ -157,5 +173,43 @@ public final class CatchUpWanted {
         }
         COUNTED.remove();
         return counted.stops();
+    }
+
+    /**
+     * Runs {@code attempt}, a catch-up or go-live of the registration that holds {@code key} that the caller starts on
+     * this thread, and answers whether the feed ran it to the end and went live, as it says with
+     * {@link #completed(Object)}. {@code false} when a stop or the withdrawal refused or ended it, when it was only
+     * asked for from code a feed is running, and when the call reached no feed, whatever else made the feed live. A
+     * call another thread makes for the same registration is not counted.
+     */
+    public static boolean completing(Object key, Runnable attempt) {
+        requireNonNull(key, "key cannot be null");
+        requireNonNull(attempt, "attempt cannot be null");
+        Attempt outer = ATTEMPT.get();
+        Attempt own = new Attempt(key);
+        ATTEMPT.set(own);
+        try {
+            attempt.run();
+        } finally {
+            if (outer == null) {
+                ATTEMPT.remove();
+            } else {
+                ATTEMPT.set(outer);
+            }
+        }
+        return own.completed;
+    }
+
+    /**
+     * Tells the {@link #completing(Object, Runnable)} running on this thread for {@code key} that a catch-up or go-live
+     * of that registration ran to the end and went live. Does nothing when none runs, or when it runs for another key,
+     * the code a feed runs calling the go-live of another feed included.
+     */
+    public static void completed(Object key) {
+        requireNonNull(key, "key cannot be null");
+        Attempt attempt = ATTEMPT.get();
+        if (attempt != null && attempt.key == key) {
+            attempt.completed = true;
+        }
     }
 }
