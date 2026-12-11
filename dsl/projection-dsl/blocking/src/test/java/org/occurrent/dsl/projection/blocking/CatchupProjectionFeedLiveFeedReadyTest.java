@@ -421,7 +421,8 @@ class CatchupProjectionFeedLiveFeedReadyTest {
                 }
             }
         };
-        CheckpointStorage marker = new InMemoryCheckpointStorage();
+        List<Thread> markerReadersOnceAsked = new CopyOnWriteArrayList<>();
+        CheckpointStorage marker = markerRecordingItsReaders(nestedCatchUpAsked, markerReadersOnceAsked);
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
         feedRef.set(feed);
         feed.goLive();
@@ -457,6 +458,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
 
             // Then
             awaitFoldedOnOwedGoLive(bufferedEventFoldedOn);
+            awaitAnyIn(markerReadersOnceAsked, "awaitPass");
             assertThat(nestedCatchUpFailure.get()).as("what the catchUp() asked for by the fold threw").isNull();
             assertThat(folded).as("events folded while the live feed is not ready").doesNotContain("history");
             assertThat(marker.exists(FEED_ID)).as("marker written while the live feed is not ready").isFalse();
@@ -551,11 +553,11 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         }
     }
 
-    // The fold of "2" clears the flag and asks for a catch-up before liveFeedReady() is called. That fold runs on the
-    // thread the go-live is owed to once the fold of "1" ends, so the replay it asks for waits for liveFeedReady() on a
-    // thread of its own and the interrupted call reports the interrupt at once.
+    // The fold of "2" asks for a catch-up before liveFeedReady() is called. That fold runs on the thread the go-live is
+    // owed to once the fold of "1" ends, so the replay it asks for waits for liveFeedReady() on a thread of its own and
+    // the interrupted call reports the interrupt at once
     @Test
-    void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_at_once_when_a_buffered_fold_clears_the_interrupt_and_asks_for_a_catch_up_on_a_feed_not_yet_ready() {
+    void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_at_once_and_the_catch_up_a_fold_on_the_owed_go_live_asks_for_waits_for_the_feed_to_be_ready() {
         // Given
         store.write("s", converter.toCloudEvents(List.of(new Counted("history"))));
         List<String> folded = new CopyOnWriteArrayList<>();
@@ -580,7 +582,8 @@ class CatchupProjectionFeedLiveFeedReadyTest {
                 }
             }
         };
-        CheckpointStorage marker = new InMemoryCheckpointStorage();
+        List<Thread> markerReadersOnceAsked = new CopyOnWriteArrayList<>();
+        CheckpointStorage marker = markerRecordingItsReaders(nestedCatchUpAsked, markerReadersOnceAsked);
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
         feedRef.set(feed);
         feed.goLive();
@@ -616,6 +619,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
 
             // Then
             awaitFoldedOnOwedGoLive(bufferedEventFoldedOn);
+            awaitAnyIn(markerReadersOnceAsked, "awaitPass");
             assertThat(nestedCatchUpFailure.get()).as("what the catchUp() asked for by the fold threw").isNull();
             assertThat(folded).as("events folded before the live feed is ready").doesNotContain("history");
             assertThat(marker.exists(FEED_ID)).as("marker written before the live feed is ready").isFalse();
@@ -677,6 +681,28 @@ class CatchupProjectionFeedLiveFeedReadyTest {
     private static void awaitIn(Called called, String method) {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(Arrays.stream(called.thread().getStackTrace()).map(StackTraceElement::getMethodName))
                 .as("methods the " + called.thread().getName() + " thread is in").contains(method));
+    }
+
+    // A catch-up the fold asked for reads the marker before it waits for liveFeedReady(), on whichever thread the
+    // handover runs it on
+    private static CheckpointStorage markerRecordingItsReaders(AtomicBoolean asked, List<Thread> readersOnceAsked) {
+        return new InMemoryCheckpointStorage() {
+            @Override
+            public boolean exists(String subscriptionId) {
+                if (asked.get()) {
+                    readersOnceAsked.add(Thread.currentThread());
+                }
+                return super.exists(subscriptionId);
+            }
+        };
+    }
+
+    // The stack, like awaitIn(..), for threads the test did not start
+    private static void awaitAnyIn(List<Thread> threads, String method) {
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(threads.stream()
+                .flatMap(thread -> Arrays.stream(thread.getStackTrace()))
+                .map(StackTraceElement::getMethodName))
+                .as("methods the threads that read the marker once the fold asked for a catch-up are in").contains(method));
     }
 
     private Called callOnAnotherThread(String name, Runnable call) {

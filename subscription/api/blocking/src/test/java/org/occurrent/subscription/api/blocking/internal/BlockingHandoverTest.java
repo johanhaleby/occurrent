@@ -412,8 +412,8 @@ class BlockingHandoverTest {
     }
 
     // The drain meets the same race. A copy buffered while a catch-up waits for the first live delivery of that
-    // payload is a repeat of a key still in flight. A catch-up with nothing to replay waits for that delivery before
-    // it drains, so the repeat is answered by what the delivery applied.
+    // payload is a repeat of a key still in flight. A catch-up with nothing to replay returns at once and owes the
+    // go-live to the end of that delivery, so the repeat is answered by what the delivery applied.
     @Test
     void a_waiting_accept_of_a_repeat_is_answered_once_the_delivery_of_the_same_payload_still_running_has_applied_it() throws Exception {
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -437,20 +437,20 @@ class BlockingHandoverTest {
             repeat.start();
             awaitWaiting(repeat);
             drain.start();
-            awaitWaiting(drain);
+            drain.join(5_000);
 
+            assertThat(drain.isAlive()).as("the catch-up with nothing to replay still running while the first delivery runs").isFalse();
+            assertThat(drainCaughtUp).as("what the catch-up with nothing to replay returned while the first delivery runs").isTrue();
             assertThat(repeat.isAlive()).as("accept(..) of the repeat still waiting while the first delivery runs").isTrue();
 
             releaseK.countDown();
             first.join(5_000);
             replay.join(5_000);
-            drain.join(5_000);
             repeat.join(5_000);
 
             assertThat(repeat.isAlive()).as("accept(..) of the repeat answered").isFalse();
             assertThat(thrownByRepeat.get()).as("what accept(..) of the repeat threw").isNull();
             assertThat(thrownByFirst.get()).as("what the first accept(..) threw").isNull();
-            assertThat(drainCaughtUp).isTrue();
             assertThat(replayCaughtUp).isTrue();
             assertThat(delivered).containsExactly("K", "R1");
         } finally {

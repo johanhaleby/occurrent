@@ -91,8 +91,12 @@ includes an ask that waits for a live delivery to end. A catch-up takes the feed
 the feed was live, the stop leaves it buffering until the last live delivery that started before the catch-up ends.
 The handover then takes the feed live again on a virtual thread of its own, the same way `goLive()` does, so the
 events it buffered are never delivered while a delivery that can still apply or throw for one of their keys runs. An
-interrupted `catchUp()` on a live feed does the same, and a `goLive()` waits for such a delivery before it delivers
-the buffer. Until it is live again the feed counts as live for a stop, so a stop made in between doesn't stop it. When
+interrupted `catchUp()` on a live feed does the same, and so do a `goLive()` and a `catchUp()` with nothing to replay
+that find such a delivery still running. They return without waiting for it, as in 0.34.0, since a stop can't end
+that wait. An event fed again while its first delivery ran counts as applied when that delivery applied it, even after
+later events pushed it out of the de-dup cache. A catch-up that replays takes the feed off live only once a
+`goLive()` or a `catchUp()` with nothing to replay that started on the live feed has gone live, so nothing buffers for
+that call while a live delivery still runs. Until it is live again the feed counts as live for a stop, so a stop made in between doesn't stop it. When
 that thread doesn't start, the handover stops the feed instead, and a caller waiting for its event is refused and
 offers it again. A `catchUp()` on another thread waits for the replay before it to
 end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
