@@ -96,6 +96,9 @@ public final class RabbitMqConsumerRecovery {
     // While consume() waits, the old and new tag of every consumer the running recovery registered again that the
     // source has no tag for. Under lock.
     private final Map<String, String> replayedWhileConsuming = new HashMap<>();
+    // While consume() waits, the old and new tag of every consumer an earlier recovery registered again that the source
+    // had no tag for. Under lock.
+    private final Map<String, String> renamedWhileConsuming = new HashMap<>();
     // While consume() waits, the consumers the client recorded when a recovery that ran topology recovery ended. Under
     // lock.
     private @Nullable Set<String> recordedWhenRecoveredWhileConsuming;
@@ -191,10 +194,12 @@ public final class RabbitMqConsumerRecovery {
      * <p>
      * The source never holds the tag of a call that a recovery overlapped. The client records the consumer before
      * {@code basicConsume} returns, so the recovery may register it again, and the source checks it like a consumer
-     * it held. When the client reported it registered again, the tag is retired, and the next
+     * it held. When the client reported it registered again, the tag the client reported is retired, and the next
      * {@link #cancelRetired(Channel)} cancels it. When a recovery that started topology recovery ends without that
      * report while the client still records the consumer, the replay is unconfirmed, see {@link #unconfirmedReplay()},
-     * and the source registers nothing more. That also stops the source when the client recorded the consumer after
+     * and the source registers nothing more. A replay can give the consumer a new tag, so when several recoveries
+     * overlap the call, the source follows every tag the client gave the consumer and checks it under the last of
+     * them. That also stops the source when the client recorded the consumer after
      * topology recovery read its records and before the recovery ended, although nothing registered it again.
      * <p>
      * A {@link ChannelContinuationTimeoutException} from {@code basicConsume} is thrown with no tag held, and the
@@ -227,8 +232,12 @@ public final class RabbitMqConsumerRecovery {
         synchronized (lock) {
             consuming = false;
             boolean cancelled = cancelledWhileConsuming.contains(tag);
-            String replayedAs = replayedWhileConsuming.get(tag);
-            Set<String> recordedWhenRecovered = recordedWhenRecoveredWhileConsuming;
+            // The returned tag, then each tag an earlier recovery gave the consumer
+            List<String> names = namesWhileConsuming(tag);
+            String name = names.get(names.size() - 1);
+            String replayedAs = replayedWhileConsuming.get(name);
+            @Nullable String recorded = recordedWhenRecoveredWhileConsuming == null ? null
+                    : recordedName(names, recordedWhenRecoveredWhileConsuming);
             forgetWhatHappenedWhileConsuming();
             if (recoveryCount == before) {
                 if (cancelled) {
@@ -247,16 +256,16 @@ public final class RabbitMqConsumerRecovery {
                 retired.add(replayedAs);
             } else if (isRecovering()) {
                 // handleRecovery checks it when the running recovery ends
-                retired.add(tag);
-                awaitingReplay.add(tag);
-            } else if (recordedWhenRecovered != null && recordedWhenRecovered.contains(tag)) {
-                retired.add(tag);
+                retired.add(name);
+                awaitingReplay.addAll(names);
+            } else if (recorded != null) {
+                retired.add(recorded);
                 if (unconfirmedReplay == null) {
-                    unconfirmedReplay = tag;
-                    unconfirmed = tag;
+                    unconfirmedReplay = recorded;
+                    unconfirmed = recorded;
                 }
             } else {
-                retired.add(tag);
+                retired.add(name);
             }
         }
         if (unconfirmed != null) {
@@ -274,7 +283,31 @@ public final class RabbitMqConsumerRecovery {
     private void forgetWhatHappenedWhileConsuming() {
         cancelledWhileConsuming.clear();
         replayedWhileConsuming.clear();
+        renamedWhileConsuming.clear();
         recordedWhenRecoveredWhileConsuming = null;
+    }
+
+    // Under lock
+    private List<String> namesWhileConsuming(String tag) {
+        List<String> names = new ArrayList<>();
+        names.add(tag);
+        String renamed = renamedWhileConsuming.get(tag);
+        // A replay can keep its tag, and names repeat no further than that
+        while (renamed != null && !names.contains(renamed)) {
+            names.add(renamed);
+            renamed = renamedWhileConsuming.get(renamed);
+        }
+        return names;
+    }
+
+    // The last of names that the client records
+    private static @Nullable String recordedName(List<String> names, Set<String> recorded) {
+        for (int i = names.size() - 1; i >= 0; i--) {
+            if (recorded.contains(names.get(i))) {
+                return names.get(i);
+            }
+        }
+        return null;
     }
 
     /**
@@ -542,7 +575,9 @@ public final class RabbitMqConsumerRecovery {
                     awaitingReplay.add(tagAtStart);
                 }
                 awaitingReplay.addAll(retired);
-                // The connection of an earlier recovery is gone, and every consumer on it
+                // The connection of an earlier recovery is gone, but the call can still return a tag that recovery
+                // renamed, and this recovery may rename it again
+                renamedWhileConsuming.putAll(replayedWhileConsuming);
                 replayedWhileConsuming.clear();
                 recordedWhenRecoveredWhileConsuming = null;
             }

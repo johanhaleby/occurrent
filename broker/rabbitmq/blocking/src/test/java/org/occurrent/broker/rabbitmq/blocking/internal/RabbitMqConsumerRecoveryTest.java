@@ -1201,6 +1201,125 @@ class RabbitMqConsumerRecoveryTest {
         assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-1");
     }
 
+    @Test
+    void two_recoveries_that_rename_the_consumer_while_basicConsume_ran_cancel_the_latest_tag_and_never_the_returned_one() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+            renamedByTwoRecoveries(recoveryListener, consumerListener);
+        }));
+
+        recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> verify(channel).basicCancel("tag-3"),
+                () -> verify(channel, never()).basicCancel("tag-1"));
+    }
+
+    @Test
+    void a_second_recovery_that_does_not_report_the_renamed_consumer_while_basicConsume_ran_leaves_the_renamed_tag_as_an_unconfirmed_replay() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+
+        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+            recoveryListener.handleRecovery(connection);
+        }));
+
+        assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-2");
+    }
+
+    @Test
+    void no_second_consumer_is_registered_after_a_second_recovery_that_does_not_report_the_renamed_consumer_while_basicConsume_ran() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+            recoveryListener.handleRecovery(connection);
+        }));
+
+        recovery.cancelRetired(channel);
+        recovery.consume(registering(basicConsumeCalls, "tag-3", () -> {
+        }));
+
+        assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(1);
+    }
+
+    @Test
+    void a_second_recovery_that_does_not_report_the_renamed_consumer_and_ends_after_basicConsume_returned_leaves_the_renamed_tag_as_an_unconfirmed_replay() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+        }));
+
+        recoveryListener.handleRecovery(connection);
+
+        assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-2");
+    }
+
+    @Test
+    void no_second_consumer_is_registered_after_a_second_recovery_that_does_not_report_the_renamed_consumer_and_ends_after_basicConsume_returned() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+        }));
+        recoveryListener.handleRecovery(connection);
+
+        recovery.cancelRetired(channel);
+        recovery.consume(registering(basicConsumeCalls, "tag-3", () -> {
+        }));
+
+        assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(1);
+    }
+
+    @Test
+    void a_second_recovery_that_renames_the_consumer_again_after_basicConsume_returned_cancels_the_latest_tag() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+        }));
+        consumerListener.consumerRecovered("tag-2", "tag-3");
+        recoveryListener.handleRecovery(connection);
+
+        recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> verify(channel).basicCancel("tag-3"),
+                () -> verify(channel, never()).basicCancel("tag-1"));
+    }
+
+    private void renamedByTwoRecoveries(RecoveryListener recoveryListener, ConsumerRecoveryListener consumerListener) {
+        recordedConsumers("tag-1");
+        startRecoveryWithTopologyRecovery(recoveryListener);
+        consumerListener.consumerRecovered("tag-1", "tag-2");
+        recordedConsumers("tag-2");
+        recoveryListener.handleRecovery(connection);
+        startRecoveryWithTopologyRecovery(recoveryListener);
+        consumerListener.consumerRecovered("tag-2", "tag-3");
+        recordedConsumers("tag-3");
+        recoveryListener.handleRecovery(connection);
+    }
+
+    private void renamedByOneRecoveryThenRecoveredWithoutReport(RecoveryListener recoveryListener, ConsumerRecoveryListener consumerListener) {
+        recordedConsumers("tag-1");
+        startRecoveryWithTopologyRecovery(recoveryListener);
+        consumerListener.consumerRecovered("tag-1", "tag-2");
+        recordedConsumers("tag-2");
+        recoveryListener.handleRecovery(connection);
+        startRecoveryWithTopologyRecovery(recoveryListener);
+    }
+
     private void startRecoveryWithTopologyRecovery(RecoveryListener recoveryListener) {
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleTopologyRecoveryStarted(connection);

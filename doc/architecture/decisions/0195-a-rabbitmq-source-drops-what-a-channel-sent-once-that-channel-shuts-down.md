@@ -120,8 +120,10 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     and stops on its next poll instead of registering a second consumer, and closing its channel ends the replayed
     one if the broker has it. The client records a new consumer before `basicConsume` returns, so a recovery that
     starts during the source's `basicConsume` can register that consumer again too. Once the call returns, the source
-    checks that consumer the same way, against what the client reported and recorded by the end of the recovery. From
-    the end of that recovery until the stop, the poll neither cancels a retired consumer
+    checks that consumer the same way, against what the client reported and recorded by the end of the recovery. A
+    replay can give the consumer a new tag, so when several recoveries run before the call returns, the source follows
+    every tag the client gave the consumer and checks it under the last of them. From the end of that recovery until
+    the stop, the poll neither cancels a retired consumer
     nor registers a new one, also when the recovery ends while a poll runs. The client's `basicCancel` deletes its
     record of a consumer before it writes the cancel, and topology recovery registers only the consumers the client
     has a record of. So a consumer whose cancel was still running when the recovery started doesn't count, and after the
@@ -247,7 +249,10 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
     its consumer stops the source the same way. `RabbitMqConsumerRecoveryTest` checks that a retired consumer the
     client no longer has a record of doesn't stop the source after a recovery. It also checks that a recovery that
     starts during `basicConsume` and doesn't report the consumer leaves it unconfirmed, also when the recovery ends
-    after the call returned, and that a consumer it reported is cancelled under the tag the client reported.
+    after the call returned, and that a consumer it reported is cancelled under the tag the client reported. It also
+    checks the case where two recoveries run during `basicConsume` and the first gives the consumer a new tag. When the
+    second gives it another new tag, the source cancels that tag. When the second doesn't report the consumer, the
+    source stops on the tag from the first.
   - `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag cutoff of `submit(long, Runnable)` on a real
     `AutorecoveringChannel`.
   - `RabbitMqCloudEventSourceUnansweredConsumeTest` and its domain twin hold the broker's `basic.consume-ok` on the
