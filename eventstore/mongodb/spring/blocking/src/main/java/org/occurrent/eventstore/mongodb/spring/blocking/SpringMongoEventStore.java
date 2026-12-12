@@ -2098,13 +2098,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * The check reads the highest numeric position, the highest string position and then the counter on the primary,
      * see {@link #startupCollections(MongoTemplate, boolean)}. It reads them twice, with local read concern and then
      * with majority read concern, and refuses when either set fails. So it refuses a counter lowered on the primary by
-     * a write that hasn't reached a majority yet, and one that only the primary has raised, which a rollback can take
-     * back. It proves only what those reads show, which is a counter that exists, is an int32 or an int64 of 0 or
-     * more, and is at least the highest numeric position and the highest string that converts to a {@code long}. It
-     * can't see a counter lowered after startup, or a position a consumer recorded from a reservation whose append
-     * failed. Occurrent's own writers raise the counter before a position becomes visible and nothing in Occurrent
-     * lowers it, so a counter that ends up below a position needs a write from outside Occurrent, such as a restore or
-     * a copy.
+     * a write that hasn't reached a majority yet. It proves only what those reads show, which is a counter that
+     * exists, is an int32 or an int64 of 0 or more, and is at least the highest numeric position and the highest
+     * string that converts to a {@code long}. It can't see a counter lowered after startup, or a position a consumer
+     * recorded from a reservation whose append failed. Occurrent's own writers raise the counter before a position
+     * becomes visible and nothing in Occurrent lowers it, so a counter that ends up below a position needs a write
+     * from outside Occurrent, such as a restore or a copy.
      * <p>
      * With no positioned event no counter is needed, so only {@code requireRepairedEvents} reads the counter then, to
      * refuse a value no writer stores. {@link UpdateEventDamage#counterMissing(String, String)} says why the events are

@@ -236,6 +236,30 @@ class ReactorMongoEventStoreMissingCounterTest {
     }
 
     @Test
+    void the_refusal_for_a_counter_below_the_highest_position_tells_the_operator_nothing_is_appended_and_where_to_report_and_prescribes_no_repair() {
+        leaveThreeDcbEventsWithPositions();
+        setTheCounterIn(EVENTS_POSITION, 2L);
+
+        assertThatThrownBy(this::newDcbStore)
+                .isInstanceOf(IllegalStateException.class)
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("Nothing is appended while the store refuses to start")
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("stay on 0.34.0 or restore a backup from before the damage")
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("https://github.com/johanhaleby/occurrent/issues")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("Step 5")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("runbook")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("upgrade guide")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("raise the counter")
+                .hasMessageNotContaining("raise it");
+    }
+
+    @Test
     void a_stream_store_with_the_default_position_refuses_to_start_when_the_counter_is_below_the_highest_position() {
         newStreamStore().write("stream", Flux.just(plainEvent("e1"), plainEvent("e2"), plainEvent("e3"))).block(TIMEOUT);
         setTheCounterIn(EVENTS_POSITION, 1L);
@@ -243,6 +267,30 @@ class ReactorMongoEventStoreMissingCounterTest {
         assertThatThrownBy(this::newStreamStore).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 1 (Long)")
                 .hasMessageContaining("the highest position in '" + EVENTS + "' is 3 (Long)");
+    }
+
+    @Test
+    void the_refusal_for_a_missing_counter_tells_the_operator_nothing_is_appended_and_where_to_report_and_prescribes_no_repair() {
+        leaveThreeDcbEventsWithPositions();
+        deleteTheCounterIn(EVENTS_POSITION);
+
+        assertThatThrownBy(this::newDcbStore)
+                .isInstanceOf(IllegalStateException.class)
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("Nothing is appended while the store refuses to start")
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("stay on 0.34.0 or restore a backup from before the damage")
+                .as("A refusal tells the operator the store appends nothing, to stay on 0.34.0 or restore a backup and where to report")
+                .hasMessageContaining("https://github.com/johanhaleby/occurrent/issues")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("Step 5")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("runbook")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("upgrade guide")
+                .as("A refusal prescribes no repair or move, so it names no step of a runbook or upgrade guide and never says to raise a counter")
+                .hasMessageNotContaining("raise the counter")
+                .hasMessageNotContaining("raise it");
     }
 
     @Test

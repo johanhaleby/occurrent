@@ -65,6 +65,10 @@ public final class UpdateEventDamage {
     // What DcbCloudEvents joins the tags in a dcbtags string with
     private static final String TAG_SEPARATOR = "\n";
 
+    private static final String WHILE_REFUSED = " Nothing is appended while the store refuses to start. Stop every writer and"
+            + " subscriber, stay on 0.34.0 or restore a backup from before the damage, and open an issue at"
+            + " https://github.com/johanhaleby/occurrent/issues.";
+
     // Every character String.strip removes, the way Tag strips a tag, so $trim removes exactly those. Its default set
     // differs from Java's in both directions, a no-break space for one.
     private static final String STRIPPED_CHARACTERS = IntStream.rangeClosed(0, Character.MAX_CODE_POINT)
@@ -324,9 +328,9 @@ public final class UpdateEventDamage {
                 + " Every store stores the counter as an int32 or an int64 of 0 or more and raises it before an event"
                 + " gets its position, so no store writes this combination of counter and events. DCB reads"
                 + " and catch-up stop at the counter, so they skip every event above it, and the next append takes a"
-                + " position an event already holds, so this store will not start. Step 5 of"
-                + " doc/runbooks/update-event-repair.md says how to raise the counter and fix a position no store writes.");
+                + " position an event already holds, so this store will not start." + WHILE_REFUSED);
     }
+
 
     private static String described(@Nullable Object value) {
         return value == null ? "null" : value + " (" + value.getClass().getSimpleName() + ")";
@@ -365,10 +369,7 @@ public final class UpdateEventDamage {
                 + " events were copied or restored without it, or it is in another collection or database. A store"
                 + " without its counter reads the current position as 0, so DCB reads and catch-up skip every stored"
                 + " event and the next append takes a position an event already holds, and this store will not start."
-                + " Put the counter document back in '" + positionCollectionName + "'. If you ran 0.34.0 with a"
-                + " prepareCollection that moved the event collection, the upgrade guide to 0.35.0 says how to move the"
-                + " counter and the markers next to it, to '" + positionCollectionName + "' and '"
-                + DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName) + "'.");
+                + WHILE_REFUSED);
     }
 
     /**

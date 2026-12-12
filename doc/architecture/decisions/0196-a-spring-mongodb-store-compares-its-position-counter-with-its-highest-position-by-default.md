@@ -55,16 +55,15 @@ writers, and no test runs an append between the reads. The store's own counter r
 on the primary with majority read concern.
 
 The run at local read concern sees a counter that a write on the primary lowered before a majority has that write,
-which a majority read alone still reads as the old value. The run at majority sees a counter that only the primary
-has raised, which a rollback can take back. A test lowers the counter with snapshotting turned off and shows the
-first case refused, and no test builds the second.
+which a majority read alone still reads as the old value. A test lowers the counter with snapshotting turned off and
+shows it refused.
 
 The comparison proves what those reads show on the primary at local and at majority read concern. That is a missing
 counter, a counter of the wrong type, or a counter below the highest numeric position or the highest string position
 that converts to an int64. It can't see a counter lowered after startup, or a position a consumer recorded that no
-stored event holds, such as one from a reservation whose append failed. Occurrent's own writers raise the counter before a position becomes visible and nothing in
-Occurrent lowers it, so a counter that ends up below a position needs a write from outside Occurrent, such as a
-restore or a copy. 0.34.0 refused none of them by default.
+stored event holds, such as one from a reservation whose append failed. Occurrent's own writers raise the counter
+before a position becomes visible and nothing in Occurrent lowers it, so a counter that ends up below a position needs
+a write from outside Occurrent, such as a restore or a copy. 0.34.0 refused none of them by default.
 
 An array holding a number matches the event read and can sort first, and the comparison can't take one number from
 it. Refusing such an event means no array hides a scalar position above the counter. No Occurrent writer stores an
@@ -73,15 +72,15 @@ array position.
 ## Consequences
 
 - A store whose counter is missing, of another type or below the highest numeric position or the highest string
-  position doesn't start. Step 5 of the update-event repair runbook says how to raise the counter, with the writers stopped.
-  A running writer reserves with an increment that creates a missing counter, so it can append into the gap below a
-  low one. The 0.34.0 runbook called those updates safe while the application runs, and 0.35.0 corrects it.
+  position doesn't start, and nothing is appended while it refuses. The message tells the operator to stop every
+  writer and subscriber, stay on 0.34.0 or restore a backup from before the damage, and open an issue. Moving a store
+  that 0.34.0 configured with a redirecting `prepareCollection` onto 0.35.0 is tracked in
+  [#1669](https://github.com/johanhaleby/occurrent/issues/1669).
 - A position stored as a string, which a 0.33.0 `updateEvent` could leave behind, makes the store log a warning, and
   one that converts to an int64 above the counter makes it refuse to start too. A string that converts to no number
-  is compared with nothing. Run the repair, or set `requireRepairedEvents`, to have it refused.
+  is compared with nothing, and `requireRepairedEvents` refuses it.
 - Not verified: that MongoDB's `$convert` accepts every string the stores' `Long.parseLong` reads as a position.
-- A counter that is above every stored event but below a position a consumer already recorded passes. The runbook
-  raises such a counter with `$max`, and copying the live counter after the writers stop avoids the case.
+- A counter that is above every stored event but below a position a consumer already recorded passes.
 - With `requireRepairedEvents` on, a wrong counter gives the second message instead of the damaged-events one.
 - A store with an array or an infinite position that sorts first refuses to start by default. In 0.34.0 it started
   with the setting off.

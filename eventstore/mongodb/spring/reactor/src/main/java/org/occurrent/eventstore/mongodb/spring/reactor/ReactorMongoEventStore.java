@@ -1961,12 +1961,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // highest numeric position, the highest string position and then the counter on the primary, see
     // startupCollections. It reads them twice, with local read concern and then with majority read concern, and
     // errors when either set fails. So it refuses a counter lowered on the primary by a write that hasn't reached a
-    // majority yet, and one that only the primary has raised, which a rollback can take back. It proves only what those
-    // reads show, which is a counter that exists, is an int32 or an int64 of 0 or more, and is at least the highest
-    // numeric position and the highest string that converts to a long. It can't see a counter lowered after startup,
-    // or a position a consumer recorded from a reservation whose append failed. Occurrent's own writers raise the
-    // counter before a position becomes visible and nothing in Occurrent lowers it, so a counter that ends up below a
-    // position needs a write from outside Occurrent, such as a restore or a copy.
+    // majority yet. It proves only what those reads show, which is a counter that exists, is an int32 or an int64 of
+    // 0 or more, and is at least the highest numeric position and the highest string that converts to a long. It can't
+    // see a counter lowered after startup, or a position a consumer recorded from a reservation whose append failed.
+    // Occurrent's own writers raise the counter before a position becomes visible and nothing in Occurrent lowers it,
+    // so a counter that ends up below a position needs a write from outside Occurrent, such as a restore or a copy.
     // With no positioned event no counter is needed, so only requireRepairedEvents reads the counter then, to refuse a
     // value no writer stores. UpdateEventDamage.counterMissing says why the events are read first. A store that writes
     // position hints both event reads on the position index, so it walks that index from its highest number and reads
