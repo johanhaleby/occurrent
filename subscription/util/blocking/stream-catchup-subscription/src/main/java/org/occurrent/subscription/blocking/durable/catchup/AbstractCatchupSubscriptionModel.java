@@ -454,8 +454,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // under modelLock can tell whether one hadn't returned when the call was made
         private final AtomicLong shutdownsHandedOver = new AtomicLong();
         private final AtomicLong handedShutdownsReturned = new AtomicLong();
-        // The System.nanoTime() at which the thread holding modelLock began to run code a caller supplied, such as a
-        // StartAt.dynamic function or a CatchupListener, and 0 while it runs none. Written only by that thread
+        // The System.nanoTime() at which the thread holding modelLock began a call the model doesn't control, such as a
+        // StartAt.dynamic function or a call into the live delegate, and 0 while it runs none. Written only by that thread
         private final AtomicLong callersCodeUnderTheLockSince = new AtomicLong();
         // Per id, the System.nanoTime() at which a thread holding the id's handover lock began to run code a caller
         // supplied, such as a CatchupListener told on the replay thread, with no entry while none runs. Written only by
@@ -1117,7 +1117,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Under the model lock. Also run by a start(..) once more for a stop() made from inside it
     private void stopTheReplaysAndTheLiveDelegate() {
         stopBegins();
-        runEach(List.<Runnable>of(this::stopReplay, getWrappedSubscriptionModel()::stop), Runnable::run);
+        runEach(List.<Runnable>of(this::stopReplay, this::stopTheLiveDelegate), Runnable::run);
+    }
+
+    // As a call the model doesn't control, see askCallersCode
+    private void stopTheLiveDelegate() {
+        runCallersCode(getWrappedSubscriptionModel()::stop);
     }
 
     /**
@@ -1256,7 +1261,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (resumeSubscriptionsAutomatically) {
             owePausedBeforeTheLiveStart(startResumes, attempts);
         }
-        startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
+        startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, this::stopTheLiveDelegate, () -> {
             startTheLiveDelegateWithoutResuming(this, attempts, shutdownsBegunBefore, forAResume);
             // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
             // after it. A stop() made from inside this start has stopped the live delegate, so nothing is resumed
@@ -1314,14 +1319,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * describes. When it throws, each of {@code attempts} is put back as {@link #restoreAfterAFailedStart} describes,
      * before what it threw is thrown. For a resume that starts the model, {@code forAResume}, the attempts are kept when
      * the live delegate runs after its {@code start(false)} threw, as in 0.34.0. The model then runs as the live delegate
-     * does, and a subscribe made afterwards isn't held paused. Only the resume's own subscription stays as it was. The
-     * live delegate's {@code isRunning()} is asked inside the start {@link #startTheLiveDelegate} counts, so a
-     * {@code shutdown()} that comes before it has returned shuts the live delegate down without waiting for the lock.
+     * does, and a subscribe made afterwards isn't held paused. Only the resume's own subscription stays as it was.
+     * <p>
+     * The live delegate's {@code start(false)} and the {@code isRunning()} asked after it threw run inside the start
+     * {@link #startTheLiveDelegate} counts, and as calls the model doesn't control, see {@link #askCallersCode}. A
+     * {@code shutdown()} made meanwhile shuts the live delegate down at once without the lock. When either call still
+     * hasn't returned after that, the shutdown waits for the lock up to {@link #LIFECYCLE_WAIT} and then throws, as
+     * {@link #shutDownInTurn} describes. A resume of another subscription that waits for the lock meanwhile gives up
+     * the same way.
      */
     void startTheLiveDelegateWithoutResuming(Object model, Map<AbstractCatchupSubscriptionModel, StartAttempt> attempts, long shutdownsBegunBefore, boolean forAResume) {
         AtomicBoolean runsAfterTheFailedStart = new AtomicBoolean();
         try {
-            startTheLiveDelegate(model, shutdownsBegunBefore, () -> {
+            startTheLiveDelegate(model, shutdownsBegunBefore, () -> runCallersCode(() -> {
                 try {
                     getWrappedSubscriptionModel().start(false);
                 } catch (Throwable e) {
@@ -1329,7 +1339,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     runsAfterTheFailedStart.set(forAResume && liveDelegateRunsAfter(e));
                     throw e;
                 }
-            });
+            }));
         } catch (Throwable e) {
             // Throwable, since a live model written in Kotlin can throw a checked exception
             if (!runsAfterTheFailedStart.get()) {
@@ -1738,12 +1748,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return paused;
     }
 
-    private static boolean heldPaused(SubscriptionModel liveDelegate, String subscriptionId, boolean unreadAsPaused) {
+    // The live delegate's isPaused(id) as a call the model doesn't control, see askCallersCode, since a start lists these
+    // under the model lock
+    private boolean heldPaused(SubscriptionModel liveDelegate, String subscriptionId, boolean unreadAsPaused) {
         if (!unreadAsPaused) {
-            return liveDelegate.isPaused(subscriptionId);
+            return askCallersCode(() -> liveDelegate.isPaused(subscriptionId));
         }
         try {
-            return liveDelegate.isPaused(subscriptionId);
+            return askCallersCode(() -> liveDelegate.isPaused(subscriptionId));
         } catch (Throwable e) {
             // Throwable, since a live model written in Kotlin can throw a checked exception. A resume of one that runs
             // counts as resumed, as start(boolean) describes
@@ -2113,9 +2125,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
     // stop missed or gave up on still runs, since that replay parks once it finds the model stopped. Decided from this
     // model's own state first, so a resume of a running model asks the wrapped model nothing. The wrapped model's
-    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits
+    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits,
+    // and as a call the model doesn't control, see askCallersCode
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && stopped && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+        return mayStart && !started && stopped && whileWaitingForOneSubscription(() -> askCallersCode(() -> isPaused(subscriptionId)) || runsAReplayOfItsOwn(subscriptionId));
     }
 
     // Run once a resume that hasn't started this model gives up waiting for the claim, with the claim not held. Starts a
@@ -6863,9 +6876,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private IllegalStateException callersCodeHeldUp(String call, String whatChanged) {
-        log.error("{} waited {} ms for the model lock while code the caller supplied, such as a StartAt.dynamic function, ran under it, and gives up. {}",
+        log.error("{} waited {} ms for the model lock while code the caller supplied, such as a StartAt.dynamic function or a call into the live delegate, ran under it, and gives up. {}",
                 call, LIFECYCLE_WAIT.toMillis(), whatChanged);
-        return new IllegalStateException("Cannot run " + call + ", because code the caller supplied, such as a StartAt.dynamic function or a CatchupListener, ran under the model lock for "
+        return new IllegalStateException("Cannot run " + call + ", because code the caller supplied, such as a StartAt.dynamic function, a CatchupListener or a call into the live delegate, ran under the model lock for "
                 + LIFECYCLE_WAIT.toMillis() + " ms while this call waited for the lock, and that code may be waiting for this call. Don't wait inside such code for a lifecycle call"
                 + " made on another thread. " + whatChanged);
     }
@@ -6877,28 +6890,37 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 + " ms for one subscription while this call waited for the lock, such as for a checkpoint storage or a subscription model that doesn't answer. " + whatChanged);
     }
 
-    /**
-     * Runs {@code code}, which a caller supplied, such as a {@link CatchupListener}. On a thread that holds the model
-     * lock, as a subscribe, a resume or a {@link #start(boolean)} does on the lifecycle thread or in turn, a call from
-     * another thread that waits for the lock or for the lifecycle thread meanwhile gives up after {@link #LIFECYCLE_WAIT}
-     * and throws {@link IllegalStateException}, since {@code code} can be waiting for that call. The call changes
-     * nothing then, apart from a {@code shutdown()}, which has ended the catch-up replays before it waited, as
-     * {@link #shutDownInTurn} describes. Nested calls count from the outermost one.
-     * <p>
-     * On a thread that holds the handover lock of a subscription, as the replay thread does when it tells the
-     * listener that a replay runs again, a lifecycle call for that subscription that waits for the lock meanwhile
-     * gives up the same way, as {@link #lockHandover} describes. A {@link #stop()} that gives up so has stopped the
-     * model, and the replay parks itself once {@code code} returns.
-     */
-    private void runCallersCode(Runnable code) {
+    // As askCallersCode, for code that answers nothing
+    void runCallersCode(Runnable code) {
         askCallersCode(() -> {
             code.run();
             return null;
         });
     }
 
-    // As runCallersCode, for code that answers
-    private <T extends @Nullable Object> T askCallersCode(Supplier<T> code) {
+    /**
+     * Asks {@code code}, a call the model doesn't control, which is either code a caller supplied, such as a
+     * {@link CatchupListener} or a {@code StartAt.dynamic} function, or a call into the live delegate, which a caller
+     * supplied too. Every such call these models make under the model lock goes through here, so a caller that waits
+     * for the lock never waits for good behind one that doesn't return. A few calls into the live delegate, such as the
+     * resume that opens a subscription, hold the lock only when made from inside such a call, and the mark of that
+     * outer call stays set while they run. A call that only reads the live delegate's capabilities doesn't go through
+     * here, since it reads the type and asks the live delegate nothing that can block.
+     * <p>
+     * On a thread that holds the model lock, as a subscribe, a resume or a {@link #start(boolean)} does on the lifecycle
+     * thread or in turn, a call from another thread that waits for the lock or for the lifecycle thread meanwhile gives
+     * up after {@link #LIFECYCLE_WAIT} and throws {@link IllegalStateException}, since {@code code} can be waiting for
+     * that call. The call changes nothing then, apart from a {@code shutdown()}, which has ended the catch-up replays
+     * before it waited, as {@link #shutDownInTurn} describes. Nested calls count from the outermost one. The
+     * lifecycle thread, and the thread that finishes a {@code shutdown()} that gave up, wait for the lock until
+     * {@code code} returns, since no caller waits for them, as {@link #shutDownInTurn} describes.
+     * <p>
+     * On a thread that holds the handover lock of a subscription, as the replay thread does when it tells the
+     * listener that a replay runs again, a lifecycle call for that subscription that waits for the lock meanwhile
+     * gives up the same way, as {@link #lockHandover} describes. A {@link #stop()} that gives up so has stopped the
+     * model, and the replay parks itself once {@code code} returns.
+     */
+    <T extends @Nullable Object> T askCallersCode(Supplier<T> code) {
         long now = System.nanoTime();
         long since = now == 0 ? 1 : now;
         boolean markedTheModelLock = modelLock.isHeldByCurrentThread() && callersCodeUnderTheLockSince.get() == 0;
@@ -7197,7 +7219,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Called from inside the action of a replay or of a live call, or on a thread that holds a {@link #claim}, the
      * shutdown doesn't wait. This returns once {@code forgetTheCatchups} has run, and the lifecycle thread the children
      * share shuts the live delegate down as above, once the action has returned, and logs an {@code ERROR} naming
-     * {@code model} for what it throws. A {@code start(..)}, {@code stop()}, {@code stopReplay()},
+     * {@code model} for what it throws. Its wait for the lock there has no deadline, since no caller waits for it. So
+     * behind a call the model doesn't control that never returns, see {@link #askCallersCode}, the lifecycle thread
+     * waits for good, having shut the live delegate down at once when a start was in the live delegate's
+     * {@code start(..)}. A call from another thread that queues behind it there gives up after {@link #LIFECYCLE_WAIT}
+     * and changes nothing. A {@code start(..)}, {@code stop()}, {@code stopReplay()},
      * {@code resumeReplay()}, {@code resumeSubscription(id)} or {@code resumeSubscription(id, startAt)} that the live
      * delegate's {@code shutdown()} makes there without the lock throws {@link IllegalStateException} and changes
      * nothing, as {@link #runInTurn} describes.
@@ -7358,10 +7384,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Under the model lock. Once the live delegate's shutdown() has returned normally, calls.shutDown keeps a later
-    // shutdown from calling it again until a start has started the live delegate again
-    private static void shutDownUnlessShutDown(LiveDelegateCalls calls, Runnable shutDownTheLiveDelegate) {
+    // shutdown from calling it again until a start has started the live delegate again. Run as a call the model doesn't
+    // control, see askCallersCode
+    private void shutDownUnlessShutDown(LiveDelegateCalls calls, Runnable shutDownTheLiveDelegate) {
         if (!calls.shutDown) {
-            shutDownTheLiveDelegate.run();
+            runCallersCode(shutDownTheLiveDelegate);
             calls.shutDown = true;
         }
     }

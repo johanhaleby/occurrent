@@ -4992,6 +4992,11 @@ the catch-up is not affected.
   replays and marked the model as shutting down. The wrapped model goes on running until that code returns, and is
   then shut down with no further call. A `start(..)`, `stop()` or `resumeSubscription(id)` made before that shutdown
   has returned changes nothing. That covers a `shutdown()` the Spring context makes while it closes.
+* The calls into the wrapped model that a `start(..)`, `stop()`, `shutdown()` or `resumeSubscription(id)` makes under
+  the model's lock count as code the caller supplied too. Those are its `start(..)`, `stop()`, `shutdown()` and `isPaused(id)`, and the `isRunning()` a
+  `resumeSubscription(id)` asks after the wrapped model's `start(..)` threw. So a call on another thread that waits
+  behind one that doesn't return throws `IllegalStateException` after 10 seconds, as above. A `shutdown()` made while
+  the wrapped model's `start(..)` or that `isRunning()` runs has shut the wrapped model down before it waits.
 
 ### What to do
 

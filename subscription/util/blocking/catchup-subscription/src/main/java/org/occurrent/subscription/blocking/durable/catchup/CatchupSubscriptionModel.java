@@ -379,8 +379,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         List<Runnable> steps = new ArrayList<>();
         presentCatchupModels().forEach(model -> steps.add(() -> model.stopReplayLeavingTheActions(admitted)));
         steps.add(() -> AbstractCatchupSubscriptionModel.awaitTheAdmittedActions(admitted, "stop"));
-        steps.add(getWrappedSubscriptionModel()::stop);
+        steps.add(this::stopTheLiveDelegate);
         AbstractCatchupSubscriptionModel.runEach(steps, Runnable::run);
+    }
+
+    // As a call the model doesn't control, see AbstractCatchupSubscriptionModel.askCallersCode
+    private void stopTheLiveDelegate() {
+        anyCatchupModel().runCallersCode(getWrappedSubscriptionModel()::stop);
     }
 
     // The claim is shared by every child, so any of them hands it out
@@ -501,7 +506,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         if (resumeSubscriptionsAutomatically) {
             AbstractCatchupSubscriptionModel.owePausedBeforeTheLiveStart(startResumes, attempts);
         }
-        anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
+        anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, this::stopTheLiveDelegate, () -> {
             anyCatchupModel().startTheLiveDelegateWithoutResuming(this, attempts, shutdownsBegunBefore, forAResume);
             // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
             // after it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after
@@ -810,9 +815,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // replay a stop missed or gave up on still runs on a stopped child, since that replay parks once it finds the child
     // stopped. Decided from the children's own state first, so a resume of running children asks the wrapped model
     // nothing. The isPaused(id) calls count as a wait for one subscription, so a shutdown() shuts the live delegate down
-    // while they wait
+    // while they wait, and as a call the model doesn't control, see AbstractCatchupSubscriptionModel.askCallersCode
     private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped) && anyCatchupModel().whileWaitingForOneSubscription(() -> isPaused(subscriptionId))
+        return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped)
+                                        && anyCatchupModel().whileWaitingForOneSubscription(() -> anyCatchupModel().askCallersCode(() -> isPaused(subscriptionId)))
                 || presentCatchupModels().anyMatch(model -> model.stopped && model.runsAReplayOfItsOwn(subscriptionId)));
     }
 
