@@ -5040,7 +5040,9 @@ starter wraps the catch-up in the competing consumer, which keeps working.
   no subscription is resumed. A replay that handed over to the live model while its start ran isn't taken back, so
   that subscription keeps getting events though the catch-up is stopped. Call `start(..)` again. In 0.34.0 a live
   model that ran after its start threw kept the catch-up started, though the parked replays stayed parked
-  ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)).
+  ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)). A `resumeSubscription(id)` that starts a stopped
+  catch-up keeps it started when its start started the live model before it threw, as in 0.34.0, and the resumed
+  subscription stays as it was.
 - A `StartAt.dynamic(..)` function that a resume asks, and a `CatchupListener` of a replay that a resume runs again,
   run on that resume's thread. A `stop()` made from either throws `IllegalStateException` and changes nothing. A
   `start(..)` made from either returns at once and runs on a thread of its own, so it hasn't taken effect when it

@@ -16,6 +16,7 @@
 
 package org.occurrent.subscription.blocking.durable.catchup;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -27,10 +28,12 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,17 +45,16 @@ import static org.occurrent.subscription.blocking.durable.catchup.OwedResumeStre
 
 /**
  * A cancel of x whose live delegate cancel throws changes nothing, so the resume a {@code start(true)} owes x stays owed
- * also when that resume asks whether it is still owed while the failed cancel puts the record of x back. The model's
+ * also when that resume decides whether it is still owed while the failed cancel puts the record of x back. The model's
  * records are swapped for ones that release the read of the owed resume right after the failed cancel has put the record
- * back, and hold the cancel there until the owed resume has read the records to ask whether it is still owed, or for a
- * while when it asks without reading them.
+ * back, and hold the cancel there until the owed resume has decided, so it has returned without resuming x, or it waits for
+ * a lock the cancel holds, such as the claim of x.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(120)
 class StreamCatchupCancelThatThrowsAsTheOwedResumeChecksKeepsItTest {
 
     private static final String CANCEL_THREAD = "cancel-of-x";
-    private static final Duration LONGEST_WAIT_FOR_THE_OWED_RESUME_TO_ASK = Duration.ofSeconds(3);
 
     private final OwedResumeStreamFixture fixture = new OwedResumeStreamFixture();
     private final RecordsWithHooks records = new RecordsWithHooks();
@@ -76,18 +78,19 @@ class StreamCatchupCancelThatThrowsAsTheOwedResumeChecksKeepsItTest {
             }
         };
 
-        // And once the failed cancel has put the record of x back, the read of the owed resume answers, and the cancel waits for that resume to ask whether it is still owed
-        CountDownLatch owedResumeAsked = new CountDownLatch(1);
+        // And once the failed cancel has put the record of x back, the read of the owed resume answers, and the cancel waits for that resume to decide
+        AtomicReference<@Nullable Thread> owedResume = new AtomicReference<>();
         AtomicBoolean releasedOnce = new AtomicBoolean();
+        AtomicBoolean owedResumeDecidedFirst = new AtomicBoolean();
+        records.afterGet = () -> {
+            if (onAnOwedResumeThread()) {
+                owedResume.compareAndSet(null, Thread.currentThread());
+            }
+        };
         records.afterCompute = () -> {
             if (cancelFailed.get() && Thread.currentThread().getName().equals(CANCEL_THREAD) && releasedOnce.compareAndSet(false, true)) {
                 fixture.storage.release.countDown();
-                awaitAtMost(owedResumeAsked, LONGEST_WAIT_FOR_THE_OWED_RESUME_TO_ASK);
-            }
-        };
-        records.afterGet = () -> {
-            if (releasedOnce.get() && onAnOwedResumeThread() && askedWhetherTheResumeIsStillOwed()) {
-                owedResumeAsked.countDown();
+                owedResumeDecidedFirst.set(awaitTheDecisionOf(owedResume, start));
             }
         };
 
@@ -99,6 +102,7 @@ class StreamCatchupCancelThatThrowsAsTheOwedResumeChecksKeepsItTest {
                 .withThrowableOfType(ExecutionException.class)
                 .havingCause().isSameAs(refused);
         assertThat(releasedOnce).as("whether the read of the owed resume was released after the failed cancel put the record of x back").isTrue();
+        assertThat(owedResumeDecidedFirst).as("whether the owed resume decided before the failed cancel went on").isTrue();
         assertThat(start).as("the start once its owed resume of x has run").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
         assertThat(fixture.model.isRunning(X)).as("whether x runs, resumed by the start the cancel that changed nothing came after").isTrue();
         String eventId = fixture.write();
@@ -106,17 +110,24 @@ class StreamCatchupCancelThatThrowsAsTheOwedResumeChecksKeepsItTest {
         await().during(Duration.ofSeconds(2)).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.idsDeliveredToX).as("the events delivered to x, which is resumed once").containsExactly(eventId));
     }
 
-    // Whether the calling thread reads the records to ask whether the resume a start owes is still owed
-    private static boolean askedWhetherTheResumeIsStillOwed() {
-        return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("stillOwed")));
+    // Whether the owed resume has returned, which its start does once it has, or waits for a lock, which it takes only
+    // once it decided that it is still owed. Waits at most BOUND_SECONDS
+    private static boolean awaitTheDecisionOf(AtomicReference<@Nullable Thread> owedResume, CompletableFuture<Void> start) {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(BOUND_SECONDS);
+        while (System.nanoTime() < until) {
+            Thread resuming = owedResume.get();
+            if (start.isDone() || resuming != null && waitsForAReentrantLock(resuming)) {
+                return true;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+        return false;
     }
 
-    private static void awaitAtMost(CountDownLatch latch, Duration bound) {
-        try {
-            latch.await(bound.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+    private static boolean waitsForAReentrantLock(Thread thread) {
+        Thread.State state = thread.getState();
+        Object blocker = LockSupport.getBlocker(thread);
+        return (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) && blocker != null && blocker.getClass().getEnclosingClass() == ReentrantLock.class;
     }
 
     // The model's records of its subscriptions, which run a hook of the test after each compute and each get

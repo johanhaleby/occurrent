@@ -476,10 +476,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         return began.get();
     }
 
-    // The turn of a start(..). With unlessShutDownSince it marks the children started only when no shutdown() has begun
-    // since shutdownsBegunBefore, and answers whether it did
+    // The turn of a start(..). For a resume it marks the children started only when no shutdown() has begun since
+    // shutdownsBegunBefore, answers whether it did, and keeps them started when its start(false) started the delegate
+    // before it threw, see AbstractCatchupSubscriptionModel.startTheLiveDelegateWithoutResuming
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes, long shutdownsBegunBefore,
-                                boolean unlessShutDownSince) {
+                                boolean forAResume) {
         // Refused before anything changes, so a refused start leaves every child as it was
         AbstractCatchupSubscriptionModel.requireStartWithoutResuming(getWrappedSubscriptionModel(), getClass());
         record Begun(AbstractCatchupSubscriptionModel.LifecycleCall call, Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts) {
@@ -491,7 +492,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             presentCatchupModels().forEach(model -> attempts.put(model, model.beginStart(before, call)));
             return new Begun(call, attempts);
         };
-        Begun begun = unlessShutDownSince ? anyCatchupModel().beginUnlessShutDownSince(this, shutdownsBegunBefore, begin) : begin.get();
+        Begun begun = forAResume ? anyCatchupModel().beginUnlessShutDownSince(this, shutdownsBegunBefore, begin) : begin.get();
         if (begun == null) {
             return false;
         }
@@ -501,7 +502,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             AbstractCatchupSubscriptionModel.owePausedBeforeTheLiveStart(startResumes, attempts);
         }
         anyCatchupModel().startUnlessStoppedFromInside(this, call, shutdownsBegunBefore, this::stopTheReplaysAndTheLiveDelegate, getWrappedSubscriptionModel()::stop, () -> {
-            anyCatchupModel().startTheLiveDelegateWithoutResuming(this, attempts, shutdownsBegunBefore);
+            anyCatchupModel().startTheLiveDelegateWithoutResuming(this, attempts, shutdownsBegunBefore, forAResume);
             // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
             // after it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after
             // it either. A stopReplay() of a child made there leaves the delegate running, and the resumes go on
@@ -568,7 +569,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * the model without resuming anything else, as resuming a subscription starts the live delegate, so a subscription
      * made afterwards replays at once, whichever mode it uses. It starts the model the same way when a replay of the
      * subscription that a {@link #stop()} missed or gave up on still runs on a stopped catch-up, so that replay goes on
-     * instead of parking.
+     * instead of parking. When the live delegate's {@code start(false)} throws, this throws what it threw and the
+     * subscription stays as it was. The model runs when the live delegate was stopped before that start and runs after
+     * it, so a subscription made afterwards isn't held paused behind the failed resume, and stays stopped otherwise.
      * <p>
      * When the position stored for the subscription is one a catch-up replays from, such as the position another
      * node's catch-up stored while it replayed, the catch-up the subscription was made through replays from there
@@ -761,6 +764,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             if (relaunched != null) {
                 return relaunched;
             }
+        }
+        if (owed != null && owed.onlyRunsAgain()) {
+            return null;
         }
         // A pause asked during a replay is taken off under the handover lock the children share, so the replay's
         // handover either applies the pause before this, and the live delegate then resumes the subscription, or

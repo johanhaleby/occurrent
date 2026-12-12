@@ -35,7 +35,9 @@ import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -122,6 +124,44 @@ class StreamCatchupResumeOfASubscriptionCancelledDuringAStartTurnTest {
         // Then the resume finds b unknown, as it does without the start, and b neither runs nor is paused once the start returned
         assertThat(thrown).as("what the resume of the cancelled b threw").isInstanceOf(UnknownSubscriptionException.class);
         assertThat(start).as("the start(true)").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(model.isRunning(B)).as("whether b runs").isFalse();
+        assertThat(model.isPaused(B)).as("whether b is paused").isFalse();
+    }
+
+    @Test
+    void a_start_true_resumes_nothing_for_a_paused_subscription_a_cancel_removed_inside_its_turn() throws Exception {
+        // Given b is paused, and a cancel of b held in the live delegate, released by the live start of a start(true) that waits there for the cancel to return
+        model.pauseSubscription(B);
+        CountDownLatch cancelInTheLiveDelegate = new CountDownLatch(1);
+        CountDownLatch releaseTheCancel = new CountDownLatch(1);
+        CountDownLatch cancelReturned = new CountDownLatch(1);
+        AtomicBoolean cancelReturnedInTheStartTurn = new AtomicBoolean();
+        List<String> resumesInTheLiveDelegate = new CopyOnWriteArrayList<>();
+        live.before = (call, id) -> {
+            if (call.equals("cancelSubscription") && B.equals(id)) {
+                cancelInTheLiveDelegate.countDown();
+                awaitLatch(releaseTheCancel);
+            } else if (call.equals("start")) {
+                releaseTheCancel.countDown();
+                cancelReturnedInTheStartTurn.set(awaitLatch(cancelReturned));
+            } else if (call.equals("resumeSubscription")) {
+                resumesInTheLiveDelegate.add(id);
+            }
+        };
+        CompletableFuture<Void> cancel = CompletableFuture.runAsync(() -> {
+            model.cancelSubscription(B);
+            cancelReturned.countDown();
+        }, daemonExecutor("cancel-of-b"));
+        assertThat(cancelInTheLiveDelegate.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the cancel of b reached the live delegate").isTrue();
+
+        // When the model is started with its subscriptions resumed
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-true"));
+
+        // Then the cancel returned inside the start's turn, the start returns without throwing, and the live delegate got no resume of b
+        assertThat(cancel).as("the cancel of b").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(cancelReturnedInTheStartTurn.get()).as("whether the cancel of b returned inside the start's turn").isTrue();
+        assertThat(start).as("the start(true) whose turn the cancel of the paused b returned in").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(resumesInTheLiveDelegate).as("the resumes the live delegate got").doesNotContain(B);
         assertThat(model.isRunning(B)).as("whether b runs").isFalse();
         assertThat(model.isPaused(B)).as("whether b is paused").isFalse();
     }

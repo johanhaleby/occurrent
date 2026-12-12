@@ -12,6 +12,7 @@ import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.blocking.durable.catchup.TimeBasedCheckpoint;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.StartFailure;
 
@@ -19,6 +20,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
@@ -64,6 +66,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     };
     // Runs at the start of resumeSubscription(id) with the id, before beforeResume, so a test can hold the resume of one id
     volatile Consumer<String> beforeResumeOf = id -> {
+    };
+    // Runs at the start of capability(type) with the type asked for, so a test can hold a resume where it first asks what the live model can do
+    volatile Consumer<Class<?>> beforeCapability = type -> {
     };
     // Thrown by isRunning() while set, so a test can make the model's state unreadable
     volatile @Nullable RuntimeException isRunningFailure = null;
@@ -162,6 +167,12 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
         if (mode == StartFailure.AFTER_EFFECT) {
             throw new InjectedStartFailure("start failed after taking effect");
         }
+    }
+
+    @Override
+    public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+        beforeCapability.accept(type);
+        return CheckpointAwareSubscriptionModel.super.capability(type);
     }
 
     @Override
