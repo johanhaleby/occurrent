@@ -84,8 +84,9 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * {@code ManualStartSubscriptionModel} handles the cancel case, by cancelling a subscription that registered after its own
  * {@code cancelSubscription(id)}. A subscribe and a resume hand the change stream to the
  * executor once they have let go of the monitor, so an executor that runs it on the calling thread when it is full
- * doesn't run it under the monitor. {@code start(true)} holds the monitor while it resumes, so it hands each resumed
- * change stream to the executor from a thread of its own.
+ * doesn't run it under the monitor. {@code start()}, {@code stop()} and {@code shutdown()} hold the monitor only while
+ * they take the ids they act on, and call {@code resumeSubscription(id)}, {@code pauseSubscription(id)} and
+ * {@code cancelSubscription(id)} after they have let go of it, so an override of one of those runs without the monitor.
  */
 @NullMarked
 public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {

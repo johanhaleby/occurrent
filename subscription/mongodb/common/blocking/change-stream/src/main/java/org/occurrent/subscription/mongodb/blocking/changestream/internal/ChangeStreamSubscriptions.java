@@ -66,8 +66,6 @@ import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -105,11 +103,12 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * string of a custom checkpoint, which is application code, before they take it. {@link #subscribe} also builds the
  * pipeline before it takes it. Both hand a run to the executor once they have let go of it, since an executor that runs
  * a task on the calling thread when it is full would run the task under it, and the model's own
- * {@code resumeSubscription(String)} takes no monitor for the same reason. {@link #start(boolean)} holds it while it
- * resumes, so it hands each resumed run to the executor from a thread of its own, and the executor's code runs
- * without the monitor there too. The threads that read the change streams take it only when a history
- * is lost and when a restart or a resume at the present gets no position, to see whether the run still holds the
- * subscription and to pause one a listener takes over or one held without a position, and wait for no action while
+ * {@code resumeSubscription(String)} takes no monitor for the same reason. {@link #start(boolean)}, {@link #stop()} and
+ * {@link #shutdown()} hold it only while they take the ids they act on, and call the model's own
+ * {@code resumeSubscription(String)}, {@code pauseSubscription(String)} and {@code cancelSubscription(String)} after
+ * they have let go of it, so an override of one runs without it. The threads that read the change streams take it
+ * only when a history is lost and when a restart or a resume at the present gets no position, to see whether the run
+ * still holds the subscription and to pause one a listener takes over or one held without a position, and wait for no action while
  * they hold it. Nothing waits for an action to return, or for the executor to shut down, while it holds the monitor
  * or a lock of this class, since a virtual thread that waits in a monitor keeps its carrier thread on JDK 21 to 23. So
  * a pause returns the wait for the running action to the model, which runs it once it has let go of its monitor. A
@@ -159,19 +158,19 @@ public final class ChangeStreamSubscriptions {
 
         /**
          * The model's own {@code resumeSubscription(String)}, so an override of it also runs for a subscription that
-         * {@code start(true)} resumes.
+         * {@code start(true)} resumes. Called without the model's monitor.
          */
         Subscription resumeSubscription(String subscriptionId);
 
         /**
          * The model's own {@code pauseSubscription(String)}, so an override of it also runs for a subscription that
-         * {@code stop()} pauses.
+         * {@code stop()} pauses. Called without the model's monitor.
          */
         void pauseSubscription(String subscriptionId);
 
         /**
          * The model's own {@code cancelSubscription(String)}, so an override of it also runs for a subscription that
-         * {@code shutdown()} cancels.
+         * {@code shutdown()} cancels. Called without the model's monitor.
          */
         void cancelSubscription(String subscriptionId);
 
@@ -204,12 +203,13 @@ public final class ChangeStreamSubscriptions {
     // Whether the model reaches MongoDB through a mongos, unknown until a run first opens at a position of the past
     private volatile @Nullable Boolean throughAMongos;
     private volatile boolean running;
-    // Set by stop() while it pauses every subscription, so it waits for their running actions together once it has let
-    // go of the model's monitor. Read and written under that monitor
-    private @Nullable Map<String, InternalSubscription> pausedByAStop;
-    // Set by start(true) while it resumes every paused subscription, so it throws what their hand-offs to the executor
-    // throw once it has let go of the model's monitor. Read and written under that monitor
-    private @Nullable List<CompletableFuture<Void>> resumedByAStart;
+    // Counted under the model's monitor, so a stop() skips the pauses left once a later start(true) has decided, and
+    // the other way round
+    private volatile int stops;
+    private volatile int startsThatResume;
+    // The stop() or start(true) running on this thread, so the model's own pauseSubscription(String) and
+    // resumeSubscription(String) know the call comes from it, also through an override
+    private final ThreadLocal<@Nullable LifecycleCall> lifecycleCall = new ThreadLocal<>();
 
     private static final Duration WAIT_FOR_A_RUNNING_ACTION = Duration.ofSeconds(1);
     // How often a resume the executor rejected is handed to it again. It warns on every fifth rejection, which is every
@@ -746,6 +746,10 @@ public final class ChangeStreamSubscriptions {
         FirstStart firstStart = returnedFor.firstStart;
         int number = returnedFor.number;
         return () -> {
+            RuntimeException notHandedOver = returnedFor.notHandedOver();
+            if (notHandedOver != null) {
+                return notHandedOver;
+            }
             RuntimeException failure = firstStart.failure(number);
             if (failure != null) {
                 held.computeIfPresent(subscriptionId, (__, current) -> current);
@@ -1155,64 +1159,43 @@ public final class ChangeStreamSubscriptions {
     }
 
     /**
-     * Takes the model's monitor itself while it cancels every subscription, and shuts the executor down without it.
+     * Marks the model shut down under the model's monitor, so a later start, stop, subscribe or resume is refused, also
+     * one an override of {@code cancelSubscription} makes. It then cancels each running subscription through the
+     * model's own {@code cancelSubscription(String)} without the monitor, cancels what is left with it, and shuts the
+     * executor down. A cancel that throws doesn't stop the others, and the first failure is thrown at the end.
      */
     public void shutdown() {
+        List<String> runningIds;
         synchronized (monitor) {
             shutdown = true;
             running = false;
-            idsThatAre(false).forEach(model::cancelSubscription);
-            // Cancelled too, so a question for the present still waiting for an executor thread isn't asked while the
-            // executor shuts down below
-            held.forEach((subscriptionId, current) -> {
-                if (current.paused()) {
+            runningIds = idsThatAre(false);
+        }
+        List<RuntimeException> failures = new ArrayList<>();
+        try {
+            for (String subscriptionId : runningIds) {
+                try {
+                    model.cancelSubscription(subscriptionId);
+                } catch (RuntimeException e) {
+                    failures.add(e);
+                }
+            }
+        } finally {
+            synchronized (monitor) {
+                // The paused subscriptions too, so a question for the present still waiting for an executor thread
+                // isn't asked while the executor shuts down, and any running one an override of cancelSubscription left
+                held.forEach((subscriptionId, current) -> {
                     current.run().cancel();
                     current.run().firstStart.cancelled(subscriptionId);
-                }
-            });
-            held.clear();
+                });
+                held.clear();
+            }
+            model.shutdownExecutor();
         }
-        model.shutdownExecutor();
+        throwTheFirstOf(failures);
     }
 
-    /**
-     * Takes the model's monitor itself while it pauses every subscription, and waits for their running actions without
-     * it.
-     */
-    public void stop() {
-        List<RuntimeException> failures = new ArrayList<>();
-        Map<String, InternalSubscription> paused;
-        synchronized (monitor) {
-            if (shutdown) {
-                return;
-            }
-            running = false;
-            // A copy of the ids, since pauseSubscription changes each one from running to paused as it goes, and
-            // forEach over a map that its own callback changes can visit an entry that has already changed, or miss
-            // one that has not. Every id is paused even when an earlier pause throws, and the first failure is thrown
-            // once they all are
-            pausedByAStop = new LinkedHashMap<>();
-            try {
-                for (String subscriptionId : idsThatAre(false)) {
-                    try {
-                        model.pauseSubscription(subscriptionId);
-                    } catch (UnknownSubscriptionException | SubscriptionNotRunningException e) {
-                        // The executor thread removes a run without the monitor, and such a run has nothing left to pause
-                        if (isKnown(subscriptionId)) {
-                            failures.add(e);
-                        }
-                    } catch (RuntimeException e) {
-                        failures.add(e);
-                    }
-                }
-            } finally {
-                paused = pausedByAStop;
-                pausedByAStop = null;
-            }
-        }
-        // One second for all of them together rather than one each
-        long waitsUntil = System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos();
-        paused.forEach((subscriptionId, internalSubscription) -> waitForTheActionOf(subscriptionId, internalSubscription, waitsUntil));
+    private static void throwTheFirstOf(List<RuntimeException> failures) {
         if (!failures.isEmpty()) {
             RuntimeException first = failures.getFirst();
             failures.subList(1, failures.size()).forEach(first::addSuppressed);
@@ -1221,63 +1204,108 @@ public final class ChangeStreamSubscriptions {
     }
 
     /**
-     * Takes the model's monitor itself while it resumes, and waits for the resumed subscriptions without it.
+     * Takes the ids of the running subscriptions under the model's monitor, then pauses each through the model's own
+     * {@code pauseSubscription(String)} without the monitor, so an override of it runs without the monitor too. Once a
+     * later {@code start(true)} has taken its ids, the pauses left are skipped, so the subscriptions end up as if this
+     * stop had run first. Waits for the running actions together at the end.
+     */
+    public void stop() {
+        List<String> runningIds;
+        LifecycleCall call;
+        synchronized (monitor) {
+            if (shutdown) {
+                return;
+            }
+            running = false;
+            stops++;
+            call = LifecycleCall.pausing(startsThatResume);
+            runningIds = idsThatAre(false);
+        }
+        // A pause that throws doesn't stop the others. A failure after a shutdown isn't thrown, since the shutdown
+        // cancels the subscription
+        List<RuntimeException> failures = new ArrayList<>();
+        runAs(call, () -> {
+            for (String subscriptionId : runningIds) {
+                if (shutdown || call.isOvertaken(this)) {
+                    break;
+                }
+                try {
+                    call.callFor(subscriptionId, () -> {
+                        model.pauseSubscription(subscriptionId);
+                        return null;
+                    });
+                } catch (UnknownSubscriptionException | SubscriptionNotRunningException e) {
+                    // The executor thread and a cancel remove a run, and such a run has nothing left to pause
+                    if (isKnown(subscriptionId) && !shutdown) {
+                        failures.add(e);
+                    }
+                } catch (RuntimeException e) {
+                    if (!shutdown) {
+                        failures.add(e);
+                    }
+                }
+            }
+        });
+        // One second for all of them together rather than one each
+        long waitsUntil = System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos();
+        call.paused.forEach((subscriptionId, internalSubscription) -> waitForTheActionOf(subscriptionId, internalSubscription, waitsUntil));
+        throwTheFirstOf(failures);
+    }
+
+    /**
+     * With {@code resumeSubscriptionsAutomatically}, takes the ids of the paused subscriptions under the model's
+     * monitor, then resumes each through the model's own {@code resumeSubscription(String)} without the monitor, so an
+     * override of it runs without the monitor too. Once a later {@code stop()} has taken its ids, the resumes left are
+     * skipped, so the subscriptions end up as if this start had run first. Waits for the resumed subscriptions to start
+     * at the end.
      */
     public void start(boolean resumeSubscriptionsAutomatically) {
-        Map<String, ResumedByStart> resumed = new LinkedHashMap<>();
-        List<RuntimeException> failures = new ArrayList<>();
-        List<CompletableFuture<Void>> handOffs = List.of();
+        List<String> pausedIds;
+        LifecycleCall call;
         synchronized (monitor) {
             if (shutdown) {
                 return;
             }
             running = true;
-            if (resumeSubscriptionsAutomatically) {
-                resumedByAStart = new ArrayList<>();
+            if (!resumeSubscriptionsAutomatically) {
+                return;
+            }
+            startsThatResume++;
+            call = LifecycleCall.resuming(stops);
+            pausedIds = idsThatAre(true);
+        }
+        // A failure after a shutdown isn't thrown, since the shutdown cancels the subscription
+        Map<String, ResumedByStart> resumed = new LinkedHashMap<>();
+        List<RuntimeException> failures = new ArrayList<>();
+        runAs(call, () -> {
+            for (String subscriptionId : pausedIds) {
+                if (shutdown || call.isOvertaken(this)) {
+                    break;
+                }
+                // An override may already have resumed or cancelled this subscription while resuming an earlier one
+                if (pausedRun(subscriptionId) == null) {
+                    continue;
+                }
                 try {
-                    // A copy of the ids for the same reason as in stop(), since resumeSubscription changes each one
-                    // from paused to running as it goes
-                    for (String subscriptionId : idsThatAre(true)) {
-                        // An override may already have resumed or cancelled this subscription while resuming an earlier one
-                        if (pausedRun(subscriptionId) == null) {
-                            continue;
-                        }
-                        try {
-                            Subscription subscription = model.resumeSubscription(subscriptionId);
-                            // Only the executor thread writes to this map without the monitor, and it only removes a
-                            // run that lost its history or was refused. A run held without a position is changed to
-                            // paused under the monitor. So this is the run the resume started, or nothing to wait for.
-                            // A refused or held run has recorded its failure by the time it's no longer running, which
-                            // the handle throws
-                            InternalSubscription run = runningRun(subscriptionId);
-                            if (run != null) {
-                                resumed.put(subscriptionId, new ResumedByStart(subscription, run));
-                            } else {
-                                subscription.waitUntilStarted(Duration.ZERO);
-                            }
-                        } catch (RuntimeException e) {
-                            failures.add(e);
-                        }
+                    Subscription subscription = call.callFor(subscriptionId, () -> model.resumeSubscription(subscriptionId));
+                    // The run this start's resume made, also when a pause or a refusal has ended it since. None when
+                    // the resume was skipped or an override didn't resume
+                    InternalSubscription run = call.resumed.remove(subscriptionId);
+                    if (run != null) {
+                        resumed.put(subscriptionId, new ResumedByStart(subscription, run));
                     }
-                } finally {
-                    handOffs = resumedByAStart;
-                    resumedByAStart = null;
+                } catch (UnknownSubscriptionException e) {
+                    // A cancel or a refusal on the executor thread removed the subscription since start decided
+                    if (isKnown(subscriptionId) && !shutdown) {
+                        failures.add(e);
+                    }
+                } catch (RuntimeException e) {
+                    if (!shutdown) {
+                        failures.add(e);
+                    }
                 }
             }
-        }
-        // Each completes once the executor has taken the run or the hand-off has failed, so it doesn't wait for a
-        // change stream that a full executor runs on the thread of the hand-off. A shutdown after start let go of the
-        // monitor fails the hand-offs it comes before, and that isn't thrown, as the wait below doesn't throw it either
-        for (CompletableFuture<Void> handOff : handOffs) {
-            try {
-                handOff.join();
-            } catch (CompletionException e) {
-                if (!shutdown) {
-                    failures.add(e.getCause() instanceof RuntimeException failure ? failure : e);
-                }
-            }
-        }
-        // Waited for outside the monitor, so pause, cancel and subscriptionIds() answer while a change stream cannot open
+        });
         resumed.forEach((subscriptionId, resumedByStart) -> {
             try {
                 waitUntilStartedOrNoLongerRunning(subscriptionId, resumedByStart);
@@ -1285,14 +1313,78 @@ public final class ChangeStreamSubscriptions {
                 failures.add(e);
             }
         });
-        if (!failures.isEmpty()) {
-            RuntimeException first = failures.getFirst();
-            failures.subList(1, failures.size()).forEach(first::addSuppressed);
-            throw first;
-        }
+        throwTheFirstOf(failures);
     }
 
     private record ResumedByStart(Subscription subscription, InternalSubscription run) {
+    }
+
+    // Puts the outer call back afterwards, so a start or a stop an override makes inside another one doesn't end the
+    // outer call
+    private void runAs(LifecycleCall call, Runnable calls) {
+        @Nullable LifecycleCall outer = lifecycleCall.get();
+        lifecycleCall.set(call);
+        try {
+            calls.run();
+        } finally {
+            if (outer == null) {
+                lifecycleCall.remove();
+            } else {
+                lifecycleCall.set(outer);
+            }
+        }
+    }
+
+    // The stop, or the start when resumes is true, that asked the model to pause or resume subscriptionId. Only the
+    // first such call on this thread is the one it asked for, so a later one counts as a direct call
+    private @Nullable LifecycleCall lifecycleCallFor(String subscriptionId, boolean resumes) {
+        LifecycleCall call = lifecycleCall.get();
+        return call != null && call.resumes == resumes && call.take(subscriptionId) ? call : null;
+    }
+
+    // One stop() or start(true). It is overtaken once a call of the other kind takes its ids after it
+    private static final class LifecycleCall {
+        final boolean resumes;
+        private final int otherKindSeen;
+        // The id this call asked the model to pause or resume, until the model gets to it
+        private @Nullable String asked;
+        // Read and written on the thread of the call only
+        final Map<String, InternalSubscription> paused = new LinkedHashMap<>();
+        final Map<String, InternalSubscription> resumed = new LinkedHashMap<>();
+
+        private LifecycleCall(boolean resumes, int otherKindSeen) {
+            this.resumes = resumes;
+            this.otherKindSeen = otherKindSeen;
+        }
+
+        static LifecycleCall pausing(int startsThatResume) {
+            return new LifecycleCall(false, startsThatResume);
+        }
+
+        static LifecycleCall resuming(int stops) {
+            return new LifecycleCall(true, stops);
+        }
+
+        boolean isOvertaken(ChangeStreamSubscriptions subscriptions) {
+            return otherKindSeen != (resumes ? subscriptions.stops : subscriptions.startsThatResume);
+        }
+
+        <T extends @Nullable Object> T callFor(String subscriptionId, Supplier<T> modelCall) {
+            asked = subscriptionId;
+            try {
+                return modelCall.get();
+            } finally {
+                asked = null;
+            }
+        }
+
+        boolean take(String subscriptionId) {
+            if (!subscriptionId.equals(asked)) {
+                return false;
+            }
+            asked = null;
+            return true;
+        }
     }
 
     private void waitUntilStartedOrNoLongerRunning(String subscriptionId, ResumedByStart resumedByStart) {
@@ -1407,10 +1499,27 @@ public final class ChangeStreamSubscriptions {
         String unreadableAsString = unreadable == null ? null : unreadable.asString();
         Resumed resumed;
         synchronized (monitor) {
+            LifecycleCall start = repositionTo == null ? lifecycleCallFor(subscriptionId, true) : null;
+            if (start != null && !shutdown) {
+                InternalSubscription current = isRunning(subscriptionId) || start.isOvertaken(this) ? runOf(subscriptionId) : null;
+                if (current != null) {
+                    // Already running, or a later stop() has taken its ids and the subscription stays paused. The
+                    // handle follows every run of the subscription, as the one subscribe returned does
+                    return model.subscription(subscriptionId, current.firstStart.latch, failureOf(subscriptionId, current));
+                }
+            }
             resumed = resumeHoldingTheMonitor(subscriptionId, repositionTo, unreadableAsString);
+            if (start != null) {
+                start.resumed.put(subscriptionId, resumed.run());
+            }
         }
         handToTheExecutor(resumed);
         return resumed.subscription();
+    }
+
+    private @Nullable InternalSubscription runOf(String subscriptionId) {
+        Held current = held.get(subscriptionId);
+        return current == null ? null : current.run();
     }
 
     // A resumed run and the paused run it replaced, which holds the id again when the executor refuses the resumed one
@@ -1441,57 +1550,25 @@ public final class ChangeStreamSubscriptions {
         return new Resumed(subscriptionId, resumed, internalSubscription, model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed)));
     }
 
-    // After resumeSubscription has let go of the monitor. start(true), and an override of the model's own
-    // resumeSubscription(String) that takes the monitor, still hold it here, so the hand-off runs on a thread of its
-    // own. An override may wait under the monitor for the run to start, so the hand-off can't wait until start(true)
-    // has let go of it. start(true) throws what that hand-off throws once it has let go of the monitor, and a hand-off
-    // under a monitor taken by anyone else logs it
+    // On the resuming thread, without the monitor unless an override of resumeSubscription(String) took it itself. A
+    // failed hand-off gives the id back to the paused run only while the resumed run still holds it, so a later resume
+    // of the same id keeps its run
     private void handToTheExecutor(Resumed resumed) {
-        if (!Thread.holdsLock(monitor)) {
-            handToTheExecutor(resumed, new CompletableFuture<>());
-            return;
-        }
-        CompletableFuture<Void> handedOver = new CompletableFuture<>();
-        boolean startThrowsTheFailure = resumedByAStart != null;
-        if (startThrowsTheFailure) {
-            resumedByAStart.add(handedOver);
-        }
-        Thread.ofVirtual().name("occurrent-resume-" + resumed.subscriptionId()).start(() -> {
-            try {
-                handToTheExecutor(resumed, handedOver);
-            } catch (RuntimeException e) {
-                handedOver.completeExceptionally(e);
-                if (!startThrowsTheFailure) {
-                    log.warn("Could not hand resumed subscription {} to the executor.", resumed.subscriptionId(), e);
-                }
-            }
-        });
-    }
-
-    // Completes handedOver once the task has started or the executor has taken it. A pause, a cancel or a shutdown
-    // before the executor runs the task closes the run. A failed hand-off gives the id back to the paused run only while
-    // the resumed run still holds it, so a later resume of the same id keeps its run
-    private void handToTheExecutor(Resumed resumed, CompletableFuture<Void> handedOver) {
         String subscriptionId = resumed.subscriptionId();
         try {
-            execute(() -> {
-                handedOver.complete(null);
-                runUntilStopped(subscriptionId, resumed.run());
-            });
-            handedOver.complete(null);
+            execute(() -> runUntilStopped(subscriptionId, resumed.run()));
         } catch (RejectedExecutionException e) {
             if (shutdown) {
                 throw model.refusalWhenShutDown(subscriptionId);
             }
             if (model.executorIsShutDown()) {
-                pausedAgain(resumed);
+                pausedAgain(resumed, e);
                 throw e;
             }
             log.warn("The executor has no thread for resumed subscription {}, so it is handed to the executor again until it takes it. The subscription counts as running meanwhile.", subscriptionId, e);
             Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed.run()));
-            handedOver.complete(null);
         } catch (RuntimeException e) {
-            pausedAgain(resumed);
+            pausedAgain(resumed, e);
             throw e;
         }
     }
@@ -1542,11 +1619,13 @@ public final class ChangeStreamSubscriptions {
                 subscriptionId, unreadable);
     }
 
-    // Replaces the resumed run in one write, and only while it still holds the id running
-    private void pausedAgain(Resumed resumed) {
+    // Replaces the resumed run in one write, and only while it still holds the id running. The handle of the resumed
+    // run then throws the failure
+    private void pausedAgain(Resumed resumed, RuntimeException failure) {
         synchronized (monitor) {
             held.replace(resumed.subscriptionId(), Held.running(resumed.run()), Held.paused(resumed.paused()));
         }
+        resumed.run().notHandedOver(failure);
     }
 
     // With a backoff, until the executor takes the run, a pause or a cancel closes it, or the model or the executor
@@ -1587,6 +1666,12 @@ public final class ChangeStreamSubscriptions {
             throw new IllegalStateException(SubscriptionModel.class.getSimpleName() + " is shutdown");
         }
         requireKnown(subscriptionId);
+        LifecycleCall stop = lifecycleCallFor(subscriptionId, false);
+        if (stop != null && (isPaused(subscriptionId) || stop.isOvertaken(this))) {
+            // Already paused, or a later start(true) has taken its ids and the subscription stays running
+            return () -> {
+            };
+        }
         if (isPaused(subscriptionId)) {
             throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
         } else if (!isRunning(subscriptionId)) {
@@ -1609,9 +1694,8 @@ public final class ChangeStreamSubscriptions {
             };
         }
         internalSubscription.close();
-        Map<String, InternalSubscription> stopping = pausedByAStop;
-        if (stopping != null) {
-            stopping.put(subscriptionId, internalSubscription);
+        if (stop != null) {
+            stop.paused.put(subscriptionId, internalSubscription);
             return () -> {
             };
         }
@@ -1865,9 +1949,21 @@ public final class ChangeStreamSubscriptions {
         // before it started never releases its own latch, so the handle the resume returned for it waits for a later
         // run, as the handle subscribe returned does
         private final NavigableMap<Integer, CountDownLatch> runsNotYetAnswered = new TreeMap<>();
+        // The number of the last run made, 0 for the one subscribe made. A number is never given out twice, also after
+        // a refused resume gives the id back to the run it replaced
+        private int lastRun;
+
+        synchronized int nextRun() {
+            return ++lastRun;
+        }
 
         synchronized void resumed(int run, CountDownLatch startedLatch) {
             runsNotYetAnswered.put(run, startedLatch);
+        }
+
+        // A run the executor never took answers with its own failure, not with a later run
+        synchronized void notHandedOver(int run) {
+            runsNotYetAnswered.remove(run);
         }
 
         // A run that recorded a failure releases the waiters itself, once the id is free. So a run that starts after
@@ -1953,8 +2049,10 @@ public final class ChangeStreamSubscriptions {
         private volatile @Nullable UnsupportedStartAtException heldFor;
         // Shared by every run of the subscription
         final FirstStart firstStart;
-        // 0 for the run a subscribe made, and one more than the run it replaced for a run a resume made
+        // 0 for the run a subscribe made, and one more than the last run of the subscription for a run a resume made
         final int number;
+        // Set when the executor didn't take this run, before startedLatch is released
+        private volatile @Nullable RuntimeException notHandedOver;
         private final CountDownLatch stoppedRestartingLatch = new CountDownLatch(1);
         final AtomicReference<StartAt> currentStartAt;
         // Shared by every run of the subscription, so a resume keeps it. Where a resume token MongoDB refused moved the
@@ -2017,7 +2115,7 @@ public final class ChangeStreamSubscriptions {
                     // In one step, since the operation time asked for at subscribe can be recorded meanwhile
                     currentStartAt.updateAndGet(reposition);
                 }
-                InternalSubscription next = new InternalSubscription(log, currentStartAt, fellBack, action, pipeline, presentAtSubscribe, firstStart, number + 1);
+                InternalSubscription next = new InternalSubscription(log, currentStartAt, fellBack, action, pipeline, presentAtSubscribe, firstStart, firstStart.nextRun());
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;
@@ -2248,6 +2346,16 @@ public final class ChangeStreamSubscriptions {
         boolean isHeldFor(UnsupportedStartAtException refusal) {
             UnsupportedStartAtException held = heldFor;
             return held != null && (refusal == held || refusal.getCause() == held);
+        }
+
+        void notHandedOver(RuntimeException failure) {
+            notHandedOver = failure;
+            firstStart.notHandedOver(number);
+            startedLatch.countDown();
+        }
+
+        @Nullable RuntimeException notHandedOver() {
+            return notHandedOver;
         }
 
         // Does nothing for a run that recorded no failure, because it had started or something else took it out of the map

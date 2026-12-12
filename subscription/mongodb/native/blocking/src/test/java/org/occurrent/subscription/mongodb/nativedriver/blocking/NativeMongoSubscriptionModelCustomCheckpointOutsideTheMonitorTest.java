@@ -476,16 +476,16 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
 
     @Test
     void a_pause_returns_while_a_resume_runs_the_change_stream_on_the_resuming_thread_because_the_executor_is_full() throws InterruptedException {
-        callReturnsWhileTheChangeStreamRuns(false, true, model -> model.resumeSubscription(SUBSCRIPTION_ID), model -> model.pauseSubscription(SUBSCRIPTION_ID), "pauseSubscription(..)");
+        callReturnsWhileTheChangeStreamRuns(false, model -> model.resumeSubscription(SUBSCRIPTION_ID), model -> model.pauseSubscription(SUBSCRIPTION_ID), "pauseSubscription(..)");
     }
 
     @Test
-    void a_cancel_returns_while_a_start_hands_a_resumed_subscription_to_the_full_executor_from_a_thread_of_its_own() throws InterruptedException {
-        callReturnsWhileTheChangeStreamRuns(true, false, model -> model.start(true), model -> model.cancelSubscription(SUBSCRIPTION_ID), "cancelSubscription(..)");
+    void a_cancel_returns_while_a_start_runs_a_resumed_subscription_on_the_starting_thread_because_the_executor_is_full() throws InterruptedException {
+        callReturnsWhileTheChangeStreamRuns(true, model -> model.start(true), model -> model.cancelSubscription(SUBSCRIPTION_ID), "cancelSubscription(..)");
     }
 
-    // The resumed change stream runs until the call from another thread pauses or cancels it, on the resuming thread when it is a plain resume and on a thread of its own when start(true) resumes it under the monitor
-    private void callReturnsWhileTheChangeStreamRuns(boolean stopFirst, boolean onTheResumingThread, Consumer<NativeMongoSubscriptionModel> resume, Consumer<NativeMongoSubscriptionModel> call, String callName) throws InterruptedException {
+    // The resumed change stream runs on the resuming thread until the call from another thread pauses or cancels it, for a plain resume and for start(true) alike
+    private void callReturnsWhileTheChangeStreamRuns(boolean stopFirst, Consumer<NativeMongoSubscriptionModel> resume, Consumer<NativeMongoSubscriptionModel> call, String callName) throws InterruptedException {
         // Given a model on an executor whose only thread is busy and that runs a task it has no thread for on the calling thread, and a subscription held paused with an event written after it
         SaturatedCallerRunsExecutor saturated = new SaturatedCallerRunsExecutor();
         MongoClient subscriberClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl("customcheckpoint"));
@@ -503,20 +503,16 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
             }
             writeAnEventTo(eventCollection);
 
-            // When the subscription is resumed on a thread of its own, and the full executor runs the change stream on the resuming thread or, for start(true), on the thread the resume was handed to
+            // When the subscription is resumed on a thread of its own, and the full executor runs the change stream on the resuming thread
             AtomicReference<Thread> resumingThread = new AtomicReference<>();
             CompletableFuture<Void> resumed = CompletableFuture.runAsync(() -> {
                 resumingThread.set(Thread.currentThread());
                 resume.accept(model);
             }, resuming);
             assertThat(action.delivered.await(10, TimeUnit.SECONDS)).as("the resumed change stream delivered the event").isTrue();
-            if (onTheResumingThread) {
-                assertThat(action.thread.get()).as("the thread the resumed change stream delivered the event on").isSameAs(resumingThread.get());
-            } else {
-                assertThat(action.thread.get()).as("the thread the resumed change stream delivered the event on, which is not the thread holding the monitor").isNotSameAs(resumingThread.get());
-            }
+            assertThat(action.thread.get()).as("the thread the resumed change stream delivered the event on").isSameAs(resumingThread.get());
 
-            // Then the call on another thread returns while that change stream runs, and the resume returns once the call has closed it or, for start(true), once it has handed the resume over
+            // Then the call on another thread returns while that change stream runs, and the resume returns once the call has closed it
             assertThat(CompletableFuture.runAsync(() -> call.accept(model), callers)).as(callName + " returns while the resumed change stream runs").succeedsWithin(Duration.ofSeconds(5));
             assertThat(resumed).as("the resume returns").succeedsWithin(Duration.ofSeconds(10));
         } finally {
