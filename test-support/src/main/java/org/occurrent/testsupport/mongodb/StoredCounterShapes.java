@@ -30,8 +30,8 @@ import java.util.stream.Stream;
  * {@code requireRepairedEvents(true)} starts over it. Every writer stores the counter as an int32 or an int64 and
  * {@code $inc} keeps either exact, while a {@code double} rounds once {@code $inc} takes it past 2^53 and a
  * {@code Decimal128} is read through a {@code double}. A missing counter document reads as zero. So the store starts only
- * when the counter is an int32 or int64 at or above zero and at least the highest position, with a missing document
- * counting as zero.
+ * when the counter it reads is an int32 or int64 at or above zero and at least the highest position it reads, with a
+ * missing document counting as zero.
  * <p>
  * The cases in {@link #shapes()} start from a collection holding two events at positions 1 and 2, with the counter at
  * {@link StoredPositionShapes#COUNTER}, and the cases in {@link #shapesOverUnpositionedEvents()} from a collection whose

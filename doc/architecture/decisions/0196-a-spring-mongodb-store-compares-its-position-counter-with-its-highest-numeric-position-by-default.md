@@ -1,4 +1,4 @@
-# 196. A Spring MongoDB store refuses a position counter below its events by default
+# 196. A Spring MongoDB store compares its position counter with its highest numeric position by default
 
 Date: 2026-12-12
 
@@ -47,14 +47,26 @@ nothing lowers it. On one primary a majority read sees a state that only grows, 
 what the event read saw, and a store with an append in flight starts. The store's own counter read before a
 catch-up already reads on the primary with majority read concern.
 
+The comparison proves what one read of the counter and one of the highest numeric position show on the primary at
+majority read concern. That is a missing counter, a counter of the wrong type, or a counter below the highest
+numeric position those two reads show. It can't see a counter lowered by a write that hasn't reached a majority yet, a
+position stored as a string, a position a consumer recorded from a reservation whose append failed, or anything
+written after startup. Occurrent's own writers raise the counter before a position becomes visible and nothing in
+Occurrent lowers it, so a counter that ends up below a position needs a write from outside Occurrent, such as a
+restore or a copy. 0.34.0 refused none of them by default.
+
 An array holding a number matches the event read and can sort first, and the comparison can't take one number from
 it. Refusing such an event means no array hides a scalar position above the counter. No Occurrent writer stores an
 array position.
 
 ## Consequences
 
-- A store whose counter is missing, of another type or below its events doesn't start. Step 5 of the update-event
-  repair runbook says how to raise the counter.
+- A store whose counter is missing, of another type or below the highest numeric position of its events doesn't
+  start. Step 5 of the update-event repair runbook says how to raise the counter.
+- A position stored as a string, which a 0.33.0 `updateEvent` could leave behind, makes the store log a warning
+  and is not compared with the counter. Run the repair, or set `requireRepairedEvents`, to have it refused.
+- A counter that is above every stored event but below a position a consumer already recorded passes. The runbook
+  raises such a counter with `$max`, and copying the live counter after the writers stop avoids the case.
 - With `requireRepairedEvents` on, a wrong counter gives the second message instead of the damaged-events one.
 - A store with an array or an infinite position that sorts first refuses to start by default. In 0.34.0 it started
   with the setting off.

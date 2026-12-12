@@ -216,12 +216,15 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
 `requireRepairedEvents` off rather than guess.
 
-**A missing or unreadable position counter, or one below the highest position, keeps the store refusing.**
+**A missing or unreadable position counter, or one below the highest numeric position, keeps the store refusing.**
 `SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a position, and every
 store refuses it under `requireRepairedEvents`. Every store reads a missing counter document as zero, so DCB reads
 and reads in position order return nothing and the next append reserves a position an event already holds. An event collection renamed without its `_position` collection is in that state.
 Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
 the store refusing too.
+
+The default check reads the counter and the highest numeric position once, when the store starts. It doesn't compare
+the counter with a position stored as a string, and it doesn't see a counter that is lowered after the store started.
 
 No command in this runbook puts the counter below any value the stores have read from it. A DCB read returns the
 counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
@@ -242,8 +245,8 @@ which above 2^53 can give a different number, so the update keeps the higher of 
 stores read, rounding a fraction up, or fails and changes nothing.
 
 `<n>` is at least every value the stores may have read from the counter. That covers the highest position the `find`
-returns, every position a consumer recorded, and the value of the counter and of any old copy of it, such as the one
-a rename left behind, taking for one that is not an int32 or an int64 the value the first update gives for it. `0` is
+returns, every position a consumer recorded, and the value of the counter and of any old copy of it, such as
+a dump taken before the writers stopped, taking for one that is not an int32 or an int64 the value the first update gives for it. `0` is
 enough when there is none of these. The first update fails only on a counter the stores read as 0 or less, which any
 `<n>` covers, or as the largest int64. The only `<n>` for that counter is the largest int64 itself, so this store
 cannot take appends again and cannot be repaired in place.

@@ -2092,15 +2092,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     /**
      * Refuses to start when the position counter is missing, holds a value no writer stores, or is below the highest
-     * position, as {@link UpdateEventDamage#counterRefusal(String, String, Document, Document)} decides. The check
-     * reads the highest position h and then the counter c, and the counter read sees a state at least as recent as
-     * the event read, so the store starts only when c is at least h. With no positioned event no counter is needed,
-     * so only {@code requireRepairedEvents} reads the counter then, to refuse a value no writer stores.
+     * numeric position, as {@link UpdateEventDamage#counterRefusal(String, String, Document, Document)} decides.
      * <p>
-     * Both reads go to the primary with majority read concern, see {@link #startupCollections(MongoTemplate, boolean)}.
-     * {@link UpdateEventDamage#counterMissing(String, String)} says what that guarantees and what it doesn't. A store
-     * that writes position hints the event read on the position index, so it walks that index from its highest key
-     * instead of scanning the collection.
+     * The check reads the highest numeric position and then the counter, once each, on the primary with majority read
+     * concern, see {@link #startupCollections(MongoTemplate, boolean)}. It proves only what those two reads show,
+     * which is a counter that exists, is an int32 or an int64 of 0 or more, and is at least the highest numeric
+     * position. It can't see a counter lowered by a write that hasn't reached a majority yet, a position stored as a
+     * string, a position a consumer recorded from a reservation whose append failed, or anything written after startup.
+     * Occurrent's own writers raise the counter before a position becomes visible and nothing in Occurrent lowers it,
+     * so a counter that ends up below a position needs a write from outside Occurrent, such as a restore or a copy.
+     * <p>
+     * With no positioned event no counter is needed, so only {@code requireRepairedEvents} reads the counter then, to
+     * refuse a value no writer stores. {@link UpdateEventDamage#counterMissing(String, String)} says why the event is
+     * read first. A store that writes position hints the event read on the position index, so it walks that index
+     * from its highest key instead of scanning the collection.
      */
     private void failOnWrongCounter(Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
         Document highestPositioned;
@@ -2126,8 +2131,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
     // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
     // without DCB reads through the template, as its stream commands do. Every startup read then goes to the primary with
-    // majority read concern, whatever the hook or the template sets, so while one primary answers them a read sees a
-    // state at least as recent as the reads before it, which failOnWrongCounter needs.
+    // majority read concern, whatever the hook or the template sets. While one primary answers them, a read sees a
+    // state at least as recent as the reads before it. failOnWrongCounter reads the event first for that reason.
     private Function<String, MongoCollection<Document>> startupCollections(MongoTemplate mongoTemplate, boolean dcbEnabled) {
         Function<String, MongoCollection<Document>> collections;
         if (dcbEnabled) {
