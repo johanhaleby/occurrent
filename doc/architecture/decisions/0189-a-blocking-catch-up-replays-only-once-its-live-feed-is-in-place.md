@@ -64,8 +64,7 @@ the replay records is read after the bind. `CatchupProjectionFeed` waits in the 
 `handover.catchUp(..)`, right before the first read. A `catchUp()` the view calls from its fold reaches the handover
 without waiting, and the handover defers its replay until the fold has returned, as it did before the fence. The
 replay waits then, on the thread that runs it. The feed handles the events fed during that wait the way it does during
-a replay, and a catch-up that finds its marker written doesn't wait. Nothing inside `BlockingHandover` changes, so the
-handover rules of ADRs 131, 177 and 187 apply unchanged.
+a replay, and a catch-up that finds its marker written doesn't wait.
 
 **Every stop, wait and status read follows five rules.**
 
@@ -73,15 +72,26 @@ handover rules of ADRs 131, 177 and 187 apply unchanged.
    moment, and the status of a projection read at some moment is the phase its feed is in at that moment. Nothing
    reads a copy that an earlier call recorded, such as a stop the model wrote on the handover or a `Live` the
    annotation registrar recorded.
-2. A caller whose stop came at some moment applies no event to the view after it, with the one exception below.
+2. A caller whose stop came at some moment applies no event to the view after the replay or the drain next looks for
+   a stop, with the one exception below. They look before every fold, so a fold that was past its last look when the
+   stop came may still run. The handover asks the source for a stop each time, by rule 1, and nothing writes a stop on
+   the handover, so a stop can't refuse a fold under the handover's lock the way a withdrawal does by rule 4.
 3. A catch-up or go-live that a caller accepted at some moment is ended by every stop made after that moment, whichever
    thread runs it and whenever.
-4. Once the application context withdraws the registration of a feed, no fold starts for that feed on any thread. That
-   includes the drain run by the thread that ends the last live fold. The handover asks `CatchUpWanted` each time
-   rather than keeping a copy of the answer.
-5. A history that a replay-aware view committed in `replayCompleted()` is applied once. A stop noticed after
-   `replayCompleted()` has returned still writes the marker, so the next catch-up starts after that history, as in
-   0.34.0, where nothing stopped the drain after `replayCompleted()`.
+4. No fold of a feed is admitted after `BlockingHandover.withdraw()` returns, in any order of the withdrawal, a stop, a
+   cancel, a live offer and an `acceptAndWait`. The handover admits each fold under its lock, right before the fold
+   runs, and `withdraw()` takes that lock. A fold admitted before may still finish, and the withdrawal waits for no
+   fold. Every `acceptAndWait` waiting on the feed is answered when `withdraw()` runs. It returns for a key the replay
+   applied once `replayCompleted()` has returned, after the source's `alreadyDeliveredByReplay(..)` call for it has
+   run on the caller's thread, and it throws for every other key. One that waits for a running drain to end before
+   the handover takes it in is answered by the same rule, not by that drain. One whose call a drain has already
+   started is answered by that drain once the call returns. `CatchUpWanted.withdraw(key)` calls `withdraw()` on the handover of
+   the registration that holds the key, which the application context's close does for each registration the starter
+   made.
+5. Once `replayCompleted()` has returned, the marker is written even when a stop ends the drain, so the next catch-up
+   doesn't read that history from the store again, as in 0.34.0, where nothing stopped the drain after
+   `replayCompleted()`. A live copy of one of those events that the stop answered as not applied can come back from
+   the broker and be folded again, which at-least-once delivery allows.
 
 Each wait, go-live, drain and status read was checked against them:
 
@@ -94,7 +104,8 @@ Each wait, go-live, drain and status read was checked against them:
 | A catch-up an interrupt ends while a live delivery runs | It drains on its own thread, as before. An interrupt is not a stop. |
 | `goLive(id)` that the Spring Boot starter runs on a thread of its own | The starter counts the stops when it accepts the call, as it already did for a catch-up. |
 | `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed` | `Live` only while the feed takes live events, `Failed` once it refuses every event for good, otherwise the recorded state with `Live` read as `NotStarted`. |
-| The drain that the thread ending the last live fold runs, after the starter's `close()` withdrew the registration | Every drain asks the registration before each round, before each fold and before going live, and that one too. A withdrawn registration stops it where it is, also on a feed that was live before, and an `acceptAndWait` waiting in it throws. This follows rule 4. |
+| The drain that the thread ending the last live fold runs, after the starter's `close()` withdrew the registration | Every drain, that one too, reads the withdrawal under the handover's lock before each round and right before each fold, and a withdrawn handover never goes live. The withdrawal stops the drain where it is, also on a feed that was live before. This follows rule 4. |
+| A live offer, or a replay inside the event id function, when the withdrawal comes | A live offer after `withdraw()` is refused as stopped, and `isReadyForLiveDelivery()` answers `false` from then on, so `KafkaDomainEventSource` and `RabbitMqDomainEventSource` stop consuming for it. The replay reads the withdrawal after the event id function and before the fold, and stops the way a stop does. This follows rule 4. |
 | A stop during `replayCompleted()` or during the drain after it | The drain stops the way rule 2 says, and the marker is still written, so the next `catchUp()` replays nothing the view already committed. A drain that throws writes no marker, as in 0.34.0. This follows rule 5. |
 | `ReactiveHandover` | Rule 5 holds there already, since it records the marker after `replayCompleted()` with no stop check in between. Rule 4 has nothing to apply to, since the reactive starter only stops its catch-ups at `close()` and withdraws no registration. |
 

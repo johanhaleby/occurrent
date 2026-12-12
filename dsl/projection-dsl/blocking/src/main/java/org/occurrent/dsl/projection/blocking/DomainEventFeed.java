@@ -41,7 +41,6 @@ import org.occurrent.subscription.internal.SingleConsumerMessages;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -199,9 +198,7 @@ public final class DomainEventFeed<E> {
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
-        // Asked by the handover before every fold a drain starts, so none starts once the starter withdrew the key
-        BooleanSupplier registered = registrationKey == null ? () -> true : () -> CatchUpWanted.stillWanted(registrationKey);
-        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence, registered);
+        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
         if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
@@ -209,6 +206,9 @@ public final class DomainEventFeed<E> {
         }
         if (registrationKey != null) {
             CatchUpWanted.countsStopsWith(registrationKey, registering.stopCounter());
+            // After the slot is claimed, so only the registration made here is closed, at once when the key was
+            // withdrawn while this ran
+            registering.closesOnWithdrawalOf(registrationKey);
         }
     }
 
@@ -254,7 +254,9 @@ public final class DomainEventFeed<E> {
      * handover rather than tracking this separately, so it is {@code true} only once
      * {@link #catchUpAll()}/{@link #catchUp(String)} or {@link #goLive(String)} has actually reached live,
      * {@code false} while either is still replaying or delivering the events it held, and {@code false} forever
-     * once either has thrown, since that failure is permanent and a later call reaching live does not clear it. A
+     * once either has thrown, since that failure is permanent and a later call reaching live does not clear it. It is
+     * {@code false} for good too once the Spring Boot starter has withdrawn the registration it made, see
+     * {@link #catchUpAll()}. A
      * live event fed through {@link #acceptOrDefer(Object)} or {@link #acceptOrDeferCloudEvent(CloudEvent)} while this
      * answers {@code false} is never buffered. It is refused outright, and
      * {@link #acceptOrDeferCloudEvent(CloudEvent)}'s own javadoc covers what it reports for that, and for a
@@ -607,7 +609,12 @@ public final class DomainEventFeed<E> {
      * that registration, and a call made after that returns at once without a replay or a marker, whoever makes it and
      * on whatever thread, the projection's own fold included. A projection you registered yourself is never withdrawn,
      * also when it is the same view the starter tried to register. The starter doesn't wait for a call made before the
-     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}.
+     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}. Once the withdrawal
+     * has returned, the feed applies no further event to that projection, live, replayed or held, and
+     * {@link #isReadyForLiveDelivery()} answers {@code false}. An event the projection is applying when the withdrawal
+     * comes still finishes, and the withdrawal doesn't wait for it. An {@link #acceptAndWait(Object)} that waits when
+     * the withdrawal comes returns if a finished replay already applied its event, and throws an
+     * {@link IllegalStateException} otherwise, so the broker delivers it again.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the

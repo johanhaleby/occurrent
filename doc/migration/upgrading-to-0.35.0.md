@@ -6081,7 +6081,8 @@ stopped replay deliver them and go live, even when the waiting call had been int
 
 Code that calls `stopCatchUp()` on a feed while a `goLive()` or `catchUp()` waits behind its replay or for a live
 delivery, or while a `goLive(id)` on a `DomainEventFeed` delivers the events the feed held, and expects the feed live
-afterwards or reads `PushCatchupStatus` after the stop.
+afterwards or reads `PushCatchupStatus` after the stop. Code that feeds a `DomainEventFeed` of a `@Projection` the
+Spring Boot starter registered while the starter's context closes is affected too.
 
 ### What changes
 
@@ -6102,6 +6103,12 @@ afterwards or reads `PushCatchupStatus` after the stop.
   delivery runs, and applies nothing to the view. A feed that was live goes live again once that delivery ends, and
   the thread that ran the delivery delivers what the feed held meanwhile. In 0.34.0 the `catchUp()` waited until the
   delivery ended.
+- Once the starter's context has closed, a `DomainEventFeed` applies no further live, replayed or held event to a
+  `@Projection` the starter registered, and `isReadyForLiveDelivery()` answers `false`. An `acceptAndWait(..)` that
+  waits when the context closes throws an `IllegalStateException`, so the broker delivers the event again, unless a
+  finished replay already applied that event. An event the view is applying when the context closes still finishes.
+  In 0.34.0 the close stopped only the catch-ups the starter ran, and a feed that was live went on applying live
+  events.
 - `PushCatchupStatus` reports `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before
   the feed is live. 0.34.0 reported `Live`. Once a later `catchUpAll()`, `catchUp(id)` or `goLive(id)` takes the feed
   live, whoever makes the call, it reports `Live`. See

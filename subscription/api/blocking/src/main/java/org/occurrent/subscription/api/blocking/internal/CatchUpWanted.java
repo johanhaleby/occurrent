@@ -19,6 +19,7 @@ package org.occurrent.subscription.api.blocking.internal;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +40,10 @@ import static java.util.Objects.requireNonNull;
  * than the count. The Spring Boot starter withdraws the key of each {@code register(..)} call it makes as its context
  * closes, and waits only for the catch-ups and go-lives it ran itself.
  * <p>
+ * Withdrawing a key also closes the handover that {@code DomainEventFeed} named for it with
+ * {@link #closesOnWithdrawal(Object, BlockingHandover)}, so that handover admits no fold once {@link #withdraw(Object)}
+ * returns, live, replayed or drained, see {@link BlockingHandover}.
+ * <p>
  * A key is withdrawn before {@code register(..)} has run, or while it runs, and only the registration that call makes
  * holds it. A {@code register(..)} that throws, or never runs, makes no registration with the key, and a registration
  * made by any other call holds no key, the same view on the same feed included. Asked of the
@@ -54,6 +59,10 @@ public final class CatchUpWanted {
 
     // Locked on every add and read, so a withdrawal is seen by every read that comes after it
     private static final Set<Object> WITHDRAWN = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    // The handover each registration's withdrawal closes, see closesOnWithdrawal(..). Held weakly, since the
+    // registration holds the handover for as long as it lives. Guarded by itself, and each add to WITHDRAWN is made
+    // under it too, so a handover is withdrawn whichever of the two calls comes first
+    private static final Map<Object, WeakReference<BlockingHandover<?, ?>>> CLOSED_ON_WITHDRAWAL = new WeakHashMap<>();
     // Set only while registerAs runs register, and taken by the first registrationKey() on the thread, so a
     // register(..) that the application's code calls from inside that one gets a key of its own
     private static final ThreadLocal<@Nullable Object> REGISTERING = new ThreadLocal<>();
@@ -97,10 +106,42 @@ public final class CatchUpWanted {
 
     /**
      * Withdraws every catch-up of the registration that holds {@code key} that asks after this call, whenever it was
-     * asked for. Calling it again does nothing.
+     * asked for, and closes the handover {@link #closesOnWithdrawal(Object, BlockingHandover)} named for it, so that
+     * handover admits no fold once this returns, see {@code BlockingHandover.withdraw()}. Calling it again does
+     * nothing.
      */
     public static void withdraw(Object key) {
-        WITHDRAWN.add(requireNonNull(key, "key cannot be null"));
+        requireNonNull(key, "key cannot be null");
+        @Nullable WeakReference<BlockingHandover<?, ?>> closed;
+        synchronized (CLOSED_ON_WITHDRAWAL) {
+            WITHDRAWN.add(key);
+            closed = CLOSED_ON_WITHDRAWAL.remove(key);
+        }
+        // Outside the lock, since a handover asks stillWanted(..) under its own monitor
+        @Nullable BlockingHandover<?, ?> handover = closed == null ? null : closed.get();
+        if (handover != null) {
+            handover.withdraw();
+        }
+    }
+
+    /**
+     * Has {@link #withdraw(Object)} for {@code key} close {@code handover} to every fold, or closes it now when
+     * {@code key} is withdrawn already. {@code DomainEventFeed} calls it for the handover of the registration its
+     * {@code register(..)} makes. The handover is held weakly.
+     */
+    public static void closesOnWithdrawal(Object key, BlockingHandover<?, ?> handover) {
+        requireNonNull(key, "key cannot be null");
+        requireNonNull(handover, "handover cannot be null");
+        boolean withdrawnAlready;
+        synchronized (CLOSED_ON_WITHDRAWAL) {
+            withdrawnAlready = WITHDRAWN.contains(key);
+            if (!withdrawnAlready) {
+                CLOSED_ON_WITHDRAWAL.put(key, new WeakReference<>(handover));
+            }
+        }
+        if (withdrawnAlready) {
+            handover.withdraw();
+        }
     }
 
     /**

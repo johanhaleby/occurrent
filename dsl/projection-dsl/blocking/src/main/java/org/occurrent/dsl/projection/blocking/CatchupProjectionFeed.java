@@ -33,6 +33,7 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
+import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.slf4j.Logger;
@@ -113,7 +114,7 @@ public final class CatchupProjectionFeed<E> {
     private CatchupProjectionFeed(String id, MaterializedView<E> view, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
                                         @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options,
-                                        LiveFeedFence liveFeedFence, BooleanSupplier registered) {
+                                        LiveFeedFence liveFeedFence) {
         this.id = id;
         this.liveFeedFence = liveFeedFence;
         this.view = view;
@@ -126,7 +127,7 @@ public final class CatchupProjectionFeed<E> {
         this.eventId = eventId;
         this.catchupMarker = catchupMarker;
         this.handover = BlockingHandover.create(
-                this::deliver, delivered -> eventKey(delivered.event()), options, "projection feed", id, registered);
+                this::deliver, delivered -> eventKey(delivered.event()), options, "projection feed", id);
     }
 
     /**
@@ -197,16 +198,14 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(converter, "converter cannot be null");
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
-        return create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence(), () -> true);
+        return create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence());
     }
 
-    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's sources open,
-    // and folds nothing more once its registration answers false, see CatchUpWanted
+    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's sources open
     static <E> CatchupProjectionFeed<E> create(
             String id, MaterializedView<E> view, Filter replayFilter,
             PositionOrderedReader reader, CloudEventConverter<E> converter, Function<E, String> eventId,
-            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence,
-            BooleanSupplier registered) {
+            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence) {
         Objects.requireNonNull(id, "id cannot be null");
         Objects.requireNonNull(view, "view cannot be null");
         Objects.requireNonNull(replayFilter, "replayFilter cannot be null");
@@ -215,8 +214,7 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(liveFeedFence, "liveFeedFence cannot be null");
-        Objects.requireNonNull(registered, "registered cannot be null");
-        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence, registered);
+        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
     }
 
     /**
@@ -576,7 +574,8 @@ public final class CatchupProjectionFeed<E> {
 
             @Override
             public boolean keepReplaying() {
-                // The registration too, so a replay of a withdrawn one folds no further event, on whichever thread
+                // The registration too, so the catch-up of a withdrawn one ends the way a stopped one does. The handover
+                // itself admits no fold once withdrawn, see closesOnWithdrawalOf(..)
                 return stops.get() == stopsWhenAsked && stillWanted.getAsBoolean();
             }
 
@@ -739,6 +738,12 @@ public final class CatchupProjectionFeed<E> {
     // keep the feed, its view and whatever the view holds in memory for good.
     LongSupplier stopCounter() {
         return stops::get;
+    }
+
+    // Package-private, DomainEventFeed has its registration's withdrawal close this feed's handover to every fold, see
+    // CatchUpWanted
+    void closesOnWithdrawalOf(Object registrationKey) {
+        CatchUpWanted.closesOnWithdrawal(registrationKey, handover);
     }
 
     // A null id would collapse every such event to one de-dup key and silently drop deliveries, so fail loud instead.
