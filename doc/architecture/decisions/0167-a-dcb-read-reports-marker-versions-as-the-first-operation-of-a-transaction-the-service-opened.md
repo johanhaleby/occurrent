@@ -78,20 +78,22 @@ the caller's opens no transaction, so the service doesn't set `firstOperationOfT
 session's default options. That transaction has no read concern `snapshot`, so a DCB read can't run in it, and it stays
 bound until the synchronization ends.
 
-The stores check the bound session, and they run every command of an append, and of a `read`, `exists` and `count` in
-the caller's transaction, through a copy of the template that `withSession` bound to that session, set to `NEVER`. The
-template's own setting doesn't decide where those commands run, so a template set back to `NEVER` after the store set
-`ALWAYS` still runs them in the transaction the store checked. The reactive store binds when the append runs, so a
-`Mono` built on `ALWAYS` and subscribed on `NEVER` runs in the transaction in force at subscription. When the
-transaction is on another resource and no session is bound for the store's database yet, the append binds one the way
-the template does on `ALWAYS`.
+The stores pass the session they checked directly to the driver for the commands in the transaction. This keeps
+a DCB append and the caller's transactional `read`, `exists` and `count` on that session even if the template uses
+`NEVER`. The reactive store checks the transaction when you subscribe. If the transaction is on another
+resource and the store has no session bound yet, an append binds one as the template does on `ALWAYS`.
 
-A subclass of the template that overrides a command method such as `find` doesn't see those commands unless its
-`withSession` returns a template with the same override.
+An override of `find` on the template doesn't see the query. The store runs the template's read listeners, converter
+and after-conversion callbacks on the documents the driver returns. That lets an application upcast an event
+without querying it again outside the transaction.
 
-A DCB append writes its events with the driver's `insertMany`, on the collection the session-bound copy hands out, and
-not with the template's `insert`. So no entity callback, such as a `BeforeSaveCallback`, and no mapping event
-listener, such as an `AbstractMongoEventListener`, runs on a DCB append, and an override of `insert` doesn't see it.
+The stores keep the factory's client because it owns the transaction. At startup they check that `prepareCollection`
+keeps the events, counter and markers on the same deployment under the same names. If a second client supplies
+a collection, the stores compare its catalog entry with the factory's. The same names can occur on independent
+replica sets, and a second client can also point to the same replica set.
+
+A DCB append calls the driver's `insertMany` directly. An override of `insert`, a `BeforeSaveCallback` or a mapping
+event listener such as an `AbstractMongoEventListener` doesn't see that insert.
 The append computes the markers it increments from the types and tags of its events before it writes them. A callback
 that changed a tag or a type would store an event that matches a boundary whose marker the append never advanced, so a
 conditional append with a token read before it would pass the check. A callback that dropped a document would leave

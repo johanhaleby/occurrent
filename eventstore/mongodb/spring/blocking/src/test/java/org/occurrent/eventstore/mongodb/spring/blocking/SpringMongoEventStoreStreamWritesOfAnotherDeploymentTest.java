@@ -41,15 +41,13 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
-import static org.assertj.core.api.Assertions.assertThatCode;
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * A store with the STREAM and DCB capabilities inserts stream events through the collection the template's
- * {@code prepareCollection} answers, while its startup checks and DCB commands run on the client of the database factory.
- * A template that answers the event collection of a second MongoDB deployment would therefore receive stream events that
- * no check reads, also when that deployment holds damaged events, so the store refuses to start. A store with only the
- * DCB capability writes no stream events through the template and starts.
+ * The store must refuse a second deployment even when the database and collection names match.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -73,13 +71,12 @@ class SpringMongoEventStoreStreamWritesOfAnotherDeploymentTest {
     private String database;
 
     @BeforeEach
-    void create_a_client_to_each_deployment_and_store_an_event_with_a_string_position_in_the_second_one() {
+    void create_a_client_to_each_deployment() {
         ConnectionString connectionString = new ConnectionString(ownDeployment.getReplicaSetUrl());
         database = connectionString.getDatabase();
         client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).build());
         otherClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(new ConnectionString(otherDeployment.getReplicaSetUrl())).build());
         databaseFactory = new SimpleMongoClientDatabaseFactory(client, database);
-        otherClient.getDatabase(database).getCollection(EVENTS).insertOne(new Document("_id", "damaged").append("position", "1"));
     }
 
     @AfterEach
@@ -91,18 +88,36 @@ class SpringMongoEventStoreStreamWritesOfAnotherDeploymentTest {
 
     @Test
     void refuses_to_start_a_store_with_the_stream_and_dcb_capabilities_when_the_template_answers_the_event_collection_of_another_deployment() {
-        assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(EventStoreCapability.STREAM, EventStoreCapability.DCB)))
-                .as("Construction with STREAM and DCB over a template that answers the event collection of a second deployment holding an event with a string position")
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("of another MongoClient than the sessions of")
-                .hasMessageContaining("A store with the STREAM and DCB capabilities inserts stream events through that collection");
+        otherClient.getDatabase(database).getCollection(EVENTS).insertOne(new Document("_id", "damaged").append("position", "1"));
+        assertRefusedToStart(config(EventStoreCapability.STREAM, EventStoreCapability.DCB));
     }
 
     @Test
-    void starts_a_store_with_only_the_dcb_capability_when_the_template_answers_the_event_collection_of_another_deployment() {
-        assertThatCode(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(EventStoreCapability.DCB)))
-                .as("Construction with only DCB over a template that answers the event collection of a second deployment")
-                .doesNotThrowAnyException();
+    void refuses_to_start_a_store_with_only_the_dcb_capability_when_the_template_answers_the_event_collection_of_another_deployment() {
+        writeHistoryOnTheOtherDeployment();
+
+        assertRefusedToStart(config(EventStoreCapability.DCB));
+    }
+
+    @Test
+    void refuses_to_start_a_store_with_only_the_stream_capability_when_the_template_answers_the_event_collection_of_another_deployment() {
+        writeHistoryOnTheOtherDeployment();
+
+        assertRefusedToStart(config(EventStoreCapability.STREAM));
+    }
+
+    private void writeHistoryOnTheOtherDeployment() {
+        var previousFactory = new SimpleMongoClientDatabaseFactory(otherClient, database);
+        var previousStore = new SpringMongoEventStore(new MongoTemplate(previousFactory), configFor(previousFactory, EventStoreCapability.DCB));
+        previousStore.append(List.of(taggedEventWithId("deposited", "Deposited", "account:a1")));
+    }
+
+    private void assertRefusedToStart(EventStoreConfig config) {
+        assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config))
+                .as("Construction over a template that answers the event collection of a second deployment holding an event")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("prepareCollection").hasMessageContaining(database + "." + EVENTS)
+                .hasMessageContaining("cannot verify that both clients reach the same collection");
     }
 
     private Template templateAnsweringTheOtherDeployment() {
@@ -110,6 +125,10 @@ class SpringMongoEventStoreStreamWritesOfAnotherDeploymentTest {
     }
 
     private EventStoreConfig config(EventStoreCapability capability, EventStoreCapability... more) {
+        return configFor(databaseFactory, capability, more);
+    }
+
+    private EventStoreConfig configFor(MongoDatabaseFactory databaseFactory, EventStoreCapability capability, EventStoreCapability... more) {
         return new EventStoreConfig.Builder()
                 .eventStoreCollectionName(EVENTS)
                 .transactionConfig(new MongoTransactionManager(databaseFactory))

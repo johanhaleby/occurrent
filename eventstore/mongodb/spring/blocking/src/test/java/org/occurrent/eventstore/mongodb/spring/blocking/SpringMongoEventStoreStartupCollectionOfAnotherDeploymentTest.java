@@ -52,15 +52,11 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * The startup checks of a store with the DCB capability read the event and position collections of the store's own
- * database, with only the settings of what the template's {@code prepareCollection} answers. A template that answers
- * with the clean collections of a second MongoDB deployment, under the same names, therefore can't make a check pass
- * over history the DCB reads of the store would meet, and the second deployment receives no read from the store.
+ * A DCB store checks the deployment before it checks for damaged events or a missing position.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -114,52 +110,52 @@ class SpringMongoEventStoreStartupCollectionOfAnotherDeploymentTest {
     }
 
     @Test
-    void refuses_to_start_when_the_stores_own_event_collection_holds_an_event_without_a_position_and_the_template_answers_a_clean_collection_of_another_deployment() {
+    void refuses_to_start_before_any_damage_check_when_the_stores_own_event_collection_holds_an_event_without_a_position_and_the_template_answers_a_clean_collection_of_another_deployment() {
         seedEvents(1);
         events().updateMany(new Document(), new Document("$unset", new Document("position", "")));
 
         assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(true, false)))
                 .as("Construction over an own event collection with an unpositioned event, when the template answers a clean collection of another deployment")
-                .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("configured to require backfilled positions");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cannot verify that both clients reach the same collection");
     }
 
     @Test
-    void refuses_to_start_when_the_stores_own_event_collection_holds_an_event_with_a_string_position_and_the_template_answers_a_clean_collection_of_another_deployment() {
+    void refuses_to_start_before_any_damage_check_when_the_stores_own_event_collection_holds_an_event_with_a_string_position_and_the_template_answers_a_clean_collection_of_another_deployment() {
         seedEvents(1);
         events().updateMany(new Document(), new Document("$set", new Document("position", "1")));
 
         assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(false, true)))
                 .as("Construction over an own event collection with a string position, when the template answers a clean collection of another deployment")
-                .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("configured to require repaired events");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cannot verify that both clients reach the same collection");
     }
 
     @Test
-    void refuses_to_start_when_the_stores_own_counter_is_below_the_highest_position_of_its_events_and_the_template_answers_clean_collections_of_another_deployment() {
+    void refuses_to_start_before_any_damage_check_when_the_stores_own_counter_is_below_the_highest_position_of_its_events_and_the_template_answers_clean_collections_of_another_deployment() {
         seedEvents(5);
         positionCounters().updateOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID), new Document("$set", new Document(DcbMarkerModel.COUNTER_POSITION, 2L)));
         assertThat(highestPositionOfTheEvents()).as("Highest position of the stored events").isEqualTo(5L);
 
         assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(false, true)))
                 .as("Construction over a counter at 2 and events up to position 5, when the template answers clean collections of another deployment")
-                .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("The position counter in '" + DcbMarkerModel.positionCollectionName(EVENTS) + "' is 2 (Long)")
-                .hasMessageContaining("the highest position in '" + EVENTS + "' is 5 (Long)");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cannot verify that both clients reach the same collection");
     }
 
     @Test
-    void sends_the_other_deployment_no_read_while_a_store_with_nothing_wrong_starts_and_checks_its_collections() {
+    void refuses_to_start_and_sends_the_other_deployment_only_the_catalog_query_of_the_event_collection_when_nothing_else_is_wrong_and_the_template_answers_it() {
         seedEvents(2);
         commandsOfTheOtherDeployment.clear();
 
-        assertThatCode(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(true, true)))
-                .as("Construction over a healthy own collection")
-                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> new SpringMongoEventStore(templateAnsweringTheOtherDeployment(), config(true, true)))
+                .as("Construction over a healthy own collection, when the template answers a collection of another deployment")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cannot verify that both clients reach the same collection");
 
-        assertThat(readsOfTheOtherDeployment()).as("Read commands started by the client of the second deployment, as command and collection").isEmpty();
+        assertThat(readsOfTheOtherDeployment()).as("Read commands started by the client of the second deployment, as command and collection").containsExactly("aggregate events");
         otherClient.getDatabase(database).getCollection(EVENTS).find().first();
-        assertThat(readsOfTheOtherDeployment()).as("Read commands recorded after a read sent to the second deployment directly").containsExactly("find events");
+        assertThat(readsOfTheOtherDeployment()).as("Read commands recorded after a read sent to the second deployment directly").containsExactly("aggregate events", "find events");
     }
 
     private List<String> readsOfTheOtherDeployment() {

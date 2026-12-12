@@ -43,6 +43,7 @@ import com.mongodb.client.model.Updates;
 import com.mongodb.client.model.WriteModel;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.v1.CloudEventV1;
+import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.bson.conversions.Bson;
@@ -92,10 +93,14 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.mapping.MappingException;
 import org.springframework.data.mongodb.BulkOperationException;
 import org.springframework.data.mongodb.MongoDatabaseUtils;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.convert.QueryMapper;
+import org.springframework.data.mongodb.core.mapping.event.AfterConvertEvent;
+import org.springframework.data.mongodb.core.mapping.event.AfterLoadEvent;
+import org.springframework.data.mongodb.core.mapping.event.MongoMappingEvent;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -193,6 +198,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
     private final QueryMapper queryMapper;
+    private final Method prepareCollection = templateMethod("prepareCollection", MongoCollection.class);
+    private final Method maybeEmitEvent = templateMethod("maybeEmitEvent", MongoMappingEvent.class);
+    private final Method maybeCallAfterConvert = templateMethod("maybeCallAfterConvert", Object.class, Document.class, String.class);
 
     /**
      * Create a new instance of {@code SpringBlockingMongoEventStore}
@@ -233,6 +241,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
         this.deployment = dcbEnabled ? MongoDeployment.detect(mongoTemplate::executeCommand) : MongoDeployment.OTHER;
         initializeEventStore(eventStoreCollectionName, dcbPositionCollectionName, dcbCheckpointCollectionName, eventStoreCapabilities, streamPositionEnabled, mongoTemplate);
+        refusePreparedCollectionsOfAnotherDeployment(config.requireRepairedEvents);
         // After the indexes exist, since the probe is hinted on one, and on the store's own collection like the checks below
         if (dcbEnabled && !eventStoreCapabilities.contains(STREAM)) {
             warnOnPositionedStreamEventsWithoutDcbTagsIndex(startup.apply(eventStoreCollectionName), eventStoreCollectionName);
@@ -243,9 +252,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // requireRepairedEvents runs the damage check on a store that writes no position too, since the two ways
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
-        if (dcbEnabled && eventStoreCapabilities.contains(STREAM)) {
-            refuseStreamWritesOnAnotherClient();
-        }
         if (writesPosition() || config.requireRepairedEvents) {
             warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
             // After the indexes exist, since a store that writes position hints the lookup on the position index
@@ -507,8 +513,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // the protected method. It resolves no database and binds no session.
     private MongoCollection<Document> preparedAsTheTemplate(MongoCollection<Document> collection) {
         try {
-            Method prepareCollection = MongoTemplate.class.getDeclaredMethod("prepareCollection", MongoCollection.class);
-            prepareCollection.setAccessible(true);
             @SuppressWarnings("unchecked")
             MongoCollection<Document> prepared = (MongoCollection<Document>) prepareCollection.invoke(mongoTemplate, collection);
             return prepared;
@@ -516,6 +520,35 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             throw e.getCause() instanceof RuntimeException cause ? cause : new IllegalStateException(e.getCause());
         } catch (ReflectiveOperationException | RuntimeException e) {
             throw new IllegalStateException("Cannot prepare the event store's collections the way its " + mongoTemplate.getClass().getName() + " does, so a DCB command can't apply the template's collection settings", e);
+        }
+    }
+
+    // Follow MongoTemplate.ReadDocumentCallback so a listener can upcast an event without a second query
+    // outside the session that read it.
+    private Document applyReadCallbacks(Document document, String collectionName) {
+        try {
+            maybeEmitEvent.invoke(mongoTemplate, new AfterLoadEvent<>(document, Document.class, collectionName));
+            var reader = mongoTemplate.getConverter();
+            Document read = reader.read(Document.class, document);
+            if (read == null) {
+                throw new MappingException("EntityReader %s returned null".formatted(reader));
+            }
+            maybeEmitEvent.invoke(mongoTemplate, new AfterConvertEvent<>(document, read, collectionName));
+            return (Document) requireNonNull(maybeCallAfterConvert.invoke(mongoTemplate, read, document, collectionName));
+        } catch (InvocationTargetException e) {
+            throw e.getCause() instanceof RuntimeException cause ? cause : new IllegalStateException(e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Method templateMethod(String name, Class<?>... parameterTypes) {
+        try {
+            Method method = MongoTemplate.class.getDeclaredMethod(name, parameterTypes);
+            method.setAccessible(true);
+            return method;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IllegalStateException("Cannot call MongoTemplate." + name, e);
         }
     }
 
@@ -1491,19 +1524,19 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         List<Document> find(Query query, String collectionName) {
-            try {
-                return cursor(query, collectionName).into(new ArrayList<>());
-            } catch (RuntimeException e) {
-                throw translated(e);
+            try (Stream<Document> documents = stream(query, collectionName)) {
+                return documents.toList();
             }
         }
 
         @Nullable Document findOne(Query query, String collectionName) {
+            Document document;
             try {
-                return cursor(query, collectionName).first();
+                document = cursor(query, collectionName).first();
             } catch (RuntimeException e) {
                 throw translated(e);
             }
+            return document == null ? null : applyReadCallbacks(document, collectionName);
         }
 
         // Reads the cursor as the stream is consumed and closes it with the stream, as the template's stream does. Like
@@ -1536,11 +1569,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     if (closed.get()) {
                         throw new NoSuchElementException();
                     }
+                    Document document;
                     try {
-                        return cursor.next();
+                        document = cursor.next();
                     } catch (RuntimeException e) {
                         throw translated(e);
                     }
+                    return applyReadCallbacks(document, collectionName);
                 }
             };
             return StreamSupport.stream(Spliterators.spliteratorUnknownSize(translating, Spliterator.ORDERED), false).onClose(() -> {
@@ -2172,25 +2207,75 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return collections.andThen(collection -> collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY));
     }
 
-    // A stream write inserts through the template, while the startup checks, the DCB commands and catch-up run on the
-    // factory's client. A collection of another client from prepareCollection would get stream events that no check
-    // reads, so a store with both capabilities refuses it. A collection shows its client only when a command runs, and
-    // the driver refuses a command on it in a session of another client before it sends anything. Where no session can
-    // start, no stream write can run its transaction either.
-    private void refuseStreamWritesOnAnotherClient() {
-        MongoCollection<Document> streamWrites = requireNonNull(mongoTemplate.execute(eventStoreCollectionName, collection -> collection));
+    // A client session can rule out a second client. When the clients differ, compare the collections on
+    // the primary. Separate deployments can have the same replica set name, host names and ports.
+    private void refusePreparedCollectionsOfAnotherDeployment(boolean requireRepairedEvents) {
+        MongoDatabase database = mongoTemplate.getMongoDatabaseFactory().getMongoDatabase();
+        for (String name : storeCollectionNames(requireRepairedEvents)) {
+            MongoCollection<Document> own = database.getCollection(name);
+            MongoCollection<Document> prepared = preparedAsTheTemplate(own);
+            if (!own.getNamespace().equals(prepared.getNamespace())) {
+                throw new NotTheStoresCollection(mongoTemplate, own.getNamespace(), prepared.getNamespace());
+            }
+            if (prepared == own || sameClient(own, prepared)) {
+                continue;
+            }
+            try {
+                Set<BsonDocument> expected = catalogEntries(own);
+                if (!expected.isEmpty() && expected.equals(catalogEntries(prepared))) {
+                    continue;
+                }
+            } catch (RuntimeException e) {
+                throw new NotTheStoresCollection(own.getNamespace(), mongoTemplate, e);
+            }
+            throw new NotTheStoresCollection(own.getNamespace(), mongoTemplate, null);
+        }
+    }
+
+    private List<String> storeCollectionNames(boolean requireRepairedEvents) {
+        List<String> names = new ArrayList<>(List.of(eventStoreCollectionName));
+        if (writesPosition() || requireRepairedEvents) {
+            names.add(dcbPositionCollectionName);
+        }
+        if (eventStoreCapabilities.contains(DCB)) {
+            names.add(dcbCheckpointCollectionName);
+        }
+        return names;
+    }
+
+    private boolean sameClient(MongoCollection<Document> own, MongoCollection<Document> prepared) {
         ClientSession started;
         try {
             started = sessionBindingNothing();
         } catch (RuntimeException e) {
-            return;
+            return false;
         }
         try (ClientSession session = started) {
-            streamWrites.withReadPreference(ReadPreference.primary()).find(session).limit(1).projection(Projections.include(ID)).first();
+            own.withReadPreference(ReadPreference.primary()).find(session).limit(1).projection(Projections.include(ID)).first();
+            prepared.withReadPreference(ReadPreference.primary()).find(session).limit(1).projection(Projections.include(ID)).first();
+            return true;
         } catch (RuntimeException e) {
-            NotTheStoresCollection ofAnotherClient = NotTheStoresCollection.ofStreamWritesOnAnotherClient(mongoTemplate, streamWrites.getNamespace(), e);
-            throw ofAnotherClient == null ? translated(e) : ofAnotherClient;
+            if (NotTheStoresCollection.isSessionOfAnotherClient(e)) {
+                return false;
+            }
+            throw translated(e);
         }
+    }
+
+    // A restore can preserve the UUID, so compare the storage identifier on each primary too.
+    private Set<BsonDocument> catalogEntries(MongoCollection<Document> collection) {
+        List<Document> pipeline = List.of(new Document("$listCatalog", new Document()),
+                new Document("$project", new Document("uuid", "$md.options.uuid").append("ident", 1).append(ID, 0)));
+        var entries = collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                .aggregate(pipeline, BsonDocument.class);
+        return entries.map(this::checkedEntry).into(new HashSet<>());
+    }
+
+    private BsonDocument checkedEntry(BsonDocument entry) {
+        if (!entry.isBinary("uuid") || entry.getBinary("uuid").getData().length != 16 || !entry.isString("ident")) {
+            throw new IllegalStateException("Missing collection UUID or storage identifier in $listCatalog");
+        }
+        return entry;
     }
 
     private boolean hasAny(MongoCollection<Document> collection, Bson filter) {
@@ -2265,20 +2350,18 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             super(template.getMongoDatabaseFactory().getClass().getName() + " gives one DCB command a session of another MongoClient than its database, and every DCB command of one read, append or catch-up must run through one client. Have the MongoDatabaseFactory answer one client for the sessions and databases of one operation.", driverRefusal);
         }
 
-        private NotTheStoresCollection(String message, IllegalStateException driverRefusal) {
-            super(message, driverRefusal);
+        private NotTheStoresCollection(MongoNamespace collection, MongoTemplate template, @Nullable Throwable cause) {
+            super(template.getClass().getName() + ".prepareCollection returned " + collection
+                  + " but the store cannot verify that both clients reach the same collection. "
+                  + "Apply settings to the supplied collection or check that both clients can read its $listCatalog entry on the same deployment.", cause);
         }
 
         static @Nullable NotTheStoresCollection ofAnotherClient(MongoTemplate template, RuntimeException e) {
-            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
+            return isSessionOfAnotherClient(e) ? new NotTheStoresCollection(template, (IllegalStateException) e) : null;
         }
 
-        static @Nullable NotTheStoresCollection ofStreamWritesOnAnotherClient(MongoTemplate template, MongoNamespace streamWrites, RuntimeException e) {
-            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage())
-                    ? new NotTheStoresCollection(template.getClass().getName() + ".prepareCollection returns " + streamWrites + " of another MongoClient than the sessions of "
-                                                 + template.getMongoDatabaseFactory().getClass().getName() + ". A store with the STREAM and DCB capabilities inserts stream events through that collection, while its startup checks, DCB commands and catch-up read the database the factory answers, so they would miss those events. "
-                                                 + "Return a collection of the factory's client, or choose the client with the MongoDatabaseFactory instead.", refusal)
-                    : null;
+        static boolean isSessionOfAnotherClient(RuntimeException e) {
+            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage());
         }
     }
 }
