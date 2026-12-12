@@ -1010,7 +1010,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     @Test
     void a_pause_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_the_driver_cursor() throws Exception {
         // Given a subscription at a checkpoint of the caller's whose token, of another collection, the server accepts as
-        // the stream opens and can't find once it reads an event, and whose token read for that refusal waits on a lock
+        // the stream opens and can't find once it reads an event, and whose token, if the model reads it while it handles that
+        // refusal, waits on a lock
         TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
         waitUntilStarted(subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty()));
         ExecutorService application = Executors.newSingleThreadExecutor();
@@ -1018,11 +1019,11 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             Future<?> pausing = checkpoint.lockedWhile(application, () -> subscriptionModel.pauseSubscription("under-an-application-lock"));
 
             // When an event is written, so the server can't find the token, and the thread holding the lock pauses the
-            // subscription while the token read waits on it
+            // subscription once the model handles that refusal, while a token read of the model would wait on it
             write(nameDefined());
 
-            // Then both the pause and the token read finish
-            checkpoint.assertTheCallAndTheReadFinish(pausing, "the pause");
+            // Then the pause returns, the subscription fell back, and every token read that waited on the lock finished
+            checkpoint.assertTheCallAndTheReadsFinish(pausing, "the pause");
         } finally {
             checkpoint.letGoUnless(application);
         }
@@ -1031,7 +1032,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     @Test
     void a_cancel_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_the_driver_cursor() throws Exception {
         // Given a subscription at a checkpoint of the caller's whose token, of another collection, the server accepts as
-        // the stream opens and can't find once it reads an event, and whose token read for that refusal waits on a lock
+        // the stream opens and can't find once it reads an event, and whose token, if the model reads it while it handles that
+        // refusal, waits on a lock
         TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
         waitUntilStarted(subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty()));
         ExecutorService application = Executors.newSingleThreadExecutor();
@@ -1039,11 +1041,11 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             Future<?> cancelling = checkpoint.lockedWhile(application, () -> subscriptionModel.cancelSubscription("under-an-application-lock").block(Duration.ofSeconds(10)));
 
             // When an event is written, so the server can't find the token, and the thread holding the lock cancels the
-            // subscription while the token read waits on it
+            // subscription once the model handles that refusal, while a token read of the model would wait on it
             write(nameDefined());
 
-            // Then both the cancel and the token read finish
-            checkpoint.assertTheCallAndTheReadFinish(cancelling, "the cancel");
+            // Then the cancel returns, the subscription fell back, and every token read that waited on the lock finished
+            checkpoint.assertTheCallAndTheReadsFinish(cancelling, "the cancel");
         } finally {
             checkpoint.letGoUnless(application);
         }
@@ -1052,7 +1054,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     @Test
     void a_pause_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_springs_change_stream() throws Exception {
         // Given a model that has fallen back to the change stream of Spring, whose next change stream answers 280 for its
-        // resume token, and a checkpoint of the caller's whose token read for that refusal waits on a lock
+        // resume token, and a checkpoint of the caller's whose token, if the model reads it while it handles that refusal,
+        // waits on a lock
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
         useTheChangeStreamOfSpring(nextChangeStream);
         TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
@@ -1061,12 +1064,12 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         try {
             Future<?> pausing = checkpoint.lockedWhile(application, () -> subscriptionModel.pauseSubscription("under-an-application-lock"));
 
-            // When it subscribes at the checkpoint, and the thread holding the lock pauses the subscription while the
-            // token read waits on it
+            // When it subscribes at the checkpoint, and the thread holding the lock pauses the subscription once the model
+            // handles the refusal, while a token read of the model would wait on it
             subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
 
-            // Then both the pause and the token read finish
-            checkpoint.assertTheCallAndTheReadFinish(pausing, "the pause");
+            // Then the pause returns, the subscription fell back, and every token read that waited on the lock finished
+            checkpoint.assertTheCallAndTheReadsFinish(pausing, "the pause");
         } finally {
             checkpoint.letGoUnless(application);
         }
@@ -1075,7 +1078,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     @Test
     void a_cancel_from_the_thread_holding_the_lock_the_token_of_a_checkpoint_of_the_callers_waits_on_returns_when_the_server_cannot_find_the_token_on_springs_change_stream() throws Exception {
         // Given a model that has fallen back to the change stream of Spring, whose next change stream answers 280 for its
-        // resume token, and a checkpoint of the caller's whose token read for that refusal waits on a lock
+        // resume token, and a checkpoint of the caller's whose token, if the model reads it while it handles that refusal,
+        // waits on a lock
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
         useTheChangeStreamOfSpring(nextChangeStream);
         TokenReadUnderAnApplicationLock checkpoint = new TokenReadUnderAnApplicationLock(tokenOfAnotherCollection());
@@ -1084,12 +1088,12 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         try {
             Future<?> cancelling = checkpoint.lockedWhile(application, () -> subscriptionModel.cancelSubscription("under-an-application-lock").block(Duration.ofSeconds(10)));
 
-            // When it subscribes at the checkpoint, and the thread holding the lock cancels the subscription while the
-            // token read waits on it
+            // When it subscribes at the checkpoint, and the thread holding the lock cancels the subscription once the model
+            // handles the refusal, while a token read of the model would wait on it
             subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
 
-            // Then both the cancel and the token read finish
-            checkpoint.assertTheCallAndTheReadFinish(cancelling, "the cancel");
+            // Then the cancel returns, the subscription fell back, and every token read that waited on the lock finished
+            checkpoint.assertTheCallAndTheReadsFinish(cancelling, "the cancel");
         } finally {
             checkpoint.letGoUnless(application);
         }
@@ -1103,23 +1107,40 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     /**
      * A checkpoint of the caller's, not one of the model's own, holding a resume token. Reading its token while the
      * model handles a 280 for it waits on an application lock, which another thread may hold while it pauses or
-     * cancels the subscription. Every other read returns at once.
+     * cancels the subscription. Every other read returns at once. The thread holding the lock runs its pause or
+     * cancel once the model handles the 280, which it shows by reading the token or by logging that it falls back.
      */
     private static final class TokenReadUnderAnApplicationLock implements Checkpoint {
         private final String asString;
         private final Semaphore applicationLock = new Semaphore(1);
-        private final CountDownLatch readWaits = new CountDownLatch(1);
-        private final CountDownLatch readFinished = new CountDownLatch(1);
+        private final CountDownLatch refusalHandled = new CountDownLatch(1);
+        private final CountDownLatch fellBack = new CountDownLatch(1);
+        private final AtomicInteger readsThatWaited = new AtomicInteger();
+        private final AtomicInteger readsThatFinished = new AtomicInteger();
         private final AtomicReference<Future<?>> call = new AtomicReference<>();
+        private final Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        private final AppenderBase<ILoggingEvent> fallbackWarning = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                // Only counts down, so the lifecycle call runs on the application thread and never on the logging one
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith(FALL_BACK_WARNING)) {
+                    fellBack.countDown();
+                    refusalHandled.countDown();
+                }
+            }
+        };
 
         TokenReadUnderAnApplicationLock(Checkpoint token) {
             this.asString = token.asString();
+            fallbackWarning.start();
+            modelLogger.addAppender(fallbackWarning);
         }
 
         @Override
         public String asString() {
-            if (readForARefusedToken()) {
-                readWaits.countDown();
+            if (readWhileTheRefusalIsHandled()) {
+                readsThatWaited.incrementAndGet();
+                refusalHandled.countDown();
                 try {
                     // Bounded, so a deadlocked run frees itself before the test times out
                     if (applicationLock.tryAcquire(30, SECONDS)) {
@@ -1128,24 +1149,29 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                readFinished.countDown();
+                readsThatFinished.incrementAndGet();
             }
             return asString;
         }
 
-        private static boolean readForARefusedToken() {
-            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(MongoCommons.class.getName()) && frame.getMethodName().equals("resumeTokenItOpenedAt")));
+        // The frames of every place that reads the token of a refused position, the one that decodes it for the fallback
+        // and the one that handles the refusal, so a read moved between them is still caught. The token read when the
+        // stream opens is outside both
+        private static boolean readWhileTheRefusalIsHandled() {
+            return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().equals(MongoCommons.class.getName()) && frame.getMethodName().equals("resumeTokenItOpenedAt")
+                            || frame.getClassName().equals(ReactorMongoSubscriptionModel.class.getName()) && frame.getMethodName().equals("fellBackFromRefusedResumeToken")));
         }
 
-        // The application thread takes the lock, runs lifecycleCall once the token read waits on it, and lets the lock go after lifecycleCall returns
+        // The application thread takes the lock, runs lifecycleCall once the model handles the 280, and lets the lock go after lifecycleCall returns
         Future<?> lockedWhile(ExecutorService application, Runnable lifecycleCall) throws InterruptedException {
             CountDownLatch taken = new CountDownLatch(1);
             Future<?> submitted = application.submit(() -> {
                 applicationLock.acquireUninterruptibly();
                 taken.countDown();
                 try {
-                    if (!readWaits.await(15, SECONDS)) {
-                        throw new AssertionError("The token was never read for a resume token the server cannot find");
+                    if (!refusalHandled.await(15, SECONDS)) {
+                        throw new AssertionError("The model never handled a resume token the server cannot find");
                     }
                     lifecycleCall.run();
                 } finally {
@@ -1158,16 +1184,21 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             return submitted;
         }
 
-        void assertTheCallAndTheReadFinish(Future<?> lifecycleCall, String description) throws InterruptedException {
+        void assertTheCallAndTheReadsFinish(Future<?> lifecycleCall, String description) throws InterruptedException {
             Throwable callFailure = catchThrowable(() -> lifecycleCall.get(5, SECONDS));
-            boolean read = readFinished.await(5, SECONDS);
+            boolean warned = fellBack.await(5, SECONDS);
+            // A read off the lock finishes only once the application thread lets the lock go
+            Throwable readsFailure = catchThrowable(() -> await().atMost(5, SECONDS).until(() -> readsThatFinished.get() == readsThatWaited.get()));
             assertAll(
                     () -> assertThat(callFailure).as(description + " from the thread holding the lock, which a model holding its own lock while it reads the token never lets return").isNull(),
-                    () -> assertThat(read).as("the token read that waited on the lock").isTrue());
+                    () -> assertThat(warned).as("the subscription fell back, as the warning that MongoDB refused to resume says").isTrue(),
+                    () -> assertThat(readsFailure).as("token reads that finished, of " + readsThatWaited.get() + " that waited on the lock, " + readsThatFinished.get() + " did").isNull());
         }
 
         // Lets a token read still waiting go, so a failing run does not leave a thread blocked
         void letGoUnless(ExecutorService application) {
+            modelLogger.detachAppender(fallbackWarning);
+            fallbackWarning.stop();
             Future<?> submitted = call.get();
             if (submitted == null || !submitted.isDone()) {
                 applicationLock.release();

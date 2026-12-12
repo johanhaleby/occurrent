@@ -461,12 +461,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                         cursor -> Mono.defer(() -> nextBatch(internalSubscription, run, cursor)).repeat(),
                         cursor -> Mono.fromRunnable(cursor::close)))
                 .onErrorMap(throwable -> {
-                    RefusedResumeToken refused = refusedResumeToken(throwable, currentStartAt.get(), run.openedAt());
-                    if (refused == null) {
-                        return throwable;
-                    }
                     AtomicReference<Throwable> failure = new AtomicReference<>(throwable);
-                    run.whileOpen(() -> failure.set(fellBackFromRefusedResumeToken(internalSubscription.subscriptionId, throwable, refused, currentStartAt, run.openedAt(),
+                    run.whileOpen(() -> failure.set(fellBackFromRefusedResumeToken(internalSubscription.subscriptionId, throwable, currentStartAt, run.openedAt(),
                             (expected, next) -> run.compareAndMove(currentStartAt, expected, next), internalSubscription.fellBack)));
                     return failure.get();
                 })
@@ -578,9 +574,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // recordedUntilRead holds that opening across the subscription's runs and retries, since the rejection can come
     // after a pause or another failure has opened the stream again at the recorded position. A resume token MongoDB
     // refuses with 280 isn't given back but moved to the time inside it, in the same hold of the run's lock, so a pause
-    // never finds the dynamic position back in place without that time. The token is read before that hold, and
-    // fellBack records the move. whileOpen records, gives back, moves and clears
-    // the opening only while the run is open, so a run a pause has closed doesn't touch it and the run after it can
+    // never finds the dynamic position back in place without that time, and fellBack records the move. whileOpen
+    // records, gives back, moves and clears the opening only while the run is open, so a run a pause has closed doesn't touch it and the run after it can
     // still give it back
     private Flux<CloudEvent> changeStream(@Nullable String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt,
                                           AtomicReference<@Nullable OpenedAt> recordedUntilRead, AtomicReference<@Nullable FellBack> fellBack, Consumer<Runnable> whileOpen, BiPredicate<StartAt, StartAt> recordOpeningPosition,
@@ -631,10 +626,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         }).onErrorMap(throwable -> {
             AtomicReference<Throwable> failure = new AtomicReference<>(throwable);
             if (cannotOpenAt(throwable)) {
-                RefusedResumeToken refused = refusedResumeToken(throwable, currentStartAt.get(), lastOpening.get());
                 whileOpen.accept(() -> {
                     OpenedAt recorded = recordedUntilRead.getAndSet(null);
-                    failure.set(fellBackFromRefusedResumeToken(subscriptionId, throwable, refused, currentStartAt, lastOpening.get(), recordOpeningPosition, fellBack));
+                    failure.set(fellBackFromRefusedResumeToken(subscriptionId, throwable, currentStartAt, lastOpening.get(), recordOpeningPosition, fellBack));
                     if (failure.get() == throwable && recorded != null && recordOpeningPosition.test(recorded.openingPosition(), recorded.tracked())) {
                         // Puts back the opening that tracked the dynamic position, since a later opening at the recorded
                         // position replaced it, and lostFrom would then name no checkpoint
@@ -646,44 +640,32 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         });
     }
 
-    // The resume token MongoDB refused with 280 for the change stream that opened at it, read from the position the
-    // subscription held and the opening as the error came, or null for any other error. Read before the run's lock is
-    // taken, since reading the token of a caller's Checkpoint runs the caller's code
-    private static @Nullable RefusedResumeToken refusedResumeToken(Throwable throwable, StartAt current, @Nullable OpenedAt openedAt) {
-        if (openedAt == null || !MongoCommons.isChangeStreamResumeTokenNotFound(throwable)) {
-            return null;
-        }
-        BsonDocument resumeToken = MongoCommons.resumeTokenItOpenedAt(current, openedAt);
-        return resumeToken == null ? null : new RefusedResumeToken(current, openedAt, resumeToken, MongoCommons.clusterTimeOf(resumeToken));
-    }
-
-    // Called under the run's lock, if there is one, with what refusedResumeToken read before it. While the position and
-    // the opening are still the ones it was read from, a token with a time moves the position, a dynamic one included,
-    // to that time, records the move in fellBack and returns a ResumeTokenRefused for the retry, and a token with no time
-    // to read returns a StartPositionRefused, which stops the subscription. Runs no code of the caller's and sends
-    // nothing to MongoDB. Anything else returns throwable as it is
-    private static Throwable fellBackFromRefusedResumeToken(@Nullable String subscriptionId, Throwable throwable, @Nullable RefusedResumeToken refused,
-                                                            AtomicReference<StartAt> currentStartAt, @Nullable OpenedAt openedAt, BiPredicate<StartAt, StartAt> move,
-                                                            AtomicReference<@Nullable FellBack> fellBack) {
-        if (refused == null || currentStartAt.get() != refused.refusedAt() || openedAt != refused.openedAt()) {
+    // Called under the run's lock, if there is one. When MongoDB refused with 280 the resume token the change stream
+    // opened at, and the subscription still holds the position it opened at, a token with a time moves the position, a
+    // dynamic one included, to that time, records the move in fellBack and returns a ResumeTokenRefused for the retry,
+    // and a token with no time to read returns a StartPositionRefused, which stops the subscription. Takes the token
+    // from openedAt, which decoded it before the lock, so it runs no code of the caller's and sends nothing to MongoDB.
+    // Anything else returns throwable as it is
+    private static Throwable fellBackFromRefusedResumeToken(@Nullable String subscriptionId, Throwable throwable, AtomicReference<StartAt> currentStartAt,
+                                                            @Nullable OpenedAt openedAt, BiPredicate<StartAt, StartAt> move, AtomicReference<@Nullable FellBack> fellBack) {
+        StartAt refusedAt = currentStartAt.get();
+        BsonDocument resumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(throwable) ? MongoCommons.resumeTokenItOpenedAt(refusedAt, openedAt) : null;
+        if (resumeToken == null) {
             return throwable;
         }
-        BsonTimestamp fallBackTo = refused.fallBackTo();
+        BsonTimestamp fallBackTo = MongoCommons.clusterTimeOf(resumeToken);
         if (fallBackTo == null) {
-            UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.checkpoint(new MongoResumeTokenCheckpoint(refused.resumeToken())),
-                    MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, refused.resumeToken()));
+            UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.checkpoint(new MongoResumeTokenCheckpoint(resumeToken)),
+                    MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, resumeToken));
             refusal.initCause(throwable);
             return new StartPositionRefused(refusal);
         }
         StartAt to = StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo));
-        if (!move.test(refused.refusedAt(), to)) {
+        if (!move.test(refusedAt, to)) {
             return throwable;
         }
-        fellBack.set(MongoCommons.fellBack(refused.refusedAt(), refused.openedAt(), to));
-        return new ResumeTokenRefused(refused.resumeToken(), fallBackTo, throwable);
-    }
-
-    private record RefusedResumeToken(StartAt refusedAt, OpenedAt openedAt, BsonDocument resumeToken, @Nullable BsonTimestamp fallBackTo) {
+        fellBack.set(MongoCommons.fellBack(refusedAt, requireNonNull(openedAt), to));
+        return new ResumeTokenRefused(resumeToken, fallBackTo, throwable);
     }
 
     // Does what MongoCommons.resolveOpeningPosition does without blocking, and opens at presentAt rather than at the

@@ -44,6 +44,7 @@ import org.occurrent.eventstore.mongodb.spring.blocking.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
@@ -146,6 +147,32 @@ class SpringMongoSubscriptionModelResumeTokenRefusedTest {
         List<String> warnings = restart.warnings();
         assertThat(warnings).as("exactly one warning, which names the subscription and the token" + restart.observations()).hasSize(1);
         assertThat(warnings.get(0)).contains(SUBSCRIPTION_ID).contains(tokenData(captured)).contains("280");
+    }
+
+    @Test
+    void a_retry_strategy_that_never_retries_does_not_stop_the_subscription_reopening_at_the_time_of_a_refused_resume_token() {
+        // Given
+        Checkpoint captured = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID);
+        write(eventStore, event("b", "Other"));
+        write(eventStore, event("c", "Something"));
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        SpringMongoSubscriptionModel neverRetries = new SpringMongoSubscriptionModel(new MongoTemplate(subscriberClient, database.getName()), eventCollection, TimeRepresentation.RFC_3339_STRING, RetryStrategy.none());
+
+        // When
+        try {
+            neverRetries.subscribe(SUBSCRIPTION_ID, OTHER_ONLY, StartAt.checkpoint(captured), cloudEvent -> delivered.add(cloudEvent.getId()));
+            try {
+                await().atMost(Duration.ofSeconds(10)).until(() -> delivered.contains("b"));
+            } catch (RuntimeException ignored) {
+                // Observed below
+            }
+
+            // Then
+            assertThat(delivered).as("the events delivered by the subscription" + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("b");
+        } finally {
+            neverRetries.shutdown();
+        }
     }
 
     @Test

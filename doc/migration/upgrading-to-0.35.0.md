@@ -3487,6 +3487,14 @@ subscription, the token and the time it falls back to. It then reopens at the cl
 event the filter matches at or after that time is delivered, and the events written at exactly that time are read
 again, so an action can see them twice.
 
+The model moves the subscription to that time before it does anything else with the 280. A subscription that is
+paused and resumed between the 280 and the reopening still reads from that time, and so does one whose model is
+stopped and started. A resume at a position of its own reads from that position.
+
+A blocking model reopens at that time without asking its `RetryStrategy`, so `RetryStrategy.none()`, or a strategy
+that doesn't retry the 280, doesn't keep it from reading on. A failure of the reopening itself goes to the
+`RetryStrategy` like any other failure.
+
 When MongoDB has dropped the history at that time too, and answers 286 before the subscription has read an event, the
 model reports the history as lost from the token it opened at and not from the time. A `HistoryLossListener` is asked
 with that token, and a catch-up subscription that handed over the token as its live start replays again and goes live.

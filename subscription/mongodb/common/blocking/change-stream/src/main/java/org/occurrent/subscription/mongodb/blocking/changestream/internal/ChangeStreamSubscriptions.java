@@ -474,7 +474,11 @@ public final class ChangeStreamSubscriptions {
             } else if (!awaitedThePresent(subscriptionId, internalSubscription)) {
                 return;
             }
-            executeWithRetry(() -> newInternalSubscription(subscriptionId, internalSubscription), RETRYABLE.and(__ -> !internalSubscription.isIntentionallyClosed()), retryStrategy).run();
+            executeWithRetry(() -> {
+                // Opens again at once when a resume token MongoDB refused moved the position to the time inside it
+                while (newInternalSubscription(subscriptionId, internalSubscription)) {
+                }
+            }, RETRYABLE.and(__ -> !internalSubscription.isIntentionallyClosed()), retryStrategy).run();
         } catch (RuntimeException e) {
             if (!internalSubscription.isIntentionallyClosed()) {
                 if (!(e instanceof CheckpointWriteConditionNotFulfilledException)) {
@@ -513,10 +517,11 @@ public final class ChangeStreamSubscriptions {
     // nor the present is asked again. A read that returns no document moves it to the resume token MongoDB sent with
     // that empty batch, so a subscription that matches nothing doesn't keep a position the oplog drops.
     // The try block spans opening the cursor too, since a change-stream error (history lost, failover) can surface
-    // there just as well as while iterating.
-    private void newInternalSubscription(String subscriptionId, InternalSubscription internalSubscription) {
+    // there just as well as while iterating. True when MongoDB refused the resume token the stream opened at with error
+    // 280 and the position moved to the time inside it, so the caller opens it again
+    private boolean newInternalSubscription(String subscriptionId, InternalSubscription internalSubscription) {
         if (internalSubscription.isIntentionallyClosed()) {
-            return;
+            return false;
         }
         // Taken before anything here can throw, so only the first attempt to open the change stream counts the answer
         // as fresh
@@ -540,7 +545,7 @@ public final class ChangeStreamSubscriptions {
             cursor = changeStreamDocumentsAtPosition.cursor();
             if (!internalSubscription.opened(cursor, openedAt)) {
                 // Closed while the change stream was opening, and the finally block closes the cursor
-                return;
+                return false;
             }
 
             if (!startsOnceTheFirstReplyCame) {
@@ -550,7 +555,7 @@ public final class ChangeStreamSubscriptions {
             // for the run to start, doesn't wait for that action. A run that starts once the first reply came is
             // counted as started by the wait when it finds that action still running
             if (!waitedForThePreviousRuns(subscriptionId, internalSubscription)) {
-                return;
+                return false;
             }
 
             while (!internalSubscription.isIntentionallyClosed()) {
@@ -565,7 +570,7 @@ public final class ChangeStreamSubscriptions {
                 // A document already fetched when the subscription was closed is left to a resume, rather than
                 // delivered to a subscription that is paused or cancelled
                 if (!internalSubscription.startDelivering()) {
-                    return;
+                    return false;
                 }
                 try {
                     if (changeStreamDocument == null) {
@@ -586,6 +591,14 @@ public final class ChangeStreamSubscriptions {
             // Only the position the stream opened at, so a token read since is reopened as it is
             StartAt heldAtFailure = currentStartAt.get();
             BsonDocument refusedResumeToken = MongoCommons.isChangeStreamResumeTokenNotFound(e) ? MongoCommons.resumeTokenItOpenedAt(heldAtFailure, openedAt) : null;
+            BsonTimestamp fallBackTo = refusedResumeToken == null ? null : MongoCommons.clusterTimeOf(refusedResumeToken);
+            // Before any other step, and whether or not a pause closed this run or a resume replaced it, so the next
+            // open starts at the time inside the token
+            boolean fellBack = fallBackTo != null
+                    && internalSubscription.fellBackFrom(heldAtFailure, MongoCommons.fellBack(heldAtFailure, requireNonNull(openedAt), StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo))));
+            if (fellBack && !shutdown) {
+                log.warn(MongoCommons.resumeTokenRefusedFallbackMessage(subscriptionId, requireNonNull(refusedResumeToken), fallBackTo), e);
+            }
             if (internalSubscription.isIntentionallyClosed()) {
                 log.debug("Caught {} (message={}) for subscription {}, this might happen when a subscription is paused or cancelled.", e.getClass().getName(), e.getMessage(), subscriptionId, e);
             } else if (e instanceof CheckpointWriteConditionNotFulfilledException) {
@@ -609,10 +622,10 @@ public final class ChangeStreamSubscriptions {
                 // A loss reported as the change stream opens comes before the wait above, and a listener that takes
                 // the subscription over can call the action, as a catch-up replay does
                 if (!waitedForThePreviousRuns(subscriptionId, internalSubscription)) {
-                    return;
+                    return false;
                 }
                 if (takenOverAfterHistoryLoss(subscriptionId, internalSubscription, openedAt, e)) {
-                    return;
+                    return false;
                 }
                 if (restartSubscriptionsOnChangeStreamHistoryLost) {
                     StartAt restartPosition = restartPositionAfterHistoryLost(subscriptionId, internalSubscription, e);
@@ -625,20 +638,16 @@ public final class ChangeStreamSubscriptions {
                 }
             } else if (shutdown) {
                 log.debug("Subscription {} is shutting down, ignoring {}.", subscriptionId, e.getClass().getName(), e);
-            } else if (refusedResumeToken != null) {
-                // The same token is refused on every attempt, so the retry reopens at the time inside it. A token
-                // with no readable time refuses the start
-                BsonTimestamp fallBackTo = MongoCommons.clusterTimeOf(refusedResumeToken);
-                if (fallBackTo == null) {
-                    UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.checkpoint(new MongoResumeTokenCheckpoint(refusedResumeToken)),
-                            MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, refusedResumeToken));
-                    refusal.initCause(e);
-                    refuseStart(subscriptionId, internalSubscription, refusal);
-                } else {
-                    log.warn(MongoCommons.resumeTokenRefusedFallbackMessage(subscriptionId, refusedResumeToken, fallBackTo), e);
-                    internalSubscription.fellBackUnlessReplaced(MongoCommons.fellBack(heldAtFailure, requireNonNull(openedAt), StartAt.checkpoint(new MongoOperationTimeCheckpoint(fallBackTo))));
-                    throw e;
-                }
+            } else if (fellBack) {
+                // Not a failure for the retry strategy to judge, so a strategy that gives up or doesn't retry error 280
+                // can't stop it. It opens again only once, since the time inside the token is no resume token
+                return true;
+            } else if (refusedResumeToken != null && fallBackTo == null) {
+                // The same token is refused on every attempt
+                UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.checkpoint(new MongoResumeTokenCheckpoint(refusedResumeToken)),
+                        MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, refusedResumeToken));
+                refusal.initCause(e);
+                refuseStart(subscriptionId, internalSubscription, refusal);
             } else {
                 log.warn("Error caught for subscription {}: {} {}. Will restart!", subscriptionId, e.getClass().getName(), e.getMessage(), e);
                 throw e;
@@ -653,6 +662,7 @@ public final class ChangeStreamSubscriptions {
                 }
             }
         }
+        return false;
     }
 
     // What a handle of the subscription throws, whichever run it was returned for. A refusal of any run reaches every
@@ -2009,17 +2019,14 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
-        // A resume that replaced this run keeps the position it set
-        void fellBackUnlessReplaced(FellBack fellBack) {
-            lock.lock();
-            try {
-                if (!replaced) {
-                    currentStartAt.set(fellBack.to());
-                    this.fellBack.set(fellBack);
-                }
-            } finally {
-                lock.unlock();
+        // Also for a run a pause closed or a resume replaced, since the run that opens next reads the same position. A
+        // resume that gave a position of its own has replaced refusedAt, and that position is kept
+        boolean fellBackFrom(StartAt refusedAt, FellBack fellBack) {
+            if (!currentStartAt.compareAndSet(refusedAt, fellBack.to())) {
+                return false;
             }
+            this.fellBack.set(fellBack);
+            return true;
         }
 
         // A resume that replaced this run keeps the position it set

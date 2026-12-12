@@ -38,9 +38,10 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    model replaces it with the fixed time under the run's lock, in the same step that gives the position back after error
    9 or 286 before the first document. A pause therefore never finds the function's position back in place, and a
    start function that answers the same token every time, as a durable subscription's does, is asked once and doesn't
-   loop. The model reads the token before it takes the lock, because reading it calls `asString()` on the caller's
-   checkpoint. Under the lock it only checks that the position and the opening are still the ones it read, so a pause
-   or a cancel from a thread that holds a lock the caller's `asString()` waits for still returns.
+   loop. Reading the token of a caller's checkpoint calls its `asString()`, so the model decodes the token when it
+   prepares the change stream, before it takes the lock, and only compares positions under the lock. A pause or a
+   cancel from a thread that holds a lock the caller's `asString()` waits for therefore still returns, and a pause
+   can't come between reading the token and moving the position.
 6. `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, and still throws when it can't read one.
 7. `subscribeFailingIfStartLost` treats a lost history as a lost start until its `Flux` has read a document, and no
    longer by whether the position is still the one it subscribed at. The fallback moves the position to the time before
@@ -61,6 +62,13 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    when it records where a dynamic position opened, so none of the caller's code runs while it holds that lock. It
    drops the record once a document or a position no document matched moves the subscription on, once a restart after a loss of history moves it to the
    present, and once the change stream opens at any other position.
+9. A blocking model moves the position to the time as the first step after the 280, before it logs the warning. It
+   does so also when a pause closed the run or a resume replaced it meanwhile, since the run that opens next reads the
+   same position. It compares and sets the position the run held when it failed, so a resume that gave a position of
+   its own keeps it. It then opens the change stream again at once, without the `RetryStrategy`. The fallback isn't a
+   failure to retry, and with `RetryStrategy.none()`, a strategy that doesn't retry 280 or one out of attempts, the
+   model would otherwise stop reading while it still reported the subscription as running. A failure of that second
+   opening goes to the `RetryStrategy` like any other.
 
 ## Consequences
 
@@ -72,3 +80,6 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
   against the `getClusterTime()` of an event read from MongoDB 8.0 in a test.
 - A subscription that falls back doesn't skip any event its filter matches, and nothing before the token's time is
   replayed, which a new subscription id would do.
+- A pause, a resume, or a stop and a start of the model between the 280 and the next opening doesn't change where
+  that opening reads from. On the reactor, a pause that closed the run before it read the 280 sends MongoDB the token
+  once more, and that opening falls back the same way.

@@ -69,7 +69,10 @@ import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
@@ -151,6 +154,80 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         List<String> warnings = restart.warnings();
         assertThat(warnings).as("exactly one warning, which names the subscription and the token" + restart.observations()).hasSize(1);
         assertThat(warnings.get(0)).contains(SUBSCRIPTION_ID).contains(tokenData(captured)).contains("280");
+    }
+
+    @Test
+    void a_pause_and_plain_resume_while_the_refusal_is_handled_delivers_the_event_written_after_the_refused_token_that_a_later_checkpoint_would_skip() {
+        // Given
+        MongoResumeTokenCheckpoint refusedToken = (MongoResumeTokenCheckpoint) deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        Checkpoint later;
+        try (RawChanges raw = new RawChanges(eventCollection)) {
+            write(eventStore, event("b", "Other"));
+            write(eventStore, event("m", "Other"));
+            later = new MongoOperationTimeCheckpoint(raw.awaitChanges(2).get(1).getClusterTime());
+        }
+        int openedBefore = commands.changeStreamsOpened().size();
+        AtomicBoolean pausedAndResumed = new AtomicBoolean();
+        AtomicReference<String> pausedWhile = new AtomicReference<>("never");
+        AtomicReference<Throwable> pauseAndResumeFailure = new AtomicReference<>();
+        // Another thread pauses and resumes, and the thread that handles the refusal waits for it
+        Runnable pauseAndResumeOnce = () -> {
+            if (pausedAndResumed.compareAndSet(false, true)) {
+                pauseAndResumeFailure.set(catchThrowable(() -> CompletableFuture.runAsync(() -> {
+                    subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+                    subscriptionModel.resumeSubscription(SUBSCRIPTION_ID);
+                }).get(20, TimeUnit.SECONDS)));
+            }
+        };
+        Checkpoint customCheckpointOfTheRefusedToken = () -> {
+            // A read of the token once the change stream was sent is the one the refusal's handling makes
+            if (commands.changeStreamsOpened().size() > openedBefore && !pausedAndResumed.get()) {
+                pausedWhile.set("the token was read after the change stream was sent");
+                pauseAndResumeOnce.run();
+            }
+            return new Document("resumeToken", refusedToken.resumeToken).toJson();
+        };
+        String fallbackWarning = MongoCommons.resumeTokenRefusedFallbackMessage(SUBSCRIPTION_ID, refusedToken.resumeToken, MongoCommons.clusterTimeOf(refusedToken.resumeToken));
+        ListAppender<ILoggingEvent> pausesOnTheFallbackWarning = new ListAppender<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                super.append(entry);
+                if (entry.getLevel() == Level.WARN && fallbackWarning.equals(entry.getFormattedMessage()) && !pausedAndResumed.get()) {
+                    pausedWhile.set("the fallback warning was logged");
+                    pauseAndResumeOnce.run();
+                }
+            }
+        };
+        pausesOnTheFallbackWarning.start();
+        Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        modelLogger.addAppender(pausesOnTheFallbackWarning);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When
+        try {
+            subscriptionModel.subscribe(SUBSCRIPTION_ID, OTHER_ONLY, StartAt.dynamic(context -> StartAt.checkpoint(pausedAndResumed.get() ? later : customCheckpointOfTheRefusedToken)), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            try {
+                await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("m"));
+            } catch (RuntimeException ignored) {
+                // Observed below
+            }
+        } finally {
+            modelLogger.detachAppender(pausesOnTheFallbackWarning);
+            pausesOnTheFallbackWarning.stop();
+        }
+
+        // Then
+        List<CommandLog.Sent> openedAtTheRefusedToken = commands.changeStreamsOpened().stream().skip(openedBefore).filter(opened -> opened.changeStreamStage().toJson().contains(tokenData(refusedToken))).toList();
+        String observations = "\nevents delivered: " + delivered + "\nchange streams opened at the refused token: " + openedAtTheRefusedToken.size() + "\npaused and resumed: " + pausedAndResumed + " when " + pausedWhile + "\npause and resume failure: " + pauseAndResumeFailure.get()
+                + "\nmodel log (WARN and above): " + logLines(Level.WARN);
+        assertThat(pausedAndResumed).as("the subscription was paused and resumed around the refusal" + observations).isTrue();
+        assertThat(pauseAndResumeFailure.get()).as("the pause and resume" + observations).isNull();
+        assertThat(delivered).as("the event written after the refused token and before the later checkpoint is delivered, and the one at the later checkpoint" + observations).containsExactly("b", "m");
+        assertThat(openedAtTheRefusedToken).as("the change streams opened at the refused token, which the resume doesn't ask MongoDB for again" + observations).hasSize(1);
     }
 
     @Test
