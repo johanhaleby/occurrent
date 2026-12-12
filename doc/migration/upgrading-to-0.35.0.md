@@ -258,8 +258,8 @@ other sections compile fine and behave differently, so read them first.
   An event written once the buffer is full fails the catch-up, where 0.34.0 refused the event and went live without
   it. Compiles unchanged.
 - [A blocking catch-up stopped while it delivers what it held ends there](#a-blocking-catch-up-stopped-while-it-delivers-what-it-held-ends-there).
-  A stop that comes after the last replayed event writes no marker, where 0.34.0 still wrote it or still went live.
-  Compiles unchanged.
+  After a stopped drain, `CatchupThenPushSubscriptionModel` replays missed events. `CatchupProjectionFeed` and
+  `DomainEventFeed` rely on redelivery and still save the marker after `replayCompleted()`. Compiles unchanged.
 - [A recording callback that throws fails only its own event on a blocking catch-up](#a-recording-callback-that-throws-fails-only-its-own-event-on-a-blocking-catch-up).
   A throw from `alreadyDeliveredByReplay(..)` for a held event fails that event alone, where 0.34.0 failed the whole
   catch-up. Compiles unchanged.
@@ -5495,15 +5495,22 @@ store. A history too large to replay while the writers fill the buffer needs a l
 
 ## A blocking catch-up stopped while it delivers what it held ends there
 
-A blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `DomainEventFeed` delivers the live events it
-held during its replay before it writes the catch-up marker. In 0.34.0 a `stopCatchUp()` that came after the last
-replayed event still let a feed write its marker, and a `stop()` that came then still let a subscription deliver every
-held event and go live. The catch-up now looks for a stop before each held event and once more right before it goes
-live, and a stop it finds there writes no marker.
+In 0.34.0 a blocking catch-up could deliver every live event it held during replay even if you stopped it after
+the last replayed event. It now checks for a stop after the last replayed event, before each held event and just
+before going live. If it notices the stop at the end of replay, it writes no marker.
 
-There is no code to change. The next catch-up replays the history the stopped one would have marked, and the held
-events the stopped one kept reach the handler from that replay or after it. They reach it once while that replay's
-de-dup cache, sized by `dedupCacheSize`, still holds them.
+If the stop ends the drain of held events, the next catch-up depends on how you deliver live events.
+
+- A blocking `CatchupThenPushSubscriptionModel` writes no marker. It drops events while stopped, so the next start
+  replays the history from the store. It then delivers any events left in the buffer, skipping those whose keys
+  the replay still has in its cache (`dedupCacheSize`).
+- A blocking `CatchupProjectionFeed` or `DomainEventFeed` with marker storage writes the marker once
+  `replayCompleted()` has returned, even if the stop came during that call. The next catch-up skips the history
+  the view may already have committed. Without marker storage it replays the history again.
+
+On a feed that hadn't gone live, retry events for which `acceptAndWait(..)` throws or `acceptOrDefer(..)` returns
+`DEFERRED`. A feed that was already live before the replay finishes delivering the held events and stays live.
+A drain that throws writes no marker. There is no code to change.
 
 ## A recording callback that throws fails only its own event on a blocking catch-up
 

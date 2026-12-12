@@ -93,10 +93,12 @@ a replay, and a catch-up that finds its marker written doesn't wait.
    returns, and as refused when an interrupt ended the call, so the call runs once for that event.
    `CatchUpWanted.withdraw(key)` calls `withdraw()` on the handover of the registration that holds the key, which the
    application context's close does for each registration the starter made.
-5. Once `replayCompleted()` has returned, the marker is written even when a stop ends the drain, so the next catch-up
-   doesn't read that history from the store again, as in 0.34.0, where nothing stopped the drain after
-   `replayCompleted()`. A live copy of one of those events that the stop answered as not applied can come back from
-   the broker and be folded again, which at-least-once delivery allows.
+5. By default a stopped drain writes no marker. The blocking `CatchupThenPushSubscriptionModel` drops events while
+   stopped, so it needs the next replay to recover them even if `start(true)` ran before the stopped attempt returned.
+   Only a source whose caller retries every refused or deferred event can opt in to writing the marker after a
+   stopped drain. Blocking `CatchupProjectionFeed` and `DomainEventFeed` do so once `replayCompleted()` has returned.
+   With marker storage the next catch-up skips the history the view may already have committed. The broker can still
+   redeliver a live copy of a replayed event. A drain that throws writes no marker.
 
 Each wait, go-live, drain and status read was checked against them:
 
@@ -111,8 +113,8 @@ Each wait, go-live, drain and status read was checked against them:
 | `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed` | `Live` only while the feed takes live events, `Failed` once it refuses every event for good, otherwise the recorded state with `Live` read as `NotStarted`. |
 | The drain that the thread ending the last live fold runs, after the starter's `close()` withdrew the registration | Every drain, that one too, reads the withdrawal under the handover's lock before each round and right before each fold, and a withdrawn handover never goes live. The withdrawal stops the drain where it is, also on a feed that was live before. This follows rule 4. |
 | A live offer, or a replay inside the event id function, when the withdrawal comes | A live offer after `withdraw()` is refused as stopped, once the handover is tied to the registration's key, and `isReadyForLiveDelivery()` answers `false` from then on, so `KafkaDomainEventSource` and `RabbitMqDomainEventSource` stop consuming for it. The replay reads the withdrawal after the event id function and before the fold, and stops the way a stop does. This follows rule 4. |
-| A stop during `replayCompleted()` or during the drain after it | The drain stops the way rule 2 says, and the marker is still written, so the next `catchUp()` replays nothing the view already committed. A drain that throws writes no marker, as in 0.34.0. This follows rule 5. |
-| `ReactiveHandover` | Rule 5 holds there already, since it records the marker after `replayCompleted()` with no stop check in between. Rule 4 has nothing to apply to, since the reactive starter only stops its catch-ups at `close()` and withdraws no registration. |
+| A stop during `replayCompleted()` or during the drain after it | Rule 5 lets the blocking projection feeds mark the history the view may have committed. The blocking push subscription replays to recover missed events. |
+| `ReactiveHandover` | It records the marker after `replayCompleted()` with no stop check in between. Rule 4 has nothing to apply to, since the reactive starter only stops its catch-ups at `close()` and withdraws no registration. |
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and

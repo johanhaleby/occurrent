@@ -124,6 +124,11 @@ final class ControllableSource implements BlockingHandover.Source<String> {
     }
 
     @Override
+    public boolean marksCaughtUpAfterAStoppedDrain() {
+        return true;
+    }
+
+    @Override
     public void markCaughtUp() {
         markedWhileCancelled = cancelled && !replayCompletedReturned;
         markerWritten = true;

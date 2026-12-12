@@ -502,7 +502,7 @@ class ProjectionAnnotationRegistrar {
     // somewhere rather than thrown.
     // Answers whether the thread was started, so a caller that has to report what it started can tell a catch-up
     // close() refused at launch from one that is running. It cannot answer more than that, because startAll() returns
-    // before the task has run.
+    // before the task has run. If the thread fails to start, the caller gets the exception.
     // A domainFeed failure is logged here with the state it puts the feed in. A push model logs its own catch-up
     // failure with what recovers the subscription, so for one of those this logs only that the catch-up failed.
     private boolean runInBackground(String threadName, String id, Runnable work, Runnable stop, boolean domainFeed) {
@@ -555,7 +555,19 @@ class ProjectionAnnotationRegistrar {
             task.cancel(false);
             return false;
         }
-        Thread.ofVirtual().name(threadName + "-" + id).start(task);
+        try {
+            Thread.ofVirtual().name(threadName + "-" + id).start(task);
+        } catch (Throwable e) {
+            // close() may already be waiting for this task, which no thread will run.
+            task.cancel(false);
+            removeThenStop(backgroundCatchUps, tracked, entry -> entry.stop().run());
+            try {
+                withPushCatchupStatus(status -> status.recordFailure(id, e));
+            } catch (IllegalStateException contextClosed) {
+                e.addSuppressed(contextClosed);
+            }
+            throw e;
+        }
         return true;
     }
 
@@ -1075,10 +1087,8 @@ class ProjectionAnnotationRegistrar {
                 }
             }
         } else {
-            // register(...) alone puts the feed into buffering mode immediately, so deferring only the catch-up would
-            // let acceptAndWait(...) buffer into a bounded buffer rather than fold, and eventually overflow it. Defer both
-            // together, so nothing about this projection reaches the feed until the application starts it, and
-            // running the deferred work leaves the feed in the same state registering it under auto mode would.
+            // Claim the id at startup. Only start(id) registers the projection on the feed and starts buffering.
+            withPushCatchupStatus(status -> status.reserveFeed(id));
             applicationContext.getBean(ManualStartPushSources.class).register(id, () -> {
                 // Refused once close() has begun. register(...) is what puts the feed into buffering mode, and a feed
                 // has no unregister, so a start(id) arriving after the context closed would leave it buffering for the

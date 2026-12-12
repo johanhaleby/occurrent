@@ -32,6 +32,7 @@ import org.occurrent.dsl.view.ViewStateRepository;
 import org.occurrent.springboot.blocking.DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest.ReadCountingReader;
 import org.occurrent.springboot.blocking.DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest.TestEvent;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus.Failed;
 import org.occurrent.springboot.common.PushCatchupStatus.Live;
 import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static io.cloudevents.core.builder.CloudEventBuilder.v1;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.Mockito.doAnswer;
 
@@ -70,6 +72,68 @@ class DomainEventFeedWithoutCatchupStartedFromAFoldThenStoppedStaysOffLiveTest {
     void forgetTheFoldHook() {
         ON_TRIGGER_FOLD.set(() -> {
         });
+    }
+
+    @Test
+    void a_manual_feed_claims_its_id_before_start() {
+        PushCatchupStatusImpl status = new PushCatchupStatusImpl();
+        status.register(ID, () -> true, () -> true);
+
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withUserConfiguration(WithoutCatchupConfiguration.class)
+                .run(context -> assertThat(context.getStartupFailure()).isNotNull()
+                        .hasStackTraceContaining("with id '" + ID + "' is already registered"));
+    }
+
+    @Test
+    void a_failed_go_live_launch_throws_to_start_records_the_failure_and_leaves_close_nothing_to_wait_for() {
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, PushCatchupStatusImpl::new)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withUserConfiguration(WithoutCatchupConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    ManualStartPushSources sources = context.getBean(ManualStartPushSources.class);
+                    PushCatchupStatusImpl status = context.getBean(PushCatchupStatusImpl.class);
+                    @SuppressWarnings("unchecked")
+                    DomainEventFeed<TestEvent> trigger = context.getBean("triggerFeed", DomainEventFeed.class);
+                    DomainEventFeed<?> feed = context.getBean("withoutCatchupFeed", DomainEventFeed.class);
+                    sources.start(TRIGGER_ID);
+                    RuntimeException failure = new IllegalStateException("cannot create thread");
+                    InheritableThreadLocal<Boolean> failLaunch = new InheritableThreadLocal<>() {
+                        @Override
+                        protected Boolean childValue(Boolean parentValue) {
+                            throw failure;
+                        }
+                    };
+                    AtomicReference<Throwable> thrown = new AtomicReference<>();
+                    ON_TRIGGER_FOLD.set(() -> {
+                        failLaunch.set(true);
+                        try {
+                            thrown.set(catchThrowable(() -> sources.start(ID)));
+                        } finally {
+                            failLaunch.remove();
+                        }
+                    });
+
+                    trigger.acceptAndWait(new TestEvent("trigger"));
+                    var afterStart = status.of(ID);
+                    long start = System.nanoTime();
+                    context.close();
+                    Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+                    assertAll(
+                            () -> assertThat(thrown.get()).isSameAs(failure),
+                            () -> assertThat(afterStart).isEqualTo(new Failed(ID, failure)),
+                            () -> Mockito.verify(feed).stopCatchUp(),
+                            () -> assertThat(elapsed).as("time spent closing").isLessThan(Duration.ofSeconds(2)));
+                });
     }
 
     @Test

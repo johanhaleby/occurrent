@@ -1114,6 +1114,43 @@ class CatchupThenPushSubscriptionModelTest {
     }
 
     @Test
+    void restarting_after_the_drain_stops_replays_events_written_while_stopped() throws Exception {
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+        store.write("orders", List.of(cloudEvent("history", "Created")));
+        List<String> folded = new CopyOnWriteArrayList<>();
+        AtomicBoolean firstReplay = new AtomicBoolean(true);
+        Subscription first = model.subscribe("orders", null, StartAt.subscriptionModelDefault(), event -> {
+            folded.add(event.getId());
+            if (firstReplay.get() && event.getId().equals("history")) {
+                store.write("orders", List.of(cloudEvent("buffered", "Updated")));
+            } else if (firstReplay.compareAndSet(true, false)) {
+                model.stop();
+            }
+        });
+
+        // Restart after the drain noticed the stop but before the old attempt can write its marker.
+        var handovers = CatchupThenPushSubscriptionModel.class.getDeclaredField("handoversBySubscriptionId");
+        handovers.setAccessible(true);
+        Object handover = ((java.util.Map<?, ?>) handovers.get(model)).get("orders");
+        var afterStop = handover.getClass().getDeclaredMethod("runAfterDrainStopped", Runnable.class);
+        afterStop.setAccessible(true);
+        afterStop.invoke(handover, (Runnable) () -> {
+            store.write("orders", List.of(cloudEvent("missed", "Updated")));
+            model.start(true);
+        });
+        feed.liveFeedReady();
+
+        assertThat(first.waitUntilStarted(Duration.ofSeconds(5))).isFalse();
+        awaitHandover(model, marker, "orders");
+        assertThat(folded).containsExactly("history", "buffered", "history", "buffered", "missed");
+        assertThat(marker.exists("orders")).isTrue();
+        assertThat(model.isReadyForLiveDelivery("orders")).isTrue();
+    }
+
+    @Test
     void starting_the_model_again_replays_a_catch_up_that_was_stopped() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PushSubscriptionModel feed = new PushSubscriptionModel();

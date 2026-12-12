@@ -25,7 +25,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -36,7 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Queue;
+import java.util.SequencedSet;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -114,15 +113,22 @@ public final class BlockingHandover<T, K> {
         Stream<T> replay();
 
         /**
-         * Record that the catch-up completed. Called after the replay has been consumed and the live buffer has been
-         * drained, so an implementation that reads "the current head" reads it <em>after</em> the replay, not before.
-         * Called only once {@link #keepReplaying()} has answered {@code true} after the last replayed payload and
-         * {@link #replayCompleted()} has returned. A stop or an interrupt that ends the drain after that still has it
-         * called, since a replay-aware view can have written the history in {@link #replayCompleted()}, and the next
-         * catch-up has to start after that history rather than fold it again. A drain that throws leaves it uncalled,
-         * also when a stop that came after the catch-up was asked for has it end as stopped.
+         * Record completion after the replay and its drain, so a source that reads the current head reads it
+         * after replay. A replay or drain that throws never calls this method, even if the caller sees a stop.
+         * A stopped drain calls it only when {@link #marksCaughtUpAfterAStoppedDrain()} returns {@code true}.
          */
         void markCaughtUp();
+
+        /**
+         * Whether to record completion when a stop, withdrawal or interrupt ends the drain after
+         * {@link #replayCompleted()} returned. By default the next catch-up replays the history again.
+         * <p>
+         * Return {@code true} only if the caller retries every refused or deferred event. The marker lets a view
+         * skip history it committed in {@link #replayCompleted()}, so the replay can't recover missed events.
+         */
+        default boolean marksCaughtUpAfterAStoppedDrain() {
+            return false;
+        }
 
         /**
          * Whether the catch-up should keep going. The replay asks it once per payload before it is folded, and once
@@ -140,8 +146,7 @@ public final class BlockingHandover<T, K> {
          * A stop is not a failure, so no failure is recorded, the handover stays usable and
          * {@link BlockingHandover#catchUp} returns {@code false}. A stop during the replay, up to the check after its
          * last payload, leaves {@link #markCaughtUp()} uncalled, so the next catch-up replays the whole history. A stop
-         * noticed after {@link #replayCompleted()} has returned, in that call or in the drain after it, still has
-         * {@link #markCaughtUp()} called, since a view can have written the history there.
+         * during the drain follows {@link #marksCaughtUpAfterAStoppedDrain()}.
          * <p>
          * What the stop does with the live payloads depends on where the handover stood when the catch-up started. One
          * that had not gone live delivers no further buffered payload and does not go live. Every payload a caller is
@@ -314,7 +319,8 @@ public final class BlockingHandover<T, K> {
     private final @Nullable String id;
 
     private final Object lock = new Object();
-    private final Queue<Held<T, K>> buffer = new ArrayDeque<>();
+    // Held uses identity equality, so each copy counts toward maxBufferedEvents and can be removed by reference.
+    private final SequencedSet<Held<T, K>> buffer = new LinkedHashSet<>();
     // Every copy in the buffer or in the round of the drain running now that is not answered yet, by key. Whatever
     // applies a key settles its copies here at the moment it applies it, a live delivery and a drain as applied, see
     // deliverOutsideLock(..), and the replay as applied by the replay, see Held.replayed. So a copy is answered by the
@@ -1100,10 +1106,10 @@ public final class BlockingHandover<T, K> {
      * @return {@code true} when the catch-up finished and the handover is live, or, for a call from inside the code of
      * any blocking handover, once the catch-up has been asked for. A source that is already caught up waits for every
      * replay and drain that runs or starts while it waits, and then drains the buffer itself. {@code false} when
-     * {@link Source#keepReplaying()} stopped it partway, in that wait, in the wait for the deliveries, in the replay or while the buffer was
-     * delivered. A stop before {@link Source#replayCompleted()} has returned writes no marker, and a later one still
-     * writes it, see {@link Source#markCaughtUp()}. A handover that was not live before stops with the payloads not yet
-     * delivered kept in the buffer, and one that was live delivers them and stays live, unless the stop ended the
+     * {@link Source#keepReplaying()} stopped it while it waited, replayed or delivered the buffer. A stopped
+     * drain writes a marker only if the source opts in, see {@link Source#marksCaughtUpAfterAStoppedDrain()}.
+     * A handover that wasn't live keeps undelivered payloads in the buffer. One that was live delivers them
+     * and stays live, unless the stop ended the
      * drain's wait for a live delivery described above. {@code false} too when the calling thread was
      * interrupted while waiting for
      * the deliveries or the replay already running to end. The interrupt stays on the thread, even when a fold this
@@ -1619,16 +1625,8 @@ public final class BlockingHandover<T, K> {
             Drain<T> ended = drain;
             drain = null;
             handOffAsksOnOtherHandoversBetweenCalls();
-            // The failure gate covers commits up to go-live. From here ADR 179 governs the marker, which a failure
-            // never touches.
-            //
-            // Written also when a stop, a withdrawal or an interrupt ended the drain, since
-            // replayCompleted() has returned and a view may have committed the history there. The next catch-up then
-            // starts after that history rather than folding it a second time, as in 0.34.0, where nothing stopped the
-            // drain after replayCompleted(). What the drain did not deliver stays in the buffer or is answered as not
-            // applied, the way any stop leaves it. A throw the drain ended as a stop writes none, as any throw there
-            // did in 0.34.0, see endsAsStopUnderLock(..)
-            if (ended.thrownAfterStop == null) {
+            // A drain that threw can still report a stop. It never writes a marker.
+            if (ended.thrownAfterStop == null && (wentLive || source.marksCaughtUpAfterAStoppedDrain())) {
                 source.markCaughtUp();
             }
             return wentLive ? CatchUpOutcome.CAUGHT_UP : notCaughtUp(ended);
@@ -2624,8 +2622,7 @@ public final class BlockingHandover<T, K> {
     // payloads not delivered back at the front of the buffer. One that was live before delivers the rest and goes live.
     // Either way the answer is false. Every drain, with a source or without, admits each fold under the lock and reads
     // withdrawn before each round, and a withdrawal stops it where it is, also on a handover that was live before, see
-    // withdraw(). The caller after a replay writes the marker whichever way this returns, the caller of any other
-    // drain writes none.
+    // withdraw(). Only a replay whose source opts in writes a marker after a stopped drain.
     //
     // Before each round it waits while the buffer holds a payload whose key a live delivery still delivers, see
     // awaitLiveDeliveriesOfHeldKeysUnderLock(..).
@@ -3222,11 +3219,11 @@ public final class BlockingHandover<T, K> {
         if (ofKey == null) {
             return;
         }
+        // The drain may already have taken a copy out of the buffer.
         for (Held<T, K> held : ofKey) {
             held.answer(Answer.APPLIED, null);
+            buffer.remove(held);
         }
-        // One pass over the buffer, since a removal per copy walks the buffer once for each copy of a long backlog
-        buffer.removeIf(ofKey::contains);
     }
 
     // Assumes lock is held. Called where the replay applied key, in the lock section that records it. Every payload of
@@ -3528,8 +3525,7 @@ public final class BlockingHandover<T, K> {
         };
     }
 
-    // The source of an ask, which stops replaying once stopIfNotCatchingUp() has been called after the ask, also in the
-    // drain, so a stop that comes after a run has started still keeps it from going live or writing a marker.
+    // A stop after the request also stops its replay or drain when the request runs later.
     private final class StopBound implements Source<T> {
         private final Source<T> source;
         private final long stopsWhenAsked;
@@ -3552,6 +3548,11 @@ public final class BlockingHandover<T, K> {
         @Override
         public void markCaughtUp() {
             source.markCaughtUp();
+        }
+
+        @Override
+        public boolean marksCaughtUpAfterAStoppedDrain() {
+            return source.marksCaughtUpAfterAStoppedDrain();
         }
 
         @Override
@@ -3610,6 +3611,11 @@ public final class BlockingHandover<T, K> {
         @Override
         public void markCaughtUp() {
             latest.markCaughtUp();
+        }
+
+        @Override
+        public boolean marksCaughtUpAfterAStoppedDrain() {
+            return latest.marksCaughtUpAfterAStoppedDrain();
         }
 
         @Override

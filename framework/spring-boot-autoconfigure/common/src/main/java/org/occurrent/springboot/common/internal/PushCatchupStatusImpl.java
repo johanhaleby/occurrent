@@ -21,10 +21,12 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.springboot.common.PushCatchupStatus;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -33,7 +35,7 @@ import java.util.function.Supplier;
  * projection and saga.
  * <p>
  * This type is {@code public} only so that the annotation registrars, which live in the two starter packages, can
- * construct it and call {@link #register}, {@link #followFeed}, {@link #recordCatchingUp}, {@link #recordLive},
+ * construct it and call {@link #register}, {@link #reserveFeed}, {@link #followFeed}, {@link #recordCatchingUp}, {@link #recordLive},
  * {@link #recordNotStarted} and {@link #recordFailure}.
  * It is not a user-facing API: an application injects {@link PushCatchupStatus}, whose read-only surface is the whole
  * point, the same split {@code SagaInstancesRegistryImpl} uses for {@code SagaInstancesRegistry}.
@@ -51,6 +53,17 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     // Ids on a DomainEventFeed, which can say whether it is live and whether it refuses for good, but not whether it
     // replays
     private final Map<String, Followed> followed = new LinkedHashMap<>();
+    private final Set<String> pendingFeeds = new HashSet<>();
+
+    /** Reserve a manual projection's id without reporting a feed that hasn't registered yet. */
+    public void reserveFeed(String id) {
+        Objects.requireNonNull(id, "id cannot be null");
+        synchronized (lock) {
+            if (liveness.containsKey(id) || followed.containsKey(id) || !pendingFeeds.add(id)) {
+                throw alreadyRegistered(id);
+            }
+        }
+    }
 
     /**
      * Track {@code id} by asking the model it runs on where it is. Public only because the annotation processors that
@@ -61,32 +74,29 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
      * was never started, since neither is replaying, and reporting the second as {@link Live} would tell a readiness
      * probe that a projection withheld by {@code occurrent.subscription.mode = manual} is ready to serve.
      * <p>
-     * Rejects a second registration for an id already registered here, rather than replacing it. On one stack this is
-     * unreachable, the {@code @Projection} and {@code @Saga} registrars each keep their own id set and refuse a
-     * duplicate against it before this is ever called. But the blocking and reactor post-processors each hold a
-     * separate id set while sharing one {@code PushCatchupStatus} bean, so nothing stops both stacks in one context
-     * from registering the same id, and a silent {@code put} would then answer {@link #of} for whichever source
-     * registered last while the other kept running unreported. This throws instead of reusing
-     * {@code DuplicateSubscriptionIdException}, since that type lives in {@code occurrent-subscription-core} and this
-     * module deliberately depends on neither stack's subscription API (see the class doc), so it cannot depend on that
-     * exception either.
+     * The blocking and reactive registrars share this bean. An id can identify only one model or feed,
+     * so {@link #of} can report its status even when both stacks run in the same context.
      *
      * @param id         The projection or saga id.
      * @param catchingUp Answers whether a replay for this id is in flight, normally a subscription model's
      *                   {@code isCatchingUp(id)}.
      * @param running    Answers whether this id's subscription is running at all, normally {@code isRunning(id)}.
-     * @throws IllegalArgumentException if {@code id} is already registered
+     * @throws IllegalArgumentException if a model or feed has already claimed {@code id}
      */
     public void register(String id, BooleanSupplier catchingUp, BooleanSupplier running) {
         Objects.requireNonNull(id, "id cannot be null");
         Objects.requireNonNull(catchingUp, "catchingUp cannot be null");
         Objects.requireNonNull(running, "running cannot be null");
         synchronized (lock) {
-            Liveness previous = liveness.putIfAbsent(id, new Liveness(catchingUp, running));
-            if (previous != null) {
-                throw new IllegalArgumentException("A push projection or saga with id '%s' is already registered. Each id must be unique across the whole application, including when the blocking and reactive stacks share one context and this bean.".formatted(id));
+            if (liveness.containsKey(id) || followed.containsKey(id) || pendingFeeds.contains(id)) {
+                throw alreadyRegistered(id);
             }
+            liveness.put(id, new Liveness(catchingUp, running));
         }
+    }
+
+    private static IllegalArgumentException alreadyRegistered(String id) {
+        return new IllegalArgumentException("A push projection or saga with id '%s' is already registered. Each id must be unique across the whole application, including when the blocking and reactive stacks share one context and this bean.".formatted(id));
     }
 
     private record Liveness(BooleanSupplier catchingUp, BooleanSupplier running) {
@@ -99,18 +109,23 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
      * application catch-up or a withdrawal took off live is not reported live from a record. When {@code live} answers
      * {@code false}, {@link Failed} with the failure {@code permanentFailure} answers when it answers one, then a
      * recorded failure, then the state recorded for the id other than {@link Live}, and {@link NotStarted} when none is.
-     * Processor-facing, see {@link #register}. A second call for the same id replaces the first.
+     * A second call for the same id replaces the feed's suppliers.
      *
      * @param id               The projection id.
      * @param live             Answers whether the feed takes live events for {@code id} now.
      * @param permanentFailure Answers the failure that makes the feed refuse every event for {@code id} for good, or
      *                         {@code null} while it doesn't.
+     * @throws IllegalArgumentException if a model already uses {@code id}
      */
     public void followFeed(String id, BooleanSupplier live, Supplier<@Nullable Throwable> permanentFailure) {
         Objects.requireNonNull(id, "id cannot be null");
         Objects.requireNonNull(live, "live cannot be null");
         Objects.requireNonNull(permanentFailure, "permanentFailure cannot be null");
         synchronized (lock) {
+            if (liveness.containsKey(id)) {
+                throw alreadyRegistered(id);
+            }
+            pendingFeeds.remove(id);
             followed.put(id, new Followed(live, permanentFailure));
         }
     }

@@ -4390,7 +4390,7 @@ class BlockingHandoverTest {
     }
 
     @Test
-    void a_stop_that_reaches_the_drain_of_a_handover_that_was_live_before_delivers_the_rest_stays_live_and_writes_the_marker() {
+    void a_stop_that_reaches_the_drain_of_a_handover_that_was_live_before_delivers_the_rest_stays_live_and_skips_the_marker_by_default() {
         List<String> delivered = new ArrayList<>();
         AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
@@ -4409,7 +4409,7 @@ class BlockingHandoverTest {
         assertThat(handover.catchUp(replaying)).as("the stopped catch-up").isFalse();
 
         assertThat(delivered).as("the drain delivers the rest of what it held").containsExactly("R1", "B1", "B2");
-        assertThat(replaying.markCaughtUpCallCount()).as("marker writes").isEqualTo(1);
+        assertThat(replaying.markCaughtUpCallCount()).as("marker writes").isZero();
         assertThat(handover.isReadyForLiveDelivery()).as("live").isTrue();
         assertThat(handover.acceptIfLive("L1")).isTrue();
     }

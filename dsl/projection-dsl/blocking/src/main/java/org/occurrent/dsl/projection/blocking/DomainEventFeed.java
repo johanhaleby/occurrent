@@ -715,8 +715,11 @@ public final class DomainEventFeed<E> {
 
     /**
      * Stop a catch-up replay that is still in flight, so a shutting-down application does not leave one folding into
-     * a store that is closing with it. The replay notices at its next event and unwinds without writing the
-     * completion marker, so the next start replays the whole history again. An {@link #acceptAndWait(Object)} waiting on a
+     * a store that is closing with it. A stop during replay writes no marker. After {@code replayCompleted()}
+     * returns, a stopped drain still writes the marker if configured, so the next start skips the history the
+     * view may have committed. See {@link CatchupProjectionFeed#stopCatchUp()}.
+     * <p>
+     * An {@link #acceptAndWait(Object)} waiting on a
      * replay that started before the feed went live throws rather than returning, so its listener does not
      * acknowledge the event, and so does one waiting on a catch-up that has not started yet. One waiting on a replay
      * started after {@link #goLive(String)} returns normally, since the feed still applies the events that arrived

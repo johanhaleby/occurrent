@@ -24,8 +24,11 @@ import org.occurrent.subscription.CatchupThenLiveOptions;
 
 import java.time.Duration;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.Spliterators;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -49,6 +52,42 @@ class BlockingHandoverSameKeyBacklogTest {
     private static final int COPIES = 600_000;
     private static final int WARM_UP_COPIES = 20_000;
     private static final long BOUND = 10;
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void settling_distinct_keys_never_checks_unrelated_copies_and_releases_each_buffer_slot() throws Exception {
+        int keys = 64;
+        BlockingHandover<Integer, Integer> handover = BlockingHandover.create(event -> {
+        }, event -> event, new CatchupThenLiveOptions(keys, keys), "handover");
+        for (int key = 0; key < keys; key++) {
+            assertThat(handover.acceptReportingDelivery(key)).isTrue();
+        }
+
+        // Count the copies checked for membership in each key's set while the handover is idle.
+        var index = BlockingHandover.class.getDeclaredField("heldByKey");
+        index.setAccessible(true);
+        Map<Integer, Set<Object>> byKey = (Map<Integer, Set<Object>>) index.get(handover);
+        AtomicInteger unrelated = new AtomicInteger();
+        byKey.replaceAll((key, copies) -> new LinkedHashSet<>(copies) {
+            @Override
+            public boolean contains(Object copy) {
+                boolean belongs = super.contains(copy);
+                if (!belongs) {
+                    unrelated.incrementAndGet();
+                }
+                return belongs;
+            }
+        });
+        var settle = BlockingHandover.class.getDeclaredMethod("settleUnderLock", Object.class);
+        settle.setAccessible(true);
+        for (int key = 0; key < keys; key++) {
+            settle.invoke(handover, key);
+            assertThat(handover.acceptReportingDelivery(key + keys)).isTrue();
+        }
+
+        assertThat(unrelated).as("unrelated copies checked while settling %d keys", keys).hasValue(0);
+        assertThat(byKey).hasSize(keys);
+    }
 
     // Red on 4ae743a27a: answering a copy took it out of a list of every copy of its key, so a backlog of one key
     // costs time quadratic in its length under the lock

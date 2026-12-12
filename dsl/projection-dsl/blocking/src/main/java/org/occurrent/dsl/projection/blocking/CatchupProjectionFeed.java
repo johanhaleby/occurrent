@@ -584,6 +584,12 @@ public final class CatchupProjectionFeed<E> {
                 CatchupProjectionFeed.this.markCaughtUp();
             }
 
+            // The listener retries refused or deferred events. The view may already have committed the replay.
+            @Override
+            public boolean marksCaughtUpAfterAStoppedDrain() {
+                return true;
+            }
+
             @Override
             public void replayCompleted() {
                 if (view instanceof ReplayAware replayAware) {
@@ -697,18 +703,21 @@ public final class CatchupProjectionFeed<E> {
     }
 
     /**
-     * Stop a replay still in flight. It notices at its next event and unwinds without writing the completion marker, so
-     * a partial replay is never recorded as a finished one and the next {@link #catchUp()} replays the whole history
-     * again. A stop is not a failure, so the feed stays usable rather than rejecting every later event.
+     * Stop a catch-up without failing the feed. If the replay stops before completion, the next
+     * {@link #catchUp()} replays the whole history.
      * <p>
      * It stops a catch-up asked for before it, whether its replay has started or not, and none asked for after it,
      * also when the view asks for one while the replay it stops is still running. The replay looks for a stop before
      * each event and once more after the last one, also when the history is empty, and a stop it notices writes no
      * marker. The feed then looks again before each live event it held during the replay and once more right before
      * it goes live, so a stop that comes while a view that buffers during a replay writes that buffer in
-     * {@code replayCompleted()} is noticed too. A stop noticed from {@code replayCompleted()} on still writes the
-     * marker, since the view can have written the history there, and the next catch-up then starts after that history
-     * rather than applying it a second time. A stop after that last look is not noticed, and neither is a stop before a
+     * {@code replayCompleted()} is noticed too.
+     * <p>
+     * Once {@code replayCompleted()} returns, a stopped drain still writes the marker if you configured marker
+     * storage. The next catch-up skips the history the view may have committed. The listener must retry refused
+     * or deferred events. A drain that throws writes no marker.
+     * <p>
+     * A stop after that last look is not noticed, and neither is a stop before a
      * catch-up that finds the marker already written,
      * since that catch-up replays nothing. A catch-up that misses the stop goes live. A {@link #goLive()} and a
      * catch-up that finds the marker written are stopped too when they were called from code a feed is running and
@@ -724,9 +733,9 @@ public final class CatchupProjectionFeed<E> {
      * A feed with no catch-up running that has not gone live stops the same way, so an event fed before a catch-up
      * that a shutting-down application never starts does not wait for it.
      * <p>
-     * A view that buffers during a replay discards that buffer on a stop, so after a {@link #goLive()} the live copy
-     * of an event the stopped replay delivered is delivered again rather than skipped as a duplicate. A view that
-     * wrote the event through receives it twice, which at-least-once delivery allows.
+     * A view that buffers during a replay discards that buffer if the replay stops before completion.
+     * After a {@link #goLive()} the feed delivers the live copy of an event the stopped replay delivered.
+     * A view that wrote the event immediately receives it twice, which at-least-once delivery allows.
      */
     public void stopCatchUp() {
         stops.incrementAndGet();
