@@ -170,6 +170,9 @@ public final class RabbitMqConsumerRecovery {
      * deliveries go back on their queues and are delivered again, and no event is lost. The source does not hold the
      * tag in that case. It retires it, and the next {@link #cancelRetired(Channel)} cancels it. Holding the lock
      * across the call would avoid the close, see issue 1354.
+     * <p>
+     * A {@link ChannelContinuationTimeoutException} from {@code basicConsume} is thrown with no tag held, and the
+     * broker may have registered the consumer anyway. The source closes its channel before it calls this again.
      */
     public void consume(Consume basicConsume) throws IOException {
         requireNonNull(basicConsume, "basicConsume cannot be null");
@@ -237,8 +240,12 @@ public final class RabbitMqConsumerRecovery {
      * {@link ShutdownSignalException}, with an {@link IOException} caused by one, or with the {@code IOException} the
      * client throws for a tag it has no consumer for. In each of those the client no longer has the consumer, or the
      * channel it was on is closing. Any other failure, an {@code IOException} from a {@code TrafficListener} written in
-     * Kotlin or a {@link ChannelContinuationTimeoutException} say, may leave the consumer registered, and the next call
-     * cancels it again.
+     * Kotlin say, may leave the consumer registered, and the next call cancels it again.
+     * <p>
+     * A {@link ChannelContinuationTimeoutException} is thrown with the consumer kept retired, and the source closes its
+     * channel before it calls this again. The client may have taken the broker's reply after the wait gave up, so the
+     * consumer may be gone without the broker having put its deliveries back, and a later cancel would fail with the
+     * client's {@code Unknown consumerTag} as if the broker had cancelled it.
      *
      * <p>
      * Calls {@code cancelled} for every consumer it forgets, right after the cancel returned or failed.

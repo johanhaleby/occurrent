@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
@@ -38,20 +38,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.HELD;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.SETTLED;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.HELD;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.SETTLED;
 
 /**
  * An intake lasts across shutdowns, for a consumer the client recovers. A shutdown drops what the intake handed over
  * before it, and the intake goes on with what comes after.
  */
-@DisplayName("RabbitMqDeliveryWorkerLastingIntake")
+@DisplayName("RabbitMqSourceWorkerLastingIntake")
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
-class RabbitMqDeliveryWorkerLastingIntakeTest {
+class RabbitMqSourceWorkerLastingIntakeTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
-    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("lasting-intake-worker", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerLastingIntakeTest.class));
+    private final RabbitMqSourceWorker worker = new RabbitMqSourceWorker("lasting-intake-worker", "queue", LoggerFactory.getLogger(RabbitMqSourceWorkerLastingIntakeTest.class));
     private final Channel channel = mock(Channel.class);
 
     @AfterEach
@@ -63,7 +63,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_held_delivery_and_the_one_behind_it_are_dropped_by_a_shutdown() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqSourceWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         intake.submit(delivery(1), d -> {
             attempted.add("held");
@@ -88,7 +88,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_delivery_submitted_after_the_shutdown_is_attempted() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqSourceWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         intake.submit(delivery(1), d -> {
             attempted.add("before-the-shutdown");
@@ -111,7 +111,7 @@ class RabbitMqDeliveryWorkerLastingIntakeTest {
     void a_delivery_submitted_after_a_second_shutdown_is_attempted_too() {
         // Given
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqSourceWorker.Intake intake = worker.intake(channel);
         List<String> attempted = new CopyOnWriteArrayList<>();
         shutDown();
         shutDown();

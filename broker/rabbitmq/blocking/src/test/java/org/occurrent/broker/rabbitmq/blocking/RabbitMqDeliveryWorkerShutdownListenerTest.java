@@ -18,9 +18,6 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
-import com.rabbitmq.client.Delivery;
-import com.rabbitmq.client.Envelope;
-import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.DisplayName;
@@ -35,7 +32,6 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -85,33 +81,32 @@ class RabbitMqDeliveryWorkerShutdownListenerTest {
 
         @Test
         @SuppressWarnings("deprecation")
-        void the_deprecated_discardOnRecovery_adds_one_shutdown_listener_that_drops_the_held_head_and_that_stop_removes() throws Exception {
+        void the_deprecated_discardOnRecovery_adds_one_shutdown_listener_that_drops_a_queued_delivery_and_that_stop_removes() throws Exception {
             // Given
             RabbitMqDeliveryWorker worker = worker();
             Channel channel = channel();
-            RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
-            CountDownLatch headHeld = new CountDownLatch(1);
-            AtomicInteger attempts = new AtomicInteger();
+            CountDownLatch firstStarted = new CountDownLatch(1);
+            CountDownLatch firstMayFinish = new CountDownLatch(1);
+            AtomicBoolean queuedRan = new AtomicBoolean();
 
             // When
             worker.discardOnRecovery(channel);
             ShutdownListener added = addedListener(channel);
-            intake.submit(delivery(1L), d -> {
-                attempts.incrementAndGet();
-                headHeld.countDown();
-                return RabbitMqDeliveryWorker.Settlement.HELD;
+            worker.submit(1L, () -> {
+                firstStarted.countDown();
+                awaitQuietly(firstMayFinish);
             });
-            assertThat(headHeld.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(worker.isIdle()).as("the head is held").isFalse();
+            assertThat(firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            worker.submit(2L, () -> queuedRan.set(true));
             added.shutdownCompleted(mock(ShutdownSignalException.class));
-            worker.retryHeld();
+            firstMayFinish.countDown();
 
             // Then
             await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
             worker.stop(Duration.ofSeconds(1));
             assertAll(
                     () -> then(channel).should(times(1)).addShutdownListener(any()),
-                    () -> assertThat(attempts).as("the dropped head is not attempted again").hasValue(1),
+                    () -> assertThat(queuedRan).as("the delivery queued at the shutdown is dropped").isFalse(),
                     () -> then(channel).should(times(1)).removeShutdownListener(added)
             );
         }
@@ -340,8 +335,12 @@ class RabbitMqDeliveryWorkerShutdownListenerTest {
         return new RabbitMqDeliveryWorker("shutdown-listener-test", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerShutdownListenerTest.class));
     }
 
-    private static Delivery delivery(long deliveryTag) {
-        return new Delivery(new Envelope(deliveryTag, false, "exchange", "routingKey"), new BasicProperties(), new byte[0]);
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static Channel channel() {

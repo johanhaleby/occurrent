@@ -35,7 +35,7 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
@@ -421,7 +421,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     private static boolean workerAcceptsWork(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
         Field field = RabbitMqDomainEventSource.class.getDeclaredField("worker");
         field.setAccessible(true);
-        RabbitMqDeliveryWorker worker = (RabbitMqDeliveryWorker) field.get(source);
+        RabbitMqSourceWorker worker = (RabbitMqSourceWorker) field.get(source);
         CountDownLatch release = new CountDownLatch(1);
         try {
             worker.submit(HANDLED_DELIVERY_TAG, () -> {

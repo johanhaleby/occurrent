@@ -90,10 +90,12 @@ source believes something that stopped being true.
    retired too, since the client keeps its record and a recovery with topology recovery on would register it again.
 4. **A cancel forgets a consumer only when the client no longer has it.** A cancel that returns, or fails with a
    `ShutdownSignalException`, with an `IOException` that wraps one, or with the `IOException` "Unknown consumerTag",
-   means the channel has no such consumer or no longer works. Any other failure says nothing about the consumer. A
-   `ChannelContinuationTimeoutException` means the reply didn't come, and an `IOException` from an application's
-   `TrafficListener`, or NIO's "Frame enqueuing failed", can come before the frame was written. In those cases the consumer may still exist, so the next poll cancels it again and registers no new one
-   until a cancel shows the consumer is gone. A cancel that a recovery overlapped is made again after the recovery.
+   means the channel has no such consumer or no longer works. Any other failure says nothing about the consumer. An
+   `IOException` from an application's `TrafficListener`, or NIO's "Frame enqueuing failed", can come before the frame
+   was written. In those cases the consumer may still exist, so the next poll cancels it again and registers no new one
+   until a cancel shows the consumer is gone. A cancel that a recovery overlapped is made again after the recovery. A
+   `ChannelContinuationTimeoutException` means the reply didn't come in time, and the source stops, as
+   [ADR 195](0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md) says in its point 9.
 5. **A release that may have sent its nack stops the source, unless the connection dropped.** The release puts a tag
    back only for a `ShutdownSignalException` on a channel the connection is going to recover. `AMQChannel.transmit`
    throws it when the channel is closed, before it writes anything, and the next poll releases the tag again. A channel

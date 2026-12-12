@@ -9,10 +9,12 @@ Accepted. Part of [#1635](https://github.com/johanhaleby/occurrent/issues/1635),
 [ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md). The recovery of the
 source's consumer stays as
 [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md) decided it. A later
-pull request for 0.35.0 adds that recovery to a `Connection` that wraps the client's own and is `Recoverable`.
+pull request for 0.35.0 adds that recovery to a `Connection` that wraps the client's own and is `Recoverable`. Point 9
+replaces what point 4 of ADR 153 said about a cancel whose reply timed out.
 
-**Scope.** `RabbitMqDeliveryWorker`, `RabbitMqCloudEventSource` and `RabbitMqDomainEventSource`, and the consumer that
-`RabbitMqConsumerRecovery` gives them.
+**Scope.** `RabbitMqCloudEventSource` and `RabbitMqDomainEventSource`, the worker they run their deliveries on, and
+the consumer that `RabbitMqConsumerRecovery` gives them. The public `RabbitMqDeliveryWorker` keeps its 0.34.0
+methods.
 
 ## Context
 
@@ -91,6 +93,14 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    the head and every one waiting behind it. A stopped source that stays in a Spring context keeps none of their
    bodies. A delivery still queued for the worker thread when it stops never starts, and the worker counts it as
    finished, so a stopped worker is idle.
+9. **A consumer registration or cancel the broker doesn't answer in time stops the source.** The client gives up
+   waiting after the channel's RPC timeout, ten minutes by default, and throws `ChannelContinuationTimeoutException`.
+   The client may still take the broker's reply after that. After a `basicConsume` the broker then has a consumer the
+   source holds no tag for, and the next poll would register a second one. After a `basicCancel` the client has
+   forgotten the consumer while the channel still holds its deliveries, and the next cancel fails with
+   `Unknown consumerTag`, which point 7 reads as a broker cancel and drops them with nothing to put them back. So the
+   source logs an error and stops for good, and closing its channel makes the broker forget every consumer on it and
+   put back every delivery it hadn't acknowledged.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
 on the recovered channel, and RabbitMQ delivers the message again, as before this decision. A handler already running
@@ -98,7 +108,9 @@ when the broker cancels its consumer finishes too. I haven't checked what a Rabb
 acknowledgement.
 
 `RabbitMqConsumerRecovery`, `RabbitMqTeardown` and `RabbitMqSourceListenerCalls` move to
-`org.occurrent.broker.rabbitmq.blocking.internal`. None of them shipped in 0.34.0.
+`org.occurrent.broker.rabbitmq.blocking.internal`. None of them shipped in 0.34.0. The worker that points 1 to 9
+describe is `RabbitMqSourceWorker` in the same package. The public `RabbitMqDeliveryWorker` keeps the methods it had
+in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSourceWorker`.
 
 ## Consequences
 
@@ -115,7 +127,12 @@ acknowledgement.
   go of the tag, so the source ignores it. The worker may then hand the deliveries the broker put back on the queue to
   the model or feed, and a message can be handled twice. Treating that late `handleCancel` as a broker cancel would
   instead drop the deliveries of a consumer a stale cancel from a replaced channel hit, which nothing puts back on the
-  queue until the channel closes.
+  queue until the channel closes. When the worker acknowledges a delivery the broker put back, RabbitMQ closes the
+  channel with `406 PRECONDITION_FAILED`, according to its documentation. I haven't checked that on RabbitMQ 4.3. The
+  client recovers a channel only when its connection shuts down, so the source stops on its next poll, as it does for
+  any channel closed for good.
+- A source whose `basicConsume` or `basicCancel` outlived the channel's RPC timeout stays stopped until the
+  application builds it again, also when the broker recovers right after.
 - On a channel that isn't the client's own `AutorecoveringChannel` but recovers underneath, the wait in point 5 can end
   after the closed channel's `handleShutdownSignal` and before the recovered consumer's `handleConsumeOk`.
 - A `Channel` wrapper that drops `basicCancel` keeps a retired consumer registered, and the source registers no new
@@ -154,7 +171,7 @@ acknowledgement.
     the test can't use it.
   - `RabbitMqCloudEventSourcePauseResumeWhileCallbacksQueuedTest` keeps the client's consumer callbacks waiting across
     a pause and a resume, and checks that the source calls `basicConsume` once until they have run.
-  - `RabbitMqRetiredConsumerDeliveriesTest` checks that a delivery queued behind the one being handled when its
+  - `RabbitMqSourceWorkerRetiredConsumerDeliveriesTest` checks that a delivery queued behind the one being handled when its
     consumer is retired and cancelled is handled once and acknowledged, and that the worker then reads as drained.
   - `RabbitMqCloudEventSourceCallbackOrderTest` and its domain twin hold the client's consumer callbacks on the
     client's own connection. They check that a source whose `handleConsumeOk` a connection loss discarded consumes
@@ -173,12 +190,17 @@ acknowledgement.
     queue's `x-delivery-limit` still applies the message, and that the broker never delivers it again.
   - Without a broker, `RabbitMqConsumerRecoveryTest` checks the points of ADR 153 that point 4 keeps, and which
     cancels report `Unknown consumerTag` for point 7,
-    `RabbitMqDeliveryWorkerHeldHeadTest` checks point 8 by stopping a worker that holds a delivery with 2 waiting behind
+    `RabbitMqSourceWorkerHeldHeadTest` checks point 8 by stopping a worker that holds a delivery with 2 waiting behind
     it, and one with deliveries still queued behind a running one, both on a plain stop and after an interrupt,
-    `RabbitMqDeliveryWorkerShutdownDuringScanTest` checks that the worker starts the next delivery when a shutdown
+    `RabbitMqSourceWorkerShutdownDuringScanTest` checks that the worker starts the next delivery when a shutdown
     during its scan drops the one it holds,
     `RabbitMqCloudEventSourceChannelShutdownTest` and its domain twin check points 1 and 2, and
     `RabbitMqCloudEventSourceConsumerKeptOnRecoverableWrapperTest` and its domain twin check that a second
-    `handleConsumeOk` keeps the source consuming.
+    `handleConsumeOk` keeps the source consuming. `RabbitMqCloudEventSourceCancelConsumerTest` and its domain twin
+    check point 9 for a cancel, also when the client forgot the consumer before the wait gave up, by checking that
+    the source stops and closes its channel with the held delivery not dropped.
   - `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag cutoff of `submit(long, Runnable)` on a real
     `AutorecoveringChannel`.
+  - `RabbitMqCloudEventSourceUnansweredConsumeTest` and its domain twin hold the broker's `basic.consume-ok` on the
+    client's reader thread past a one-second RPC timeout. They check point 9 for a registration, that the source
+    writes no second `basic.consume`, stops, and leaves no consumer on the queue.

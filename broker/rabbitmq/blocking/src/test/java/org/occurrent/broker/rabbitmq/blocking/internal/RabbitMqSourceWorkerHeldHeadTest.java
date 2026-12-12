@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
@@ -35,24 +35,24 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.HELD;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.SETTLED;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.HELD;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.SETTLED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 /**
- * The ordered, retrying side of {@link RabbitMqDeliveryWorker}: a delivery its attempt does not settle stays at the
+ * The ordered, retrying side of {@link RabbitMqSourceWorker}: a delivery its attempt does not settle stays at the
  * head, and everything submitted after it waits until {@code retryHeld()} settles it.
  */
-class RabbitMqDeliveryWorkerHeldHeadTest {
+class RabbitMqSourceWorkerHeldHeadTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
-    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("held-head-worker", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerHeldHeadTest.class));
+    private final RabbitMqSourceWorker worker = new RabbitMqSourceWorker("held-head-worker", "queue", LoggerFactory.getLogger(RabbitMqSourceWorkerHeldHeadTest.class));
 
-    private final RabbitMqDeliveryWorker.Intake intake = worker.intake(mock(Channel.class));
+    private final RabbitMqSourceWorker.Intake intake = worker.intake(mock(Channel.class));
 
     @AfterEach
     void stopWorker() {
@@ -268,7 +268,7 @@ class RabbitMqDeliveryWorkerHeldHeadTest {
     void a_shutdown_drops_the_held_head_and_the_delivery_behind_it_from_the_closed_channel_and_restores_idle() throws Exception {
         Channel channel = mock(Channel.class);
         worker.discardOnShutdown(channel);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqSourceWorker.Intake intake = worker.intake(channel);
         ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
         verify(channel).addShutdownListener(shutdownListener.capture());
         List<String> attempted = new CopyOnWriteArrayList<>();

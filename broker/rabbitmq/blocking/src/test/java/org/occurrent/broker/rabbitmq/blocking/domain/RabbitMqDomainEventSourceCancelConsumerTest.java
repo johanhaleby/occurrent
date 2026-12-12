@@ -35,7 +35,8 @@ import org.mockito.stubbing.Answer;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
@@ -49,9 +50,12 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -67,13 +71,13 @@ import static org.mockito.Mockito.when;
 /**
  * What the lifecycle poll believes about its consumer after a cancel that threw. A cancel that fails with the
  * connection recovered underneath it throws for a consumer the client no longer has, and a source that kept the tag
- * would think it was still consuming and never register another. A cancel whose reply timed out, or that failed in a
- * way that says nothing about the consumer, may have left it registered, so the next poll cancels again. A cancel
- * made while a recovery runs could race the recovery's own registrations, so it waits for the recovery to finish. The
- * poll is driven directly
- * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A cancel that fails while
- * the source stops for good is logged at debug when the channel is already closed, since it has no consumer left,
- * and as a warning otherwise.
+ * would think it was still consuming and never register another. A cancel that failed in a way that says nothing about
+ * the consumer may have left it registered, so the next poll cancels again. A cancel whose reply timed out stops the
+ * source and closes its channel, since the client may have forgotten the consumer without the broker putting its
+ * deliveries back. A cancel made while a recovery runs could race the recovery's own registrations, so it waits for the
+ * recovery to finish. The poll is driven directly against a mocked {@link Channel}, since nothing schedules it on a
+ * source built this way. A cancel that fails while the source stops for good is logged at debug when the channel is
+ * already closed, since it has no consumer left, and as a warning otherwise.
  */
 class RabbitMqDomainEventSourceCancelConsumerTest {
 
@@ -195,16 +199,58 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_cancel_whose_reply_timed_out_keeps_the_consumer_so_the_next_poll_cancels_it_again_instead_of_registering_another() throws Exception {
+    void a_cancel_whose_reply_timed_out_stops_the_source_and_closes_its_channel_instead_of_cancelling_again() throws Exception {
+        // Given
         doThrow(new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null))
                 .doAnswer(cancelOk).when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
+
+        // When
+        poll();
         poll();
 
+        // Then
+        assertAll(
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> verify(channel).close(),
+                () -> verify(channel).basicCancel(CONSUMER_TAG),
+                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
+        );
+    }
+
+    /**
+     * The client takes the broker's reply to a cancel after its wait gave up and forgets the consumer, while the broker
+     * has not put the consumer's deliveries back. A second cancel of the tag then fails with the client's
+     * {@code Unknown consumerTag}, which reads as a broker cancel and drops the held delivery on a channel that stays open.
+     */
+    @Test
+    void a_cancel_whose_reply_the_client_took_after_its_wait_gave_up_stops_the_source_rather_than_dropping_a_held_delivery_on_an_open_channel() throws Exception {
+        // Given
+        AtomicInteger attempts = new AtomicInteger();
+        worker().intake(channel).submit(new com.rabbitmq.client.Delivery(new com.rabbitmq.client.Envelope(1L, false, "exchange", "routingKey"),
+                new BasicProperties(), new byte[0]), delivery -> {
+            attempts.incrementAndGet();
+            return RabbitMqSourceWorker.Settlement.HELD;
+        });
+        await().atMost(Duration.ofSeconds(5)).until(() -> attempts.get() >= 1);
+        doAnswer(invocation -> {
+            consumers.get(CONSUMER_TAG).handleCancelOk(CONSUMER_TAG);
+            throw new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null);
+        }).doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
+        ready.set(false);
+
+        // When
+        poll();
         poll();
 
-        verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        // Then
+        await().atMost(Duration.ofSeconds(5)).until(() -> !heldDrops().isEmpty() || source.status() == RabbitMqSourceStatus.STOPPED);
+        assertAll(
+                () -> assertThat(heldDrops()).as("held deliveries dropped with their channel open").isEmpty(),
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> verify(channel).close(),
+                () -> verify(channel).basicCancel(CONSUMER_TAG)
+        );
     }
 
     /**
@@ -239,7 +285,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         when(channel.isOpen()).thenReturn(true);
         java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
         worker().intake(channel).submit(new com.rabbitmq.client.Delivery(new com.rabbitmq.client.Envelope(1L, false, "exchange", "routingKey"),
-                new com.rabbitmq.client.AMQP.BasicProperties(), new byte[0]), delivery -> attempts.incrementAndGet() > 1 ? RabbitMqDeliveryWorker.Settlement.SETTLED : RabbitMqDeliveryWorker.Settlement.HELD);
+                new com.rabbitmq.client.AMQP.BasicProperties(), new byte[0]), delivery -> attempts.incrementAndGet() > 1 ? RabbitMqSourceWorker.Settlement.SETTLED : RabbitMqSourceWorker.Settlement.HELD);
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> attempts.get() == 1);
         ready.set(false);
 
@@ -273,6 +319,17 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         });
     }
 
+    // A copy taken under the appender's own lock, since the worker thread logs the drop
+    private List<ILoggingEvent> heldDrops() {
+        List<ILoggingEvent> events;
+        synchronized (logged) {
+            events = List.copyOf(logged.list);
+        }
+        return events.stream()
+                .filter(event -> event.getFormattedMessage().startsWith("Dropped 1 held deliveries"))
+                .toList();
+    }
+
     private List<ILoggingEvent> cancelLines() {
         return logged.list.stream()
                 .filter(event -> event.getFormattedMessage().contains("cancel the consumer"))
@@ -285,10 +342,10 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         reconcileConsumption.invoke(source);
     }
 
-    private RabbitMqDeliveryWorker worker() throws ReflectiveOperationException {
+    private RabbitMqSourceWorker worker() throws ReflectiveOperationException {
         Field worker = RabbitMqDomainEventSource.class.getDeclaredField("worker");
         worker.setAccessible(true);
-        return (RabbitMqDeliveryWorker) worker.get(source);
+        return (RabbitMqSourceWorker) worker.get(source);
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

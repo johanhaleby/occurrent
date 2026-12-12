@@ -32,6 +32,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.InOrder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.retry.RetryStrategy;
@@ -405,7 +406,7 @@ class RabbitMqCloudEventSourceTeardownTest {
     private static boolean workerAcceptsWork(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
         Field field = RabbitMqCloudEventSource.class.getDeclaredField("worker");
         field.setAccessible(true);
-        RabbitMqDeliveryWorker worker = (RabbitMqDeliveryWorker) field.get(source);
+        RabbitMqSourceWorker worker = (RabbitMqSourceWorker) field.get(source);
         CountDownLatch release = new CountDownLatch(1);
         try {
             worker.submit(HANDLED_DELIVERY_TAG, () -> {

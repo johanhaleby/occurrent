@@ -25,7 +25,7 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 
@@ -64,7 +64,7 @@ class RabbitMqDomainEventSourceShutdownStepFailureTest {
     @Test
     void close_still_cancels_the_consumer_and_waits_for_a_running_projection_when_removing_the_workers_shutdown_listener_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("channel closed");
-        RabbitMqDeliveryWorker worker = field("worker", RabbitMqDeliveryWorker.class);
+        RabbitMqSourceWorker worker = field("worker", RabbitMqSourceWorker.class);
         worker.discardOnShutdown(channel);
         doThrow(removalFailure).when(channel).removeShutdownListener(any());
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);

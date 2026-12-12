@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
@@ -40,17 +40,17 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.SETTLED;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement.UNCERTAIN;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.SETTLED;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement.UNCERTAIN;
 
 /**
  * A shutdown of the channel that lands while the worker drops the deliveries a shutdown left in order, after it has
- * looked at the head and before it scans the rest. The head held as {@link RabbitMqDeliveryWorker.Settlement#UNCERTAIN}
+ * looked at the head and before it scans the rest. The head held as {@link RabbitMqSourceWorker.Settlement#UNCERTAIN}
  * is dropped by the scan, and must not keep blocking the deliveries submitted after the shutdown.
  */
-class RabbitMqDeliveryWorkerShutdownDuringScanTest {
+class RabbitMqSourceWorkerShutdownDuringScanTest {
 
-    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("shutdown-during-scan-worker", "queue", LoggerFactory.getLogger(RabbitMqDeliveryWorkerShutdownDuringScanTest.class));
+    private final RabbitMqSourceWorker worker = new RabbitMqSourceWorker("shutdown-during-scan-worker", "queue", LoggerFactory.getLogger(RabbitMqSourceWorkerShutdownDuringScanTest.class));
 
     @AfterEach
     void stopWorker() {
@@ -66,7 +66,7 @@ class RabbitMqDeliveryWorkerShutdownDuringScanTest {
         verify(channel).addShutdownListener(shutdownListener.capture());
         ShutdownOnNextScan inOrder = new ShutdownOnNextScan(shutdownListener.getValue());
         replaceInOrder(inOrder);
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+        RabbitMqSourceWorker.Intake intake = worker.intake(channel);
         List<Long> attempted = new CopyOnWriteArrayList<>();
         CountDownLatch secondAttempted = new CountDownLatch(1);
 
@@ -91,7 +91,7 @@ class RabbitMqDeliveryWorkerShutdownDuringScanTest {
 
     // Reflection, since inOrder is private and the shutdown must land exactly between the head check and the scan
     private void replaceInOrder(ArrayDeque<?> replacement) throws ReflectiveOperationException {
-        Field inOrder = RabbitMqDeliveryWorker.class.getDeclaredField("inOrder");
+        Field inOrder = RabbitMqSourceWorker.class.getDeclaredField("inOrder");
         inOrder.setAccessible(true);
         inOrder.set(worker, replacement);
     }

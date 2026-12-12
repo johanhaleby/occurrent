@@ -46,6 +46,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -303,6 +304,23 @@ class RabbitMqConsumerRecoveryTest {
         });
 
         assertThat(consumerTag.get()).isNull();
+    }
+
+    @Test
+    void a_consume_whose_reply_timed_out_holds_no_tag_and_throws() throws Exception {
+        recovery.attachTo(connection, channel);
+        ChannelContinuationTimeoutException timeout = new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null);
+
+        Throwable thrown = catchThrowable(() -> recovery.consume(() -> {
+            throw timeout;
+        }));
+        boolean noneRetired = recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> assertThat(thrown).isSameAs(timeout),
+                () -> assertThat(consumerTag.get()).isNull(),
+                () -> assertThat(noneRetired).isTrue(),
+                () -> verify(channel, never()).basicCancel(anyString()));
     }
 
     @Test

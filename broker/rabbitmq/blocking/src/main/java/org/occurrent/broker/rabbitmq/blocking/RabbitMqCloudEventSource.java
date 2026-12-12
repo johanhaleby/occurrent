@@ -19,6 +19,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
@@ -27,11 +28,12 @@ import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.api.blocking.DestinationResolver;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -222,6 +224,11 @@ import static java.util.Objects.requireNonNull;
  * underneath recovers, since a recovery may reopen the channel. If nothing reopens it, this source stays up and
  * consumes nothing. This source logs a warning when it's built on such a channel.
  * <p>
+ * It stops for good too when the broker doesn't answer the poll's {@code basicConsume} or {@code basicCancel} within
+ * the channel's RPC timeout, ten minutes unless {@code ConnectionFactory#setChannelRpcTimeout} says otherwise. The
+ * consumer may or may not be registered by then, and closing the channel is the only way this source can be sure it
+ * neither registers a second one nor drops a delivery the broker didn't put back.
+ * <p>
  * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
  * nothing, so RabbitMQ requeues the message as well. You end up with a parked copy and a copy still on the original
@@ -247,7 +254,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     private final RabbitMqDeliveryFailureAction failureAction;
     private final Predicate<String> readinessSource;
     private final ScheduledExecutorService scheduler;
-    private final RabbitMqDeliveryWorker worker;
+    private final RabbitMqSourceWorker worker;
     private final Duration closeTimeout;
     private final RabbitMqInboundMapper inboundMapper;
     private final RabbitMqSourceListenerCalls listener;
@@ -323,7 +330,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         this.failureAction = failureAction;
         this.readinessSource = readinessSource;
         this.scheduler = scheduler;
-        this.worker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
+        this.worker = new RabbitMqSourceWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
@@ -453,15 +460,19 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                     consumerRecovery.retire(tag);
                 }
                 // A cancel tells the worker which deliveries to wait for or drop, and a new consumer waits until the
-                // worker has them all and has settled them, see RabbitMqDeliveryWorker#isDrained and #isIdle
-                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel,
-                        unknownTag -> worker.consumerCancelled(consumeChannel, unknownTag));
-                if (noneRetired) {
-                    worker.resume();
-                }
-                if (noneRetired && shouldConsume && consumerTag.get() == null && consumeChannel.isOpen()
-                        && worker.isDrained() && worker.isIdle()) {
-                    consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
+                // worker has them all and has settled them, see RabbitMqSourceWorker#isDrained and #isIdle
+                try {
+                    boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel,
+                            unknownTag -> worker.consumerCancelled(consumeChannel, unknownTag));
+                    if (noneRetired) {
+                        worker.resume();
+                    }
+                    if (noneRetired && shouldConsume && consumerTag.get() == null && consumeChannel.isOpen()
+                            && worker.isDrained() && worker.isIdle()) {
+                        consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
+                    }
+                } catch (ChannelContinuationTimeoutException unanswered) {
+                    stopAfterUnansweredCall(unanswered);
                 }
             } finally {
                 consumeLock.unlock();
@@ -510,6 +521,17 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 + "source and closing its channel, which puts that delivery back on the queue.", queue);
         stopPermanently();
         return true;
+    }
+
+    // Under consumeLock. The client may have registered or removed the consumer of a basicConsume or basicCancel that
+    // timed out, without saying so. Closing the channel removes every consumer on it and puts back every delivery this
+    // source holds, so nothing is dropped and no second consumer is registered.
+    private void stopAfterUnansweredCall(ChannelContinuationTimeoutException timeout) {
+        log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
+                + "timeout, so this source can't tell whether its consumer is registered. Stopping this source and "
+                + "closing its channel, which puts every delivery this source had not acknowledged back on the queue.",
+                queue, timeout);
+        stopPermanently();
     }
 
     // Under consumeLock. The broker closes a channel after a channel error, such as 406 PRECONDITION_FAILED when a
@@ -569,7 +591,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // A failure after this source has already stopped does not stop it again. It is logged at debug when the handler
     // was interrupted or close() has stopped waiting for it, and at warn otherwise, since nothing else reports it then.
     // An interrupt is passed on to the thread. Not rethrown, since rethrowing would only end the worker thread.
-    // Returns how the delivery was settled, see RabbitMqDeliveryWorker.Attempt. One that failed here is not, so the
+    // Returns how the delivery was settled, see RabbitMqSourceWorker.Attempt. One that failed here is not, so the
     // deliveries after it keep waiting until the shutdown of their channel drops them or a stop closes it. One whose
     // acknowledgement failed on a recovering connection is UNCERTAIN, since the broker has either taken it or sends it
     // again, and trying it again would run the handler a second time and could acknowledge the same tag twice.
@@ -655,7 +677,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         return route(outcome, deliveryTag, delivery.getProperties(), delivery.getBody());
     }
 
-    // Acts on one outcome and returns whether the delivery was settled, see RabbitMqDeliveryWorker.Attempt.
+    // Acts on one outcome and returns whether the delivery was settled, see RabbitMqSourceWorker.Attempt.
     // Package-private so RabbitMqCloudEventSourceOutcomeRoutingTest can drive all six outcomes through it with no
     // broker behind it. A switch expression rather than a switch statement because javac only checks an expression for
     // exhaustiveness, so a statement here would compile clean with a disposition missing.

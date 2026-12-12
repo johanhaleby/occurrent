@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
@@ -25,8 +25,7 @@ import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker.Settlement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.Container;
@@ -56,9 +55,9 @@ import static org.awaitility.Awaitility.await;
  * Its own container, so the broker's counts belong to this test alone.
  */
 @Testcontainers
-class RabbitMqRetiredConsumerDeliveriesTest {
+class RabbitMqSourceWorkerRetiredConsumerDeliveriesTest {
 
-    private static final Logger log = LoggerFactory.getLogger(RabbitMqRetiredConsumerDeliveriesTest.class);
+    private static final Logger log = LoggerFactory.getLogger(RabbitMqSourceWorkerRetiredConsumerDeliveriesTest.class);
     private static final int PREFETCH = 10;
     private static final String HANDLED_AT_THE_CANCEL = "handled-at-the-cancel";
     private static final String QUEUED_AT_THE_CANCEL = "queued-at-the-cancel";
@@ -84,13 +83,13 @@ class RabbitMqRetiredConsumerDeliveriesTest {
         List<String> handled = new CopyOnWriteArrayList<>();
         CountDownLatch handlingEntered = new CountDownLatch(1);
         CountDownLatch handlingMayFinish = new CountDownLatch(1);
-        RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("retired-consumer-deliveries-test", queue, log);
+        RabbitMqSourceWorker worker = new RabbitMqSourceWorker("retired-consumer-deliveries-test", queue, log);
         try (Connection connection = recoveringConnectionFactory().newConnection(); Channel channel = connection.createChannel()) {
             channel.basicQos(PREFETCH);
             worker.discardOnShutdown(channel);
-            RabbitMqDeliveryWorker.Intake intake = worker.intake(channel);
+            RabbitMqSourceWorker.Intake intake = worker.intake(channel);
             RabbitMqConsumerRecovery recovery = new RabbitMqConsumerRecovery(new AtomicReference<>(), queue, log);
-            RabbitMqDeliveryWorker.Attempt attempt = delivery -> {
+            RabbitMqSourceWorker.Attempt attempt = delivery -> {
                 String id = new String(delivery.getBody(), StandardCharsets.UTF_8);
                 handled.add(id);
                 if (id.equals(HANDLED_AT_THE_CANCEL)) {
