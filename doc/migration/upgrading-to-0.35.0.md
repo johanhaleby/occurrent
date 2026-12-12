@@ -3488,19 +3488,19 @@ token on every attempt and delivered nothing.
 
 When the change stream opened at a resume token and MongoDB answers 280 before the change stream has returned an event
 or a later position, the model now records the token as refused for that subscription and logs one warning that names
-the subscription, the token and the time inside it. It then opens the change stream again at that time. Every event
-the filter matches at or after that time is delivered, and the events written at exactly that time are read again, so
-an action can see them twice.
+the subscription, the token and the time inside it.
 
-From then on, each opening of that subscription that would resume from the refused token opens at its time instead. The
-record stays when the subscription is paused and resumed, and when its model is stopped and started. A resume at a
-position of its own opens at that position. A dynamic start position is called again on each opening until the change
-stream has opened, as in 0.34.0, and when it answers the refused token the change stream opens at the token's time.
+Whenever the subscription would use that token again, it opens the change stream at the token's time. Events written
+at exactly that time can reach the action twice. The model remembers the token across a pause and resume and across
+a stop and start.
 
-A blocking model opens the change stream again at that time without asking its `RetryStrategy`, so
-`RetryStrategy.none()`, or a strategy that doesn't retry the 280, doesn't keep it from reading on. A 280 that comes
-after the change stream returned an event or a later position goes to the `RetryStrategy` as in 0.34.0, and so does a
-failure of the new opening.
+A blocking model can reopen at the token's time even with `RetryStrategy.none()`. If you use `StartAt.dynamic(..)`
+and MongoDB refused the token before the stream opened, the model asks your function for the next position.
+If it returns a fresh token, your `RetryStrategy` decides whether and when to send it, so `RetryStrategy.none()`
+stops after the first refusal.
+
+A failure at the token's time and a 280 after the stream returned an event or a later position follow the usual
+retry strategy. The reactor model uses its configured backoff for retries, including the one at the token's time.
 
 When MongoDB has dropped the history at that time too, and answers 286 before the subscription has read an event, the
 model reports the history as lost from the refused token and not from its time. A `HistoryLossListener` is asked with
@@ -3508,12 +3508,17 @@ that token, and a catch-up subscription that handed over the token as its live s
 resume at a position of its own, such as the token's time as a string, reports the history as lost from that
 position.
 
-A token the model can't read, because it isn't the hex string MongoDB writes or holds no cluster time, doesn't get a
-guess. The subscription stops with an error that names the subscription, the token, error 280 and the remedy, which is
-to subscribe under a new subscription id so the history is replayed. A blocking model throws an
-`UnsupportedStartAtException` from the start. A reactor model refuses the token with an `UnsupportedStartAtException`
-the way it refuses a start position it can't open, so a `Flux` fails with it, and a subscription with an id logs it as
-an error and stops.
+If the model can't read the cluster time in the refused token, the subscription stops with an
+`UnsupportedStartAtException` that identifies the token and error 280. On the reactor, a `Flux` fails with the
+exception and a subscription with an id logs it and stops.
+
+To replay the missing events, pass `StartAt.checkpoint(new MongoOperationTimeCheckpoint(timestamp))` to
+`subscribe`, where `timestamp` is a `BsonTimestamp` from before the first missing event. If MongoDB's oplog
+no longer covers that time, use a catch-up subscription to replay the missing events from the event store.
+
+Changing the id alone starts a direct MongoDB subscription at the present by default. If you keep the same explicit
+checkpoint, the model sends MongoDB the same token again.
+
 `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
 A 280 that comes after empty batches can still lose an event, as it did on `main` before this change. Say one

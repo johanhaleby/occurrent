@@ -269,7 +269,8 @@ class SpringMongoSubscriptionModelResumeTokenRefusedTest {
         String observations = "\nstart failure: " + startFailure + "\nchange streams opened by the restart: " + opened.size() + "\ncommands the server failed: " + commands.refusals()
                 + "\nmodel log (WARN and above): " + logLines(Level.WARN);
         assertThat(startFailure).as("the failure waitUntilStarted throws" + observations).isInstanceOf(UnsupportedStartAtException.class);
-        assertThat(startFailure).hasMessageContaining(SUBSCRIPTION_ID).hasMessageContaining(unreadable.getString("_data").getValue()).hasMessageContaining("280").hasMessageContaining("new subscription id");
+        assertThat(startFailure).hasMessageContaining(SUBSCRIPTION_ID).hasMessageContaining(unreadable.getString("_data").getValue()).hasMessageContaining("280").hasMessageContaining("MongoOperationTimeCheckpoint")
+                .hasMessageContaining("before the first missing event");
         assertThat(startFailure).as("the refusal of the server" + observations).rootCause().isInstanceOfSatisfying(MongoCommandException.class, e -> assertThat(e.getErrorCode()).isEqualTo(280));
         assertThat(opened).as("the change streams opened by the restart, which is the one the server refused" + observations).hasSize(1);
         List<ILoggingEvent> errors = modelLog.list.stream().filter(entry -> entry.getLevel() == Level.ERROR).toList();

@@ -264,6 +264,22 @@ class MongoCommonsResumeTokenTest {
         assertThat(evaluations[0]).isZero();
     }
 
+    @Test
+    void an_unreadable_token_error_explains_how_to_replay_the_gap_for_a_named_subscription() {
+        String message = MongoCommons.unreadableResumeTokenRefusedMessage("orders", token("820000000000000000"));
+
+        assertThat(message).contains("orders", "280", "820000000000000000", "MongoOperationTimeCheckpoint", "before the first missing event",
+                "A new subscription id starts at the present by default", "oplog", "event store").doesNotContain("replays the history");
+    }
+
+    @Test
+    void an_unreadable_token_error_for_a_flux_explains_replay_without_assuming_a_subscription_id() {
+        String message = MongoCommons.unreadableResumeTokenRefusedMessage(null, token("820000000000000000"));
+
+        assertThat(message).contains("MongoOperationTimeCheckpoint", "before the first missing event", "oplog", "event store")
+                .doesNotContain("subscription id");
+    }
+
     private static MongoCommandException commandError(int code) {
         return new MongoCommandException(new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(code)).append("errmsg", new BsonString("error " + code)), new ServerAddress());
     }

@@ -365,7 +365,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         assertThat(errors).as("the errors logged" + observations).hasSize(2);
         assertThat(errors.get(0).getFormattedMessage()).as("the error that says the model stops at a start position it can't open" + observations)
                 .contains(SUBSCRIPTION_ID).contains("at its start position, will not restart subscription");
-        assertThat(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable()).as("the refusal logged with the error that stops the model, naming the subscription, the token, 280 and a new subscription id, caused by the 280" + observations)
+        assertThat(((ThrowableProxy) errors.get(0).getThrowableProxy()).getThrowable()).as("the refusal logged when the subscription stops after error 280" + observations)
                 .isInstanceOfSatisfying(UnsupportedStartAtException.class, refusal -> assertUnreadableTokenRefusal(refusal, SUBSCRIPTION_ID, unreadable));
         assertThat(errors.get(1).getFormattedMessage()).as("the error that ends the subscription" + observations).contains(SUBSCRIPTION_ID).contains("terminated with an unrecoverable error");
         assertThat(((ThrowableProxy) errors.get(1).getThrowableProxy()).getThrowable()).as("the error the subscription fails with, the refusal logged before it" + observations)
@@ -389,6 +389,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
     private static void assertUnreadableTokenRefusal(UnsupportedStartAtException refusal, String subscriptionId, BsonDocument unreadable) {
         assertThat(refusal.getMessage()).as("the message of the refusal").isEqualTo(MongoCommons.unreadableResumeTokenRefusedMessage(subscriptionId, unreadable));
+        assertThat(refusal.getMessage()).as("the message of the refusal names a start position MongoDB can open").contains("MongoOperationTimeCheckpoint");
         assertThat(refusal.startAt()).as("the start position refused").isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class,
                 refused -> assertThat(refused.checkpoint).isEqualTo(new MongoResumeTokenCheckpoint(unreadable)));
         assertThat(MongoCommons.isChangeStreamResumeTokenNotFound(requireNonNull(refusal.getCause(), "the cause of the refusal"))).as("the cause of the refusal is the 280 of the server: " + refusal.getCause()).isTrue();

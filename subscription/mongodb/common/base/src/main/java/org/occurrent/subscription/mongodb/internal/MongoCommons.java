@@ -346,8 +346,10 @@ public class MongoCommons {
      */
     public static String unreadableResumeTokenRefusedMessage(@Nullable String subscriptionId, BsonDocument resumeToken) {
         return "MongoDB refused to resume " + describe(subscriptionId) + " from its resume token " + resumeToken.toJson() + " with error " + CHANGE_STREAM_FATAL_ERROR_CODE
-                + " (ChangeStreamFatalError, NonResumableChangeStreamError), and the token holds no cluster time this subscription model can read, so it does not guess where to continue and stops. "
-                + (subscriptionId == null ? "Subscribe again from another start position." : "Subscribe under a new subscription id, which replays the history, or store a checkpoint that MongoDB can resume from.");
+                + " (ChangeStreamFatalError, NonResumableChangeStreamError). The subscription stopped because it couldn't read the cluster time in the token. "
+                + "To replay missing events, pass StartAt.checkpoint(new MongoOperationTimeCheckpoint(timestamp)) with a timestamp before the first missing event. "
+                + (subscriptionId == null ? "" : "A new subscription id starts at the present by default. Reusing the checkpoint sends the same token again. ")
+                + "If the oplog no longer covers that time, replay the events from the event store with a catch-up subscription.";
     }
 
     private static String describe(@Nullable String subscriptionId) {
