@@ -35,13 +35,16 @@ import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
@@ -66,6 +69,12 @@ public class MongoCommons {
     public static final String LEGACY_GENERIC_CHECKPOINT = "subscriptionPosition";
     static final String RESUME_TOKEN_DATA = "_data";
     public static final int CHANGE_STREAM_HISTORY_LOST_ERROR_CODE = 286;
+    /**
+     * {@code ChangeStreamFatalError}, labelled {@code NonResumableChangeStreamError}. MongoDB answers with it when it
+     * cannot find the resume token a change stream is asked to resume from, such as a token whose event the stream's
+     * filter no longer lets through or a token of another collection.
+     */
+    public static final int CHANGE_STREAM_FATAL_ERROR_CODE = 280;
     /**
      * The field a {@link CheckpointWriteCondition} is evaluated against and recorded into. See ADR 116.
      */
@@ -241,6 +250,112 @@ public class MongoCommons {
         return hasCommandErrorCode(throwable, CHANGE_STREAM_HISTORY_LOST_ERROR_CODE);
     }
 
+    /**
+     * Whether {@code throwable} is MongoDB saying that it cannot resume a change stream from the resume token it was
+     * given, because it cannot find the token's event for the stream's filter, as for a token of another collection or
+     * for one whose event a changed filter no longer matches. The error reaches a subscription as the stream reads,
+     * not only as it opens.
+     */
+    public static boolean isChangeStreamResumeTokenNotFound(Throwable throwable) {
+        return hasCommandErrorCode(throwable, CHANGE_STREAM_FATAL_ERROR_CODE);
+    }
+
+    /**
+     * The cluster time inside {@code resumeToken}, or {@code null} when this cannot read one. MongoDB writes
+     * {@code _data} as a hex string of a key string, which starts with the byte {@code 0x82} for a timestamp, followed by
+     * the cluster time as 8 bytes, big-endian, with the seconds first and the increment after. What follows is not read here. A token
+     * that has no {@code _data} string, that is not hex, that does not start with {@code 0x82}, that is shorter than
+     * those 9 bytes or that holds a zero time gives {@code null}, since a position guessed from it would skip events.
+     * The time equals the {@code getClusterTime()} of the change stream document the token belongs to.
+     */
+    public static @Nullable BsonTimestamp clusterTimeOf(BsonDocument resumeToken) {
+        BsonValue data = resumeToken.get(RESUME_TOKEN_DATA);
+        if (data == null || !data.isString()) {
+            return null;
+        }
+        String hex = data.asString().getValue();
+        if (hex.length() < RESUME_TOKEN_CLUSTER_TIME_HEX_LENGTH) {
+            return null;
+        }
+        final byte[] bytes;
+        try {
+            bytes = HexFormat.of().parseHex(hex.substring(0, RESUME_TOKEN_CLUSTER_TIME_HEX_LENGTH));
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (bytes[0] != RESUME_TOKEN_TIMESTAMP_TYPE) {
+            return null;
+        }
+        BsonTimestamp time = new BsonTimestamp(ByteBuffer.wrap(bytes, 1, 8).getLong());
+        return time.getTime() == 0 ? null : time;
+    }
+
+    // The type byte, then the 4 bytes of seconds and the 4 of increment, as hex
+    private static final int RESUME_TOKEN_CLUSTER_TIME_HEX_LENGTH = 18;
+    private static final byte RESUME_TOKEN_TIMESTAMP_TYPE = (byte) 0x82;
+
+    /**
+     * The cluster time inside the resume token of {@code checkpoint}, or {@code null} when it holds no resume token, or
+     * none this can read, see {@link #clusterTimeOf(BsonDocument)}.
+     */
+    public static @Nullable BsonTimestamp clusterTimeOf(Checkpoint checkpoint) {
+        BsonDocument resumeToken = resumeTokenOf(StartAt.checkpoint(checkpoint));
+        return resumeToken == null ? null : clusterTimeOf(resumeToken);
+    }
+
+    /**
+     * The resume token {@code resolved} opens a change stream at, or {@code null} when it opens at a time or at the
+     * present.
+     */
+    public static @Nullable BsonDocument resumeTokenOf(@Nullable StartAt resolved) {
+        return applyResolvedStartPosition((BsonDocument) null, (none, resumeToken) -> resumeToken, (none, operationTime) -> null, resolved);
+    }
+
+    /**
+     * The resume token MongoDB refused, when {@code throwable} is MongoDB refusing with
+     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE} the resume token the change stream that {@code openedAt} records was sent,
+     * and that change stream has read no document since it opened, as {@code readSinceOpened} says. {@code null}
+     * otherwise, also for a change stream that opened at the time inside a token refused before, so any other 280 is
+     * handled like any other failure.
+     * <p>
+     * Walks the causes of {@code throwable}, whose {@code getCause()} can be the caller's code, so a model calls it
+     * outside its locks.
+     */
+    public static @Nullable BsonDocument refusedResumeToken(Throwable throwable, @Nullable OpenedAt openedAt, boolean readSinceOpened) {
+        if (openedAt == null || readSinceOpened || openedAt.refusedTokenTime() != null || openedAt.resumeToken() == null) {
+            return null;
+        }
+        return isChangeStreamResumeTokenNotFound(throwable) ? openedAt.resumeToken() : null;
+    }
+
+    /**
+     * What a subscription logs once, as a warning, when MongoDB refused its resume token with
+     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE} and it opens at the cluster time inside the token instead.
+     */
+    public static String resumeTokenRefusedFallbackMessage(@Nullable String subscriptionId, BsonDocument resumeToken, BsonTimestamp fallBackTo) {
+        return "MongoDB refused to resume " + describe(subscriptionId) + " from its resume token " + resumeToken.toJson() + " with error " + CHANGE_STREAM_FATAL_ERROR_CODE
+                + " (ChangeStreamFatalError, NonResumableChangeStreamError). The likely cause is that the filter of the subscription changed so that it no longer matches the event of the token, or that the token belongs to another collection. "
+                + "From now on an opening of the change stream that would resume from this token opens at the cluster time inside it, " + fallBackTo.getTime() + "." + fallBackTo.getInc()
+                + ", instead. The events written at that exact time are read again, and the subscription's action may see them twice.";
+    }
+
+    /**
+     * What a subscription logs as an error when MongoDB refused its resume token with
+     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE} and the token holds no cluster time to fall back to, so the subscription
+     * stops instead of guessing.
+     */
+    public static String unreadableResumeTokenRefusedMessage(@Nullable String subscriptionId, BsonDocument resumeToken) {
+        return "MongoDB refused to resume " + describe(subscriptionId) + " from its resume token " + resumeToken.toJson() + " with error " + CHANGE_STREAM_FATAL_ERROR_CODE
+                + " (ChangeStreamFatalError, NonResumableChangeStreamError). The subscription stopped because it couldn't read the cluster time in the token. "
+                + "To replay missing events, pass StartAt.checkpoint(new MongoOperationTimeCheckpoint(timestamp)) with a timestamp before the first missing event. "
+                + (subscriptionId == null ? "" : "A new subscription id starts at the present by default. Reusing the checkpoint sends the same token again. ")
+                + "If the oplog no longer covers that time, replay the events from the event store with a catch-up subscription.";
+    }
+
+    private static String describe(@Nullable String subscriptionId) {
+        return subscriptionId == null ? "the subscription" : "subscription " + subscriptionId;
+    }
+
     private static boolean hasCommandErrorCode(Throwable throwable, int errorCode) {
         // Spring translates the driver's exception into one of its own and keeps the driver's as the cause
         for (Throwable cause = throwable; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
@@ -280,6 +395,11 @@ public class MongoCommons {
         } catch (RuntimeException e) {
             if (isChangeStreamHistoryLost(e)) {
                 return false;
+            }
+            BsonTimestamp refusedTokenTime = isChangeStreamResumeTokenNotFound(e) ? clusterTimeOf(checkpoint) : null;
+            if (refusedTokenTime != null) {
+                // A subscription reopens at the time inside a token MongoDB refuses, so that time is what has to be in the oplog
+                return canResumeFrom(collectionName, new MongoOperationTimeCheckpoint(refusedTokenTime), runCommand);
             }
             throw e;
         }
@@ -1067,8 +1187,69 @@ public class MongoCommons {
      * opened, as {@code tracked}, before {@link MongoCommons#recordWhereItOpened(OpenedAt, BiPredicate)} replaced a
      * dynamic one. A model keeps one for each opening, so a loss of history can tell whether the
      * position it lost is the one the stream opened at.
+     * <p>
+     * {@code atThePresent} is whether the change stream opens at the present, as {@link #opensAtThePresent(StartAt)}
+     * answers. {@code resumeToken} is the resume token of {@code openingPosition}, or {@code null} when it holds none.
+     * {@code refusedTokenTime} is the cluster time inside that token when MongoDB had refused the token for the
+     * subscription by the time the opening selected it, and {@code null} otherwise. The change stream then opens at
+     * that time, see {@link #changeStreamPosition()}, and {@code openingPosition} stays the token, so a loss of history
+     * names the token.
+     * <p>
+     * Building an {@code OpenedAt} decodes {@code openingPosition}, which for a custom {@link Checkpoint} calls the
+     * caller's {@code asString()}. So a model builds it where it prepares the change stream, before it takes the lock
+     * that {@link #recordWhereItOpened(OpenedAt, BiPredicate)} runs under.
      */
-    public record OpenedAt(StartAt openingPosition, StartAt tracked) {
+    public record OpenedAt(StartAt openingPosition, StartAt tracked, boolean atThePresent, @Nullable BsonDocument resumeToken, @Nullable BsonTimestamp refusedTokenTime) {
+        public OpenedAt(StartAt openingPosition, StartAt tracked) {
+            this(openingPosition, tracked, opensAtThePresent(openingPosition), resumeTokenOf(openingPosition), null);
+        }
+
+        /**
+         * The opening at {@code openingPosition}, which opens at the time inside its resume token when {@code refused}
+         * holds that token.
+         */
+        public static OpenedAt of(StartAt openingPosition, StartAt tracked, RefusedResumeTokens refused) {
+            BsonDocument resumeToken = resumeTokenOf(openingPosition);
+            return new OpenedAt(openingPosition, tracked, opensAtThePresent(openingPosition), resumeToken, refused.timeOf(resumeToken));
+        }
+
+        /**
+         * The position to open the change stream at, the time inside the resume token of {@code openingPosition} when
+         * MongoDB had refused that token, and {@code openingPosition} otherwise.
+         */
+        public StartAt changeStreamPosition() {
+            return refusedTokenTime == null ? openingPosition : StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTokenTime));
+        }
+    }
+
+    /**
+     * The resume tokens MongoDB refused for one subscription with {@link #CHANGE_STREAM_FATAL_ERROR_CODE}, each with
+     * the cluster time inside it. A model keeps one for each subscription and gives it to every run of the
+     * subscription, so a pause, a resume and a restart keep it. It only grows. A run adds the token its change stream
+     * was refused for, see {@link #refusedResumeToken(Throwable, OpenedAt, boolean)}, and only an opening reads it, see
+     * {@link OpenedAt#of(StartAt, StartAt, RefusedResumeTokens)}. It moves no position. A dynamic start position is
+     * still called on each opening until the change stream has opened, and only an answer that is a token in this
+     * record opens at the token's time.
+     */
+    public static final class RefusedResumeTokens {
+        private final Map<BsonDocument, BsonTimestamp> times = new ConcurrentHashMap<>();
+
+        /**
+         * Records that MongoDB refused {@code resumeToken}, whose cluster time is {@code time}.
+         *
+         * @return {@code true} when the token wasn't recorded before
+         */
+        public boolean add(BsonDocument resumeToken, BsonTimestamp time) {
+            return times.putIfAbsent(resumeToken.clone(), time) == null;
+        }
+
+        /**
+         * The cluster time of {@code resumeToken} when MongoDB refused it, or {@code null} when it didn't or when
+         * {@code resumeToken} is {@code null}.
+         */
+        public @Nullable BsonTimestamp timeOf(@Nullable BsonDocument resumeToken) {
+            return resumeToken == null ? null : times.get(resumeToken);
+        }
     }
 
     /**
@@ -1078,12 +1259,15 @@ public class MongoCommons {
      * which could answer another position. Nothing is recorded when the tracked position isn't dynamic, when the
      * stream opened at the present, or when the tracked position has changed since {@code openedAt} was read, so a
      * checkpoint written from another thread is kept.
+     * <p>
+     * Reads whether the stream opened at the present from {@code openedAt}, which decoded it when it was built, so it
+     * runs none of the caller's code and a model can call it under a lock.
      *
      * @param compareAndSet Sets the tracked position to its second argument when it still holds its first
      * @return What {@code compareAndSet} answered, or {@code false} when it wasn't asked
      */
     public static boolean recordWhereItOpened(OpenedAt openedAt, BiPredicate<StartAt, StartAt> compareAndSet) {
-        return openedAt.tracked().isDynamic() && !opensAtThePresent(openedAt.openingPosition()) && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
+        return openedAt.tracked().isDynamic() && !openedAt.atThePresent() && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
     }
 
     /**
@@ -1092,6 +1276,10 @@ public class MongoCommons {
      * at, taken from {@code openedAt}. Once the subscription has moved, it is the fixed position it moved to. Null
      * when neither is a checkpoint. A dynamic {@code current} is never evaluated again here, since its supplier can be
      * the caller's code.
+     * <p>
+     * An opening that opened at the time inside a resume token MongoDB refused names the token, its
+     * {@code openingPosition}, so a caller that compares it with the position it subscribed at, as a catch-up does,
+     * finds that position.
      */
     public static @Nullable Checkpoint lostFrom(StartAt current, @Nullable OpenedAt openedAt) {
         if (openedAt != null && current == openedAt.tracked()) {
