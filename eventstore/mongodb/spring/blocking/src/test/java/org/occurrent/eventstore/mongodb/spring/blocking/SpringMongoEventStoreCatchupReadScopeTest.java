@@ -50,6 +50,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
@@ -170,6 +171,38 @@ class SpringMongoEventStoreCatchupReadScopeTest {
             }
         }).doesNotThrowAnyException();
         assertThat(replayed).containsExactly("first", "second");
+    }
+
+    @Test
+    void a_position_ordered_stream_consumed_through_an_iterator_has_no_more_events_after_its_last_one_and_keeps_saying_so() {
+        openStore(query -> query);
+        eventStore.write("stream", List.of(event("first", "Happened"), event("second", "Happened")));
+        List<String> delivered = new ArrayList<>();
+
+        try (CatchupReadScope scope = eventStore.openCatchupReadScope(null);
+             Stream<CloudEvent> events = scope.readInPositionOrder(Filter.all(), PositionRange.upToPosition(scope.currentPosition()))) {
+            Iterator<String> ids = events.map(CloudEvent::getId).iterator();
+
+            assertThatCode(() -> {
+                while (ids.hasNext()) {
+                    delivered.add(ids.next());
+                }
+            }).as("Consuming the stream until hasNext is false").doesNotThrowAnyException();
+            assertThat(delivered).containsExactly("first", "second");
+            assertThatCode(() -> assertThat(ids.hasNext()).as("hasNext after it first returned false").isFalse()).doesNotThrowAnyException();
+        }
+    }
+
+    @Test
+    void a_position_ordered_stream_without_events_consumed_through_an_iterator_has_no_events_and_does_not_throw() {
+        openStore(query -> query);
+
+        try (CatchupReadScope scope = eventStore.openCatchupReadScope(null);
+             Stream<CloudEvent> events = scope.readInPositionOrder(Filter.all(), PositionRange.upToPosition(scope.currentPosition()))) {
+            Iterator<String> ids = events.map(CloudEvent::getId).iterator();
+
+            assertThatCode(() -> assertThat(ids.hasNext()).as("hasNext of an empty stream").isFalse()).doesNotThrowAnyException();
+        }
     }
 
     private void openStore(UnaryOperator<Query> queryOptions) {

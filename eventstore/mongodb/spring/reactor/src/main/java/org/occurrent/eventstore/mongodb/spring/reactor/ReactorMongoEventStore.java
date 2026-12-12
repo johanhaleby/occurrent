@@ -243,8 +243,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         this.mongoTemplate = mongoTemplate;
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(config.dcbCollectionBaseName);
-        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(config.dcbCollectionBaseName);
+        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
+        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionalOperator = config.transactionalOperator;
         this.timeRepresentation = config.timeRepresentation;
         this.queryOptions = config.queryOptions;
@@ -1862,7 +1862,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             chain = chain.then(warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, mongoTemplate));
         }
         if (writesPosition) {
-            chain = chain.then(warnIfUnpositionedEventsExist(eventStoreCollectionName, mongoTemplate));
+            // After the indexes exist, since the lookup is hinted on the position index
+            chain = chain.then(failOnPositionedEventsWithoutCounter())
+                    .then(warnIfUnpositionedEventsExist(eventStoreCollectionName, mongoTemplate));
         }
 
         // SessionSynchronization must be ALWAYS for TransactionTemplate to work with MongoTemplate. See
@@ -1966,6 +1968,26 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         .defaultIfEmpty(Optional.empty())
                         .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))))
                 .onErrorMap(RuntimeException.class, this::translated);
+    }
+
+    // Errors when the event collection holds an event with a numeric position and the counter collection has no counter
+    // document. UpdateEventDamage.counterMissing says why no writer produces that layout and what goes wrong
+    // when such a store starts. It's one lookup on the position index and one on the counter, which is why it runs by
+    // default while requireRepairedEvents keeps the full counter check opt-in.
+    private Mono<Void> failOnPositionedEventsWithoutCounter() {
+        return startup.apply(eventStoreCollectionName)
+                .flatMap(collection -> Mono.from(collection.find(UpdateEventDamage.positionIsANumber())
+                        .hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION))
+                        .limit(1)
+                        .projection(Projections.include(ID))
+                        .first()))
+                .flatMap(positioned -> startup.apply(dcbPositionCollectionName)
+                        .flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID))
+                                .projection(Projections.include(ID))
+                                .first()))
+                        .hasElement())
+                .onErrorMap(RuntimeException.class, this::translated)
+                .flatMap(hasCounter -> hasCounter ? Mono.<Void>empty() : Mono.<Void>error(UpdateEventDamage.counterMissing(eventStoreCollectionName, dcbPositionCollectionName)));
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

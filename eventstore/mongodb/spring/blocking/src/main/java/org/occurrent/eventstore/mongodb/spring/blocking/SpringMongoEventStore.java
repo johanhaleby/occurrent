@@ -110,6 +110,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -205,8 +206,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         this.mongoTemplate = mongoTemplate;
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(config.dcbCollectionBaseName);
-        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(config.dcbCollectionBaseName);
+        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
+        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
         this.transactionTemplate = config.transactionTemplate;
         PlatformTransactionManager transactionManager = transactionTemplate.getTransactionManager();
         // A template without a manager fails on its first transaction anyway
@@ -246,6 +247,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
         }
         if (writesPosition()) {
+            // After the indexes exist, since the lookup is hinted on the position index
+            failOnPositionedEventsWithoutCounter(startup);
             checkForUnpositionedEvents(eventStoreCollectionName, mongoTemplate, startup, config.requireBackfilledPosition);
         }
     }
@@ -1495,7 +1498,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             }
         }
 
-        // Lazily, closed with the stream, as the template's stream does
+        // Reads the cursor as the stream is consumed and closes it with the stream, as the template's stream does. Like
+        // the template's cursor adapter it has no more elements once closed. A stream that closes itself on its first
+        // false hasNext, as autoClose does, is asked again by a stream consumed through iterator(), and the driver
+        // throws on a closed cursor
         Stream<Document> stream(Query query, String collectionName) {
             MongoCursor<Document> cursor;
             try {
@@ -1503,9 +1509,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             } catch (RuntimeException e) {
                 throw translated(e);
             }
+            AtomicBoolean closed = new AtomicBoolean();
             Iterator<Document> translating = new Iterator<>() {
                 @Override
                 public boolean hasNext() {
+                    if (closed.get()) {
+                        return false;
+                    }
                     try {
                         return cursor.hasNext();
                     } catch (RuntimeException e) {
@@ -1515,6 +1525,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
                 @Override
                 public Document next() {
+                    if (closed.get()) {
+                        throw new NoSuchElementException();
+                    }
                     try {
                         return cursor.next();
                     } catch (RuntimeException e) {
@@ -1522,7 +1535,15 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                     }
                 }
             };
-            return StreamSupport.stream(Spliterators.spliteratorUnknownSize(translating, Spliterator.ORDERED), false).onClose(cursor::close);
+            return StreamSupport.stream(Spliterators.spliteratorUnknownSize(translating, Spliterator.ORDERED), false).onClose(() -> {
+                if (closed.compareAndSet(false, true)) {
+                    try {
+                        cursor.close();
+                    } catch (RuntimeException e) {
+                        throw translated(e);
+                    }
+                }
+            });
         }
 
         // Counts at most one, as the template's exists does
@@ -2089,6 +2110,35 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             throw translated(e);
         }
         return UpdateEventDamage.wrongCounter(highestPositioned, counter);
+    }
+
+    /**
+     * Refuses to start when the event collection holds an event with a numeric position and the counter collection has
+     * no counter document. {@link UpdateEventDamage#counterMissing(String, String)} says why no writer produces that layout
+     * and what goes wrong when such a store starts. It's one lookup on the position index and one on the counter,
+     * which is why it runs by default while {@code requireRepairedEvents} keeps the full counter check opt-in.
+     */
+    private void failOnPositionedEventsWithoutCounter(Function<String, MongoCollection<Document>> startup) {
+        Document positioned;
+        Document counter;
+        try {
+            positioned = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
+                    .hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION))
+                    .limit(1)
+                    .projection(Projections.include(ID))
+                    .first();
+            if (positioned == null) {
+                return;
+            }
+            counter = startup.apply(dcbPositionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID))
+                    .projection(Projections.include(ID))
+                    .first();
+        } catch (RuntimeException e) {
+            throw translated(e);
+        }
+        if (counter == null) {
+            throw UpdateEventDamage.counterMissing(eventStoreCollectionName, dcbPositionCollectionName);
+        }
     }
 
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its

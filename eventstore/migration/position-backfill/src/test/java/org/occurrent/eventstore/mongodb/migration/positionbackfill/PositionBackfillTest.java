@@ -145,26 +145,6 @@ class PositionBackfillTest {
     }
 
     @Test
-    void seeds_the_counter_under_the_dcb_collection_base_name_and_creates_none_under_the_event_collection_name() {
-        writeUnpositionedEvents("stream-a", 7);
-        String dcbCollectionBaseName = "orders";
-        database.getCollection(DcbMarkerModel.positionCollectionName(COLLECTION_NAME)).drop();
-        database.getCollection(DcbMarkerModel.positionCollectionName(dcbCollectionBaseName)).drop();
-
-        PositionBackfill backfill = new PositionBackfill(database, COLLECTION_NAME, dcbCollectionBaseName, new PositionBackfillOptions(500, 0, 100));
-        PositionBackfillResult result = backfill.run();
-
-        String counterCollection = DcbMarkerModel.positionCollectionName(dcbCollectionBaseName);
-        Document counterDocument = database.getCollection(counterCollection).find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        assertThat(counterDocument).as("Counter document in %s", counterCollection).isNotNull();
-        assertThat(((Number) counterDocument.get(DcbMarkerModel.COUNTER_POSITION)).longValue()).as("Counter in %s", counterCollection).isEqualTo(114L);
-        assertThat(database.listCollectionNames().into(new ArrayList<>())).as("Collections of the database").contains(counterCollection)
-                .doesNotContain(DcbMarkerModel.positionCollectionName(COLLECTION_NAME));
-        assertThat(result.eventsPositioned()).as("Events positioned in %s", COLLECTION_NAME).isEqualTo(7);
-        assertThat(result.completed()).isTrue();
-    }
-
-    @Test
     void a_live_write_after_the_backfill_completes_lands_above_every_backfilled_position() {
         writeUnpositionedEvents("stream-a", 5);
 

@@ -245,6 +245,38 @@ public final class UpdateEventDamage {
     }
 
     /**
+     * The exception a store throws at startup when its event collection holds an event with a numeric
+     * {@code position} and its counter collection has no counter document. Every store reads a missing counter as zero,
+     * so DCB reads and catch-up return none of the stored events and the next append reserves a position an event
+     * already holds.
+     * <p>
+     * No Occurrent writer produces that layout, so the check can't refuse a store Occurrent wrote. The stores raise
+     * the counter before the position they reserved becomes visible, the position backfill seeds it before it assigns
+     * the first position, and nothing in Occurrent deletes the counter document. A store reads the event first and the
+     * counter second, so with a first append in flight on an empty store it finds the counter already raised. Positions and
+     * the counter in {@code <name>_position} both arrived in 0.30.0. What it refuses is a counter document someone
+     * deleted, events restored or copied without their counter, and a 0.34.0 {@code prepareCollection} that moved the
+     * event collection away from its counter. The lookup is hinted on the position index, so it never scans the
+     * collection, but no test checks how many index keys it reads.
+     *
+     * @param eventStoreCollectionName the name of the event collection
+     * @param positionCollectionName   the name of the collection the counter is missing from
+     * @return the exception to throw
+     */
+    public static IllegalStateException counterMissing(String eventStoreCollectionName, String positionCollectionName) {
+        return new IllegalStateException("The event collection '" + eventStoreCollectionName + "' holds events with a"
+                + " position, but '" + positionCollectionName + "' in the same database has no position counter."
+                + " Every store raises the counter before an event gets its position, so the counter was deleted, or the"
+                + " events were copied or restored without it, or it is in another collection or database. A store"
+                + " without its counter reads the current position as 0, so DCB reads and catch-up skip every stored"
+                + " event and the next append takes a position an event already holds, and this store will not start."
+                + " Put the counter document back in '" + positionCollectionName + "'. If you ran 0.34.0 with a"
+                + " prepareCollection that moved the event collection, the upgrade guide to 0.35.0 says how to put the"
+                + " event collection, '" + positionCollectionName + "' and '"
+                + DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName) + "' in one database.");
+    }
+
+    /**
      * The value a counter document's {@code position} holds if it is what a writer stores. Every writer stores an int32
      * or an int64 there, the stores and the position backfill with {@code $inc} of an int or a long and the backfill's
      * seed with {@code $max} of a long, and {@code $inc} keeps either exact. A {@code double} counter, which is what

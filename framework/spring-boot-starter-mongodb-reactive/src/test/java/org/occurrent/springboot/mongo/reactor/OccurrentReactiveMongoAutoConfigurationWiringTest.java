@@ -307,33 +307,6 @@ class OccurrentReactiveMongoAutoConfigurationWiringTest {
     }
 
     @Test
-    void passes_the_dcb_collection_base_name_property_to_the_event_store_config() {
-        contextRunner()
-                .withPropertyValues(
-                        "occurrent.event-store.mongodb.collection=orders_v2",
-                        "occurrent.event-store.mongodb.dcb-collection-base-name=orders")
-                .run(context -> {
-                    assertThat(context).hasNotFailed();
-                    EventStoreConfig eventStoreConfig = context.getBean(EventStoreConfig.class);
-
-                    assertThat(eventStoreConfig.eventStoreCollectionName).isEqualTo("orders_v2");
-                    assertThat(eventStoreConfig.dcbCollectionBaseName).isEqualTo("orders");
-                });
-    }
-
-    @Test
-    void uses_the_event_collection_name_as_the_dcb_collection_base_name_when_the_property_is_unset() {
-        contextRunner()
-                .withPropertyValues("occurrent.event-store.mongodb.collection=orders_v2")
-                .run(context -> {
-                    assertThat(context).hasNotFailed();
-                    EventStoreConfig eventStoreConfig = context.getBean(EventStoreConfig.class);
-
-                    assertThat(eventStoreConfig.dcbCollectionBaseName).isEqualTo("orders_v2");
-                });
-    }
-
-    @Test
     void wires_the_dcb_dsl_beans_when_the_dcb_capability_is_enabled() {
         contextRunner().withPropertyValues("occurrent.event-store.capabilities=stream,dcb").run(context -> {
             assertThat(context).hasNotFailed();

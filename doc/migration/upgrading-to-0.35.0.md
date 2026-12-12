@@ -150,7 +150,7 @@ other sections compile fine and behave differently, so read them first.
   another `MongoClient` under the same name gives only its settings, and the DCB commands still run through the store's
   client. Choose the
   client and database with the `MongoDatabaseFactory` instead. If your 0.34.0 override moved only the event collection,
-  set `dcbCollectionBaseName(..)` to the name you gave 0.34.0, so the counter and the markers stay where they are.
+  move the events into the database of their counter and markers, under the name those derive from, before you upgrade.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
@@ -6049,43 +6049,41 @@ collection. A `prepareCollection` that only changes settings on the collection i
 
 ### What to do
 
-Pick the client and database with the `MongoDatabaseFactory` or `ReactiveMongoDatabaseFactory` you build the template with, for
-example `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and set the collection name with
-`eventStoreCollectionName(..)` on `EventStoreConfig`. Remove the redirect from `prepareCollection`. The events stay
-where they are, so point the factory at the database and client the override sent them to.
+The store keeps its position counter in `<name>_position` and its markers in `<name>_dcb_checkpoints`, in the database
+of the event collection `<name>`, where `<name>` is what you pass to `eventStoreCollectionName(..)`. 0.34.0 derived the
+two names the same way. A `prepareCollection` that moved only the event collection was never supported, and in 0.34.0
+it left the counter and the markers under the configured name in the factory's database.
 
-The store keeps its position counter in `<name>_position` and its markers in `<name>_dcb_checkpoints`. In 0.34.0 `<name>`
-was the event collection name you configured, and the store asked `prepareCollection` for those two collections as well.
-An override that redirected only the event collection left them under that name.
+If your override did that, put the three collections in one database under the names the store derives, before you
+upgrade. 0.34.0 runs on that layout too, so you can make the move on 0.34.0 and roll back to it without moving anything
+again:
 
-If that's your case, nothing moves. Set `dcbCollectionBaseName(..)` on `EventStoreConfig` to the event collection name you
-gave 0.34.0, so the store keeps using the counter and the markers where they are. If 0.34.0 was configured with `orders`
-and the override returned `orders_v2`, the 0.35.0 configuration is:
+1. Stop every application that writes events.
+2. Give the event collection the name the counter and the markers derive from, in their database. If 0.34.0 was
+   configured with `orders` and the override returned `orders_v2` in the same database, rename `orders_v2` to `orders`
+   with `renameCollection`. It refuses a target that exists, so if an `orders` collection is there, check that it's
+   empty and drop it first. If the override returned a collection in another database, copy the events into
+   `orders` in the database that holds `orders_position` and `orders_dcb_checkpoints`.
+3. Remove the redirect from `prepareCollection`. Point the `MongoDatabaseFactory` or `ReactiveMongoDatabaseFactory`
+   you build the template with at that database, for example `new SimpleMongoClientDatabaseFactory(client, "events-db")`,
+   and pass `orders` to `eventStoreCollectionName(..)`.
+4. Start the writers again.
 
-```java
-EventStoreConfig config = new EventStoreConfig.Builder()
-        .eventStoreCollectionName("orders_v2")
-        .dcbCollectionBaseName("orders")
-        .transactionConfig(transactionManager)
-        .timeRepresentation(TimeRepresentation.DATE)
-        .build();
-```
+`PositionBackfill` and `UpdateEventRepair` derive the counter name from the event collection name you give them, so
+give them `orders` too.
 
-The store then reads and writes the events in `orders_v2`, the counter in `orders_position` and the markers in
-`orders_dcb_checkpoints`. In the Spring Boot starters the same two settings are
-`occurrent.event-store.mongodb.collection=orders_v2` and `occurrent.event-store.mongodb.dcb-collection-base-name=orders`.
+If your override also gave the counter or the markers other names, rename them to `orders_position` and
+`orders_dcb_checkpoints` in step 2.
 
-Without the option the store looks for the counter in `orders_v2_position` and creates an empty one. A catch-up read then
-starts from a head of 0 and skips the history, and an append reserves positions the stored events already use and fails on
-the unique position index.
+A store whose event collection holds events with a position, and whose `<name>_position` has no counter document,
+throws `IllegalStateException` from its constructor. So a counter that the move left behind stops the upgrade, instead
+of letting a catch-up start from position 0 and skip the history.
 
-`PositionBackfill` and `UpdateEventRepair` derive the counter name in the same way. Give them the same base name with the
-constructor that takes `dcbCollectionBaseName`.
-
-If your override gave the counter or the markers other names than `<name>_position` and `<name>_dcb_checkpoints`, rename
-those two collections to `<base>_position` and `<base>_dcb_checkpoints` with `renameCollection` while no writer runs,
-where `<base>` is the name you pass to `dcbCollectionBaseName(..)`. An override that moved them to another database needs
-them copied into the events' database first.
+When the events have a position, the check reads `<name>_position`, so the database user of the store needs `find` on
+that collection. A store that appends events with a position already has it, since it raises the counter with
+`findAndModify`, and so does one that runs a DCB read or asks for the current position. A user that only reads streams
+by id, with `find` on the event collection alone, didn't need it in 0.34.0, so grant it `find` on `<name>_position`
+before you upgrade.
 
 ## A second push registration on a feed a parent context holds fails at startup
 

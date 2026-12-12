@@ -994,47 +994,6 @@ class UpdateEventRepairTest {
     }
 
     @Test
-    void a_position_above_the_counter_of_the_event_collection_is_repaired_when_the_counter_under_the_dcb_collection_base_name_is_higher() {
-        eventStore.append(List.of(taggedEvent("a", "Defined", "name:1")));
-        damageTheWayUpdateEventUsedTo("a", original -> CloudEventBuilder.v1(original).withSubject("rewritten").build());
-        long ceiling = eventStore.currentPosition();
-        events().updateOne(new Document("id", "a"),
-                new Document("$set", new Document(OccurrentCloudEventExtension.POSITION, String.valueOf(ceiling + 1000))));
-        String dcbCollectionBaseName = "orders";
-        database.getCollection(DcbMarkerModel.positionCollectionName(dcbCollectionBaseName))
-                .insertOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID).append(DcbMarkerModel.COUNTER_POSITION, ceiling + 5000));
-
-        UpdateEventRepairResult result = new UpdateEventRepair(database, EVENT_COLLECTION, dcbCollectionBaseName, UpdateEventRepairOptions.defaults()).run();
-
-        assertAll(
-                () -> assertThat(result.unrecoverableEvents())
-                        .as("the counter in %s is above the event's position, so a run that read %s instead would call it forged",
-                                DcbMarkerModel.positionCollectionName(dcbCollectionBaseName), DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
-                        .isEmpty(),
-                () -> assertThat(result.eventsRepaired()).isEqualTo(1)
-        );
-    }
-
-    @Test
-    void a_position_at_the_counter_of_the_event_collection_is_reported_when_the_counter_under_the_dcb_collection_base_name_is_lower() {
-        eventStore.append(List.of(taggedEvent("a", "Defined", "name:1"), taggedEvent("b", "Defined", "name:1")));
-        damageTheWayUpdateEventUsedTo("b", original -> CloudEventBuilder.v1(original).withSubject("rewritten").build());
-        long ceiling = eventStore.currentPosition();
-        String dcbCollectionBaseName = "orders";
-        database.getCollection(DcbMarkerModel.positionCollectionName(dcbCollectionBaseName))
-                .insertOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID).append(DcbMarkerModel.COUNTER_POSITION, ceiling - 1));
-
-        UpdateEventRepairResult result = new UpdateEventRepair(database, EVENT_COLLECTION, dcbCollectionBaseName, UpdateEventRepairOptions.defaults()).run();
-
-        assertThat(result.unrecoverableEvents())
-                .as("the event holds position %s and the counter in %s is %s, so a run that read %s instead would repair it",
-                        ceiling, DcbMarkerModel.positionCollectionName(dcbCollectionBaseName), ceiling - 1, DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
-                .singleElement()
-                .extracting(UnrecoverableEvent::reason)
-                .isEqualTo(UnrecoverableEvent.Reason.POSITION_ABOVE_COUNTER);
-    }
-
-    @Test
     void an_event_damaged_in_two_ways_at_once_counts_as_one_unrecoverable_event() {
         eventStore.append(List.of(taggedEvent("a", "Defined", "name:1")));
         damageTheWayUpdateEventUsedTo("a", original -> CloudEventBuilder.v1(original).withSubject("rewritten").build());

@@ -308,11 +308,6 @@ public class OccurrentProperties {
              */
             private boolean spreadTypeMarkerWrites = false;
 
-            /**
-             * The name the DCB counter and marker collections are derived from, {@code <name>_position} and {@code <name>_dcb_checkpoints}. Defaults to the event collection name. Set it only if you ran 0.34.0 with a template whose {@code prepareCollection} returned the event collection under another name, and set it to the event collection name you gave 0.34.0.
-             */
-            private @Nullable String dcbCollectionBaseName;
-
             public @Nullable String getCollection() {
                 return collection;
             }
@@ -335,14 +330,6 @@ public class OccurrentProperties {
 
             public void setSpreadTypeMarkerWrites(boolean spreadTypeMarkerWrites) {
                 this.spreadTypeMarkerWrites = spreadTypeMarkerWrites;
-            }
-
-            public @Nullable String getDcbCollectionBaseName() {
-                return dcbCollectionBaseName;
-            }
-
-            public void setDcbCollectionBaseName(@Nullable String dcbCollectionBaseName) {
-                this.dcbCollectionBaseName = dcbCollectionBaseName;
             }
         }
     }
