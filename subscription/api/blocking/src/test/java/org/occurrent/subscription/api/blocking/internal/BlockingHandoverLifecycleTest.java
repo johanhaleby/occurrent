@@ -47,7 +47,7 @@ class BlockingHandoverLifecycleTest {
     }
 
     @Property(tries = 500)
-    void the_marker_is_written_only_for_a_catch_up_nothing_cancelled(@ForAll("withoutFailures") Script script) {
+    void the_marker_is_withheld_from_a_catch_up_cancelled_before_its_replay_completed(@ForAll("withoutFailures") Script script) {
         Trace trace = BlockingHandoverRunner.run(script);
         assertThat(BlockingHandoverSpec.markerViolations(trace)).as(script + " " + trace).isEmpty();
         assertThat(trace.notes()).as(script + " " + trace).isEmpty();
@@ -85,8 +85,9 @@ class BlockingHandoverLifecycleTest {
     }
 
     @Example
-    void a_cancel_at_the_drain_writes_no_marker() {
+    void a_cancel_at_the_drain_writes_the_marker_and_the_catch_up_returns_false() {
         Trace trace = BlockingHandoverRunner.run(new Script(false, List.of(CATCH_UP, STEP, STEP, STEP, CANCEL)));
+        assertThat(trace.catchUps().get(0).result()).as("the cancelled catch-up").isEqualTo("false");
         assertThat(BlockingHandoverSpec.markerViolations(trace)).isEmpty();
         assertThat(trace.notes()).isEmpty();
     }

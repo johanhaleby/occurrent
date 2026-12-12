@@ -412,10 +412,10 @@ class BlockingHandoverTest {
     }
 
     // The drain meets the same race. A copy buffered while a catch-up waits for the first live delivery of that
-    // payload is a repeat of a key still in flight, and a catch-up with nothing to replay drains it before the first
-    // delivery ends.
+    // payload is a repeat of a key still in flight. A catch-up with nothing to replay waits for that delivery to end,
+    // and the delivery answers the repeat when it applies the payload.
     @Test
-    void a_waiting_accept_throws_when_the_drain_finds_another_delivery_of_the_same_payload_still_running() throws Exception {
+    void a_waiting_accept_of_a_repeat_is_answered_once_the_delivery_of_the_same_payload_still_running_has_applied_it() throws Exception {
         List<String> delivered = new CopyOnWriteArrayList<>();
         CountDownLatch deliveringK = new CountDownLatch(1);
         CountDownLatch releaseK = new CountDownLatch(1);
@@ -424,9 +424,11 @@ class BlockingHandoverTest {
         AtomicReference<Throwable> thrownByFirst = new AtomicReference<>();
         AtomicReference<Throwable> thrownByRepeat = new AtomicReference<>();
         AtomicBoolean replayCaughtUp = new AtomicBoolean();
+        AtomicBoolean drainCaughtUp = new AtomicBoolean();
         Thread first = new Thread(() -> thrownByFirst.set(catchThrowable(() -> handover.accept("K"))), "first-delivery");
         Thread replay = new Thread(() -> replayCaughtUp.set(handover.catchUp(source(List.of("R1"), false))), "replay");
         Thread repeat = new Thread(() -> thrownByRepeat.set(catchThrowable(() -> handover.accept("K"))), "repeat-delivery");
+        Thread drain = new Thread(() -> drainCaughtUp.set(handover.catchUp(source(List.of(), true))), "nothing-to-replay");
         try {
             first.start();
             awaitLatch(deliveringK);
@@ -434,18 +436,22 @@ class BlockingHandoverTest {
             awaitWaiting(replay);
             repeat.start();
             awaitWaiting(repeat);
+            drain.start();
+            awaitWaiting(drain);
 
-            assertThat(handover.catchUp(source(List.of(), true))).isTrue();
-            repeat.join(5_000);
-
-            assertThat(repeat.isAlive()).as("accept(..) of the repeat answered by the drain").isFalse();
-            assertThat(thrownByRepeat.get()).as("what accept(..) of the repeat threw")
-                    .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
-                    .hasMessage(HandoverMessages.sameEventStillDelivering(NOUN));
+            assertThat(drain.isAlive()).as("the catch-up with nothing to replay still running while the first delivery runs").isTrue();
+            assertThat(repeat.isAlive()).as("accept(..) of the repeat still waiting while the first delivery runs").isTrue();
 
             releaseK.countDown();
+            drain.join(5_000);
+            assertThat(drain.isAlive()).as("the catch-up with nothing to replay still running once the first delivery ended").isFalse();
+            assertThat(drainCaughtUp).as("what the catch-up with nothing to replay returned").isTrue();
             first.join(5_000);
             replay.join(5_000);
+            repeat.join(5_000);
+
+            assertThat(repeat.isAlive()).as("accept(..) of the repeat answered").isFalse();
+            assertThat(thrownByRepeat.get()).as("what accept(..) of the repeat threw").isNull();
             assertThat(thrownByFirst.get()).as("what the first accept(..) threw").isNull();
             assertThat(replayCaughtUp).isTrue();
             assertThat(delivered).containsExactly("K", "R1");
@@ -453,6 +459,7 @@ class BlockingHandoverTest {
             releaseK.countDown();
             repeat.interrupt();
             replay.interrupt();
+            drain.interrupt();
         }
     }
 
@@ -1205,7 +1212,7 @@ class BlockingHandoverTest {
     // A waiting accept(..) parks in Object.wait()
     private static void awaitWaiting(Thread thread) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (thread.getState() != Thread.State.WAITING) {
+        while (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
             if (!thread.isAlive()) {
                 fail(thread.getName() + " ended without waiting");
             }
@@ -1634,6 +1641,7 @@ class BlockingHandoverTest {
         AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
         AtomicBoolean replayRunning = new AtomicBoolean();
         AtomicBoolean liveFoldedDuringTheReplay = new AtomicBoolean();
+        AtomicBoolean r1Folded = new AtomicBoolean();
         CountDownLatch transitionReached = new CountDownLatch(1);
         CountDownLatch releaseTransition = new CountDownLatch(1);
         CountDownLatch replayStarted = new CountDownLatch(1);
@@ -1645,11 +1653,12 @@ class BlockingHandoverTest {
             if (payload.equals("R1")) {
                 // A live payload arriving mid-replay, which is the copy the abandoned replay would take with it.
                 handoverRef.get().acceptReportingDelivery("L1");
+                r1Folded.set(true);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         handoverRef.set(handover);
         FakeSource replaying = source(List.of("R1"), false);
-        replaying.stopAfter(1);
+        replaying.keepReplayingWhen = () -> !r1Folded.get();
         replaying.onReplayStarted = () -> {
             replayRunning.set(true);
             replayStarted.countDown();
@@ -1683,8 +1692,8 @@ class BlockingHandoverTest {
 
     /**
      * Two catch-ups with nothing to replay never drain at the same time. The second waits for the drain running, then
-     * drains itself, and a replay waits for both, so the first to finish does not release it into a view the second is
-     * still draining into.
+     * drains itself, and a replay waits for every drain, so the first to finish does not release it into a view the
+     * second is still draining into. Once the first ends, either the second or the replay can take the lock first.
      */
     @Test
     void a_replay_waits_for_every_live_transition_running_rather_than_the_first_to_finish() throws Exception {
@@ -1698,6 +1707,7 @@ class BlockingHandoverTest {
                 log::add, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         AtomicInteger draining = new AtomicInteger();
         AtomicInteger mostDrainingAtOnce = new AtomicInteger();
+        AtomicInteger secondDrains = new AtomicInteger();
         FakeSource first = source(List.of(), true);
         first.onHistoryDone = () -> {
             mostDrainingAtOnce.accumulateAndGet(draining.incrementAndGet(), Math::max);
@@ -1708,13 +1718,18 @@ class BlockingHandoverTest {
         FakeSource second = source(List.of(), true);
         second.onHistoryDone = () -> {
             mostDrainingAtOnce.accumulateAndGet(draining.incrementAndGet(), Math::max);
+            secondDrains.incrementAndGet();
             secondReached.countDown();
             awaitLatch(releaseSecond);
             draining.decrementAndGet();
         };
         CountDownLatch replayCompleted = new CountDownLatch(1);
         FakeSource replaying = source(List.of("R1"), false);
-        replaying.onReplayStarted = replayStarted::countDown;
+        AtomicInteger drainingWhenReplayStarted = new AtomicInteger(-1);
+        replaying.onReplayStarted = () -> {
+            drainingWhenReplayStarted.set(draining.get());
+            replayStarted.countDown();
+        };
         replaying.onReplayCompleted = replayCompleted::countDown;
         ExecutorService threads = Executors.newFixedThreadPool(3);
         try {
@@ -1723,20 +1738,28 @@ class BlockingHandoverTest {
             Future<Boolean> secondCatchUp = threads.submit(() -> handover.catchUp(second));
             assertThat(reachedWithin(secondReached, 300)).as("the second transition drains next to the first").isFalse();
             threads.submit(() -> handover.catchUp(replaying));
-            assertThat(reachedWithin(replayStarted, 300)).isFalse();
+            assertThat(reachedWithin(replayStarted, 300)).as("the replay started next to the first transition").isFalse();
 
             releaseFirst.countDown();
 
-            assertThat(secondReached.await(5, TimeUnit.SECONDS)).as("the second transition drains once the first has").isTrue();
-            assertThat(reachedWithin(replayStarted, 300))
-                    .as("the second transition is still delivering").isFalse();
-
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (secondReached.getCount() != 0 && replayStarted.getCount() != 0) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("neither the second transition nor the replay started within 5 seconds");
+                }
+                Thread.onSpinWait();
+            }
+            if (secondReached.getCount() == 0) {
+                assertThat(reachedWithin(replayStarted, 300)).as("the replay started while the second transition drains").isFalse();
+            }
             releaseSecond.countDown();
 
-            assertThat(secondCatchUp.get(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(replayStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(replayCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(secondCatchUp.get(5, TimeUnit.SECONDS)).as("what the second transition returned").isTrue();
+            assertThat(replayStarted.await(5, TimeUnit.SECONDS)).as("replay started").isTrue();
+            assertThat(replayCompleted.await(5, TimeUnit.SECONDS)).as("replay completed").isTrue();
+            assertThat(drainingWhenReplayStarted).as("drains running when the replay started").hasValue(0);
             assertThat(mostDrainingAtOnce).as("drains running at once").hasValue(1);
+            assertThat(secondDrains).as("drains the second transition ran").hasValue(1);
             assertThat(log).containsExactly("R1");
         } finally {
             threads.shutdownNow();
@@ -1837,20 +1860,22 @@ class BlockingHandoverTest {
                 .containsExactly("L1", "L2", "L3");
     }
 
+    // The interrupted wait is for a live copy of a replayed payload still in Source.alreadyDeliveredByReplay(..). That
+    // copy applies no key, so the catch-up drains on its own thread rather than leaving the go-live to the end of the
+    // copy.
     @Test
     void an_interrupted_wait_answers_a_waiting_accept_once_it_has_delivered_the_payload_it_took_in() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
         CountDownLatch deliveringL1 = new CountDownLatch(1);
         CountDownLatch releaseL1 = new CountDownLatch(1);
         CountDownLatch replayStarted = new CountDownLatch(1);
-        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
-            log.add(payload);
-            if (payload.equals("L1")) {
-                deliveringL1.countDown();
-                awaitLatch(releaseL1);
-            }
-        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
-        handover.catchUp(source(List.of(), true));
+        BlockingHandover<String, String> handover = BlockingHandover.create(log::add, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        FakeSource replayedL1 = source(List.of("L1"), false);
+        replayedL1.onAlreadyDeliveredByReplay = () -> {
+            deliveringL1.countDown();
+            awaitLatch(releaseL1);
+        };
+        handover.catchUp(replayedL1);
         FakeSource replaying = source(List.of("R1"), false);
         replaying.onReplayStarted = replayStarted::countDown;
         Thread delivering = new Thread(() -> handover.accept("L1"), "live-delivery");
@@ -2186,10 +2211,9 @@ class BlockingHandoverTest {
         }
     }
 
-    // The interrupted call set the running replay to go live before it waited, and that stays set when it gives up,
-    // so R1 still takes the handover live when it is stopped.
+    // A catch-up with nothing to replay sets nothing on the replay it waits for, so R1 stopped does not go live.
     @Test
-    void a_replay_stopped_after_an_interrupted_catch_up_with_nothing_to_replay_still_goes_live() throws Exception {
+    void a_replay_stopped_after_an_interrupted_catch_up_with_nothing_to_replay_does_not_go_live() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
         CountDownLatch foldingR1 = new CountDownLatch(1);
         CountDownLatch releaseR1 = new CountDownLatch(1);
@@ -2213,24 +2237,25 @@ class BlockingHandoverTest {
             replay.join(5_000);
 
             assertThat(replayAnswer.get()).as("R1 was stopped before R2").isFalse();
-            assertThat(handover.acceptIfLive("L1")).isTrue();
-            assertThat(log).containsExactly("R1", "L1");
+            assertThat(handover.acceptIfLive("L1")).as("L1 delivered after R1 was stopped").isFalse();
+            assertThat(log).containsExactly("R1");
         } finally {
             releaseR1.countDown();
             replay.join(5_000);
         }
     }
 
-    // A catch-up with nothing to replay waits for R1, which holds the turn when it is called, and not for R2 taking
-    // the turn after it. Whichever of that call and R2 wakes first when R1 ends, the call returns while R2 is still
-    // replaying and acceptIfLive(..) still refuses.
+    // A catch-up with nothing to replay waits for R1, which holds the turn when it is called, and for R2 taking the
+    // turn after it. Whichever of that call and R2 wakes first when R1 ends, the call drains outside R2's replay.
     @Test
-    void a_catch_up_with_nothing_to_replay_does_not_wait_for_a_replay_that_takes_the_turn_after_the_one_it_waited_for() throws Exception {
+    void a_catch_up_with_nothing_to_replay_waits_for_a_replay_that_takes_the_turn_after_the_one_it_waited_for_and_then_goes_live() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
+        List<String> order = new CopyOnWriteArrayList<>();
         CountDownLatch foldingR1 = new CountDownLatch(1);
         CountDownLatch releaseR1 = new CountDownLatch(1);
         CountDownLatch foldingR2 = new CountDownLatch(1);
         CountDownLatch releaseR2 = new CountDownLatch(1);
+        CountDownLatch nothingToReplayReturned = new CountDownLatch(1);
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
             if (payload.equals("R1")) {
                 foldingR1.countDown();
@@ -2241,9 +2266,20 @@ class BlockingHandoverTest {
             }
             log.add(payload);
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        FakeSource r2 = source(List.of("R2"), false);
+        r2.onReplayStarted = () -> order.add("R2 started");
+        r2.onMarkCaughtUp = () -> order.add("R2 ended");
+        FakeSource alreadyCaughtUp = source(List.of(), true);
+        alreadyCaughtUp.onHistoryDone = () -> order.add("drained");
         FutureTask<Boolean> firstReplay = new FutureTask<>(() -> handover.catchUp(source(List.of("R1"), false)));
-        FutureTask<Boolean> secondReplay = new FutureTask<>(() -> handover.catchUp(source(List.of("R2"), false)));
-        FutureTask<Boolean> nothingToReplay = new FutureTask<>(() -> handover.catchUp(source(List.of(), true)));
+        FutureTask<Boolean> secondReplay = new FutureTask<>(() -> handover.catchUp(r2));
+        FutureTask<Boolean> nothingToReplay = new FutureTask<>(() -> {
+            try {
+                return handover.catchUp(alreadyCaughtUp);
+            } finally {
+                nothingToReplayReturned.countDown();
+            }
+        });
         Thread first = new Thread(firstReplay, "first replay");
         Thread second = new Thread(secondReplay, "second replay");
         Thread waiting = new Thread(nothingToReplay, "nothing to replay");
@@ -2258,12 +2294,17 @@ class BlockingHandoverTest {
             releaseR1.countDown();
 
             assertThat(firstReplay.get(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(nothingToReplay.get(5, TimeUnit.SECONDS)).isTrue();
             awaitLatch(foldingR2);
             assertThat(handover.acceptIfLive("L1")).as("while R2 is replaying").isFalse();
+            if (!order.contains("drained")) {
+                assertThat(reachedWithin(nothingToReplayReturned, 300)).as("the call returned while R2 is replaying").isFalse();
+            }
             releaseR2.countDown();
             assertThat(secondReplay.get(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(handover.acceptIfLive("L2")).isTrue();
+            assertThat(nothingToReplay.get(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(order).as("the call drained before R2 replayed or after R2 ended")
+                    .isIn(List.of("drained", "R2 started", "R2 ended"), List.of("R2 started", "R2 ended", "drained"));
+            assertThat(handover.acceptIfLive("L2")).as("live once both returned").isTrue();
             assertThat(log).containsExactly("R1", "R2", "L2");
         } finally {
             releaseR1.countDown();
@@ -3032,11 +3073,12 @@ class BlockingHandoverTest {
         }
     }
 
-    // The first thread's run is interrupted while it waits for a live delivery still in its fold, gives up its own
-    // ask and keeps that of the second thread, which joined the run once the fold that made it returned. A third
-    // thread that is interrupted too delivers next and takes that ask over. Its marker lookup fails on the
-    // interrupted thread, which puts the ask back for a later call, here the delivery the first run waited for,
-    // rather than failing the handover.
+    // The first thread's run is interrupted while it waits for a live copy of a replayed payload still in
+    // Source.alreadyDeliveredByReplay(..), gives up its own ask and keeps that of the second thread, which joined the
+    // run once the fold that made it returned. That copy applies no key, so the run drains on its own thread and the
+    // handover is live again. A third thread that is interrupted too delivers next and takes that ask over. Its marker
+    // lookup fails on the interrupted thread, which puts the ask back for a later call, here the delivery the first run
+    // waited for, rather than failing the handover.
     @Test
     void an_interrupted_thread_that_takes_over_a_catch_up_another_thread_asked_for_does_not_fail_the_handover() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -3044,7 +3086,7 @@ class BlockingHandoverTest {
         FakeSource askedBySecond = source(List.of("R2"), false);
         CountDownLatch lookingUp = new CountDownLatch(1);
         CountDownLatch resumeLookup = new CountDownLatch(1);
-        CountDownLatch heldInFold = new CountDownLatch(1);
+        CountDownLatch heldInReport = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger firstLookups = new AtomicInteger();
         askedFirst.onIsAlreadyCaughtUp = () -> {
@@ -3069,13 +3111,15 @@ class BlockingHandoverTest {
                 handoverRef.get().catchUp(askedFirst);
             } else if (payload.equals("L2")) {
                 handoverRef.get().catchUp(askedBySecond);
-            } else if (payload.equals("held")) {
-                heldInFold.countDown();
-                awaitOrFail(release);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         handoverRef.set(handover);
-        handover.catchUp(source(List.of(), true));
+        FakeSource replayedHeld = source(List.of("held"), false);
+        replayedHeld.onAlreadyDeliveredByReplay = () -> {
+            heldInReport.countDown();
+            awaitOrFail(release);
+        };
+        handover.catchUp(replayedHeld);
         FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
         FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
         FutureTask<Void> held = new FutureTask<>(() -> handover.accept("held"), null);
@@ -3094,7 +3138,7 @@ class BlockingHandoverTest {
             secondThread.start();
             assertThat(second).succeedsWithin(Duration.ofSeconds(5));
             heldThread.start();
-            awaitOrFail(heldInFold);
+            awaitOrFail(heldInReport);
             resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             assertThat(lookups).hasValue(0);
@@ -3189,9 +3233,11 @@ class BlockingHandoverTest {
     }
 
     // The ask of the second thread joins the first thread's run once the fold that made it returns, and is left
-    // unowned when that run is interrupted while it waits for a fold on another thread. A third thread takes it over
-    // and waits for that fold too, so the second thread's own delivery returns before the replay of its ask has run,
-    // and the third thread runs it before its call returns.
+    // unowned when that run is interrupted while it waits for a live copy of a replayed payload still in
+    // Source.alreadyDeliveredByReplay(..) on another thread. That copy applies no key, so the run drains on its own
+    // thread and the handover is live again. A third thread takes the ask over and waits for that copy too, so the
+    // second thread's own delivery returns before the replay of its ask has run, and the third thread runs it before
+    // its call returns.
     @Test
     void a_left_ask_replays_before_the_call_that_takes_it_over_returns() throws Exception {
         FakeSource askedFirst = source(List.of("R1"), false);
@@ -3203,7 +3249,7 @@ class BlockingHandoverTest {
         AtomicInteger lookups = new AtomicInteger();
         askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
-                // The run of the first thread is held before its turn, then waits for the fold of L0
+                // The run of the first thread is held before its turn, then waits for the report of L0
                 lookingUp.countDown();
                 awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
@@ -3213,17 +3259,19 @@ class BlockingHandoverTest {
         askedBySecond.onReplayStarted = () -> replayedOn.set(Thread.currentThread().getName());
         AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
-            if (payload.equals("L0")) {
-                otherFolding.countDown();
-                awaitOrFail(releaseOther);
-            } else if (payload.equals("L1")) {
+            if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
             } else if (payload.equals("L2")) {
                 handoverRef.get().catchUp(askedBySecond);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         handoverRef.set(handover);
-        handover.catchUp(source(List.of(), true));
+        FakeSource replayedL0 = source(List.of("L0"), false);
+        replayedL0.onAlreadyDeliveredByReplay = () -> {
+            otherFolding.countDown();
+            awaitOrFail(releaseOther);
+        };
+        handover.catchUp(replayedL0);
         FutureTask<Void> other = new FutureTask<>(() -> handover.accept("L0"), null);
         FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
         FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
@@ -3310,9 +3358,10 @@ class BlockingHandoverTest {
     }
 
     // The ask of the second thread joins the first thread's run once the fold that made it returns, and is left
-    // unowned when that run is interrupted while it waits for the fold of L0. acceptIfLive finds it and hands it to a
-    // thread of its own rather than running it, though that replay waits for the fold of L0. The replay runs once that
-    // fold ends.
+    // unowned when that run is interrupted while it waits for the report of L0, a live copy of a replayed payload still
+    // in Source.alreadyDeliveredByReplay(..). That copy applies no key, so the run drains on its own thread and the
+    // handover is live again. acceptIfLive finds the ask and hands it to a thread of its own rather than running it,
+    // though that replay waits for the report of L0. The replay runs once that report ends.
     @Test
     void acceptIfLive_hands_a_left_ask_to_another_thread_and_returns_before_it_replays() throws Exception {
         FakeSource askedFirst = source(List.of("R1"), false);
@@ -3326,7 +3375,7 @@ class BlockingHandoverTest {
         AtomicInteger lookups = new AtomicInteger();
         askedFirst.onIsAlreadyCaughtUp = () -> {
             if (lookups.incrementAndGet() == 1) {
-                // The run of the first thread is held before its turn, then waits for the fold of L0
+                // The run of the first thread is held before its turn, then waits for the report of L0
                 lookingUp.countDown();
                 awaitOrFail(resumeLookup);
                 Thread.currentThread().interrupt();
@@ -3335,10 +3384,7 @@ class BlockingHandoverTest {
         askedBySecond.onMarkCaughtUp = marked::countDown;
         AtomicReference<BlockingHandover<String, String>> handoverRef = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
-            if (payload.equals("L0")) {
-                otherFolding.countDown();
-                holdQuietly(releaseOther);
-            } else if (payload.equals("L1")) {
+            if (payload.equals("L1")) {
                 handoverRef.get().catchUp(askedFirst);
             } else if (payload.equals("L2")) {
                 handoverRef.get().catchUp(askedBySecond);
@@ -3347,7 +3393,12 @@ class BlockingHandoverTest {
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         handoverRef.set(handover);
-        handover.catchUp(source(List.of(), true));
+        FakeSource replayedL0 = source(List.of("L0"), false);
+        replayedL0.onAlreadyDeliveredByReplay = () -> {
+            otherFolding.countDown();
+            holdQuietly(releaseOther);
+        };
+        handover.catchUp(replayedL0);
         FutureTask<Void> other = new FutureTask<>(() -> handover.accept("L0"), null);
         FutureTask<Void> first = new FutureTask<>(() -> handover.accept("L1"), null);
         FutureTask<Void> second = new FutureTask<>(() -> handover.accept("L2"), null);
@@ -3367,7 +3418,7 @@ class BlockingHandoverTest {
             resumeLookup.countDown();
             assertThat(first).succeedsWithin(Duration.ofSeconds(5));
             takingOverThread.start();
-            assertThat(takeOver).as("acceptIfLive while L0 is folded").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+            assertThat(takeOver).as("acceptIfLive while L0 is reported").succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
             int replaysWhenItReturned = askedBySecond.replayCallCount;
             releaseOther.countDown();
             awaitOrFail(marked);
@@ -3800,7 +3851,7 @@ class BlockingHandoverTest {
 
     private static void awaitWaiting(Thread thread, AtomicBoolean ready) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (!(ready.get() && thread.getState() == Thread.State.WAITING)) {
+        while (!(ready.get() && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING))) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError(thread.getName() + " did not start waiting");
             }
@@ -4339,7 +4390,7 @@ class BlockingHandoverTest {
     }
 
     @Test
-    void a_stop_that_reaches_the_drain_of_a_handover_that_was_live_before_delivers_the_rest_stays_live_and_writes_no_marker() {
+    void a_stop_that_reaches_the_drain_of_a_handover_that_was_live_before_delivers_the_rest_stays_live_and_skips_the_marker_by_default() {
         List<String> delivered = new ArrayList<>();
         AtomicReference<BlockingHandover<String, String>> self = new AtomicReference<>();
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
@@ -4426,7 +4477,9 @@ class BlockingHandoverTest {
     }
 
     // The fold of "L2" on the interrupted caller asks for a catch-up, which goes to a thread of its own. The retry read
-    // no marker before it waited for that thread's replay, and replayed the history again once it had the turn.
+    // no marker before it waited for that thread's replay, and replayed the history again once it had the turn. The
+    // caller is interrupted while it waits for a live copy of a replayed payload still in
+    // Source.alreadyDeliveredByReplay(..), which applies no key, so it drains on its own thread.
     @Test
     void a_catch_up_retried_while_the_thread_an_interrupted_catch_up_handed_its_ask_to_replays_folds_the_history_once() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -4460,10 +4513,6 @@ class BlockingHandoverTest {
         BlockingHandover<String, String> handover = new BlockingHandover<>(payload -> {
             log.add(payload);
             switch (payload) {
-                case "L1" -> {
-                    deliveringL1.countDown();
-                    awaitLatch(releaseL1);
-                }
                 case "L2" -> {
                     l2FoldedOn.set(Thread.currentThread());
                     Thread.interrupted();
@@ -4481,7 +4530,12 @@ class BlockingHandoverTest {
             thread.start();
         });
         self.set(handover);
-        handover.catchUp(source(List.of(), true));
+        FakeSource replayedL1 = source(List.of("L1"), false);
+        replayedL1.onAlreadyDeliveredByReplay = () -> {
+            deliveringL1.countDown();
+            awaitLatch(releaseL1);
+        };
+        handover.catchUp(replayedL1);
         AtomicReference<BlockingHandover.CatchUpOutcome> interruptedOutcome = new AtomicReference<>();
         AtomicReference<Boolean> retried = new AtomicReference<>();
         AtomicReference<Throwable> callerFailure = new AtomicReference<>();
@@ -4507,7 +4561,7 @@ class BlockingHandoverTest {
         buffering.start();
         awaitWaiting(buffering);
 
-        // "L1" stays in its fold until the interrupted catch-up has returned, so its end cannot wake that wait first
+        // "L1" stays in its report until the interrupted catch-up has returned, so its end cannot wake that wait first
         caller.interrupt();
         awaitOrFail(interruptedCatchUpReturned);
         releaseL1.countDown();
@@ -4570,17 +4624,21 @@ class BlockingHandoverTest {
         AtomicReference<Thread> l2FoldedOn = new AtomicReference<>();
         BlockingHandover<String, String> handover = new BlockingHandover<>(payload -> {
             log.add(payload);
-            if (payload.equals("L1")) {
-                deliveringL1.countDown();
-                awaitLatch(releaseL1);
-            } else if (payload.equals("L2")) {
+            if (payload.equals("L2")) {
                 l2FoldedOn.set(Thread.currentThread());
                 Thread.interrupted();
                 self.get().catchUp(asked);
             }
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN, null, startAskedCatchUpThread);
         self.set(handover);
-        handover.catchUp(source(List.of(), true));
+        // The caller is interrupted while it waits for a live copy of this replayed payload still in
+        // Source.alreadyDeliveredByReplay(..), which applies no key, so it drains on its own thread
+        FakeSource replayedL1 = source(List.of("L1"), false);
+        replayedL1.onAlreadyDeliveredByReplay = () -> {
+            deliveringL1.countDown();
+            awaitLatch(releaseL1);
+        };
+        handover.catchUp(replayedL1);
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
         Thread caller = new Thread(() -> {
@@ -4600,7 +4658,7 @@ class BlockingHandoverTest {
         Thread buffering = new Thread(() -> handover.accept("L2"), "buffered-delivery");
         buffering.start();
         awaitWaiting(buffering);
-        // "L1" stays in its fold until the interrupted catch-up has returned, so its end cannot wake that wait first
+        // "L1" stays in its report until the interrupted catch-up has returned, so its end cannot wake that wait first
         caller.interrupt();
         caller.join(5_000);
         releaseL1.countDown();
@@ -4729,6 +4787,8 @@ class BlockingHandoverTest {
         }
     }
 
+    // The catch-up is interrupted while it waits for a live copy of a replayed payload still in
+    // Source.alreadyDeliveredByReplay(..). That copy applies no key, so the catch-up drains on its own thread.
     @Test
     void an_outside_offer_waits_for_the_drain_an_interrupted_catch_up_runs_on_a_handover_that_was_live() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -4737,10 +4797,6 @@ class BlockingHandoverTest {
         CountDownLatch deliveringL2 = new CountDownLatch(1);
         CountDownLatch releaseL2 = new CountDownLatch(1);
         BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
-            if (payload.equals("L1")) {
-                deliveringL1.countDown();
-                awaitLatch(releaseL1);
-            }
             if (payload.equals("L2")) {
                 deliveringL2.countDown();
                 // The thread that folds L2 is the interrupted one, and the interrupt must not end the hold.
@@ -4748,7 +4804,12 @@ class BlockingHandoverTest {
             }
             log.add(payload);
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
-        handover.catchUp(source(List.of(), true));
+        FakeSource replayedL1 = source(List.of("L1"), false);
+        replayedL1.onAlreadyDeliveredByReplay = () -> {
+            deliveringL1.countDown();
+            awaitLatch(releaseL1);
+        };
+        handover.catchUp(replayedL1);
         FakeSource replaying = source(List.of("R1"), false);
         Thread delivering = new Thread(() -> handover.accept("L1"), "live-delivery");
         Thread replay = new Thread(() -> handover.catchUp(replaying), "replay");
@@ -4766,7 +4827,7 @@ class BlockingHandoverTest {
             Future<Boolean> fed = outside.submit(() -> handover.acceptReportingDelivery("L3"));
 
             assertStillWaiting(fed, "L3 fed from outside while the interrupted catch-up drains L2");
-            assertThat(log).as("delivered while the drain holds L2").isEmpty();
+            assertThat(log).as("delivered while the drain holds L2, the replay of L1 alone").containsExactly("L1");
             releaseL2.countDown();
             replay.join(5_000);
             assertThat(fed).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);

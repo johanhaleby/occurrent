@@ -82,13 +82,13 @@ class BlockingHandoverAskEligibilityTest {
             assertThat(first.awaitParkedOrDone(firstReplay.thread())).as("the first replay parked").isTrue();
             assertThat(t.acceptReportingDelivery("L1")).as("L1 buffered on a T that is not live").isTrue();
             Call<Boolean> replacementReplay = startDaemon(() -> t.catchUp(replacement), "replacement-replay");
-            awaitUntil(() -> replacementReplay.thread().getState() == Thread.State.WAITING, "the replacement replay to wait for the turn");
+            awaitUntil(() -> (replacementReplay.thread().getState() == Thread.State.WAITING || replacementReplay.thread().getState() == Thread.State.TIMED_WAITING), "the replacement replay to wait for the turn");
             Call<Object> asking = startDaemon(() -> {
                 a.accept("asks-T-to-go-live");
                 return null;
             }, "feeds-A");
             assertThat(thrownWithin(asking.future())).as("what A's fold threw").isNull();
-            awaitUntil(() -> askedRun.get() != null && askedRun.get().getState() == Thread.State.WAITING, "the asked go-live to wait behind the first replay");
+            awaitUntil(() -> askedRun.get() != null && (askedRun.get().getState() == Thread.State.WAITING || askedRun.get().getState() == Thread.State.TIMED_WAITING), "the asked go-live to wait behind the first replay");
             first.cancelled = true;
             first.openAllGates();
             assertThat(joined(firstReplay.thread())).as("the first replay ended").isTrue();

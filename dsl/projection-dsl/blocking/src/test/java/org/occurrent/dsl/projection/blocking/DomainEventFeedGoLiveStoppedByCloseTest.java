@@ -48,8 +48,8 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * When the Spring Boot starter closes its context, it withdraws the registration it made and stops the feed, and a
- * go-live of that registration delivers nothing more. A go-live of a registration the application made itself goes
- * live through the stop.
+ * go-live of that registration delivers nothing more. A stop ends a go-live of a registration the application made
+ * itself too, before its next buffered event, and a later go-live takes the projection live.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -123,7 +123,7 @@ class DomainEventFeedGoLiveStoppedByCloseTest {
     }
 
     @Test
-    void a_stop_during_the_drain_of_a_go_live_of_a_registration_the_application_made_does_not_end_it() throws Exception {
+    void a_stop_during_the_drain_of_a_go_live_of_a_registration_the_application_made_ends_it_before_the_next_buffered_event() throws Exception {
         // Given
         feed.register("counter", parkingOnTheFirstEvent(), Filter.all());
         feed.liveFeedReady();
@@ -139,8 +139,29 @@ class DomainEventFeedGoLiveStoppedByCloseTest {
         // Then
         assertThat(goingLive).as("the go-live").succeedsWithin(Duration.ofSeconds(5));
         assertThat(first).as("the feeding of the first event").succeedsWithin(Duration.ofSeconds(5));
-        assertThat(second).as("the feeding of the second event").succeedsWithin(Duration.ofSeconds(5));
-        assertThat(applied).as("events the view applied").containsExactly("first", "second");
+        assertThat(second).as("the feeding of the second event").failsWithin(Duration.ofSeconds(5))
+                .withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(IllegalStateException.class);
+        assertThat(applied).as("events the view applied").containsExactly("first");
+        assertThat(feed.isReadyForLiveDelivery()).as("the projection took live events").isFalse();
+    }
+
+    @Test
+    void a_go_live_after_a_stop_ended_the_previous_one_takes_the_projection_live() throws Exception {
+        // Given
+        feed.register("counter", parkingOnTheFirstEvent(), Filter.all());
+        feed.liveFeedReady();
+        feedAndAwaitBuffered("first");
+        feedAndAwaitBuffered("second");
+        Future<?> goingLive = executor.submit(() -> feed.goLive("counter"));
+        assertThat(firstFoldEntered.await(5, SECONDS)).as("the drain delivered the first buffered event").isTrue();
+        feed.stopCatchUp();
+        releaseFirstFold.countDown();
+        assertThat(goingLive).as("the stopped go-live").succeedsWithin(Duration.ofSeconds(5));
+
+        // When
+        feed.goLive("counter");
+
+        // Then
         assertThat(feed.isReadyForLiveDelivery()).as("the projection took live events").isTrue();
     }
 

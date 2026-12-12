@@ -28,7 +28,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
+import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.view.MaterializedView;
+import org.occurrent.dsl.view.ReplayAware;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.RoutingOutcome;
@@ -249,33 +251,36 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         }
     }
 
-    // The fold of "2" runs on the interrupted thread while the handover delivers what buffered during the wait, and
-    // clears the flag there. A feed that read the flag after that would return as a catch-up that ran.
+    // The wait is for a live copy of the replayed "1" held in ReplayAware.alreadyDeliveredByReplay(..). That copy
+    // applies no key, so the interrupted catch-up drains on its own thread, where the fold of "2" clears the flag. A
+    // feed that read the flag after that would return as a catch-up that ran.
     @Test
     void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_and_leaves_the_thread_interrupted_when_the_fold_of_a_buffered_event_clears_the_interrupt() throws InterruptedException {
         // Given
-        store.write("s", converter.toCloudEvents(List.of(new Counted("history"))));
+        store.write("s", converter.toCloudEvents(List.of(new Counted("history"), new Counted("1"))));
         List<String> folded = new CopyOnWriteArrayList<>();
-        CountDownLatch firstFoldStarted = new CountDownLatch(1);
-        CountDownLatch firstFoldMayEnd = new CountDownLatch(1);
+        CountDownLatch liveCopyReported = new CountDownLatch(1);
+        CountDownLatch liveCopyMayReturn = new CountDownLatch(1);
         AtomicReference<Thread> bufferedEventFoldedOn = new AtomicReference<>();
         AtomicBoolean bufferedEventFoldFoundInterrupt = new AtomicBoolean();
-        MaterializedView<Counted> view = event -> {
+        MaterializedView<Counted> view = new HeldReplayCopyView(event -> {
             folded.add(event.eventId());
-            if (event.eventId().equals("1")) {
-                firstFoldStarted.countDown();
-                awaitLatch(firstFoldMayEnd);
-            } else if (event.eventId().equals("2")) {
+            if (event.eventId().equals("2")) {
                 bufferedEventFoldedOn.set(Thread.currentThread());
                 bufferedEventFoldFoundInterrupt.set(Thread.interrupted());
             }
-        };
+        }, () -> {
+            liveCopyReported.countDown();
+            awaitLatch(liveCopyMayReturn);
+        });
         CheckpointStorage marker = new InMemoryCheckpointStorage();
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
         feed.liveFeedReady();
-        feed.goLive();
+        feed.catchUp();
+        // So the next catchUp() replays rather than finding the feed caught up
+        marker.delete(FEED_ID);
         callOnAnotherThread("live-delivery", () -> feed.acceptAndWait(new Counted("1")));
-        assertThat(awaitLatch(firstFoldStarted)).as("first live event reached its fold").isTrue();
+        assertThat(awaitLatch(liveCopyReported)).as("live copy of the replayed event reported to the view").isTrue();
         AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
         Called catchUp = callOnAnotherThread("interrupted-catch-up", () -> {
             try {
@@ -287,15 +292,15 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
-            // Released after the interrupt, so the catch-up is interrupted while the first fold is still in flight
-            firstFoldMayEnd.countDown();
+            // Released once the call returned, so the end of the live copy cannot wake the wait before the interrupt does
             catchUp.thread().join(Duration.ofSeconds(10));
+            liveCopyMayReturn.countDown();
 
             // Then
             assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting for the live delivery after the interrupt").isFalse();
@@ -303,32 +308,30 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             assertThat(bufferedEventFoldedOn.get()).as("thread the buffered event was folded on").isSameAs(catchUp.thread());
             assertThat(bufferedEventFoldFoundInterrupt).as("interrupt found by the fold of the buffered event").isTrue();
             assertThat(interruptedWhenThrown).as("thread interrupted when catchUp() threw").isTrue();
-            assertThat(folded).as("events folded").doesNotContain("history");
+            assertThat(folded).as("events folded, the history only by the catch-up before the interrupted one").containsExactly("history", "1", "2");
             assertThat(marker.exists(FEED_ID)).as("marker written by the interrupted catch-up").isFalse();
         } finally {
-            firstFoldMayEnd.countDown();
+            liveCopyMayReturn.countDown();
         }
     }
 
-    // The fold of "2" clears the flag and asks for a catch-up while the interrupted call drains. Nothing ran that replay,
-    // so the history stayed unfolded until another call came into the feed.
+    // The wait is for a live copy of the replayed "1" held in ReplayAware.alreadyDeliveredByReplay(..), so the
+    // interrupted call drains on its own thread. The fold of "2" clears the flag there and asks for a catch-up. Nothing
+    // ran that replay, so the history stayed unfolded until another call came into the feed.
     @Test
     void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_still_replays_the_catch_up_a_buffered_fold_asked_for_when_the_feed_is_ready() throws InterruptedException {
         // Given
-        store.write("s", converter.toCloudEvents(List.of(new Counted("history"))));
+        store.write("s", converter.toCloudEvents(List.of(new Counted("history"), new Counted("1"))));
         List<String> folded = new CopyOnWriteArrayList<>();
-        CountDownLatch firstFoldStarted = new CountDownLatch(1);
-        CountDownLatch firstFoldMayEnd = new CountDownLatch(1);
+        CountDownLatch liveCopyReported = new CountDownLatch(1);
+        CountDownLatch liveCopyMayReturn = new CountDownLatch(1);
         AtomicReference<Thread> bufferedEventFoldedOn = new AtomicReference<>();
         AtomicReference<Throwable> nestedCatchUpFailure = new AtomicReference<>();
         AtomicBoolean nestedCatchUpAsked = new AtomicBoolean();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        MaterializedView<Counted> view = event -> {
+        MaterializedView<Counted> view = new HeldReplayCopyView(event -> {
             folded.add(event.eventId());
-            if (event.eventId().equals("1")) {
-                firstFoldStarted.countDown();
-                awaitLatch(firstFoldMayEnd);
-            } else if (event.eventId().equals("2") && nestedCatchUpAsked.compareAndSet(false, true)) {
+            if (event.eventId().equals("2") && nestedCatchUpAsked.compareAndSet(false, true)) {
                 bufferedEventFoldedOn.set(Thread.currentThread());
                 Thread.interrupted();
                 try {
@@ -337,14 +340,19 @@ class CatchupProjectionFeedLiveFeedReadyTest {
                     nestedCatchUpFailure.set(t);
                 }
             }
-        };
+        }, () -> {
+            liveCopyReported.countDown();
+            awaitLatch(liveCopyMayReturn);
+        });
         CheckpointStorage marker = new InMemoryCheckpointStorage();
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(FEED_ID, view, Filter.all(), store, converter, Counted::eventId, marker);
         feedRef.set(feed);
         feed.liveFeedReady();
-        feed.goLive();
+        feed.catchUp();
+        // So the next catchUp() replays rather than finding the feed caught up
+        marker.delete(FEED_ID);
         callOnAnotherThread("live-delivery", () -> feed.acceptAndWait(new Counted("1")));
-        assertThat(awaitLatch(firstFoldStarted)).as("first live event reached its fold").isTrue();
+        assertThat(awaitLatch(liveCopyReported)).as("live copy of the replayed event reported to the view").isTrue();
         AtomicBoolean interruptedWhenThrown = new AtomicBoolean();
         Called catchUp = callOnAnotherThread("interrupted-catch-up", () -> {
             try {
@@ -356,14 +364,15 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
-            firstFoldMayEnd.countDown();
+            // Released once the call returned, so the end of the live copy cannot wake the wait before the interrupt does
             catchUp.thread().join(Duration.ofSeconds(10));
+            liveCopyMayReturn.countDown();
 
             // Then
             assertThat(catchUp.thread().isAlive()).as("catchUp() still waiting for the live delivery after the interrupt").isFalse();
@@ -372,11 +381,11 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             assertThat(bufferedEventFoldedOn.get()).as("thread the buffered event was folded on").isSameAs(catchUp.thread());
             assertThat(nestedCatchUpFailure.get()).as("what the catchUp() asked for by the fold threw").isNull();
             await().atMost(10, SECONDS).untilAsserted(() -> {
-                assertThat(folded).as("events folded by the catch-up the fold asked for").contains("history");
+                assertThat(folded).as("history folds, the second by the catch-up the fold asked for").filteredOn("history"::equals).hasSize(2);
                 assertThat(marker.exists(FEED_ID)).as("marker written by the catch-up the fold asked for").isTrue();
             });
         } finally {
-            firstFoldMayEnd.countDown();
+            liveCopyMayReturn.countDown();
             if (!feed.isLiveFeedReady()) {
                 feed.liveFeedReady();
             }
@@ -384,8 +393,8 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         }
     }
 
-    // Same ask with the fence still shut. Nothing ran that replay, so liveFeedReady() on its own left the history
-    // unfolded.
+    // Same ask with the fence still shut. "2" has no live delivery in flight, so the interrupted call drains it on its
+    // own thread, and the replay the fold of "2" asked for runs once liveFeedReady() is called.
     @Test
     void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_at_once_and_replays_the_catch_up_a_buffered_fold_asked_for_once_the_feed_is_ready() throws InterruptedException {
         // Given
@@ -429,9 +438,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -506,7 +515,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread")
                     .isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the event behind the replay").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the event behind the replay").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -537,8 +546,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         }
     }
 
-    // The fold of "2" clears the flag and asks for a catch-up before liveFeedReady() is called. The handover ran that
-    // replay on the interrupted thread, which then waited for liveFeedReady() and never reported the interrupt.
+    // "2" has no live delivery in flight, so the interrupted call drains it on its own thread, where the fold of "2"
+    // clears the flag and asks for a catch-up before liveFeedReady() is called. The interrupted call still reports the
+    // interrupt at once, and the replay it was asked for runs once the feed is ready.
     @Test
     void a_catch_up_interrupted_while_it_waits_for_a_live_delivery_throws_at_once_when_a_buffered_fold_clears_the_interrupt_and_asks_for_a_catch_up_on_a_feed_not_yet_ready() {
         // Given
@@ -582,9 +592,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -679,6 +689,32 @@ class CatchupProjectionFeedLiveFeedReadyTest {
 
         Throwable failure() {
             return failure.get();
+        }
+    }
+
+    // Runs reportedAlreadyDelivered where the feed reports a live copy of a replayed event, so a test can hold a live
+    // delivery that applies no key
+    private record HeldReplayCopyView(MaterializedView<Counted> folds, Runnable reportedAlreadyDelivered) implements MaterializedView<Counted>, ReplayAware {
+        @Override
+        public void update(Counted event) {
+            folds.update(event);
+        }
+
+        @Override
+        public void replayStarted() {
+        }
+
+        @Override
+        public void replayCompleted() {
+        }
+
+        @Override
+        public void replayAbandoned() {
+        }
+
+        @Override
+        public void alreadyDeliveredByReplay(EventMetadata metadata) {
+            reportedAlreadyDelivered.run();
         }
     }
 }

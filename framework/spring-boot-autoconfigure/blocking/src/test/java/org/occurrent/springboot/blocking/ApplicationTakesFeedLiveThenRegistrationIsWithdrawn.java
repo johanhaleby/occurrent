@@ -45,6 +45,7 @@ final class ApplicationTakesFeedLiveThenRegistrationIsWithdrawn {
     static void during(DomainEventFeed<?> feed, String id, Runnable start) throws InterruptedException {
         AtomicBoolean raced = new AtomicBoolean();
         AtomicReference<Throwable> applicationFailure = new AtomicReference<>();
+        AtomicBoolean liveBeforeWithdrawal = new AtomicBoolean();
         try (MockedStatic<CatchUpWanted> wanted = mockStatic(CatchUpWanted.class, CALLS_REAL_METHODS)) {
             wanted.when(() -> CatchUpWanted.stillWanted(any())).thenAnswer(invocation -> {
                 if (raced.compareAndSet(false, true)) {
@@ -59,6 +60,8 @@ final class ApplicationTakesFeedLiveThenRegistrationIsWithdrawn {
                     application.start();
                     application.join(BOUND_SECONDS * 1000);
                     assertThat(application.isAlive()).as("the application's go-live still running after %d seconds", BOUND_SECONDS).isFalse();
+                    // Recorded rather than asserted here, so the start's own handling of a throw cannot hide it
+                    liveBeforeWithdrawal.set(feed.isReadyForLiveDelivery());
                     CatchUpWanted.withdraw(invocation.getArgument(0));
                 }
                 return invocation.callRealMethod();
@@ -67,6 +70,7 @@ final class ApplicationTakesFeedLiveThenRegistrationIsWithdrawn {
         }
         assertThat(raced).as("the registration being asked about while the start ran").isTrue();
         assertThat(applicationFailure.get()).as("failure of the application's go-live").isNull();
-        assertThat(feed.isReadyForLiveDelivery()).as("the feed live after the application took it live").isTrue();
+        assertThat(liveBeforeWithdrawal).as("the feed live after the application took it live, before the withdrawal").isTrue();
+        assertThat(feed.isReadyForLiveDelivery()).as("the feed no longer live once its registration was withdrawn").isFalse();
     }
 }

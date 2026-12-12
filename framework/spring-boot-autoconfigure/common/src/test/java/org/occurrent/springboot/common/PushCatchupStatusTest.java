@@ -37,6 +37,24 @@ class PushCatchupStatusTest {
 
     private final PushCatchupStatusImpl status = new PushCatchupStatusImpl();
 
+    @Test
+    void a_model_cannot_register_an_id_already_used_by_a_feed() {
+        status.followFeed("orders", () -> true, () -> null);
+
+        assertThatThrownBy(() -> status.register("orders", () -> true, () -> true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("orders");
+        assertThat(status.of("orders")).isEqualTo(new Live("orders"));
+    }
+
+    @Test
+    void a_feed_cannot_follow_an_id_already_used_by_a_model() {
+        status.register("orders", () -> true, () -> true);
+
+        assertThatThrownBy(() -> status.followFeed("orders", () -> true, () -> null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("orders");
+        assertThat(status.of("orders")).isEqualTo(new CatchingUp("orders"));
+    }
+
     @Nested
     class An_id_backed_by_a_subscription_model {
 

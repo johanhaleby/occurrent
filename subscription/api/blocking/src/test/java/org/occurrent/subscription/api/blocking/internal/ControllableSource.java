@@ -29,6 +29,8 @@ final class ControllableSource implements BlockingHandover.Source<String> {
     /** Set when the script cancelled this source while its catch-up had not returned */
     volatile boolean cancelledBeforeItReturned;
     volatile boolean failCallback;
+    /** Set once replayCompleted() has returned, from when a cancel in the drain no longer withholds the marker */
+    volatile boolean replayCompletedReturned;
     volatile boolean markedWhileCancelled;
     volatile boolean markerWritten;
 
@@ -106,6 +108,11 @@ final class ControllableSource implements BlockingHandover.Source<String> {
     }
 
     @Override
+    public void replayCompleted() {
+        replayCompletedReturned = true;
+    }
+
+    @Override
     public void historyDone() {
         drainStartedAt.add(clock.incrementAndGet());
         gate();
@@ -117,8 +124,13 @@ final class ControllableSource implements BlockingHandover.Source<String> {
     }
 
     @Override
+    public boolean marksCaughtUpAfterAStoppedDrain() {
+        return true;
+    }
+
+    @Override
     public void markCaughtUp() {
-        markedWhileCancelled = cancelled;
+        markedWhileCancelled = cancelled && !replayCompletedReturned;
         markerWritten = true;
         marker.set(true);
     }

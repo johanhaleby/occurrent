@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.projection.Projection;
+import org.occurrent.dsl.projection.blocking.internal.DomainEventFeedFailures;
 import org.occurrent.dsl.projection.internal.ProjectionFilters;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.dsl.view.ViewStateRepository;
@@ -80,6 +81,11 @@ import java.util.function.Predicate;
  */
 @NullMarked
 public final class DomainEventFeed<E> {
+
+    static {
+        // The starter's PushCatchupStatus reads the failure through the internal package, so it is no public method
+        DomainEventFeedFailures.readWith(DomainEventFeed::permanentFailure);
+    }
 
     private final PositionOrderedReader reader;
     private final CloudEventConverter<E> converter;
@@ -200,6 +206,9 @@ public final class DomainEventFeed<E> {
         }
         if (registrationKey != null) {
             CatchUpWanted.countsStopsWith(registrationKey, registering.stopCounter());
+            // After the slot is claimed, so only the registration made here is closed, at once when the key was
+            // withdrawn while this ran
+            registering.closesOnWithdrawalOf(registrationKey);
         }
     }
 
@@ -245,7 +254,9 @@ public final class DomainEventFeed<E> {
      * handover rather than tracking this separately, so it is {@code true} only once
      * {@link #catchUpAll()}/{@link #catchUp(String)} or {@link #goLive(String)} has actually reached live,
      * {@code false} while either is still replaying or delivering the events it held, and {@code false} forever
-     * once either has thrown, since that failure is permanent and a later call reaching live does not clear it. A
+     * once either has thrown, since that failure is permanent and a later call reaching live does not clear it. It is
+     * {@code false} for good too once the Spring Boot starter has withdrawn the registration it made, see
+     * {@link #catchUpAll()}. A
      * live event fed through {@link #acceptOrDefer(Object)} or {@link #acceptOrDeferCloudEvent(CloudEvent)} while this
      * answers {@code false} is never buffered. It is refused outright, and
      * {@link #acceptOrDeferCloudEvent(CloudEvent)}'s own javadoc covers what it reports for that, and for a
@@ -280,6 +291,13 @@ public final class DomainEventFeed<E> {
     public boolean refusesPermanently() {
         Registered<E> registered = feed.get();
         return registered != null && registered.catchupFeed().refusesPermanently();
+    }
+
+    // The failure refusesPermanently() answers true for, the one decided first, or null while it answers false. Read
+    // through DomainEventFeedFailures, see the static initializer
+    private static @Nullable Throwable permanentFailure(DomainEventFeed<?> domainEventFeed) {
+        Registered<?> registered = domainEventFeed.feed.get();
+        return registered == null ? null : registered.catchupFeed().permanentFailure();
     }
 
     /**
@@ -550,20 +568,17 @@ public final class DomainEventFeed<E> {
         }
 
         private void catchUp() {
-            boolean completed = catchupFeed.catchUp(this::stillWanted, key == null ? null : CatchUpWanted.stopsCountedEarlier(key));
-            if (completed && key != null) {
-                CatchUpWanted.completed(key);
-            }
+            catchupFeed.catchUp(this::stillWanted, stopsCountedEarlier());
         }
 
-        // A go-live the Spring Boot starter can withdraw is stopped the way its catch-up is. A direct call on a
-        // registration the application made goes live through a stop, as in 0.34.0
+        // Stopped the way a catch-up is, whoever made the registration, so a stop ends a call that waits behind another
+        // replay or drain, and one made after a caller accepted the go-live on another thread
         private void goLive() {
-            if (key == null) {
-                catchupFeed.goLive();
-            } else if (catchupFeed.goLive(this::stillWanted)) {
-                CatchUpWanted.completed(key);
-            }
+            catchupFeed.goLive(this::stillWanted, stopsCountedEarlier());
+        }
+
+        private @Nullable Long stopsCountedEarlier() {
+            return key == null ? null : CatchUpWanted.stopsCountedEarlier(key);
         }
 
         // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
@@ -594,7 +609,15 @@ public final class DomainEventFeed<E> {
      * that registration, and a call made after that returns at once without a replay or a marker, whoever makes it and
      * on whatever thread, the projection's own fold included. A projection you registered yourself is never withdrawn,
      * also when it is the same view the starter tried to register. The starter doesn't wait for a call made before the
-     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}.
+     * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}. Once the withdrawal
+     * has returned, the feed applies no further event to that projection, live, replayed or held, and
+     * {@link #isReadyForLiveDelivery()} answers {@code false}. An event the projection is applying when the withdrawal
+     * comes still finishes, and the withdrawal doesn't wait for it. So does the flush of a catch-up that has made its
+     * last {@code keepReplaying()} call and has not called {@code replayCompleted()} yet. An event offered while
+     * {@code register(..)} is still running, before the feed is tied to the registration, is still applied. An
+     * {@link #acceptAndWait(Object)} that waits when
+     * the withdrawal comes returns if a finished replay already applied its event, and throws an
+     * {@link IllegalStateException} otherwise, so the broker delivers it again.
      * <p>
      * A failure here is terminal for this feed, so let it reach the caller and do not start the application. The
      * projection rejects every later event afterwards. Unlike a subscription model, the feed does not drop it: the
@@ -664,6 +687,11 @@ public final class DomainEventFeed<E> {
      * waited. An interrupt ends the wait early and stays on the thread. During a replay, a call the view hands to
      * another thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
+     * A {@link #stopCatchUp()} called after the call and before the projection goes live ends the call, also while it
+     * waits for another catch-up or delivers the events this feed held, and the call doesn't take the projection live.
+     * The events it had not delivered are handled as {@link CatchupProjectionFeed#stopCatchUp()} describes for a feed
+     * that had not gone live.
+     * <p>
      * A call made from code any feed is running, this feed or another, returns at once, and the projection goes live
      * later. So {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return
      * {@link RoutingOutcome#DEFERRED} right after it, and {@link #isReadyForLiveDelivery()} answers whether it has gone
@@ -672,11 +700,7 @@ public final class DomainEventFeed<E> {
      * <p>
      * When the Spring Boot starter closes the context that registered a {@code @Projection} on this feed, it withdraws
      * that registration, and a call made after that returns at once without delivering anything, the way
-     * {@link #catchUpAll()} does. A {@link #stopCatchUp()} called after a call on such a registration and before the
-     * projection goes live keeps the call from taking it live, also while it delivers the events this feed held, and
-     * the events it had not delivered are handled as {@link CatchupProjectionFeed#stopCatchUp()} describes for a feed
-     * that had not gone live. A projection you registered yourself is never withdrawn, and a stop doesn't keep a call
-     * made outside the code of every feed from taking it live.
+     * {@link #catchUpAll()} does. A projection you registered yourself is never withdrawn.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */
@@ -691,8 +715,11 @@ public final class DomainEventFeed<E> {
 
     /**
      * Stop a catch-up replay that is still in flight, so a shutting-down application does not leave one folding into
-     * a store that is closing with it. The replay notices at its next event and unwinds without writing the
-     * completion marker, so the next start replays the whole history again. An {@link #acceptAndWait(Object)} waiting on a
+     * a store that is closing with it. A stop during replay writes no marker. After {@code replayCompleted()}
+     * returns, a stopped drain still writes the marker if configured, so the next start skips the history the
+     * view may have committed. See {@link CatchupProjectionFeed#stopCatchUp()}.
+     * <p>
+     * An {@link #acceptAndWait(Object)} waiting on a
      * replay that started before the feed went live throws rather than returning, so its listener does not
      * acknowledge the event, and so does one waiting on a catch-up that has not started yet. One waiting on a replay
      * started after {@link #goLive(String)} returns normally, since the feed still applies the events that arrived

@@ -64,8 +64,57 @@ the replay records is read after the bind. `CatchupProjectionFeed` waits in the 
 `handover.catchUp(..)`, right before the first read. A `catchUp()` the view calls from its fold reaches the handover
 without waiting, and the handover defers its replay until the fold has returned, as it did before the fence. The
 replay waits then, on the thread that runs it. The feed handles the events fed during that wait the way it does during
-a replay, and a catch-up that finds its marker written doesn't wait. Nothing inside `BlockingHandover` changes, so the
-handover rules of ADRs 131, 177 and 187 apply unchanged.
+a replay, and a catch-up that finds its marker written doesn't wait.
+
+**Every stop, wait and status read follows five rules.**
+
+1. A call that offers an event to the handover at some moment decides what to do from the handover's own state at that
+   moment, and the status of a projection read at some moment is the phase its feed is in at that moment. Nothing
+   reads a copy that an earlier call recorded, such as a stop the model wrote on the handover or a `Live` the
+   annotation registrar recorded.
+2. A caller whose stop came at some moment applies no event to the view after the replay or the drain next looks for
+   a stop, with the one exception below. They look before every fold, so a fold that was past its last look when the
+   stop came may still run. The handover asks the source for a stop each time, by rule 1, and nothing writes a stop on
+   the handover, so a stop can't refuse a fold under the handover's lock the way a withdrawal does by rule 4.
+3. A catch-up or go-live that a caller accepted at some moment is ended by every stop made after that moment, whichever
+   thread runs it and whenever.
+4. No fold of a feed is admitted after `BlockingHandover.withdraw()` returns, in any order of the withdrawal, a stop, a
+   cancel, a live offer and an `acceptAndWait`, with two exceptions. A replay whose last `keepReplaying()` came before
+   the withdrawal and whose `replayCompleted()` has not run yet still has the view flush what it buffered, since
+   `replayCompleted()` reads no withdrawal. A live offer made while `register(..)` is still running, before
+   `CatchUpWanted.closesOnWithdrawal(..)` has tied the handover to the registration's key, is admitted, since the
+   withdrawal has not reached the handover. Both orders are the same on main. Apart from those, the
+   handover admits each fold under its lock, right before the fold runs, and `withdraw()` takes that lock. A fold
+   admitted before may still finish, and the withdrawal waits for no fold. Every `acceptAndWait` waiting on the feed
+   is answered when `withdraw()` runs. It returns for a key the replay applied once `replayCompleted()` has returned,
+   after the source's `alreadyDeliveredByReplay(..)` call for it has run on the caller's thread, and it throws for
+   every other key. One that waits for a running drain to end before the handover takes it in is answered by the same
+   rule, not by that drain. One whose call a drain has already started is answered by that drain once the call
+   returns, and as refused when an interrupt ended the call, so the call runs once for that event.
+   `CatchUpWanted.withdraw(key)` calls `withdraw()` on the handover of the registration that holds the key, which the
+   application context's close does for each registration the starter made.
+5. By default a stopped drain writes no marker. The blocking `CatchupThenPushSubscriptionModel` drops events while
+   stopped, so it needs the next replay to recover them even if `start(true)` ran before the stopped attempt returned.
+   Only a source whose caller retries every refused or deferred event can opt in to writing the marker after a
+   stopped drain. Blocking `CatchupProjectionFeed` and `DomainEventFeed` do so once `replayCompleted()` has returned.
+   With marker storage the next catch-up skips the history the view may already have committed. The broker can still
+   redeliver a live copy of a replayed event. A drain that throws writes no marker.
+
+Each wait, go-live, drain and status read was checked against them:
+
+| Where | How it follows the rules |
+| --- | --- |
+| `CatchupThenPushSubscriptionModel.stop()`, `cancelSubscription(id)`, `shutdown()` | They write nothing on the handover. A catch-up waiting for a live delivery or another catch-up asks its source every 50 ms whether to keep going, so the stop ends the wait without a wake. |
+| The wait of a catch-up for a running live delivery, ended by a stop | The catch-up returns without applying an event. The thread that ends the last live delivery delivers what buffered and takes the feed live again, so a feed that was live never ends stopped from a stopped catch-up. |
+| A drain whose caller's stop came while it waits for a live delivery of a key it holds | It stops before its next delivery. A feed a stopped catch-up left to go live again goes live once that delivery ends. |
+| A stopped catch-up when no live delivery runs any more | This covers the drain after a stopped or failed replay, which waited the live deliveries out first, and a catch-up whose wait the stop ended as the last delivery ended. No other thread would deliver what buffered, so the caller delivers it, as in 0.34.0. This is the exception to rule 2. |
+| A catch-up an interrupt ends while a live delivery runs | It drains on its own thread, as before. An interrupt is not a stop. |
+| `goLive(id)` that the Spring Boot starter runs on a thread of its own | The starter counts the stops when it accepts the call, as it already did for a catch-up. |
+| `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed` | `Live` only while the feed takes live events, `Failed` once it refuses every event for good, otherwise the recorded state with `Live` read as `NotStarted`. |
+| The drain that the thread ending the last live fold runs, after the starter's `close()` withdrew the registration | Every drain, that one too, reads the withdrawal under the handover's lock before each round and right before each fold, and a withdrawn handover never goes live. The withdrawal stops the drain where it is, also on a feed that was live before. This follows rule 4. |
+| A live offer, or a replay inside the event id function, when the withdrawal comes | A live offer after `withdraw()` is refused as stopped, once the handover is tied to the registration's key, and `isReadyForLiveDelivery()` answers `false` from then on, so `KafkaDomainEventSource` and `RabbitMqDomainEventSource` stop consuming for it. The replay reads the withdrawal after the event id function and before the fold, and stops the way a stop does. This follows rule 4. |
+| A stop during `replayCompleted()` or during the drain after it | Rule 5 lets the blocking projection feeds mark the history the view may have committed. The blocking push subscription replays to recover missed events. |
+| `ReactiveHandover` | It records the marker after `replayCompleted()` with no stop check in between. Rule 4 has nothing to apply to, since the reactive starter only stops its catch-ups at `close()` and withdraws no registration. |
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and
@@ -86,9 +135,29 @@ The handover runs the asks in the order they were made, from any thread, so a `g
 runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` runs on its own after it. An ask whose
 fold has not returned holds up the asks behind it. Each of those whose fold has returned is given up and logged once
 10 seconds, the same bound as `LIFECYCLE_WAIT`, have passed since it was made, so a later ask moves no earlier ask's
-deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. A `catchUp()` on another thread waits for the replay before it to
-end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
-own replay. The
+deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. That
+includes an ask that waits for a live delivery to end. A catch-up takes the feed off live before that wait, so a live
+feed buffers while it waits, and when a stop refuses the ask, the feed delivers what it buffered and goes live again.
+A `catchUp()` called on its own thread that waits for a live delivery the same way returns on a `stopCatchUp()` too,
+while that delivery still runs, and applies nothing to the view. The thread that ends the last running live delivery then delivers
+what the feed buffered and takes it live again. Every drain, whether
+after that refusal, in a `goLive()` or in a `catchUp()` with nothing to replay, first waits for each live delivery
+that started before the feed went off live and still delivers an event the feed holds a copy of, so the feed never
+delivers such a copy while the delivery that can still apply or throw for its key runs. When that delivery applies the
+event, every copy the feed holds of it counts as applied there and then, and when it throws, the drain delivers the
+copy. A replay marks each copy of an event it applied the same way, so no copy is applied twice, however soon later
+events push its key out of the de-dup cache. A stop or an interrupt ends that wait, and the feed then stays off live
+with the copies buffered for the next `catchUp()` or `goLive()`, which returns only once it delivered them. A feed that
+a stopped `catchUp()` left to go live again still goes live once that delivery ends. A
+`goLive()` or a `catchUp()` with nothing to replay that waits behind a replay sets nothing on it, so a stop that
+ends that replay doesn't make it deliver the buffer and go live. The call waits for that replay and for every replay or
+drain that starts meanwhile, and then drains the buffer itself under its own stop. A `goLive()` asked for from a fold
+checks the feed's stops in the drain it runs, so a stop made after the ask keeps it from going live. The annotation
+registrar counts the stops when it accepts a `goLive(id)` for a projection with `catchup = NONE`, which it runs on a
+thread of its own when `start(id)` is called from a fold, so a `stopCatchUp()` made after `start(id)` returns keeps it
+from going live. A `catchUp()` on
+another thread waits for the replay before it to end and then replays on its own, so it doesn't keep that replay
+waiting, and a stop made before it doesn't end its own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
 `@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
 it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
@@ -108,8 +177,8 @@ application's to stop with `stopCatchUp()`. The wait asks once more after the fe
 
 **An interrupt ends the wait and replays nothing.** On the feed, `catchUp()` and `catchUpAll()` then throw an
 `IllegalStateException` with the `InterruptedException` as its cause, rather than return, and leave the thread
-interrupted. The annotation registrar records a catch-up that returns as live, and retries a `BACKGROUND` catch-up only
-when it throws on an interrupted thread, so a return would record a catch-up that never replayed as live. A
+interrupted. The annotation registrar retries a `BACKGROUND` catch-up only when it throws on an interrupted thread, so a
+return would leave a catch-up that never replayed without a retry. A
 `catchUp()` interrupted while it waits for a catch-up already running throws an `IllegalStateException` too and leaves
 the thread interrupted, unless a `stopCatchUp()` came after it. The feed reads the interrupt from what the handover's
 `catchUpReportingOutcome` returns rather than from the thread's flag, since a fold the handover runs after the wait can
@@ -131,7 +200,9 @@ On the feed, a failure recorded while `catchUp()` waits ends the wait with that 
 **The wait holds no lock.** It runs without the model's monitor and without a handover lock, so a `start(..)`,
 `stop()`, `cancelSubscription(id)` or `shutdown()` made while a catch-up waits takes effect at once, in the order
 [ADR 177](0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md) sets. `shutdown()` waits for
-the replay to end as it did before, and a waiting replay ends within 50 ms of the shutdown.
+the replay to end as it did before, and a waiting replay ends within 50 ms of the shutdown. A `stop()` changes nothing
+on the handover, so an event written between the `stop()` and the replay that `start(true)` launches again is buffered
+there, and that replay delivers it, also when it finds the marker written.
 
 **The wait is on by default and has no timeout.** It logs a warning every 10 seconds that names `liveFeedReady()`.
 While it waits, `isReadyForLiveDelivery(id)` answers `false` and `isCatchingUp(id)` answers `true`.
@@ -192,8 +263,14 @@ build, as ADR 191 decides.
   without having made the call, that `acceptAndWait(..)` runs the replay and waits until the call is made. With
   `acceptOrDefer(..)` the replay waits on a virtual thread of its own.
 * A `goLive()` on a `CatchupProjectionFeed` whose catch-up waits for the fence waits too, as it waits for a replay.
-* A catch-up that a stop ends still records `Live` in `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed`, as
-  in 0.34.0.
+* `PushCatchupStatus` reports a `@Projection` on a `DomainEventFeed` as `Live` only while that feed is live and the
+  starter hasn't withdrawn the registration, whoever took the feed live. It reports `Failed` once the feed refuses every
+  event for good, and `NotStarted` once the starter's catch-up has returned and the feed isn't live. 0.34.0 recorded
+  `Live` once the starter's catch-up returned, a stopped one included, and kept reporting it after an application
+  `catchUp(id)`, a permanent failure or the context's close took the feed off live.
+* A `stopCatchUp()` ends a `DomainEventFeed.goLive(id)` that waits behind another catch-up or delivers the held events,
+  also on a projection the application registered itself, and the call then doesn't take the feed live. 0.34.0 took
+  the feed live through the stop on such a projection.
 * `DomainEventFeed.goLive` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history,
   so a source built after them still misses what was published before its bind. Their javadoc says so.
 * The reactor catch-up has the same build order and no fence. That, and a restart that adds a binding behind a written

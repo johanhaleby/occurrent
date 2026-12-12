@@ -33,6 +33,7 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.dsl.projection.blocking.ProjectionRunner;
 import org.occurrent.dsl.projection.blocking.Projections;
 import org.occurrent.dsl.projection.blocking.RecordingMaterializedView;
+import org.occurrent.dsl.projection.blocking.internal.DomainEventFeedFailures;
 import org.occurrent.dsl.projection.internal.ProjectionFilters;
 import org.occurrent.dsl.subscription.blocking.StreamSubscriptions;
 import org.occurrent.dsl.subscription.blocking.Subscriptions;
@@ -144,10 +145,33 @@ class ProjectionAnnotationRegistrar {
     private @Nullable ExecutorService recordingTickExecutor;
 
     // catchUp compares against the stops the feed had counted when the projection was registered, see CatchUpWanted
-    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, Object registration, boolean waitUntilStarted, Runnable catchUp) {
+    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted, Runnable catchUp) {
     }
 
-    private record BackgroundCatchUp(Future<?> task, Runnable stop) {
+    private record BackgroundCatchUp(TrackedTask task, Runnable stop) {
+    }
+
+    // Knows the thread running it, so a close() that a fold of this task calls stops it without waiting for it
+    private static final class TrackedTask extends FutureTask<Void> {
+        private volatile @Nullable Thread runsOn;
+
+        private TrackedTask(Callable<Void> work) {
+            super(work);
+        }
+
+        @Override
+        public void run() {
+            runsOn = Thread.currentThread();
+            try {
+                super.run();
+            } finally {
+                runsOn = null;
+            }
+        }
+
+        private boolean runsOnThisThread() {
+            return runsOn == Thread.currentThread();
+        }
     }
 
     // The catch-ups one scan registered, polled only by that scan's catch-up. replaying is set while that catch-up runs
@@ -216,6 +240,11 @@ class ProjectionAnnotationRegistrar {
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
         for (BackgroundCatchUp background : draining) {
+            if (background.task().runsOnThisThread()) {
+                // A fold of that task closes the context, and the task returns only once this close() has, so waiting
+                // for it would spend the budget the other tasks are waited for with
+                continue;
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
                 break;
@@ -277,6 +306,17 @@ class ProjectionAnnotationRegistrar {
                 domainFeedRegistrations.remove(key);
             }
         }
+        // Live whichever call took the feed live, the application's included, until close() withdraws the key, and
+        // failed once the feed refuses for good, whichever call's catch-up failed
+        try {
+            withPushCatchupStatus(status -> status.followFeed(id, () -> CatchUpWanted.stillWanted(key) && feed.isReadyForLiveDelivery(),
+                    () -> DomainEventFeedFailures.permanentFailure(feed)));
+        } catch (IllegalStateException contextClosed) {
+            // A context closed since the check above has withdrawn the key, so there is nothing to follow
+            if (CatchUpWanted.stillWanted(key)) {
+                throw contextClosed;
+            }
+        }
         return key;
     }
 
@@ -298,7 +338,7 @@ class ProjectionAnnotationRegistrar {
     // Answers whether the work ran, so a caller that has to report what it started can tell an abandoned catch-up
     // from a finished one.
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop) {
-        FutureTask<Void> task = new FutureTask<>(() -> {
+        TrackedTask task = new TrackedTask(() -> {
             work.run();
             return null;
         });
@@ -443,7 +483,7 @@ class ProjectionAnnotationRegistrar {
             DomainFeedCatchUp pending = polled;
             boolean waitsForCatchUp = pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady());
             if (waitsForCatchUp && mayWaitOnThisThread) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), pending.feed(), pending.registration(), pending.catchUp()),
+                runTrackedOnThisThread(recordingProgress(pending.id(), pending.catchUp()),
                         pending.feed()::stopCatchUp);
             } else {
                 // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
@@ -451,7 +491,7 @@ class ProjectionAnnotationRegistrar {
                 // caller: the registrar is what knows the startupMode, so it is what decides the threading.
                 // A call from handover code runs its catch-ups here too.
                 runInBackground("occurrent-domain-feed-catchup", pending.id(),
-                        recordingProgress(pending.id(), pending.feed(), pending.registration(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
+                        recordingProgress(pending.id(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
                                 pending.catchUp())), pending.feed()::stopCatchUp, true);
             }
         }
@@ -462,11 +502,11 @@ class ProjectionAnnotationRegistrar {
     // somewhere rather than thrown.
     // Answers whether the thread was started, so a caller that has to report what it started can tell a catch-up
     // close() refused at launch from one that is running. It cannot answer more than that, because startAll() returns
-    // before the task has run.
+    // before the task has run. If the thread fails to start, the caller gets the exception.
     // A domainFeed failure is logged here with the state it puts the feed in. A push model logs its own catch-up
     // failure with what recovers the subscription, so for one of those this logs only that the catch-up failed.
     private boolean runInBackground(String threadName, String id, Runnable work, Runnable stop, boolean domainFeed) {
-        FutureTask<Void> task = new FutureTask<>(() -> {
+        TrackedTask task = new TrackedTask(() -> {
             try {
                 // Read again here, and not only before the thread was started, because stopCatchUp() only takes effect
                 // on a replay that is already running. close() can stop this entry while the thread is still waiting to
@@ -515,7 +555,19 @@ class ProjectionAnnotationRegistrar {
             task.cancel(false);
             return false;
         }
-        Thread.ofVirtual().name(threadName + "-" + id).start(task);
+        try {
+            Thread.ofVirtual().name(threadName + "-" + id).start(task);
+        } catch (Throwable e) {
+            // close() may already be waiting for this task, which no thread will run.
+            task.cancel(false);
+            removeThenStop(backgroundCatchUps, tracked, entry -> entry.stop().run());
+            try {
+                withPushCatchupStatus(status -> status.recordFailure(id, e));
+            } catch (IllegalStateException contextClosed) {
+                e.addSuppressed(contextClosed);
+            }
+            throw e;
+        }
         return true;
     }
 
@@ -566,16 +618,18 @@ class ProjectionAnnotationRegistrar {
     // Wrap a domain-feed replay so an application can see where it is. A DomainEventFeed is not a subscription model,
     // so unlike the push-model path there is nothing to ask afterwards and the state has to be recorded as it happens.
     // A replay that throws records neither, leaving runInBackground to record the failure instead.
-    // Live only when this replay ended by taking the feed live, and the feed takes live events once it returns. The feed
-    // can be live without that, since the application can take it live before the registration is withdrawn, and then a
-    // stop or the withdrawal refuses this replay and it stays live. A stop ends a catch-up without an error before
-    // it goes live, and so does a call from handover code, which only asks for one
-    private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Object registration, Runnable replay) {
+    // Live is never recorded. The feed answers it whenever it takes live events, see registeredForActivation, so a
+    // feed an application catch-up or the withdrawal took off live is not reported live from a copy recorded here. Once
+    // the replay returns, NotStarted is what the status reports while the feed isn't live, since nothing replays it
+    // again until something starts it. A call from handover code only asks, and leaves CatchingUp, since the catch-up
+    // it asked for still runs
+    private Runnable recordingProgress(String id, Runnable replay) {
         return () -> {
+            boolean onlyAsks = BlockingHandover.calledFromHandoverCode();
             withPushCatchupStatus(status -> status.recordCatchingUp(id));
-            boolean wentLive = CatchUpWanted.completing(registration, replay);
-            if (wentLive && feed.isReadyForLiveDelivery()) {
-                withPushCatchupStatus(status -> status.recordLive(id));
+            replay.run();
+            if (!onlyAsks) {
+                withPushCatchupStatus(status -> status.recordNotStarted(id));
             }
         };
     }
@@ -583,17 +637,11 @@ class ProjectionAnnotationRegistrar {
     // Take a catchup = NONE projection live where close() can stop it and wait for it to deliver what its feed buffered.
     // Called from handover code, such as another feed's fold, goLive(id) only asks, and that delivery runs later on a
     // thread close() never sees, possibly after the context has closed. So from there a thread of this registrar's own
-    // makes the call, and the delivery runs before that call returns. Live is recorded only once the feed is live.
-    // Answers false once close() has begun, as a catch-up does.
-    // Live is recorded for this call only, as recordingProgress does. A feed the application took live stays live when
-    // close() withdraws the registration just before this call, and the call is refused.
-    private boolean goLiveTracked(DomainEventFeed<?> feed, String id, Object registration) {
-        Runnable goLive = () -> {
-            boolean wentLive = CatchUpWanted.completing(registration, () -> feed.goLive(id));
-            if (wentLive && feed.isReadyForLiveDelivery()) {
-                withPushCatchupStatus(status -> status.recordLive(id));
-            }
-        };
+    // makes the call, and the delivery runs before that call returns. The feed answers whether it is live, as for a
+    // catch-up, see recordingProgress. Answers false once close() has begun, as a catch-up does.
+    // The go-live is given with its stops already counted, where the caller accepted it, so a stopCatchUp() made after
+    // that ends it also when it runs later on another thread
+    private boolean goLiveTracked(DomainEventFeed<?> feed, String id, Runnable goLive) {
         if (BlockingHandover.calledFromHandoverCode()) {
             return runInBackground("occurrent-domain-feed-go-live", id, goLive, feed::stopCatchUp, true);
         }
@@ -1025,22 +1073,22 @@ class ProjectionAnnotationRegistrar {
                 if (registration != null) {
                     // The stops are counted here, as start(id) counts them, so a stopCatchUp() made after this returns
                     // stops the catch-up also before catchUpCollectedFeeds(..) runs it
-                    queueForCatchUp(new DomainFeedCatchUp(id, feed, registration, waitUntilStarted,
+                    queueForCatchUp(new DomainFeedCatchUp(id, feed, waitUntilStarted,
                             CatchUpWanted.countingStopsNow(registration, feed::catchUpAll)));
                 }
             } else {
                 Object registration = registeredForActivation(feed, id, materializedView, eventFilter);
                 if (registration != null) {
                     // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(..). Live once the startup
-                    // scan is done, like every other asynchronous start.
-                    startupSubscribes.run(() -> goLiveTracked(feed, id, registration));
+                    // scan is done, like every other asynchronous start. The stops are counted here, as for a catch-up,
+                    // so a stopCatchUp() made after this returns stops the go-live also before the scan is done
+                    Runnable goLive = CatchUpWanted.countingStopsNow(registration, () -> feed.goLive(id));
+                    startupSubscribes.run(() -> goLiveTracked(feed, id, goLive));
                 }
             }
         } else {
-            // register(...) alone puts the feed into buffering mode immediately, so deferring only the catch-up would
-            // let acceptAndWait(...) buffer into a bounded buffer rather than fold, and eventually overflow it. Defer both
-            // together, so nothing about this projection reaches the feed until the application starts it, and
-            // running the deferred work leaves the feed in the same state registering it under auto mode would.
+            // Claim the id at startup. Only start(id) registers the projection on the feed and starts buffering.
+            withPushCatchupStatus(status -> status.reserveFeed(id));
             applicationContext.getBean(ManualStartPushSources.class).register(id, () -> {
                 // Refused once close() has begun. register(...) is what puts the feed into buffering mode, and a feed
                 // has no unregister, so a start(id) arriving after the context closed would leave it buffering for the
@@ -1054,7 +1102,9 @@ class ProjectionAnnotationRegistrar {
                     return false;
                 }
                 if (!catchesUp) {
-                    return goLiveTracked(feed, id, registration);
+                    // Counted here, so a stopCatchUp() made after start(id) returns stops the go-live also before the
+                    // registrar's thread has called goLive(id)
+                    return goLiveTracked(feed, id, CatchUpWanted.countingStopsNow(registration, () -> feed.goLive(id)));
                 }
                 // A start(id) from inside handover code runs the catch-up the way a background one runs, since there it
                 // would only be asked for and reported live before its replay, see catchUpCollectedFeeds(..)
@@ -1062,7 +1112,7 @@ class ProjectionAnnotationRegistrar {
                         && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
                     // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
                     // be called long after close() has returned.
-                    return runTrackedOnThisThread(recordingProgress(id, feed, registration, () -> feed.catchUp(id)), feed::stopCatchUp);
+                    return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);
                 } else {
                     // Same treatment as auto mode, or startAll() would block for a full replay on a projection that
                     // asked for BACKGROUND, or for a liveFeedReady() call that may never come. Reported as started once the replay thread is running, which is what
@@ -1070,7 +1120,7 @@ class ProjectionAnnotationRegistrar {
                     // The stops are counted here, so a stopCatchUp() made after start(id) returns stops this catch-up
                     // as it stops one on this thread, also before the replay thread has called catchUp(id)
                     return runInBackground("occurrent-domain-feed-catchup", id,
-                            recordingProgress(id, feed, registration, retryingAfterInterruptedFailure(id, feed,
+                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed,
                                     CatchUpWanted.countingStopsNow(registration, () -> feed.catchUp(id)))),
                             feed::stopCatchUp, true);
                 }
