@@ -37,15 +37,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A broker cancel of the source's consumer on a channel that stays open puts the consumer's unacknowledged deliveries
- * back on the queue, so none the consumer handed over before the cancel may reach the handler after it.
+ * A broker cancel of the source's consumer on a channel that stays open. The worker still handles the delivery it
+ * holds and the ones behind it, and once it has settled them the source registers a new consumer.
+ * <p>
+ * Deleting the queue makes RabbitMQ 4.1 send the cancel, and deletes the messages too, so the deliveries the source
+ * holds are their only copies. RabbitMQ 4.3 sends the same cancel when a quorum queue consumer outlives
+ * {@code consumer_timeout}, and 4.1 closes the channel instead.
  */
 class RabbitMqCloudEventSourceBrokerCancelWhileHeldTest extends RabbitMqHeldHeadTestSupport {
 
     private static final int PREFETCH = 5;
 
     @Test
-    void no_delivery_handed_over_before_a_broker_cancel_reaches_the_handler_after_it() throws Exception {
+    void the_held_delivery_and_those_behind_it_are_handled_after_a_broker_cancel_and_a_new_consumer_handles_later_messages() throws Exception {
         String queue = declareQueue(QueueType.QUORUM);
         for (int i = 0; i < PREFETCH; i++) {
             publish("d" + i);
@@ -55,21 +59,19 @@ class RabbitMqCloudEventSourceBrokerCancelWhileHeldTest extends RabbitMqHeldHead
         CountDownLatch secondHeadAttemptMayFinish = new CountDownLatch(1);
         AtomicBoolean d0Fails = new AtomicBoolean(true);
         AtomicInteger d0Attempts = new AtomicInteger();
-        List<String> attemptedAfterTheCancel = new CopyOnWriteArrayList<>();
+        List<String> handled = new CopyOnWriteArrayList<>();
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> {
             String id = cloudEvent.getId();
-            if (cancelHandled.getCount() == 0) {
-                attemptedAfterTheCancel.add(id);
-            }
             if (id.equals("d0") && d0Attempts.incrementAndGet() == 2) {
-                // Keeps the attempt running across the cancel, so no attempt is between its drop check and the handler
+                // Keeps the attempt running across the cancel
                 secondHeadAttemptEntered.countDown();
                 awaitQuietly(secondHeadAttemptMayFinish);
             }
             if (id.equals("d0") && d0Fails.get()) {
                 throw new IllegalStateException("d0 fails for now");
             }
+            handled.add(id);
         });
         RabbitMqInstrumentedConnection instrumented = RabbitMqInstrumentedConnection.around(connection())
                 .onChannelOpened(channel -> channel.wrappingConsumers(consumer -> new CountingDownOnCancel(consumer, cancelHandled)));
@@ -82,9 +84,6 @@ class RabbitMqCloudEventSourceBrokerCancelWhileHeldTest extends RabbitMqHeldHead
             assertThat(secondHeadAttemptEntered.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).as("d0 tried a second time").isTrue();
             await().atMost(TIMEOUT).until(() -> ready(queue) == 0);
 
-            // Deleting the queue makes the broker send basic.cancel to its consumer and leaves the channel open, the
-            // same callback RabbitMQ 4.3 sends when a quorum queue consumer outlives consumer_timeout. RabbitMQ 4.1
-            // closes the channel on consumer_timeout instead.
             adminChannel.queueDelete(queue);
             assertThat(cancelHandled.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).as("the broker cancelled the consumer").isTrue();
             // Declared again, unbound, so the source's next consumer does not close the channel with a 404
@@ -92,9 +91,13 @@ class RabbitMqCloudEventSourceBrokerCancelWhileHeldTest extends RabbitMqHeldHead
             secondHeadAttemptMayFinish.countDown();
             sleepPolls(10);
             d0Fails.set(false);
-            sleepPolls(10);
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(handled).as("messages handled")
+                    .containsExactly("d0", "d1", "d2", "d3", "d4"));
+            await("consumer registered on the declared queue").atMost(TIMEOUT).until(() -> consumers(queue) == 1);
+            publishTo(queue, "after-the-cancel");
 
-            assertThat(attemptedAfterTheCancel).as("deliveries handed over before the broker cancel that reached the handler after it").isEmpty();
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(handled).as("messages handled")
+                    .containsExactly("d0", "d1", "d2", "d3", "d4", "after-the-cancel"));
         } finally {
             secondHeadAttemptMayFinish.countDown();
         }

@@ -168,12 +168,13 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     }
 
     /**
-     * RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived {@code consumer_timeout} and puts its
-     * unacknowledged deliveries back on the queue. A cancel from a channel generation a recovery replaced is covered
-     * by {@link #deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_and_one_consumer_remains()}.
+     * RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived {@code consumer_timeout} and keeps the
+     * channel open. Deleting the queue makes RabbitMQ 4.1 send the same cancel, and deletes the messages too, so the
+     * deliveries the source holds are their only copies. A cancel from a channel generation a recovery replaced is
+     * covered by {@link #deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_and_one_consumer_remains()}.
      */
     @Test
-    void deliveries_held_when_the_broker_cancels_the_live_consumer_are_never_handled_and_a_new_consumer_handles_later_messages() throws Exception {
+    void deliveries_held_when_the_broker_cancels_the_live_consumer_are_still_handled_and_a_new_consumer_handles_later_messages() throws Exception {
         int prefetch = 5;
         probe.failing("d0");
 
@@ -194,12 +195,14 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
             } finally {
                 pollsMayRun.countDown();
             }
-            await("consumer registered on the declared queue").atMost(TIMEOUT).until(() -> consumerCount() == 1);
             probe.succeeding("d0");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied()).as("messages handled")
+                    .containsExactly("d0", "d1", "d2", "d3", "d4"));
+            await("consumer registered on the declared queue").atMost(TIMEOUT).until(() -> consumerCount() == 1);
             publish("after-the-cancel");
 
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied()).as("messages handled")
-                    .containsExactly("after-the-cancel"));
+                    .containsExactly("d0", "d1", "d2", "d3", "d4", "after-the-cancel"));
         }
     }
 

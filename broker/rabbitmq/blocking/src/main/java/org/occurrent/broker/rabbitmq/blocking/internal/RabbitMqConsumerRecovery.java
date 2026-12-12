@@ -87,9 +87,6 @@ public final class RabbitMqConsumerRecovery {
     private boolean warnedAboutRecovery;
     // See unconfirmedReplay(). Under lock.
     private @Nullable String unconfirmedReplay;
-    // Retired consumers a broker cancel named. The source doesn't know whether it still owns their deliveries until
-    // cancelRetired forgets them. Under lock.
-    private final Set<String> brokerCancelled = new LinkedHashSet<>();
     // Whether consume() waits for basicConsume, and the broker cancels that came in meanwhile. Under lock.
     private boolean consuming;
     private final Set<String> cancelledWhileConsuming = new LinkedHashSet<>();
@@ -201,18 +198,22 @@ public final class RabbitMqConsumerRecovery {
         String tag;
         try {
             tag = basicConsume.consume();
-        } finally {
+        } catch (Throwable e) {
             synchronized (lock) {
                 consuming = false;
+                cancelledWhileConsuming.clear();
             }
+            throw e;
         }
+        // One lock section from clearing consuming to holding or retiring the tag, so a broker cancel never falls
+        // between them
         synchronized (lock) {
+            consuming = false;
             boolean cancelled = cancelledWhileConsuming.remove(tag);
             cancelledWhileConsuming.clear();
             if (cancelled) {
                 // The broker cancelled the consumer before this call returned
                 retired.add(tag);
-                brokerCancelled.add(tag);
                 return;
             }
             if (recoveryCount == before) {
@@ -240,76 +241,31 @@ public final class RabbitMqConsumerRecovery {
 
     /**
      * Retires {@code tag} like {@link #retire(String)} when the source holds it or has retired it and not yet seen it
-     * cancelled, and does nothing otherwise.
+     * cancelled. When {@link #consume(Consume)} waits for the call that may return {@code tag}, that call retires it
+     * once it returns. Does nothing for any other tag. A consumer's {@code handleCancel} calls this for a broker cancel,
+     * and since it takes no lock the source holds across a call to the broker, it never waits for one.
      *
      * @return Whether {@code tag} is retired.
      */
     public boolean retireIfOwned(String tag) {
         requireNonNull(tag, "tag cannot be null");
         synchronized (lock) {
-            if (!replaceHeldTag(tag, null) && !retired.contains(tag)) {
-                return false;
+            if (replaceHeldTag(tag, null) || retired.contains(tag)) {
+                retired.add(tag);
+                return true;
             }
-            retired.add(tag);
-            return true;
-        }
-    }
-
-    /**
-     * Applies a broker cancel of {@code tag}, from the consumer's {@code handleCancel}. When the source holds the tag,
-     * has retired it and not yet seen it cancelled, or waits in {@link #consume(Consume)} for the call that may return
-     * it, this retires the tag and calls {@code suspend}. It does nothing for any other tag.
-     * <p>
-     * {@code suspend} runs under the lock {@link #resumeIfNoneRetired(Runnable)} runs {@code resume} under, so a poll
-     * can't resume the worker after this suspended it and before the poll's cancel of the tag tells a broker cancel
-     * from a stale one. Until then {@link #brokerCancelUnresolved()} is {@code true}.
-     */
-    public void brokerCancelled(String tag, Runnable suspend) {
-        requireNonNull(tag, "tag cannot be null");
-        requireNonNull(suspend, "suspend cannot be null");
-        synchronized (lock) {
-            if (retireIfOwned(tag)) {
-                brokerCancelled.add(tag);
-            } else if (consuming) {
+            if (consuming) {
                 cancelledWhileConsuming.add(tag);
-            } else {
-                return;
             }
-            suspend.run();
+            return false;
         }
     }
 
     /**
-     * Calls {@code resume} when no recovery runs, no replay is unconfirmed and no consumer is retired, and returns
-     * whether it did. A source registers a new consumer only after this returned {@code true}.
-     */
-    public boolean resumeIfNoneRetired(Runnable resume) {
-        requireNonNull(resume, "resume cannot be null");
-        synchronized (lock) {
-            if (isRecovering() || unconfirmedReplay != null || !retired.isEmpty()) {
-                return false;
-            }
-            resume.run();
-            return true;
-        }
-    }
-
-    /**
-     * Whether a broker cancel named a consumer of the source that {@link #cancelRetired(Channel, Cancelled)} hasn't
-     * forgotten yet. The broker may have put that consumer's deliveries back on the queue, so the source acknowledges
-     * none of them until this is {@code false}.
-     */
-    public boolean brokerCancelUnresolved() {
-        synchronized (lock) {
-            return !brokerCancelled.isEmpty() || !cancelledWhileConsuming.isEmpty();
-        }
-    }
-
-    /**
-     * Does what {@link #cancelRetired(Channel, Cancelled)} does, without telling anyone which consumers it forgot.
+     * Does what {@link #cancelRetired(Channel, Cancelled)} does, without telling anyone it forgot a consumer.
      */
     public boolean cancelRetired(Channel channel) throws IOException {
-        return cancelRetired(channel, unknownTag -> {
+        return cancelRetired(channel, () -> {
         });
     }
 
@@ -371,7 +327,6 @@ public final class RabbitMqConsumerRecovery {
                 forgotten = gone && recoveryCount == before;
                 if (forgotten) {
                     retired.remove(tag);
-                    brokerCancelled.remove(tag);
                 }
             }
             if (!forgotten) {
@@ -383,7 +338,7 @@ public final class RabbitMqConsumerRecovery {
             if (failure != null) {
                 log.debug("Cancelling consumer \"{}\" on queue \"{}\" failed, and the client no longer has it.", tag, queue, failure);
             }
-            cancelled.cancelled(isUnknownTag(failure));
+            cancelled.cancelled();
         }
         synchronized (lock) {
             return retired.isEmpty();
@@ -478,14 +433,7 @@ public final class RabbitMqConsumerRecovery {
      */
     @FunctionalInterface
     public interface Cancelled {
-        /**
-         * @param unknownTag {@code true} when the client threw for a tag it has no consumer for on the channel open
-         *                   now. The client removes a consumer the broker cancels, and a recovery without topology
-         *                   recovery never registers it on the new channel. Either way the broker has put the
-         *                   consumer's unacknowledged deliveries back on the queue. {@code false} when the cancel
-         *                   returned, or failed because the channel shut down.
-         */
-        void cancelled(boolean unknownTag);
+        void cancelled();
     }
 
     /**
@@ -567,9 +515,6 @@ public final class RabbitMqConsumerRecovery {
                 } else if (retired.remove(oldConsumerTag)) {
                     // Retired while this recovery ran, and registered again by it
                     retired.add(newConsumerTag);
-                    if (brokerCancelled.remove(oldConsumerTag)) {
-                        brokerCancelled.add(newConsumerTag);
-                    }
                 }
             }
         }

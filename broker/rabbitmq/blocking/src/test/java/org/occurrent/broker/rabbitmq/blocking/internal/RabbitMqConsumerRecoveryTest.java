@@ -35,12 +35,12 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -328,6 +328,22 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
+    void a_broker_cancel_at_the_first_release_of_the_lock_after_basicConsume_returned_leaves_the_tag_retired() throws Exception {
+        RabbitMqConsumeReturnGate gate = new RabbitMqConsumeReturnGate(recovery);
+
+        gate.run(() -> recovery.consume(() -> {
+            gate.beforeReturn();
+            return "tag-1";
+        }), () -> recovery.retireIfOwned(new String("tag-1")));
+        boolean noneLeft = recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> assertThat(consumerTag.get()).as("held tag").isNull(),
+                () -> assertThat(noneLeft).isTrue(),
+                () -> verify(channel).basicCancel("tag-1"));
+    }
+
+    @Test
     void a_held_tag_topology_recovery_did_not_report_registered_again_stays_held_and_is_not_cancelled() throws Exception {
         consumerTag.set("tag-1");
         recordedConsumers("tag-1");
@@ -610,50 +626,25 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
-    void a_cancel_that_fails_for_an_unknown_tag_reports_the_tag_as_unknown() throws Exception {
-        recovery.retire("tag-1");
-        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel("tag-1");
-        List<Boolean> reported = new ArrayList<>();
-
-        boolean noneLeft = recovery.cancelRetired(channel, reported::add);
-
-        assertAll(
-                () -> assertThat(noneLeft).isTrue(),
-                () -> assertThat(reported).containsExactly(true));
-    }
-
-    @Test
-    void a_cancel_that_returns_reports_the_tag_as_known() throws Exception {
-        recovery.retire("tag-1");
-        List<Boolean> reported = new ArrayList<>();
-
-        boolean noneLeft = recovery.cancelRetired(channel, reported::add);
-
-        assertAll(
-                () -> assertThat(noneLeft).isTrue(),
-                () -> assertThat(reported).containsExactly(false));
-    }
-
-    @Test
-    void a_cancel_whose_reply_was_ended_by_a_shutdown_reports_the_tag_as_known() throws Exception {
+    void a_cancel_whose_reply_was_ended_by_a_shutdown_reports_the_consumer_forgotten() throws Exception {
         recovery.retire("tag-1");
         doThrow(new IOException(null, new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel("tag-1");
-        List<Boolean> reported = new ArrayList<>();
+        AtomicInteger reported = new AtomicInteger();
 
-        recovery.cancelRetired(channel, reported::add);
+        recovery.cancelRetired(channel, reported::incrementAndGet);
 
-        assertThat(reported).containsExactly(false);
+        assertThat(reported).hasValue(1);
     }
 
     @Test
     void a_cancel_that_keeps_the_consumer_reports_nothing() throws Exception {
         recovery.retire("tag-1");
         doThrow(new IOException("thrown by a TrafficListener written in Kotlin")).when(channel).basicCancel("tag-1");
-        List<Boolean> reported = new ArrayList<>();
+        AtomicInteger reported = new AtomicInteger();
 
-        catchThrowable(() -> recovery.cancelRetired(channel, reported::add));
+        catchThrowable(() -> recovery.cancelRetired(channel, reported::incrementAndGet));
 
-        assertThat(reported).isEmpty();
+        assertThat(reported).hasValue(0);
     }
 
     @Test
@@ -665,26 +656,28 @@ class RabbitMqConsumerRecoveryTest {
             recoveryListener.handleRecoveryStarted(connection);
             return null;
         }).when(channel).basicCancel("tag-1");
-        List<Boolean> reported = new ArrayList<>();
+        AtomicInteger reported = new AtomicInteger();
 
-        boolean noneLeft = recovery.cancelRetired(channel, reported::add);
+        boolean noneLeft = recovery.cancelRetired(channel, reported::incrementAndGet);
 
         assertAll(
                 () -> assertThat(noneLeft).isFalse(),
-                () -> assertThat(reported).isEmpty());
+                () -> assertThat(reported).hasValue(0));
     }
 
     @Test
-    void each_forgotten_consumer_is_reported_once_with_its_own_classification() throws Exception {
+    void each_forgotten_consumer_is_reported_once() throws Exception {
         recovery.retire("tag-1");
         recovery.retire("tag-2");
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel("tag-2");
-        List<Boolean> reported = new ArrayList<>();
+        AtomicInteger reported = new AtomicInteger();
 
-        recovery.cancelRetired(channel, reported::add);
-        recovery.cancelRetired(channel, reported::add);
+        boolean noneLeft = recovery.cancelRetired(channel, reported::incrementAndGet);
+        recovery.cancelRetired(channel, reported::incrementAndGet);
 
-        assertThat(reported).containsExactly(false, true);
+        assertAll(
+                () -> assertThat(noneLeft).isTrue(),
+                () -> assertThat(reported).hasValue(2));
     }
 
     @Test

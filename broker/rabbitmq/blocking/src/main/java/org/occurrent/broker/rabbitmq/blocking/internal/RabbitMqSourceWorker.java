@@ -63,7 +63,7 @@ import static java.util.Objects.requireNonNull;
  * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. A delivery the
  * source can't settle yet stays held at the head through {@link Intake#submit(Delivery, Attempt)}, and every later
  * one waits behind it, unacknowledged and unhandled, until {@link #retryHeld()} settles it, or the shutdown of its
- * channel or {@link #consumerCancelled(Channel, boolean)} drops it, see {@link Settlement}. Once the worker thread has
+ * channel drops it, see {@link Settlement}. Once the worker thread has
  * exited after a stop, the worker holds none of them. The broker sends no more than the source's {@code prefetchCount}
  * unacknowledged deliveries to one consumer, the source starts a new consumer only once {@link #isIdle()} and
  * {@link #isDrained()}, and once the channel signals a shutdown, {@link #discardOnShutdown(Channel)} drops every
@@ -102,9 +102,6 @@ public final class RabbitMqSourceWorker {
     private final AtomicLong handedOverUpTo = new AtomicLong();
     // The highest tag the channel had issued when the source's last cancel of a consumer returned, see isDrained()
     private final AtomicLong drainUpTo = new AtomicLong();
-    // Deliveries at or below this tag came from a consumer the broker cancelled, which put them back on the queue
-    private final AtomicLong cancelledUpTo = new AtomicLong();
-    private volatile boolean suspended;
     // On a channel other than a native AutorecoveringChannel, which has no tag to read, the intake made last, and the
     // one of the consumer the source cancelled last
     private volatile @Nullable Intake latest;
@@ -217,7 +214,7 @@ public final class RabbitMqSourceWorker {
         dropQueuedAndAdvance();
     }
 
-    // Drops every queued delivery a shutdown or a cancel has marked, and has the worker drop the ones it holds
+    // Drops every queued delivery a shutdown has marked, and has the worker drop the ones it holds
     private void dropQueuedAndAdvance() {
         int discarded = 0;
         // Removing through the queue itself, since the worker may take a task between reading it and removing it
@@ -229,7 +226,7 @@ public final class RabbitMqSourceWorker {
         unfinishedDeliveries.addAndGet(-discarded);
         if (discarded > 0) {
             log.debug("Dropped the deliveries on queue \"{}\" still waiting for the worker when their channel shut " +
-                    "down or the broker cancelled their consumer. RabbitMQ delivers them again.", queue);
+                    "down. RabbitMQ delivers them again.", queue);
         }
         // The deliveries held in order go now rather than at the next submit or retryHeld
         try {
@@ -271,67 +268,32 @@ public final class RabbitMqSourceWorker {
     }
 
     /**
-     * Attempts no delivery until {@link #resume()}, and returns without waiting. An attempt already running finishes.
-     * Call it from the consumer's {@code handleCancel} for a consumer the source still owns. The client does not say
-     * whether a cancel comes from the channel open now or from one a recovery replaced, so the worker waits for the
-     * source's own cancel to tell, see {@link #consumerCancelled(Channel, boolean)}.
-     */
-    public void suspend() {
-        suspended = true;
-    }
-
-    /**
-     * Attempts deliveries again after {@link #suspend()}. Does nothing when the worker is not suspended.
-     */
-    public void resume() {
-        if (suspended) {
-            suspended = false;
-            dropQueuedAndAdvance();
-        }
-    }
-
-    /**
      * Records that the source's cancel of its consumer on {@code channel} returned or failed, right after it did.
      * <p>
      * On the client's own {@code AutorecoveringChannel} this reads the highest delivery tag the channel has issued. The
      * broker sent every delivery for the consumer before the reply to the cancel, so {@link #isDrained()} is
      * {@code false} until an intake was handed that tag, or a shutdown of the channel recorded a tag at or above it.
-     * With {@code unknownTag}, the broker has put the consumer's deliveries back on the queue, so every delivery at or
-     * below that tag is dropped, whether it waits, is held, or is handed over later.
      * <p>
      * Any other channel has no tag to read. There {@link #isDrained()} is {@code false} until the client has ended
      * every registration of the last intake's consumer with {@code handleCancelOk}, {@code handleCancel} or
-     * {@code handleShutdownSignal}, or until the channel open at this call shuts down. With {@code unknownTag}, every
-     * delivery that intake handed over or hands over later is dropped.
-     *
-     * @param unknownTag Whether the cancel failed because the client has no consumer for the tag on the channel open
-     *                   now.
+     * {@code handleShutdownSignal}, or until the channel open at this call shuts down.
      */
-    public void consumerCancelled(Channel channel, boolean unknownTag) {
+    public void consumerCancelled(Channel channel) {
         requireNonNull(channel, "channel cannot be null");
         if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN open) {
             long issued = open.getActiveDeliveryTagOffset() + open.getMaxSeenDeliveryTag();
             drainUpTo.accumulateAndGet(issued, Math::max);
-            if (unknownTag) {
-                cancelledUpTo.accumulateAndGet(issued, Math::max);
-            }
         } else {
             Intake cancelled = latest;
             if (cancelled != null) {
                 draining = new Draining(cancelled, channelShutDown(channel));
-                if (unknownTag) {
-                    cancelled.droppingAll = true;
-                }
             }
-        }
-        if (unknownTag) {
-            dropQueuedAndAdvance();
         }
     }
 
     /**
      * Whether the client has handed over every delivery for the consumers the source cancelled, see
-     * {@link #consumerCancelled(Channel, boolean)}. A source starts a new consumer only once this is {@code true}, since
+     * {@link #consumerCancelled(Channel)}. A source starts a new consumer only once this is {@code true}, since
      * a delivery the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
      * {@code prefetchCount} of its own.
      */
@@ -360,7 +322,6 @@ public final class RabbitMqSourceWorker {
         // later handleConsumeOk is a recovery registering the consumer again
         private final AtomicInteger registrations = new AtomicInteger(1);
         private final AtomicBoolean consumeOkSeen = new AtomicBoolean();
-        private volatile boolean droppingAll;
 
         private Intake(Channel channel) {
             this.channel = channel;
@@ -422,17 +383,14 @@ public final class RabbitMqSourceWorker {
          * <p>
          * A delivery {@code attempt} does not settle stays at the head. Every delivery submitted after it waits behind
          * it, unacknowledged and not handed to {@code attempt}, until {@link RabbitMqSourceWorker#retryHeld()}
-         * settles the head, or the shutdown of its channel or
-         * {@link RabbitMqSourceWorker#consumerCancelled(Channel, boolean)} drops it. The worker then hands the waiting
+         * settles the head, or the shutdown of its channel drops it. The worker then hands the waiting
          * deliveries to their attempts in order, and stops again at the next one that is not settled. Nothing here
          * acknowledges, rejects or returns a delivery to the broker. {@code attempt} does all of that.
          * <p>
          * A delivery submitted before its channel shut down is dropped, whether it is waiting or held. So is one the
          * client calls back after the shutdown with a tag at or below the one the shutdown recorded, see
-         * {@link #intake(Channel)}, and one of a consumer the broker cancelled, see
-         * {@link RabbitMqSourceWorker#consumerCancelled(Channel, boolean)}. The broker has already put it back on the
-         * queue. The worker checks this before every attempt, so a delivery is dropped even when the shutdown or the
-         * cancel came while the attempt ahead of it ran.
+         * {@link #intake(Channel)}. The broker has already put it back on the queue. The worker checks this before
+         * every attempt, so a delivery is dropped even when the shutdown came while the attempt ahead of it ran.
          */
         public void submit(Delivery delivery, Attempt attempt) {
             requireNonNull(delivery, "delivery cannot be null");
@@ -454,12 +412,7 @@ public final class RabbitMqSourceWorker {
                         "RabbitMQ delivers it again once the channel is recovered.", deliveryTag, queue);
                 return;
             }
-            Pending pending = new Pending(delivery, attempt, channelShutDown, this);
-            if (isDropped(pending)) {
-                log.debug("Dropping delivery tag {} on queue \"{}\", the broker cancelled its consumer and put it back " +
-                        "on the queue.", deliveryTag, queue);
-                return;
-            }
+            Pending pending = new Pending(delivery, attempt, channelShutDown);
             unfinishedDeliveries.incrementAndGet();
             try {
                 executor.execute(new OrderedDeliveryTask(pending));
@@ -496,7 +449,7 @@ public final class RabbitMqSourceWorker {
             // Before every attempt rather than once per call, since a shutdown can come while an earlier attempt runs
             dropShutDownInOrder();
             Pending head = inOrder.peekFirst();
-            if (suspended || head == null || (held != null && !(retrying && held == Settlement.HELD))) {
+            if (head == null || (held != null && !(retrying && held == Settlement.HELD))) {
                 return;
             }
             retrying = false;
@@ -524,12 +477,11 @@ public final class RabbitMqSourceWorker {
         }
     }
 
-    // Worker thread only. The broker put every delivery from a channel that shut down back on the queue, and RabbitMQ 4.3
-    // does the same with the deliveries of a quorum queue consumer it cancels after consumer_timeout
+    // Worker thread only. The broker put every delivery from a channel that shut down back on the queue
     private void dropShutDownInOrder() {
         Pending head = inOrder.peekFirst();
         int dropped = 0;
-        // One read of each flag, since a shutdown or a cancel can set it during the scan
+        // One read of each flag, since a shutdown can set it during the scan
         for (Iterator<Pending> pending = inOrder.iterator(); pending.hasNext(); ) {
             Pending next = pending.next();
             if (isDropped(next)) {
@@ -542,8 +494,8 @@ public final class RabbitMqSourceWorker {
         }
         if (dropped > 0) {
             unfinishedDeliveries.addAndGet(-dropped);
-            log.debug("Dropped {} held deliveries on queue \"{}\" from a channel that has shut down or a consumer the " +
-                    "broker cancelled. RabbitMQ delivers them again.", dropped, queue);
+            log.debug("Dropped {} held deliveries on queue \"{}\" from a channel that has shut down. RabbitMQ delivers " +
+                    "them again.", dropped, queue);
         }
     }
 
@@ -583,8 +535,7 @@ public final class RabbitMqSourceWorker {
          * it, or has put it back on the queue when the channel dropped. The delivery stays at the head like
          * {@link #HELD}, and nothing tries it again, since that would run the handler a second time for a delivery the
          * broker has either taken or sends again, and could acknowledge the same tag twice. Only the shutdown of the
-         * channel it arrived on, a broker cancel of its consumer through {@link #consumerCancelled(Channel, boolean)},
-         * or a stop, lets the deliveries behind it go on.
+         * channel it arrived on, or a stop, lets the deliveries behind it go on.
          */
         UNCERTAIN
     }
@@ -669,7 +620,7 @@ public final class RabbitMqSourceWorker {
         unfinishedDeliveries.addAndGet((int) -removed);
     }
 
-    // A queued delivery, which the shutdown of its channel or a broker cancel of its consumer drops before it starts
+    // A queued delivery, which the shutdown of its channel drops before it starts
     private interface DeliveryTask extends Runnable {
         boolean dropped();
     }
@@ -740,21 +691,10 @@ public final class RabbitMqSourceWorker {
     }
 
     // channelShutDown is the flag of the channel instance that was open when the delivery was submitted
-    private record Pending(Delivery delivery, Attempt attempt, AtomicBoolean channelShutDown, Intake intake) {
+    private record Pending(Delivery delivery, Attempt attempt, AtomicBoolean channelShutDown) {
     }
 
-    /**
-     * Whether the delivery being attempted came from a consumer the broker cancelled, see
-     * {@link #consumerCancelled(Channel, boolean)}. The broker has put it back on the queue, so the attempt must not
-     * acknowledge it. Call it from the attempt, on the worker thread.
-     */
-    public boolean attemptCancelledByBroker() {
-        Pending head = inOrder.peekFirst();
-        return head != null && (head.intake.droppingAll || head.delivery.getEnvelope().getDeliveryTag() <= cancelledUpTo.get());
-    }
-
-    private boolean isDropped(Pending pending) {
-        return pending.channelShutDown.get() || pending.intake.droppingAll
-                || pending.delivery.getEnvelope().getDeliveryTag() <= cancelledUpTo.get();
+    private static boolean isDropped(Pending pending) {
+        return pending.channelShutDown.get();
     }
 }

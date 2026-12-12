@@ -33,6 +33,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.stubbing.Answer;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeReturnGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
@@ -278,6 +279,42 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    /**
+     * The client can run {@code handleCancel} for the tag {@code basicConsume} returned as soon as the call has
+     * returned, before the source holds the tag.
+     */
+    @Test
+    void a_broker_cancel_right_after_basicConsume_returned_is_cancelled_by_the_next_poll_which_then_registers_another() throws Exception {
+        // Given
+        String cancelledTag = "consumer-tag-2";
+        RabbitMqConsumeReturnGate gate = new RabbitMqConsumeReturnGate(consumerRecovery());
+        ready.set(false);
+        poll();
+        ready.set(true);
+        doAnswer(invocation -> {
+            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            consumers.put(cancelledTag, consumer);
+            consumer.handleConsumeOk(cancelledTag);
+            gate.beforeReturn();
+            return cancelledTag;
+        }).doAnswer(invocation -> {
+            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            consumer.handleConsumeOk("consumer-tag-3");
+            return "consumer-tag-3";
+        }).when(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        // The channel no longer has a consumer the broker cancelled
+        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(cancelledTag);
+
+        // When
+        gate.run(this::poll, () -> consumers.get(cancelledTag).handleCancel(new String(cancelledTag)));
+        poll();
+
+        // Then
+        assertAll(
+                () -> verify(channel).basicCancel(cancelledTag),
+                () -> verify(channel, times(3)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class)));
     }
 
     /**

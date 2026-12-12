@@ -41,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,17 +119,17 @@ class RabbitMqSourceWorkerRetiredConsumerDeliveriesTest {
 
             // When
             recovery.retire(consumerTag.get());
-            List<Boolean> unknownTags = new CopyOnWriteArrayList<>();
-            boolean noRetiredConsumerLeft = recovery.cancelRetired(channel, unknownTag -> {
-                unknownTags.add(unknownTag);
-                worker.consumerCancelled(channel, unknownTag);
+            AtomicInteger cancelsReported = new AtomicInteger();
+            boolean noRetiredConsumerLeft = recovery.cancelRetired(channel, () -> {
+                cancelsReported.incrementAndGet();
+                worker.consumerCancelled(channel);
             });
             handlingMayFinish.countDown();
             publish(PUBLISHED_AFTER_THE_CANCEL);
 
             // Then
             assertThat(noRetiredConsumerLeft).as("no retired consumer left after the cancel").isTrue();
-            assertThat(unknownTags).as("whether each cancel found no consumer for its tag").containsExactly(false);
+            assertThat(cancelsReported).as("forgotten consumers reported").hasValue(1);
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
                 assertThat(worker.isDrained()).as("worker was handed every delivery of the cancelled consumer").isTrue();
                 assertThat(worker.isIdle()).as("worker idle").isTrue();

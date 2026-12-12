@@ -66,7 +66,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -107,8 +106,9 @@ import static java.util.Objects.requireNonNull;
  * {@code consumer_timeout}, 30 minutes by default. That close stops this source and hands every unacknowledged delivery
  * back to the broker, which on a quorum queue counts toward the delivery limit too. On a quorum queue RabbitMQ 4.3
  * cancels the consumer instead and keeps the channel open. The broker puts the consumer's unacknowledged deliveries
- * back on the queue, and this source drops the ones it holds without offering them to the feed and registers a new
- * consumer on a later poll.
+ * back on the queue, and this source keeps offering the ones it holds to the feed. Once it has settled them it
+ * registers a new consumer, and the broker sends those messages again, so the feed can receive one of them twice,
+ * which at-least-once delivery allows.
  * <p>
  * <strong>{@link UnreadableLiveFilterException} is different, and permanent.</strong> It means the projection this
  * feed carries was registered with a {@code data} payload filter this feed has no {@link org.occurrent.filtermatching.DataFieldReader}
@@ -276,8 +276,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final RabbitMqAdmissionGate gate;
 
     private final Lock consumeLock = new ReentrantLock();
-    // Signalled at the end of every poll, which is where a broker cancel is resolved, see ackNow
-    private final Condition brokerCancelResolved = consumeLock.newCondition();
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
     private final RabbitMqConsumeChannelGuard channelGuard;
@@ -489,14 +487,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 if (!shouldConsume && tag != null) {
                     consumerRecovery.retire(tag);
                 }
-                // A cancel tells the worker which deliveries to wait for or drop, and a new consumer waits until the
+                // A cancel tells the worker which deliveries to wait for, and a new consumer waits until the
                 // worker has them all and has settled them, see RabbitMqSourceWorker#isDrained and #isIdle
                 try {
-                    consumerRecovery.cancelRetired(consumeChannel,
-                            unknownTag -> worker.consumerCancelled(consumeChannel, unknownTag));
-                    // Resumes under the lock handleCancel suspends under, so a broker cancel after cancelRetired keeps
-                    // the worker suspended
-                    if (consumerRecovery.resumeIfNoneRetired(worker::resume) && shouldConsume && consumerTag.get() == null
+                    consumerRecovery.cancelRetired(consumeChannel, () -> worker.consumerCancelled(consumeChannel));
+                    if (shouldConsume && consumerTag.get() == null
                             && consumeChannel.isOpen() && worker.isDrained() && worker.isIdle()) {
                         consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
                     }
@@ -508,7 +503,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     return;
                 }
             } finally {
-                brokerCancelResolved.signalAll();
                 consumeLock.unlock();
             }
         } catch (Throwable e) {
@@ -612,15 +606,14 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     // RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived consumer_timeout and requeues its deliveries
-    // on a channel that stays open, so another consumer can get them while this source still holds them. The cancel can
-    // also come from a channel a recovery replaced, so the worker waits until the poll's own cancel of the tag tells
-    // the two apart.
+    // on a channel that stays open. The worker still handles what that consumer handed over, and the broker delivers
+    // those messages again, a duplicate at-least-once delivery allows.
     //
     // Runs on a thread of the pool the client calls every consumer on the connection from, so it never waits for
     // consumeLock, which the poll holds across a basicConsume or basicCancel. The client keeps its record of a consumer
     // the broker cancelled, so the tag is retired for the poll's cancel to remove that record.
     private void handleCancel(String cancelledConsumerTag) {
-        consumerRecovery.brokerCancelled(cancelledConsumerTag, worker::suspend);
+        consumerRecovery.retireIfOwned(cancelledConsumerTag);
     }
 
     // A new intake for every consumer. The callbacks run on the client's shared consumer thread, so they only hand the
@@ -792,33 +785,22 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // threads never talk to consumeChannel at once. The listener runs after the lock is released. Returns whether the
     // acknowledgement was handed to the client, which close() fences on its deadline.
     private boolean ackNow(long deliveryTag) {
-        if (!ackIfOwned(deliveryTag)) {
+        if (!ackUnderLock(deliveryTag)) {
             return false;
         }
         listener.delivered();
         return true;
     }
 
-    // Takes consumeLock. After a broker cancel only the poll's cancel of the tag tells whether the broker put the
-    // delivery back on the queue, so this waits for that and acknowledges only a delivery the source still owns.
-    // Returns whether the acknowledgement was handed to the client.
-    private boolean ackIfOwned(long deliveryTag) {
+    // Takes consumeLock. Returns whether the acknowledgement was handed to the client.
+    private boolean ackUnderLock(long deliveryTag) {
         consumeLock.lock();
         try {
-            while (consumerRecovery.brokerCancelUnresolved()) {
-                if (permanentlyStopped || closeDeadlinePassed()) {
-                    return false;
-                }
-                brokerCancelResolved.await(pollInterval.toNanos(), TimeUnit.NANOSECONDS);
-            }
-            if (closeDeadlinePassed() || worker.attemptCancelledByBroker()) {
+            if (closeDeadlinePassed()) {
                 return false;
             }
             failureAction.ack(deliveryTag);
             return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
         } finally {
             consumeLock.unlock();
         }
@@ -843,7 +825,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             listener.retained();
             return false;
         }
-        if (!ackIfOwned(deliveryTag)) {
+        if (!ackUnderLock(deliveryTag)) {
             return false;
         }
         log.warn("Parked a copy of delivery tag {} on queue \"{}\" and sent the acknowledgement for the original.",
@@ -876,8 +858,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 .run(consumerRecovery::detach)
                 .run(this::cancelConsumerWhileStopping)
                 .run(this::closeChannelIgnoringFailure)
-                // Wakes an acknowledgement waiting for a broker cancel to be resolved, which now never is
-                .run(brokerCancelResolved::signalAll)
                 .run(consumeLock::unlock)
                 .run(scheduler::shutdown)
                 .finish();
@@ -975,10 +955,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 .run(consumerRecovery::detach)
                 // Each step under consumeLock is skipped once closeTimeout has run out, since the worker can hold that
                 // lock while a park waits for its confirm. Closing the channel cancels the consumer and requeues the rest.
-                .run(() -> underLockBefore(deadline, () -> {
-                    cancelConsumerOnClose();
-                    brokerCancelResolved.signalAll();
-                }))
+                .run(() -> underLockBefore(deadline, this::cancelConsumerOnClose))
                 .run(() -> workerFinished[0] = worker.stop(remainingUntil(deadline)))
                 .run(() -> {
                     if (!workerFinished[0] || worker.isWorkerThread()) {
