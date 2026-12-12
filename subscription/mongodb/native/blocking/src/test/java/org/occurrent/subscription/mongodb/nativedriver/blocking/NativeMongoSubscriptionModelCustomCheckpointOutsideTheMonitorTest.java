@@ -20,6 +20,8 @@ import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
 import org.bson.codecs.configuration.CodecRegistry;
@@ -31,8 +33,11 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.mongodb.nativedriver.EventStoreConfig;
+import org.occurrent.eventstore.mongodb.nativedriver.MongoEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
@@ -47,7 +52,10 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -55,6 +63,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
@@ -63,6 +72,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -405,6 +415,128 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         assertThat(thrown).as("what the call threw").isExactlyInstanceOf(DuplicateSubscriptionIdException.class);
     }
 
+    @Test
+    void a_resume_that_started_while_the_subscribe_paused_hands_its_task_to_the_executor_keeps_running_when_the_executor_rejects_that_task() throws InterruptedException {
+        // Given a model on an executor that holds the next hand-off until the test lets it go, and then rejects it
+        HandOffGate gate = new HandOffGate(true);
+        String eventCollection = "events-" + UUID.randomUUID();
+        NativeMongoSubscriptionModel model = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, gate.pool);
+        ActionThatRecordsItsThread action = new ActionThatRecordsItsThread();
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            gate.holdTheNextHandOff();
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribePaused(SUBSCRIPTION_ID, null, StartAt.now(), action), callers);
+            assertThat(gate.handOffHeld.await(10, TimeUnit.SECONDS)).as("the subscribe paused handed its task to the executor").isTrue();
+
+            // When the subscription is resumed and starts, and the executor then rejects the task of the subscribe paused
+            Subscription resumed = model.resumeSubscription(SUBSCRIPTION_ID);
+            assertThat(resumed.waitUntilStarted(Duration.ofSeconds(10))).as("the resumed subscription started").isTrue();
+            gate.letTheHandOffGo.countDown();
+
+            // Then the subscribe paused throws, and the resumed subscription keeps running and gets an event written afterwards
+            assertThat(subscribing).as("the subscribe paused whose task the executor rejected").failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(RejectedExecutionException.class);
+            assertThat(model.subscriptionIds()).as("the subscription ids once the executor rejected the task of the subscribe paused").contains(SUBSCRIPTION_ID);
+            assertThat(model.isRunning(SUBSCRIPTION_ID)).as("whether the resumed subscription runs once the executor rejected the task of the subscribe paused").isTrue();
+            writeAnEventTo(eventCollection);
+            assertThat(action.delivered.await(10, TimeUnit.SECONDS)).as("the resumed subscription got the event written after the rejection").isTrue();
+        } finally {
+            gate.letTheHandOffGo.countDown();
+            callers.shutdownNow();
+            model.shutdown();
+            gate.pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_subscribe_whose_hand_off_to_a_caller_runs_executor_comes_after_a_shutdown_throws_illegal_state() throws InterruptedException {
+        // Given a model on an executor that runs a task it has no thread for on the calling thread, drops one once it is shut down, and holds the next hand-off until the test lets it go
+        HandOffGate gate = new HandOffGate(false);
+        NativeMongoSubscriptionModel model = modelOn(gate.pool);
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            gate.holdTheNextHandOff();
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> {
+            }), callers);
+            assertThat(gate.handOffHeld.await(10, TimeUnit.SECONDS)).as("the subscribe registered and handed its task to the executor").isTrue();
+
+            // When the model shuts down, which shuts the executor down, before the held hand-off reaches the executor
+            assertThat(CompletableFuture.runAsync(model::shutdown, callers)).as("shutdown() returns while the hand-off is held").succeedsWithin(Duration.ofSeconds(10));
+            assertThat(gate.pool.isShutdown()).as("whether the executor is shut down").isTrue();
+            gate.letTheHandOffGo.countDown();
+
+            // Then the subscribe throws, since the executor dropped its task
+            assertThat(subscribing).as("the subscribe whose task the shut down executor dropped").failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isExactlyInstanceOf(IllegalStateException.class);
+        } finally {
+            gate.letTheHandOffGo.countDown();
+            callers.shutdownNow();
+            model.shutdown();
+            gate.pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_pause_returns_while_a_resume_runs_the_change_stream_on_the_resuming_thread_because_the_executor_is_full() throws InterruptedException {
+        callReturnsWhileTheChangeStreamRuns(false, true, model -> model.resumeSubscription(SUBSCRIPTION_ID), model -> model.pauseSubscription(SUBSCRIPTION_ID), "pauseSubscription(..)");
+    }
+
+    @Test
+    void a_cancel_returns_while_a_start_hands_a_resumed_subscription_to_the_full_executor_from_a_thread_of_its_own() throws InterruptedException {
+        callReturnsWhileTheChangeStreamRuns(true, false, model -> model.start(true), model -> model.cancelSubscription(SUBSCRIPTION_ID), "cancelSubscription(..)");
+    }
+
+    // The resumed change stream runs until the call from another thread pauses or cancels it, on the resuming thread when it is a plain resume and on a thread of its own when start(true) resumes it under the monitor
+    private void callReturnsWhileTheChangeStreamRuns(boolean stopFirst, boolean onTheResumingThread, Consumer<NativeMongoSubscriptionModel> resume, Consumer<NativeMongoSubscriptionModel> call, String callName) throws InterruptedException {
+        // Given a model on an executor whose only thread is busy and that runs a task it has no thread for on the calling thread, and a subscription held paused with an event written after it
+        SaturatedCallerRunsExecutor saturated = new SaturatedCallerRunsExecutor();
+        MongoClient subscriberClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl("customcheckpoint"));
+        String eventCollection = "events-" + UUID.randomUUID();
+        NativeMongoSubscriptionModel model = new NativeMongoSubscriptionModel(subscriberClient.getDatabase(database.getName()), eventCollection, TimeRepresentation.RFC_3339_STRING, saturated.pool,
+                NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.none()));
+        ActionThatRecordsItsThread action = new ActionThatRecordsItsThread();
+        ExecutorService resuming = Executors.newSingleThreadExecutor();
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            saturated.occupyTheOnlyThread();
+            model.subscribePaused(SUBSCRIPTION_ID, null, StartAt.now(), action);
+            if (stopFirst) {
+                model.stop();
+            }
+            writeAnEventTo(eventCollection);
+
+            // When the subscription is resumed on a thread of its own, and the full executor runs the change stream on the resuming thread or, for start(true), on the thread the resume was handed to
+            AtomicReference<Thread> resumingThread = new AtomicReference<>();
+            CompletableFuture<Void> resumed = CompletableFuture.runAsync(() -> {
+                resumingThread.set(Thread.currentThread());
+                resume.accept(model);
+            }, resuming);
+            assertThat(action.delivered.await(10, TimeUnit.SECONDS)).as("the resumed change stream delivered the event").isTrue();
+            if (onTheResumingThread) {
+                assertThat(action.thread.get()).as("the thread the resumed change stream delivered the event on").isSameAs(resumingThread.get());
+            } else {
+                assertThat(action.thread.get()).as("the thread the resumed change stream delivered the event on, which is not the thread holding the monitor").isNotSameAs(resumingThread.get());
+            }
+
+            // Then the call on another thread returns while that change stream runs, and the resume returns once the call has closed it or, for start(true), once it has handed the resume over
+            assertThat(CompletableFuture.runAsync(() -> call.accept(model), callers)).as(callName + " returns while the resumed change stream runs").succeedsWithin(Duration.ofSeconds(5));
+            assertThat(resumed).as("the resume returns").succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            // Ends a change stream still running on the resuming thread, since the model gives up on the first failure
+            subscriberClient.close();
+            saturated.busyTask.countDown();
+            resuming.shutdownNow();
+            callers.shutdownNow();
+            model.shutdown();
+            saturated.pool.shutdownNow();
+        }
+    }
+
+    private void writeAnEventTo(String eventCollection) {
+        MongoEventStore eventStore = new MongoEventStore(mongoClient, database, database.getCollection(eventCollection), new EventStoreConfig(TimeRepresentation.RFC_3339_STRING));
+        CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("Something")
+                .withDataContentType("application/json").withData("{}".getBytes(StandardCharsets.UTF_8)).build();
+        eventStore.write("stream-" + UUID.randomUUID(), List.of(event));
+    }
+
     private NativeMongoSubscriptionModel modelOn(ExecutorService modelExecutor) {
         return new NativeMongoSubscriptionModel(database, "events-" + UUID.randomUUID(), TimeRepresentation.RFC_3339_STRING, modelExecutor);
     }
@@ -556,6 +688,51 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
                 }
             }
             return "custom-position";
+        }
+    }
+
+    // A pool with a thread for every task and CallerRunsPolicy, which drops a task once the pool is shut down. The next task handed to it after holdTheNextHandOff()
+    // is held before it reaches the pool until the test lets it go, and is then rejected or handed on.
+    private static final class HandOffGate {
+        final CountDownLatch handOffHeld = new CountDownLatch(1);
+        final CountDownLatch letTheHandOffGo = new CountDownLatch(1);
+        private final AtomicBoolean holdsTheNextHandOff = new AtomicBoolean();
+        final ThreadPoolExecutor pool;
+
+        HandOffGate(boolean rejectsTheHeldHandOff) {
+            pool = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS, new SynchronousQueue<>(), new ThreadPoolExecutor.CallerRunsPolicy()) {
+                @Override
+                public void execute(Runnable task) {
+                    if (holdsTheNextHandOff.compareAndSet(true, false)) {
+                        handOffHeld.countDown();
+                        try {
+                            letTheHandOffGo.await(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        if (rejectsTheHeldHandOff) {
+                            throw new RejectedExecutionException("Rejected by the test");
+                        }
+                    }
+                    super.execute(task);
+                }
+            };
+        }
+
+        void holdTheNextHandOff() {
+            holdsTheNextHandOff.set(true);
+        }
+    }
+
+    // Records the thread it gets its first event on
+    private static final class ActionThatRecordsItsThread implements Consumer<CloudEvent> {
+        final CountDownLatch delivered = new CountDownLatch(1);
+        final AtomicReference<Thread> thread = new AtomicReference<>();
+
+        @Override
+        public void accept(CloudEvent cloudEvent) {
+            thread.compareAndSet(null, Thread.currentThread());
+            delivered.countDown();
         }
     }
 

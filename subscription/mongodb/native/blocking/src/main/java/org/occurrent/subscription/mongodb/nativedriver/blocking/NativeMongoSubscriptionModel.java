@@ -77,7 +77,10 @@ import static java.util.Objects.requireNonNull;
  * {@code subscribe(id, ..)} can run first, so the subscription is registered after the cancel returned. A delayed
  * {@code resumeSubscription(id, startAt)} applies to whichever subscription holds the id when it takes the monitor.
  * {@code ManualStartSubscriptionModel} handles the cancel case, by cancelling a subscription that registered after its own
- * {@code cancelSubscription(id)}.
+ * {@code cancelSubscription(id)}. A subscribe and a resume hand the change stream to the
+ * executor once they have let go of the monitor, so an executor that runs it on the calling thread when it is full
+ * doesn't run it under the monitor. {@code start(true)} holds the monitor while it resumes, so it hands each resumed
+ * change stream to the executor from a thread of its own.
  */
 @NullMarked
 public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {
@@ -592,7 +595,7 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * @see #resumeSubscription(String, StartAt)
      */
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId) {
+    public Subscription resumeSubscription(String subscriptionId) {
         return subscriptions.resumeSubscription(subscriptionId, null);
     }
 

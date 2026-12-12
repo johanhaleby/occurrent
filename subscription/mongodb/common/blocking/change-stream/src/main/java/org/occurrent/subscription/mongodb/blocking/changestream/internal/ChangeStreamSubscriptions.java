@@ -66,6 +66,8 @@ import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -101,8 +103,11 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * {@link #ChangeStreamSubscriptions the constructor} is given, except {@link #subscribe}, {@link #resumeSubscription(String, StartAt)},
  * {@link #start(boolean)}, {@link #stop()} and {@link #shutdown()}, which take it themselves. The first two read the
  * string of a custom checkpoint, which is application code, before they take it. {@link #subscribe} also builds the
- * pipeline before it takes it and hands the run to the executor once it has let go of it, since an executor that runs
- * a task on the calling thread when it is full would run the task under it. The threads that read the change streams take it only when a history
+ * pipeline before it takes it. Both hand a run to the executor once they have let go of it, since an executor that runs
+ * a task on the calling thread when it is full would run the task under it, and the model's own
+ * {@code resumeSubscription(String)} takes no monitor for the same reason. {@link #start(boolean)} holds it while it
+ * resumes, so it hands each resumed run to the executor from a thread of its own, and the executor's code runs
+ * without the monitor there too. The threads that read the change streams take it only when a history
  * is lost and when a restart or a resume at the present gets no position, to see whether the run still holds the
  * subscription and to pause one a listener takes over or one held without a position, and wait for no action while
  * they hold it. Nothing waits for an action to return, or for the executor to shut down, while it holds the monitor
@@ -202,6 +207,9 @@ public final class ChangeStreamSubscriptions {
     // Set by stop() while it pauses every subscription, so it waits for their running actions together once it has let
     // go of the model's monitor. Read and written under that monitor
     private @Nullable Map<String, InternalSubscription> pausedByAStop;
+    // Set by start(true) while it resumes every paused subscription, so it throws what their hand-offs to the executor
+    // throw once it has let go of the model's monitor. Read and written under that monitor
+    private @Nullable List<CompletableFuture<Void>> resumedByAStart;
 
     private static final Duration WAIT_FOR_A_RUNNING_ACTION = Duration.ofSeconds(1);
     // How often a resume the executor rejected is handed to it again. It warns on every fifth rejection, which is every
@@ -265,6 +273,9 @@ public final class ChangeStreamSubscriptions {
         // Built here so a filter the model cannot apply is refused to the caller, not on the executor thread
         List<Bson> changeStreamPipeline = pipeline.get();
         ReadPosition position = read(startAt);
+        // Asks the caller's executor, so it happens outside the monitor. An executor shut down after this refuses the
+        // hand-off below instead
+        boolean executorIsShutDown = model.executorIsShutDown();
 
         @Nullable InternalSubscription registered;
         boolean opens;
@@ -275,7 +286,7 @@ public final class ChangeStreamSubscriptions {
             if (position.refusal() != null) {
                 throw position.refusal();
             }
-            if (shutdown || model.executorIsShutDown()) {
+            if (shutdown || executorIsShutDown) {
                 throw new IllegalStateException(EXECUTOR_IS_SHUT_DOWN);
             }
             opens = running && !holdPaused;
@@ -329,25 +340,40 @@ public final class ChangeStreamSubscriptions {
     // After the registration, so refuseStart(..) on the executor thread finds the run it removes, and without the
     // monitor. A pause, a stop, a cancel or a shutdown before the executor runs the task closes the run, as it closes a
     // run the executor has queued, and a subscribe with the same id is refused as a duplicate. A rejection, or a failure
-    // the task throws when the executor runs it on this thread, cancels whichever run of this subscription holds the id
-    // by then, so a run a resume started meanwhile doesn't wait for a present nobody asks for. A rejection after a
-    // shutdown throws what the shutdown check throws
+    // the task throws when the executor runs it on this thread, cancels the run this call registered while it still
+    // holds the id. A run a resume started meanwhile is left running, and asks for the present itself when it needs it.
+    // A rejection after a shutdown throws what the shutdown check throws
     private void handToTheExecutor(String subscriptionId, InternalSubscription registered, Runnable task) {
         try {
-            model.execute(task);
+            execute(task);
         } catch (RuntimeException e) {
+            boolean executorIsShutDown = model.executorIsShutDown();
             synchronized (monitor) {
                 Held current = held.get(subscriptionId);
-                if (current != null && current.run().firstStart == registered.firstStart) {
-                    held.remove(subscriptionId);
-                    current.run().cancel();
-                    current.run().firstStart.cancelled(subscriptionId);
+                if (current != null && current.run() == registered && held.remove(subscriptionId, current)) {
+                    registered.cancel();
+                    registered.firstStart.cancelled(subscriptionId);
                 }
-                if (shutdown || model.executorIsShutDown()) {
+                if (shutdown || executorIsShutDown) {
                     throw new IllegalStateException(EXECUTOR_IS_SHUT_DOWN, e);
                 }
             }
             throw e;
+        }
+    }
+
+    // Throws a RejectedExecutionException for a task the executor dropped without throwing, as a ThreadPoolExecutor
+    // with CallerRunsPolicy drops one once it is shut down. Whichever of this check and the task comes first decides,
+    // so a task this refuses never runs later
+    private void execute(Runnable task) {
+        AtomicBoolean decided = new AtomicBoolean();
+        model.execute(() -> {
+            if (decided.compareAndSet(false, true)) {
+                task.run();
+            }
+        });
+        if ((shutdown || model.executorIsShutDown()) && decided.compareAndSet(false, true)) {
+            throw new RejectedExecutionException("The executor dropped the task, since it or the subscription model is shut down");
         }
     }
 
@@ -1200,34 +1226,54 @@ public final class ChangeStreamSubscriptions {
     public void start(boolean resumeSubscriptionsAutomatically) {
         Map<String, ResumedByStart> resumed = new LinkedHashMap<>();
         List<RuntimeException> failures = new ArrayList<>();
+        List<CompletableFuture<Void>> handOffs = List.of();
         synchronized (monitor) {
             if (shutdown) {
                 return;
             }
             running = true;
             if (resumeSubscriptionsAutomatically) {
-                // A copy of the ids for the same reason as in stop(), since resumeSubscription changes each one from
-                // paused to running as it goes
-                for (String subscriptionId : idsThatAre(true)) {
-                    // An override may already have resumed or cancelled this subscription while resuming an earlier one
-                    if (pausedRun(subscriptionId) == null) {
-                        continue;
-                    }
-                    try {
-                        Subscription subscription = model.resumeSubscription(subscriptionId);
-                        // Only the executor thread writes to this map without the monitor, and it only removes a run
-                        // that lost its history or was refused. A run held without a position is changed to paused
-                        // under the monitor. So this is the run the resume started, or nothing to wait for. A refused or
-                        // held run has recorded its failure by the time it's no longer running, which the handle throws
-                        InternalSubscription run = runningRun(subscriptionId);
-                        if (run != null) {
-                            resumed.put(subscriptionId, new ResumedByStart(subscription, run));
-                        } else {
-                            subscription.waitUntilStarted(Duration.ZERO);
+                resumedByAStart = new ArrayList<>();
+                try {
+                    // A copy of the ids for the same reason as in stop(), since resumeSubscription changes each one
+                    // from paused to running as it goes
+                    for (String subscriptionId : idsThatAre(true)) {
+                        // An override may already have resumed or cancelled this subscription while resuming an earlier one
+                        if (pausedRun(subscriptionId) == null) {
+                            continue;
                         }
-                    } catch (RuntimeException e) {
-                        failures.add(e);
+                        try {
+                            Subscription subscription = model.resumeSubscription(subscriptionId);
+                            // Only the executor thread writes to this map without the monitor, and it only removes a
+                            // run that lost its history or was refused. A run held without a position is changed to
+                            // paused under the monitor. So this is the run the resume started, or nothing to wait for.
+                            // A refused or held run has recorded its failure by the time it's no longer running, which
+                            // the handle throws
+                            InternalSubscription run = runningRun(subscriptionId);
+                            if (run != null) {
+                                resumed.put(subscriptionId, new ResumedByStart(subscription, run));
+                            } else {
+                                subscription.waitUntilStarted(Duration.ZERO);
+                            }
+                        } catch (RuntimeException e) {
+                            failures.add(e);
+                        }
                     }
+                } finally {
+                    handOffs = resumedByAStart;
+                    resumedByAStart = null;
+                }
+            }
+        }
+        // Each completes once the executor has taken the run or the hand-off has failed, so it doesn't wait for a
+        // change stream that a full executor runs on the thread of the hand-off. A shutdown after start let go of the
+        // monitor fails the hand-offs it comes before, and that isn't thrown, as the wait below doesn't throw it either
+        for (CompletableFuture<Void> handOff : handOffs) {
+            try {
+                handOff.join();
+            } catch (CompletionException e) {
+                if (!shutdown) {
+                    failures.add(e.getCause() instanceof RuntimeException failure ? failure : e);
                 }
             }
         }
@@ -1359,12 +1405,19 @@ public final class ChangeStreamSubscriptions {
         // taken and the code under it reads nothing from the checkpoint
         Checkpoint unreadable = repositionTo == null ? null : notAChangeStreamPosition(repositionTo);
         String unreadableAsString = unreadable == null ? null : unreadable.asString();
+        Resumed resumed;
         synchronized (monitor) {
-            return resumeHoldingTheMonitor(subscriptionId, repositionTo, unreadableAsString);
+            resumed = resumeHoldingTheMonitor(subscriptionId, repositionTo, unreadableAsString);
         }
+        handToTheExecutor(resumed);
+        return resumed.subscription();
     }
 
-    private Subscription resumeHoldingTheMonitor(String subscriptionId, @Nullable StartAt repositionTo, @Nullable String unreadableAsString) {
+    // A resumed run and the paused run it replaced, which holds the id again when the executor refuses the resumed one
+    private record Resumed(String subscriptionId, InternalSubscription run, InternalSubscription paused, Subscription subscription) {
+    }
+
+    private Resumed resumeHoldingTheMonitor(String subscriptionId, @Nullable StartAt repositionTo, @Nullable String unreadableAsString) {
         if (shutdown) {
             throw model.refusalWhenShutDown(subscriptionId);
         }
@@ -1385,21 +1438,62 @@ public final class ChangeStreamSubscriptions {
         InternalSubscription resumed = internalSubscription.replacedBy(reposition);
         // One write replaces the paused run with the resumed one, so the subscription is paused or running at every moment
         held.put(subscriptionId, Held.running(resumed));
+        return new Resumed(subscriptionId, resumed, internalSubscription, model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed)));
+    }
+
+    // After resumeSubscription has let go of the monitor. start(true), and an override of the model's own
+    // resumeSubscription(String) that takes the monitor, still hold it here, so the hand-off runs on a thread of its
+    // own. An override may wait under the monitor for the run to start, so the hand-off can't wait until start(true)
+    // has let go of it. start(true) throws what that hand-off throws once it has let go of the monitor, and a hand-off
+    // under a monitor taken by anyone else logs it
+    private void handToTheExecutor(Resumed resumed) {
+        if (!Thread.holdsLock(monitor)) {
+            handToTheExecutor(resumed, new CompletableFuture<>());
+            return;
+        }
+        CompletableFuture<Void> handedOver = new CompletableFuture<>();
+        boolean startThrowsTheFailure = resumedByAStart != null;
+        if (startThrowsTheFailure) {
+            resumedByAStart.add(handedOver);
+        }
+        Thread.ofVirtual().name("occurrent-resume-" + resumed.subscriptionId()).start(() -> {
+            try {
+                handToTheExecutor(resumed, handedOver);
+            } catch (RuntimeException e) {
+                handedOver.completeExceptionally(e);
+                if (!startThrowsTheFailure) {
+                    log.warn("Could not hand resumed subscription {} to the executor.", resumed.subscriptionId(), e);
+                }
+            }
+        });
+    }
+
+    // Completes handedOver once the task has started or the executor has taken it. A pause, a cancel or a shutdown
+    // before the executor runs the task closes the run. A failed hand-off gives the id back to the paused run only while
+    // the resumed run still holds it, so a later resume of the same id keeps its run
+    private void handToTheExecutor(Resumed resumed, CompletableFuture<Void> handedOver) {
+        String subscriptionId = resumed.subscriptionId();
         try {
-            model.execute(() -> runUntilStopped(subscriptionId, resumed));
+            execute(() -> {
+                handedOver.complete(null);
+                runUntilStopped(subscriptionId, resumed.run());
+            });
+            handedOver.complete(null);
         } catch (RejectedExecutionException e) {
+            if (shutdown) {
+                throw model.refusalWhenShutDown(subscriptionId);
+            }
             if (model.executorIsShutDown()) {
-                pausedAgain(subscriptionId, internalSubscription);
+                pausedAgain(resumed);
                 throw e;
             }
             log.warn("The executor has no thread for resumed subscription {}, so it is handed to the executor again until it takes it. The subscription counts as running meanwhile.", subscriptionId, e);
-            Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed));
+            Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed.run()));
+            handedOver.complete(null);
         } catch (RuntimeException e) {
-            pausedAgain(subscriptionId, internalSubscription);
+            pausedAgain(resumed);
             throw e;
         }
-
-        return model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed));
     }
 
     // Replaces the position the subscription has read to with repositionTo, or keeps it when repositionTo is a
@@ -1448,9 +1542,11 @@ public final class ChangeStreamSubscriptions {
                 subscriptionId, unreadable);
     }
 
-    // Replaces the resumed run in one write. The executor never took the resumed run, so nothing else removed it
-    private void pausedAgain(String subscriptionId, InternalSubscription paused) {
-        held.put(subscriptionId, Held.paused(paused));
+    // Replaces the resumed run in one write, and only while it still holds the id running
+    private void pausedAgain(Resumed resumed) {
+        synchronized (monitor) {
+            held.replace(resumed.subscriptionId(), Held.running(resumed.run()), Held.paused(resumed.paused()));
+        }
     }
 
     // With a backoff, until the executor takes the run, a pause or a cancel closes it, or the model or the executor
@@ -1466,7 +1562,7 @@ public final class ChangeStreamSubscriptions {
                 }
             }).execute(() -> {
                 if (!resumed.isIntentionallyClosed() && !shutdown) {
-                    model.execute(() -> runUntilStopped(subscriptionId, resumed));
+                    execute(() -> runUntilStopped(subscriptionId, resumed));
                     taken.set(true);
                 }
             }, e -> e instanceof RejectedExecutionException && !resumed.isIntentionallyClosed() && !shutdown && !model.executorIsShutDown());
