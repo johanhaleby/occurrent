@@ -1212,7 +1212,7 @@ class BlockingHandoverTest {
     // A waiting accept(..) parks in Object.wait()
     private static void awaitWaiting(Thread thread) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (thread.getState() != Thread.State.WAITING) {
+        while (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
             if (!thread.isAlive()) {
                 fail(thread.getName() + " ended without waiting");
             }
@@ -1692,8 +1692,8 @@ class BlockingHandoverTest {
 
     /**
      * Two catch-ups with nothing to replay never drain at the same time. The second waits for the drain running, then
-     * drains itself, and a replay waits for both, so the first to finish does not release it into a view the second is
-     * still draining into.
+     * drains itself, and a replay waits for every drain, so the first to finish does not release it into a view the
+     * second is still draining into. Once the first ends, either the second or the replay can take the lock first.
      */
     @Test
     void a_replay_waits_for_every_live_transition_running_rather_than_the_first_to_finish() throws Exception {
@@ -1707,6 +1707,7 @@ class BlockingHandoverTest {
                 log::add, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
         AtomicInteger draining = new AtomicInteger();
         AtomicInteger mostDrainingAtOnce = new AtomicInteger();
+        AtomicInteger secondDrains = new AtomicInteger();
         FakeSource first = source(List.of(), true);
         first.onHistoryDone = () -> {
             mostDrainingAtOnce.accumulateAndGet(draining.incrementAndGet(), Math::max);
@@ -1717,13 +1718,18 @@ class BlockingHandoverTest {
         FakeSource second = source(List.of(), true);
         second.onHistoryDone = () -> {
             mostDrainingAtOnce.accumulateAndGet(draining.incrementAndGet(), Math::max);
+            secondDrains.incrementAndGet();
             secondReached.countDown();
             awaitLatch(releaseSecond);
             draining.decrementAndGet();
         };
         CountDownLatch replayCompleted = new CountDownLatch(1);
         FakeSource replaying = source(List.of("R1"), false);
-        replaying.onReplayStarted = replayStarted::countDown;
+        AtomicInteger drainingWhenReplayStarted = new AtomicInteger(-1);
+        replaying.onReplayStarted = () -> {
+            drainingWhenReplayStarted.set(draining.get());
+            replayStarted.countDown();
+        };
         replaying.onReplayCompleted = replayCompleted::countDown;
         ExecutorService threads = Executors.newFixedThreadPool(3);
         try {
@@ -1732,20 +1738,28 @@ class BlockingHandoverTest {
             Future<Boolean> secondCatchUp = threads.submit(() -> handover.catchUp(second));
             assertThat(reachedWithin(secondReached, 300)).as("the second transition drains next to the first").isFalse();
             threads.submit(() -> handover.catchUp(replaying));
-            assertThat(reachedWithin(replayStarted, 300)).isFalse();
+            assertThat(reachedWithin(replayStarted, 300)).as("the replay started next to the first transition").isFalse();
 
             releaseFirst.countDown();
 
-            assertThat(secondReached.await(5, TimeUnit.SECONDS)).as("the second transition drains once the first has").isTrue();
-            assertThat(reachedWithin(replayStarted, 300))
-                    .as("the second transition is still delivering").isFalse();
-
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (secondReached.getCount() != 0 && replayStarted.getCount() != 0) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("neither the second transition nor the replay started within 5 seconds");
+                }
+                Thread.onSpinWait();
+            }
+            if (secondReached.getCount() == 0) {
+                assertThat(reachedWithin(replayStarted, 300)).as("the replay started while the second transition drains").isFalse();
+            }
             releaseSecond.countDown();
 
-            assertThat(secondCatchUp.get(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(replayStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(replayCompleted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(secondCatchUp.get(5, TimeUnit.SECONDS)).as("what the second transition returned").isTrue();
+            assertThat(replayStarted.await(5, TimeUnit.SECONDS)).as("replay started").isTrue();
+            assertThat(replayCompleted.await(5, TimeUnit.SECONDS)).as("replay completed").isTrue();
+            assertThat(drainingWhenReplayStarted).as("drains running when the replay started").hasValue(0);
             assertThat(mostDrainingAtOnce).as("drains running at once").hasValue(1);
+            assertThat(secondDrains).as("drains the second transition ran").hasValue(1);
             assertThat(log).containsExactly("R1");
         } finally {
             threads.shutdownNow();
@@ -3837,7 +3851,7 @@ class BlockingHandoverTest {
 
     private static void awaitWaiting(Thread thread, AtomicBoolean ready) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (!(ready.get() && thread.getState() == Thread.State.WAITING)) {
+        while (!(ready.get() && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING))) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError(thread.getName() + " did not start waiting");
             }

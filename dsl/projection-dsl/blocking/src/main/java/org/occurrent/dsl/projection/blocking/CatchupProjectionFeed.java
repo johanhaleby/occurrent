@@ -363,6 +363,11 @@ public final class CatchupProjectionFeed<E> {
         return handover.refusesPermanently();
     }
 
+    // The failure refusesPermanently() answers true for, null while it answers false
+    @Nullable Throwable permanentFailure() {
+        return handover.permanentFailure();
+    }
+
     /**
      * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
      * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
@@ -414,9 +419,9 @@ public final class CatchupProjectionFeed<E> {
      * finds its marker written, the call throws an {@link IllegalStateException}, replays nothing and leaves the thread
      * interrupted. When {@link #stopCatchUp()} was called after the call was made, it returns instead. A
      * {@link #stopCatchUp()} made during that wait ends it too, while the event being applied is still being applied, and
-     * the call returns without a replay. A feed that was live then delivers what it held meanwhile and goes live again,
-     * unless it holds an event that the delivery still running is applying, and then it holds it for the next
-     * {@code catchUp()} or {@link #goLive()}.
+     * the call returns without a replay and without applying anything. A feed that was live then delivers what it held
+     * meanwhile and goes live again once the event being applied is applied, on the thread that applied it, so it never
+     * ends stopped. When nothing is being applied any more by the time the call returns, the call delivers it itself.
      * <p>
      * A catch-up whose failure reaches this feed on an interrupted thread throws that failure but is not recorded as a
      * failed catch-up, since a store client can fail its reads once the thread is interrupted, the MongoDB driver
@@ -670,13 +675,14 @@ public final class CatchupProjectionFeed<E> {
         handover.goLive();
     }
 
-    // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted. Stops the way
+    // Package-private: DomainEventFeed passes whether its registration is still wanted, and the stops counted when a
+    // caller accepted this go-live on another thread, null to count them here, see CatchUpWanted. Stops the way
     // catchUp(BooleanSupplier, Long) does, so a stop made after the count is taken ends the drain of what this feed
     // holds before its next delivery. A direct goLive() call drains the rest through such a stop.
     // Answers whether this call drained what the feed held and went live, as catchUp(BooleanSupplier, Long) does.
     // The feed can be live without it, since another call made it live, so isReadyForLiveDelivery() cannot tell
-    boolean goLive(BooleanSupplier stillWanted) {
-        long stopsWhenAsked = stops.get();
+    boolean goLive(BooleanSupplier stillWanted, @Nullable Long stopsCounted) {
+        long stopsWhenAsked = stopsCounted != null ? stopsCounted : stops.get();
         // Asked after the count is taken, for the reason catchUp(BooleanSupplier, Long) gives
         if (!stillWanted.getAsBoolean() || stops.get() != stopsWhenAsked) {
             return false;

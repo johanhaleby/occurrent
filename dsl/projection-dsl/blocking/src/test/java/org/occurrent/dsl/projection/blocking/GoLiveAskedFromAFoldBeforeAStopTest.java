@@ -68,7 +68,7 @@ class GoLiveAskedFromAFoldBeforeAStopTest {
         AtomicReference<Boolean> asked = new AtomicReference<>();
         CatchupProjectionFeed<Counted> a = CatchupProjectionFeed.create("A", event -> {
             if (event.eventId().equals("trigger")) {
-                asked.set(b.goLive(() -> true));
+                asked.set(b.goLive(() -> true, null));
                 stopsOfB.incrementAndGet();
             }
         }, Filter.all(), store, converter, Counted::eventId, null);

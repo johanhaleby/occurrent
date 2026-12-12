@@ -1651,7 +1651,7 @@ class CatchupProjectionFeedTest {
         Thread thread = new Thread(calling, threadName);
         thread.start();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (thread.getState() != Thread.State.WAITING) {
+        while (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
             if (!thread.isAlive()) {
                 fail(what + " ended without waiting");
             }

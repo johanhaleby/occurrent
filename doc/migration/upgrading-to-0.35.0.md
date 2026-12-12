@@ -275,6 +275,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up a stop ends doesn't go live for a call waiting behind it](#a-blocking-catch-up-a-stop-ends-doesnt-go-live-for-a-call-waiting-behind-it).
   A replay that `stopCatchUp()` ends while a `goLive()` or `catchUp()` waits behind it no longer delivers the held
   events and goes live, where 0.34.0 did. Compiles unchanged.
+- [`PushCatchupStatus` reports a domain feed projection as live only while its feed is live](#pushcatchupstatus-reports-a-domain-feed-projection-as-live-only-while-its-feed-is-live).
+  A `@Projection` on a blocking `DomainEventFeed` that 0.34.0 kept reporting as `Live` once its catch-up returned is
+  reported `NotStarted` or `Failed` while its feed isn't live. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -5456,6 +5459,12 @@ held event to the projection, since that delivery waits for the lock. Release th
 call from another thread without waiting for it while you hold the lock. A call from the projection, view or handler of
 another blocking feed or catch-up subscription doesn't wait for that delivery, as in 0.34.0.
 
+The `eventId` function of a `CatchupProjectionFeed` or `DomainEventFeed`, and the one a `CatchupThenPushSubscriptionModel`
+keys its events by, runs on the thread that feeds the event, each time an event is fed, and never while the feed holds
+its lock. In 0.34.0 it ran while the feed held its lock, or on the thread that delivered what the feed held. So it can
+run on several threads at once and while the view applies another event. A function that reads the view or other
+state shared with it has to read only the event instead.
+
 ## A full live buffer fails a blocking catch-up push subscription
 
 A blocking `CatchupThenPushSubscriptionModel` over an event store that pushes its writes to it, such as the in-memory
@@ -6087,10 +6096,13 @@ afterwards or reads `PushCatchupStatus` after the stop.
   of, before it delivers that copy. When a `stopCatchUp()` or an interrupt ends that wait, the copy stays held and the
   feed stays off live.
 - A `catchUp()` that waits for a live delivery still running returns when `stopCatchUp()` is called, while that
-  delivery runs, and a feed that was live goes live again. In 0.34.0 it waited until the delivery ended.
-- `PushCatchupStatus` records `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before
-  the feed is live. 0.34.0 recorded `Live`. Once a later `catchUpAll()`, `catchUp(id)` or `goLive(id)` takes the feed
-  live, whoever makes the call, it reports `Live`.
+  delivery runs, and applies nothing to the view. A feed that was live goes live again once that delivery ends, and
+  the thread that ran the delivery delivers what the feed held meanwhile. In 0.34.0 the `catchUp()` waited until the
+  delivery ended.
+- `PushCatchupStatus` reports `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before
+  the feed is live. 0.34.0 reported `Live`. Once a later `catchUpAll()`, `catchUp(id)` or `goLive(id)` takes the feed
+  live, whoever makes the call, it reports `Live`. See
+  [`PushCatchupStatus` reports a domain feed projection as live only while its feed is live](#pushcatchupstatus-reports-a-domain-feed-projection-as-live-only-while-its-feed-is-live).
 
 While the feed is off live, `acceptOrDefer(..)` answers `DEFERRED`.
 
@@ -6101,6 +6113,35 @@ held events before it goes live.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls a stop or an
 interrupt reaches. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+
+## `PushCatchupStatus` reports a domain feed projection as live only while its feed is live
+
+For a `@Projection` on a blocking `DomainEventFeed`, `PushCatchupStatus` asks the feed each time it is read. In 0.34.0
+it reported `Live` once the starter's catch-up returned, and kept reporting it whatever happened to the feed after
+that.
+
+| The feed | 0.34.0 reported | 0.35.0 reports |
+| --- | --- | --- |
+| Takes live events, whoever took it live | `Live` once the starter's catch-up returned | `Live` |
+| Replays a `catchUp(id)` the application called after it was live | `Live` | `NotStarted` |
+| Refuses every event for good, since a catch-up of it failed | `Failed` for the starter's own catch-up, `Live` otherwise | `Failed`, with the feed's `permanentFailure()` as the cause |
+| Is off live once the starter's catch-up returned, a stopped one say | `Live` | `NotStarted` |
+| Belongs to a context that is closing | `Live` | `NotStarted` |
+
+`all()` lists such a projection from the moment the starter registers it, as `NotStarted` until its catch-up starts.
+
+### Who is affected
+
+A readiness check or other code that reads `of(id)`, `isCaughtUp(id)` or `all()` for a `@Projection` on a blocking
+`DomainEventFeed` and expects `Live` to stay once it has been reported.
+
+### What to do
+
+Nothing for a check that should fail while the projection doesn't take live events. A check that should only report
+whether the startup catch-up ran once has to remember the first `Live` it saw.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell what a check expects. The
+reactor starter still reports `Live` as 0.34.0 did. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 

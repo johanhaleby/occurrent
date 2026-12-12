@@ -292,9 +292,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -364,9 +364,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -438,9 +438,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -515,7 +515,7 @@ class CatchupProjectionFeedLiveFeedReadyTest {
             await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread")
                     .isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the event behind the replay").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the event behind the replay").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();
@@ -592,9 +592,9 @@ class CatchupProjectionFeedLiveFeedReadyTest {
         });
 
         try {
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(catchUp.thread().getState()).as("state of the catch-up thread").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
             Called buffering = callOnAnotherThread("buffered-delivery", () -> feed.acceptAndWait(new Counted("2")));
-            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isEqualTo(Thread.State.WAITING));
+            await().atMost(10, SECONDS).untilAsserted(() -> assertThat(buffering.thread().getState()).as("state of the thread feeding the second event").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
 
             // When
             catchUp.thread().interrupt();

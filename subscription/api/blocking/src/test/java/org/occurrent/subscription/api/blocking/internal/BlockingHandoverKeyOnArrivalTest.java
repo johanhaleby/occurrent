@@ -315,7 +315,7 @@ class BlockingHandoverKeyOnArrivalTest {
             return null;
         }, "feeds-A").future();
         assertThat(thrownWithinFiveSeconds(asking)).as("what A's fold threw").isNull();
-        awaitUntil(() -> askedRun.get() != null && askedRun.get().getState() == Thread.State.WAITING, "the asked run to wait behind the drain");
+        awaitUntil(() -> askedRun.get() != null && (askedRun.get().getState() == Thread.State.WAITING || askedRun.get().getState() == Thread.State.TIMED_WAITING), "the asked run to wait behind the drain");
 
         // When
         deliveringL1.release();
@@ -431,7 +431,7 @@ class BlockingHandoverKeyOnArrivalTest {
 
     // Answered at once, or waiting in the buffer for the drain to answer it
     private static void awaitAnsweredOrWaiting(Call<?> feeding) {
-        awaitUntil(() -> feeding.future().isDone() || feeding.thread().getState() == Thread.State.WAITING,
+        awaitUntil(() -> feeding.future().isDone() || (feeding.thread().getState() == Thread.State.WAITING || feeding.thread().getState() == Thread.State.TIMED_WAITING),
                 "the feeding call to return or wait in the buffer");
     }
 

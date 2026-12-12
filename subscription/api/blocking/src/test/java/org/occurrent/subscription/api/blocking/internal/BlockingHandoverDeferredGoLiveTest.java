@@ -54,15 +54,17 @@ class BlockingHandoverDeferredGoLiveTest {
 
     private static final Duration FIVE_SECONDS = Duration.ofSeconds(5);
 
-    // Red on 19a6a53b59: the stop does not end the asked run's wait, so feeding k0 does not return until k1 ends. Going
-    // live again is the fallback for a refused run on a handover that was live, since the stop refused only the ask, so
-    // the handover is put back the way it was and k2 is delivered beside k1.
+    // Red on 19a6a53b59: the stop does not end the asked run's wait, so feeding k0 does not return until k1 ends. The
+    // stop refused only the ask, so the handover that was live goes live again, but only once k1's delivery ends, and
+    // the thread ending it applies k2 behind k1.
     @Test
-    void a_stop_ends_the_wait_of_an_asked_catch_up_for_a_live_delivery_and_the_handover_is_live_again_beside_that_delivery() {
+    void a_stop_ends_the_wait_of_an_asked_catch_up_for_a_live_delivery_and_leaves_going_live_to_the_thread_ending_that_delivery() {
         // Given
         View view = new View();
         Hold k1 = new Hold();
         view.on("k1", k1::holdFirstAttempt);
+        AtomicReference<String> k2AppliedOn = new AtomicReference<>();
+        view.on("k2", attempt -> k2AppliedOn.set(Thread.currentThread().getName()));
         BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
         view.on("k0", attempt -> h.catchUp(new NothingToReplay()));
         assertThat(h.catchUp(new AlreadyCaughtUp())).as("H went live").isTrue();
@@ -76,12 +78,17 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // Then
         assertThat(thrownWithin(x)).as("what feeding k0 threw, once the stop refused the catch-up it asked for").isNull();
-        assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery while k1 is still delivered").isTrue();
-        assertThat(thrownWithin(feed(h, "k2"))).as("what feeding k2 threw").isNull();
+        assertAll(
+                () -> assertThat(k1.release.getCount()).as("k1's delivery still held").isEqualTo(1),
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery while k1 is still delivered").isFalse());
+        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
+        assertThat(view.applied).as("what H applied while k1 is still delivered").containsExactly("k0");
         k1.release.countDown();
         assertThat(thrownWithin(y)).as("what feeding k1 threw").isNull();
+        assertThat(eventually(h::isReadyForLiveDelivery)).as("H ready for live delivery once k1 ended").isTrue();
+        assertThat(k2AppliedOn).as("thread k2 was applied on").hasValue("feeds-k1");
         assertThat(thrownWithin(feed(h, "k3"))).as("what feeding k3 threw").isNull();
-        assertThat(view.applied).as("what H applied").containsExactly("k0", "k2", "k1", "k3");
+        assertThat(view.applied).as("what H applied").containsExactly("k0", "k1", "k2", "k3");
     }
 
     // Red on 19a6a53b59: the interrupted catch-up drains next to the delivery of k still running, and answers the
@@ -135,7 +142,7 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // When
         Call<Boolean> w = startDaemon(h::goLive, "goes-live");
-        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING);
         h.stopIfNotCatchingUp();
         boolean wentLive = resultOf(w);
 
@@ -241,7 +248,7 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // When
         Call<Boolean> repeat = feedWithoutWaiting(h, "k");
-        if (awaitWaitingOrEnded(repeat.thread()) == Thread.State.WAITING) {
+        if (awaitWaitingOrEnded(repeat.thread()) != Thread.State.TERMINATED) {
             repeat.thread().interrupt();
         }
         boolean reported = resultOf(repeat);
@@ -283,7 +290,7 @@ class BlockingHandoverDeferredGoLiveTest {
         try {
             awaitLatch(fold.started);
             assertThat(thrownWithin(feed(g, "asks-H-to-go-live"))).as("what G's fold threw").isNull();
-            awaitUntil(() -> askedRun.get() != null && askedRun.get().getState() == Thread.State.WAITING,
+            awaitUntil(() -> askedRun.get() != null && (askedRun.get().getState() == Thread.State.WAITING || askedRun.get().getState() == Thread.State.TIMED_WAITING),
                     "the asked go-live to wait for the replay");
 
             // When
@@ -419,7 +426,7 @@ class BlockingHandoverDeferredGoLiveTest {
         Call<Boolean> w = startDaemon(h::goLive, "goes-live");
 
         // Then
-        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING);
         k.release.countDown();
         assertThat(resultOf(w)).as("what the go-live returned once the delivery of k ended").isTrue();
         assertThat(view.applied).as("what H applied when the go-live returned").containsExactly("k");
@@ -449,7 +456,7 @@ class BlockingHandoverDeferredGoLiveTest {
         Call<Boolean> w = startDaemon(h::goLive, "goes-live");
 
         // Then
-        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING);
         k.release.countDown();
         assertThat(resultOf(w)).as("what the go-live returned once the delivery of k threw").isTrue();
         assertThat(view.applied).as("what H applied when the go-live returned").containsExactly("k");
@@ -521,13 +528,16 @@ class BlockingHandoverDeferredGoLiveTest {
                 () -> assertThat(replays.alreadyDelivered).as("what H answered as already delivered by the replay").containsExactly("k"));
     }
 
-    // Red on 7080be4563: the stop does not end the replaying catch-up's wait, so it returns only once k's delivery ends
+    // Red on 7080be4563: the stop does not end the replaying catch-up's wait, so it returns only once k's delivery ends.
+    // The stopped catch-up leaves going live to the thread ending k's delivery, which applies j behind k.
     @Test
     void a_stop_of_its_own_source_ends_the_wait_of_a_replaying_catch_up_for_a_live_delivery_still_running() {
         // Given
         View view = new View();
         Hold k = new Hold();
         view.on("k", k::holdFirstAttempt);
+        AtomicReference<String> jAppliedOn = new AtomicReference<>();
+        view.on("j", attempt -> jAppliedOn.set(Thread.currentThread().getName()));
         BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
         assertThat(h.catchUp(new AlreadyCaughtUp())).as("H went live").isTrue();
         Call<Void> y = feed(h, "k");
@@ -545,14 +555,15 @@ class BlockingHandoverDeferredGoLiveTest {
         assertAll(
                 () -> assertThat(k.release.getCount()).as("k's delivery still held").isEqualTo(1),
                 () -> assertThat(view.applied).as("what H applied while k is held").isEmpty(),
-                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery while k is held").isTrue());
-        assertThat(thrownWithin(feed(h, "j"))).as("what feeding j threw while k is held").isNull();
-        assertThat(view.applied).as("what H applied while k is held").containsExactly("j");
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery while k is held").isFalse());
+        assertThat(resultOf(feedWithoutWaiting(h, "j"))).as("j buffered while k is held").isTrue();
+        assertThat(view.applied).as("what H applied while k is held").isEmpty();
         k.release.countDown();
         assertThat(thrownWithin(y)).as("what feeding k threw").isNull();
-        assertThat(eventually(h::isReadyForLiveDelivery)).as("H ready for live delivery again").isTrue();
+        assertThat(eventually(h::isReadyForLiveDelivery)).as("H ready for live delivery once k ended").isTrue();
+        assertThat(jAppliedOn).as("thread j was applied on").hasValue("feeds-k");
         assertThat(thrownWithin(feed(h, "m"))).as("what feeding m threw").isNull();
-        assertThat(view.applied).as("what H applied").containsExactly("j", "k", "m");
+        assertThat(view.applied).as("what H applied").containsExactly("k", "j", "m");
     }
 
     // The interrupted catch-up is the only one, so it is the last to return, and the stop it makes then answers the
@@ -603,7 +614,7 @@ class BlockingHandoverDeferredGoLiveTest {
         Call<Void> repeat = feed(h, "k");
         awaitWaiting(repeat.thread(), "the repeat of k to wait to be applied");
         Call<Boolean> w = startDaemon(h::goLive, "goes-live");
-        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING);
 
         // When
         w.thread().interrupt();
@@ -752,7 +763,7 @@ class BlockingHandoverDeferredGoLiveTest {
     }
 
     private static void awaitWaiting(Thread thread, String what) {
-        awaitUntil(() -> thread.getState() == Thread.State.WAITING, what);
+        awaitUntil(() -> (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING), what);
     }
 
     private static Thread.State awaitWaitingOrEnded(Thread thread) {
@@ -760,7 +771,7 @@ class BlockingHandoverDeferredGoLiveTest {
         awaitUntil(() -> {
             Thread.State state = thread.getState();
             seen.set(state);
-            return state == Thread.State.WAITING || state == Thread.State.TERMINATED;
+            return state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING || state == Thread.State.TERMINATED;
         }, thread.getName() + " to wait or end");
         return seen.get();
     }

@@ -283,6 +283,18 @@ public final class DomainEventFeed<E> {
     }
 
     /**
+     * The failure {@link #refusesPermanently()} answers {@code true} for, which is the cause of every refusal from
+     * then on, or {@code null} while it answers {@code false}. When more than one attempt failed, it is the failure
+     * decided first.
+     *
+     * @return the failure that made this feed refuse every event, or {@code null} when it doesn't
+     */
+    public @Nullable Throwable permanentFailure() {
+        Registered<E> registered = feed.get();
+        return registered == null ? null : registered.catchupFeed().permanentFailure();
+    }
+
+    /**
      * Feed a live domain event to the registered projection. Call this from a broker listener that can wait for the
      * catch-up, acknowledging the message only once it returns.
      * <p>
@@ -550,18 +562,17 @@ public final class DomainEventFeed<E> {
         }
 
         private void catchUp() {
-            boolean completed = catchupFeed.catchUp(this::stillWanted, key == null ? null : CatchUpWanted.stopsCountedEarlier(key));
-            if (completed && key != null) {
-                CatchUpWanted.completed(key);
-            }
+            catchupFeed.catchUp(this::stillWanted, stopsCountedEarlier());
         }
 
         // Stopped the way a catch-up is, whoever made the registration, so a stop ends a call that waits behind another
-        // replay or drain
+        // replay or drain, and one made after a caller accepted the go-live on another thread
         private void goLive() {
-            if (catchupFeed.goLive(this::stillWanted) && key != null) {
-                CatchUpWanted.completed(key);
-            }
+            catchupFeed.goLive(this::stillWanted, stopsCountedEarlier());
+        }
+
+        private @Nullable Long stopsCountedEarlier() {
+            return key == null ? null : CatchUpWanted.stopsCountedEarlier(key);
         }
 
         // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted

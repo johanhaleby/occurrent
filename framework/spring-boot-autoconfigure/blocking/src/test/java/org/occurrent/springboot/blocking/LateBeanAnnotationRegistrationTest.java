@@ -571,22 +571,23 @@ class LateBeanAnnotationRegistrationTest {
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
         DRAIN_TRIGGERED.set(false);
         LATE_FEED_READS.set(0);
-        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
+        AtomicInteger lateReadsWhenReplayReturned = new AtomicInteger(-1);
         PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
         doAnswer(invocation -> {
-            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
+            lateReadsWhenReplayReturned.compareAndSet(-1, LATE_FEED_READS.get());
             return invocation.callRealMethod();
-        }).when(status).recordLive("drain-added-projection");
+        }).when(status).recordNotStarted("drain-added-projection");
         runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class)
                 .withBean(PushCatchupStatusImpl.class, () -> status)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
 
                     assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
-                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                    assertThat(lateReadsWhenReplayReturned).describedAs("reads of the late feed when the starter's replay of its projection returned").hasValueGreaterThan(0);
                     DomainEventFeed<?> lateFeed = context.getBean("lateFeed", DomainEventFeed.class);
                     assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up when the context started").hasValueGreaterThan(0);
                     assertThat(lateFeed.isReadyForLiveDelivery()).describedAs("the feed added during the drain is live when the context started").isTrue();
+                    assertThat(status.of("drain-added-projection")).describedAs("status of the projection added during the drain when the context started").isEqualTo(new PushCatchupStatus.Live("drain-added-projection"));
                 });
     }
 
@@ -657,20 +658,20 @@ class LateBeanAnnotationRegistrationTest {
     }
 
     // Under manual mode a start(id) made from inside another feed's fold counts the projection as live only once its
-    // replay has run. The replay runs on a background thread, so the test waits for the live recording.
+    // replay has run. The replay runs on a background thread, so the test waits for it to return.
     @Test
     @Timeout(60)
-    void a_manual_start_from_inside_a_fold_records_the_projection_live_only_after_its_replay() throws Exception {
+    void a_manual_start_from_inside_a_fold_reports_the_projection_live_only_after_its_replay() throws Exception {
         LIVE_FOLD_TRIGGERED.set(false);
         LATE_FEED_READS.set(0);
-        AtomicInteger lateReadsWhenRecordedLive = new AtomicInteger(-1);
-        CountDownLatch recordedLive = new CountDownLatch(1);
+        AtomicInteger lateReadsWhenReplayReturned = new AtomicInteger(-1);
+        CountDownLatch replayReturned = new CountDownLatch(1);
         PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
         doAnswer(invocation -> {
-            lateReadsWhenRecordedLive.compareAndSet(-1, LATE_FEED_READS.get());
-            recordedLive.countDown();
+            lateReadsWhenReplayReturned.compareAndSet(-1, LATE_FEED_READS.get());
+            replayReturned.countDown();
             return invocation.callRealMethod();
-        }).when(status).recordLive("drain-added-projection");
+        }).when(status).recordNotStarted("drain-added-projection");
         runner.withBean(PushCatchupStatusImpl.class, () -> status)
                 .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
                 .withPropertyValues("occurrent.subscription.mode=manual")
@@ -684,8 +685,10 @@ class LateBeanAnnotationRegistrationTest {
                     triggerFeed.acceptAndWait(new TestEvent());
 
                     assertThat(LIVE_FOLD_TRIGGERED).describedAs("the live fold started the late projection").isTrue();
-                    assertThat(recordedLive.await(20, TimeUnit.SECONDS)).describedAs("the late projection was recorded live within 20 seconds").isTrue();
-                    assertThat(lateReadsWhenRecordedLive).describedAs("reads of the late feed when its projection was recorded live").hasValueGreaterThan(0);
+                    assertThat(replayReturned.await(20, TimeUnit.SECONDS)).describedAs("the starter's replay of the late projection returned within 20 seconds").isTrue();
+                    assertThat(lateReadsWhenReplayReturned).describedAs("reads of the late feed when the starter's replay of its projection returned").hasValueGreaterThan(0);
+                    await().atMost(20, TimeUnit.SECONDS).untilAsserted(() -> assertThat(status.of("drain-added-projection"))
+                            .describedAs("status of the late projection once its replay ran").isEqualTo(new PushCatchupStatus.Live("drain-added-projection")));
                 });
     }
 

@@ -321,6 +321,12 @@ public final class BlockingHandover<T, K> {
     // Whether a stop of the running replay or drain goes live rather than leaving the handover stopped. True when the
     // handover was live before that catch-up started, or when a catch-up with nothing to replay arrived while it ran.
     private boolean liveWhenReplayStops = false;
+    // Whether the handover goes live once the live work running now ends, set for a handover that was live when a
+    // catch-up took live away and returned without a replay while a live delivery, a replay callback or a replay turn
+    // still ran. The thread that ends the last of them claims the drain, see claimDrainLeftForLiveWorkUnderLock(), so
+    // the returning caller neither waits for that work nor folds behind it. The twin of liveWhenReplayStops, which a
+    // running replay or drain owns instead.
+    private boolean liveWhenLiveWorkEnds = false;
     // Held by the one drain delivering what the buffer holds, from its first round until it goes live, stops or
     // throws. The handover is not live meanwhile, so every payload fed during the drain waits in the buffer behind
     // the payloads the drain already took, and no second drain takes a round next to it.
@@ -841,8 +847,16 @@ public final class BlockingHandover<T, K> {
      * the fact is safe precisely because it only ever goes from false to true.
      */
     public boolean refusesPermanently() {
+        return permanentFailure() != null;
+    }
+
+    /**
+     * The failure {@link #refusesPermanently()} answers {@code true} for, or {@code null} while it answers
+     * {@code false}. The first failure this handover decided, so a later one does not replace it.
+     */
+    public @Nullable Throwable permanentFailure() {
         synchronized (lock) {
-            return catchUpFailure != null;
+            return catchUpFailure;
         }
     }
 
@@ -869,7 +883,9 @@ public final class BlockingHandover<T, K> {
      * started would wait for one that a shutting-down application never runs.
      * <p>
      * Does nothing to a live handover or to one with a catch-up running. A running replay is stopped through
-     * {@link Source#keepReplaying()} instead, and it answers the waiting callers itself.
+     * {@link Source#keepReplaying()} instead, and it answers the waiting callers itself. Nor does it stop a handover
+     * that was live when a catch-up took live away and returned while a live delivery still ran, since that handover
+     * goes live again once the delivery ends.
      * <p>
      * Every call, whatever it does to the handover, stops each {@code catchUp} asked for from inside handover code
      * before it, see {@link #catchUp(Source)}. One whose replay has not started yet ends without starting it, and one
@@ -878,7 +894,9 @@ public final class BlockingHandover<T, K> {
     public void stopIfNotCatchingUp() {
         synchronized (lock) {
             stopsAsked++;
-            if (!live && catchUpsInProgress == 0) {
+            // A handover left to go live once its live work ends is live in all but name, and a drain with no catch-up
+            // running is that going live
+            if (!live && catchUpsInProgress == 0 && !draining && !liveWhenLiveWorkEnds) {
                 stopUnderLock();
             }
             // Refuses every ask made before it, so a runner waiting for the front ask looks again, and ends the wait of
@@ -1285,8 +1303,9 @@ public final class BlockingHandover<T, K> {
                         if (asked != null) {
                             source = Objects.requireNonNull(asked.taken);
                         }
-                        // A stop of this drain leaves the handover in the phase it had here
-                        liveWhenReplayStops = live;
+                        // A stop of this drain leaves the handover in the phase it had here, live too when a cancelled
+                        // catch-up left it to go live once its live work ends
+                        liveWhenReplayStops = live || liveWhenLiveWorkEnds;
                         // A drain this call waited for can have stopped the handover, and the payloads fed during
                         // this drain belong in its buffer.
                         stopped = false;
@@ -1314,7 +1333,10 @@ public final class BlockingHandover<T, K> {
                         return CatchUpOutcome.STOPPED;
                     }
                 }
-                boolean wasLive = live;
+                // A handover a cancelled catch-up left to go live once its live work ends was live too, and this call
+                // now owns going live again
+                boolean wasLive = live || liveWhenLiveWorkEnds;
+                liveWhenLiveWorkEnds = false;
                 // Stops a further live delivery from starting, which is what the wait below waits out.
                 live = false;
                 WaitEnd waited = awaitLiveDeliveriesUnderLock(cancellation);
@@ -1328,7 +1350,7 @@ public final class BlockingHandover<T, K> {
                         asked.gaveUp = true;
                     }
                     if (wasLive || live) {
-                        drainAfterInterrupt = goLiveAgainUnderLock();
+                        drainAfterInterrupt = goLiveAgainOnThisThreadUnderLock();
                     } else if (catchUpsInProgress == 1) {
                         // Only when no other catch-up is running. Stopping is this call's answer for its own caller,
                         // and while another one is going live or waiting for its turn the handover is that call's,
@@ -1337,10 +1359,11 @@ public final class BlockingHandover<T, K> {
                     }
                 } else if (waited == WaitEnd.CANCELLED && asked == null && failuresWhenCalled == failuresDecided) {
                     // A stop of this call's own source ended the wait while a live delivery still runs. The call ends
-                    // the way an asked run whose every ask a stop refused ends, without replaying
+                    // the way an asked run whose every ask a stop refused ends, without replaying, and drains nothing,
+                    // since what it would fold waits behind that delivery
                     stoppedBeforeReplay = true;
                     if (wasLive || live) {
-                        drainAfterStop = goLiveAgainUnderLock();
+                        leaveGoingLiveToRunningWorkUnderLock();
                     }
                 } else if (waited == WaitEnd.CANCELLED
                            || !admitUnderLock(Claim.REPLAY_TURN, failuresWhenCalled, source, asked, kind, true)) {
@@ -1357,8 +1380,9 @@ public final class BlockingHandover<T, K> {
                             answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
                         } else if (wasLive || live) {
                             // Only a stop refused them. What buffered while live was false above is delivered and the
-                            // handover goes live again, as it was. A handover that was not live is stopped by the last
-                            // catch-up to return, see the finally below.
+                            // handover goes live again, as it was, by this call only once the wait ended, and by the
+                            // work the cancelled wait still waited for otherwise. A handover that was not live is
+                            // stopped by the last catch-up to return, see the finally below.
                             drainAfterStop = goLiveAgainUnderLock();
                         }
                     }
@@ -1396,9 +1420,7 @@ public final class BlockingHandover<T, K> {
             if (interrupted) {
                 if (drainAfterInterrupt) {
                     // Payloads taken into the buffer while live was false were reported handled or are waited on, so
-                    // they are delivered here rather than being left behind a handover that is live again. A live
-                    // delivery of a key they hold ends this drain at once on the interrupted thread, and they stay
-                    // buffered for the next catch-up.
+                    // they are delivered here rather than being left behind a handover that is live again.
                     drain = new Drain<>(Cancellation.CANCELLED, null);
                     deliverBufferAndGoLive(drain);
                 }
@@ -1712,17 +1734,25 @@ public final class BlockingHandover<T, K> {
                     exitOwnCall();
                 }
             } finally {
+                boolean drainsLeftBuffer;
                 synchronized (lock) {
                     if (holdsReplayTurn) {
                         replayTurnHeld = false;
                     }
                     catchUpsInProgress--;
+                    // A turn given back can be the last live work a cancelled catch-up left going live to, and so can a
+                    // drain this call ran that ended without going live
+                    drainsLeftBuffer = claimDrainLeftForLiveWorkUnderLock();
                     // The last catch-up to return stops a handover that is neither live nor failed, so no waiting
-                    // payload goes unanswered. An interrupted catch-up that is not the last to return does not stop it.
-                    if (catchUpsInProgress == 0 && !live && catchUpFailure == null) {
+                    // payload goes unanswered. An interrupted catch-up that is not the last to return does not stop it,
+                    // and neither does one that returns while live work it left going live to still runs.
+                    if (catchUpsInProgress == 0 && !live && !draining && !liveWhenLiveWorkEnds && catchUpFailure == null) {
                         stopUnderLock();
                     }
                     lock.notifyAll();
+                }
+                if (drainsLeftBuffer) {
+                    deliverBufferLeftForLiveWork();
                 }
             }
         }
@@ -1769,14 +1799,16 @@ public final class BlockingHandover<T, K> {
     }
 
     // Assumes lock is held. Releases it while running answers true. Ends early once the caller's cancellation answers
-    // true, asked each time the wait wakes, and when the wait was interrupted, leaving the interrupt on the thread.
+    // true, asked each time the wait wakes and at least every LiveFeedFence.CHECK_INTERVAL_MILLIS, so a stop its source
+    // answers needs no wake from the stopping thread. Ends too when the wait was interrupted, leaving the interrupt on
+    // the thread.
     private WaitEnd awaitUnderLock(BooleanSupplier running, Cancellation cancellation) {
         while (running.getAsBoolean()) {
             if (cancellation.cancelledUnderLock()) {
                 return WaitEnd.CANCELLED;
             }
             try {
-                lock.wait();
+                lock.wait(LiveFeedFence.CHECK_INTERVAL_MILLIS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return WaitEnd.INTERRUPTED;
@@ -1797,10 +1829,85 @@ public final class BlockingHandover<T, K> {
     }
 
     // Assumes lock is held. Takes a handover that was live when a catch-up took live away back to live, for a catch-up
-    // that returns without a replay, interrupted or stopped. Answers whether the caller drains now, the drain claimed
-    // here. A replay or drain running now takes what buffered live when it ends, even if it is stopped, and a second
-    // drain next to it would deliver out of order.
+    // a stop refused before its replay. Answers whether the caller drains now, the drain claimed
+    // here, which it does only when no live work runs. A caller whose wait was cancelled never finds that, since the
+    // wait ended on its cancellation while that work ran, so it folds nothing.
     private boolean goLiveAgainUnderLock() {
+        if (live || liveDeliveriesRunningUnderLock()) {
+            leaveGoingLiveToRunningWorkUnderLock();
+            return false;
+        }
+        admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
+        return true;
+    }
+
+    // Assumes lock is held, and that live work runs. Leaves a handover that was live when a catch-up took live away to
+    // go live again once that work ends, for a catch-up that returns without waiting for it. A replay or drain running
+    // now takes what buffered when it ends, even if it is stopped, and a second drain next to it would deliver out of
+    // order. Otherwise the thread that ends the last live delivery, replay callback or replay turn drains, see
+    // claimDrainLeftForLiveWorkUnderLock().
+    private void leaveGoingLiveToRunningWorkUnderLock() {
+        if (live) {
+            // A catch-up went live during the wait, for its own caller
+            return;
+        }
+        if (replayRunning || draining) {
+            liveWhenReplayStops = true;
+        } else {
+            liveWhenLiveWorkEnds = true;
+        }
+    }
+
+    // Assumes lock is held. Called wherever a live delivery, a replay callback or a replay turn ends. Claims the drain a
+    // catch-up left for the live work to end once the last of it has, and answers whether the calling thread runs it
+    // now, see deliverBufferLeftForLiveWork(). The live deliveries are over by then, so its wait for the live delivery
+    // of a key it holds never waits, and it is the one drain, which keeps the buffer's order.
+    private boolean claimDrainLeftForLiveWorkUnderLock() {
+        if (!liveWhenLiveWorkEnds || liveDeliveriesRunningUnderLock()) {
+            return false;
+        }
+        liveWhenLiveWorkEnds = false;
+        if (live || catchUpFailure != null) {
+            return false;
+        }
+        stopped = false;
+        admitUnderLock(Claim.DRAIN, failuresDecided, null, null, null, false);
+        return true;
+    }
+
+    // Runs the drain claimDrainLeftForLiveWorkUnderLock() claimed, outside the lock and inside this handover's own
+    // code, so a payload a fold feeds buffers behind it. No caller's call is this drain, so what it throws is logged
+    // rather than thrown at a caller whose own payload it is not. A failure it records refuses every payload after it.
+    // An interrupt the delivery left on this thread is the delivery's, not this drain's, so it is put aside while the
+    // drain runs and put back after. One that ends it not live, an interrupt a fold makes say, leaves the handover
+    // stopped the way the last catch-up to return leaves one.
+    private void deliverBufferLeftForLiveWork() {
+        boolean interruptLeftByDelivery = Thread.interrupted();
+        enterOwnCall();
+        try {
+            deliverBufferAndGoLive(new Drain<>(Cancellation.NONE, null));
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable e) {
+            log.warn("The drain that took the {} live again after a catch-up returned without it threw.", describe(), e);
+        } finally {
+            exitOwnCall();
+            synchronized (lock) {
+                if (!live && catchUpsInProgress == 0 && !draining && !liveWhenLiveWorkEnds && catchUpFailure == null) {
+                    stopUnderLock();
+                }
+            }
+            if (interruptLeftByDelivery) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // Assumes lock is held. Takes a handover that was live when a catch-up took live away back to live on the calling
+    // thread, for a catch-up an interrupt ended. Unlike a stop, an interrupt is not a call to end what the handover
+    // does, so this call drains next to the live work still running, and a payload whose key that work holds leaves
+    // the handover not live for the next catch-up, see catchUp(Source). Answers whether the caller drains now
+    private boolean goLiveAgainOnThisThreadUnderLock() {
         if (live) {
             // A catch-up went live during the wait, for its own caller
             return false;
@@ -1825,6 +1932,8 @@ public final class BlockingHandover<T, K> {
     private interface Cancellation {
         // A caller already stopped or interrupted
         Cancellation CANCELLED = () -> true;
+        // A drain no caller's stop ends, the one the thread ending the last live work runs
+        Cancellation NONE = () -> false;
 
         boolean cancelledUnderLock();
     }
@@ -2432,9 +2541,14 @@ public final class BlockingHandover<T, K> {
                 exitOwnCall();
             }
         } finally {
+            boolean drainsLeftBuffer;
             synchronized (lock) {
                 replayCallbacksRunning--;
+                drainsLeftBuffer = claimDrainLeftForLiveWorkUnderLock();
                 lock.notifyAll();
+            }
+            if (drainsLeftBuffer) {
+                deliverBufferLeftForLiveWork();
             }
         }
     }
@@ -2778,7 +2892,8 @@ public final class BlockingHandover<T, K> {
                 return true;
             }
             try {
-                lock.wait();
+                // Bounded, so a stop the cancellation answers ends the wait without a wake from the stopping thread
+                lock.wait(LiveFeedFence.CHECK_INTERVAL_MILLIS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 drain.interrupted = true;
@@ -3075,7 +3190,10 @@ public final class BlockingHandover<T, K> {
                 forgetReplayedUnderLock();
                 this.source = asked != null ? asked.taken : source;
             }
-            case LIVE -> live = true;
+            case LIVE -> {
+                live = true;
+                liveWhenLiveWorkEnds = false;
+            }
         }
         return true;
     }
@@ -3177,13 +3295,18 @@ public final class BlockingHandover<T, K> {
                 exitOwnCall();
             }
         } finally {
+            boolean drainsLeftBuffer;
             synchronized (lock) {
                 inFlight.remove(key);
                 if (succeeded) {
                     deliveredIds.add(key);
                     settleUnderLock(key);
                 }
+                drainsLeftBuffer = claimDrainLeftForLiveWorkUnderLock();
                 lock.notifyAll();
+            }
+            if (drainsLeftBuffer) {
+                deliverBufferLeftForLiveWork();
             }
         }
     }

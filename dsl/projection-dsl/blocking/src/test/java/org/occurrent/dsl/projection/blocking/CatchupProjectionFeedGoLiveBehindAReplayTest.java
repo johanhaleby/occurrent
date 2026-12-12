@@ -88,13 +88,13 @@ class CatchupProjectionFeedGoLiveBehindAReplayTest {
         Thread catchUp = startThread("catch-up", feed::catchUp);
         awaitLatch(foldingHistory1);
         AtomicReference<Boolean> wentLive = new AtomicReference<>();
-        Thread goLive = startThread("go-live", () -> wentLive.set(feed.goLive(() -> true)));
-        await("the go-live to wait for the catch-up").atMost(10, SECONDS).until(() -> goLive.getState() == Thread.State.WAITING);
+        Thread goLive = startThread("go-live", () -> wentLive.set(feed.goLive(() -> true, null)));
+        await("the go-live to wait for the catch-up").atMost(10, SECONDS).until(() -> (goLive.getState() == Thread.State.WAITING || goLive.getState() == Thread.State.TIMED_WAITING));
 
         // When
         feed.stopCatchUp();
         Thread held = startThread("held-event", () -> feed.acceptAndWait(new Counted("held")));
-        await("the event to be held").atMost(10, SECONDS).until(() -> held.getState() == Thread.State.WAITING || !held.isAlive());
+        await("the event to be held").atMost(10, SECONDS).until(() -> (held.getState() == Thread.State.WAITING || held.getState() == Thread.State.TIMED_WAITING) || !held.isAlive());
         releaseHistory1.countDown();
 
         // Then

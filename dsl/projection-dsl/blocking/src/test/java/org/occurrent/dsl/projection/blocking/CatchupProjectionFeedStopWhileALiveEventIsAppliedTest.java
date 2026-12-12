@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,7 +67,8 @@ class CatchupProjectionFeedStopWhileALiveEventIsAppliedTest {
         }
     }
 
-    // Red on 7080be4563: the stop does not end the catch-up's wait, so it returns only once the live event is applied
+    // Red on 7080be4563: the stop does not end the catch-up's wait, so it returns only once the live event is applied.
+    // The stopped catch-up leaves going live to the thread applying the live event, which folds the other event behind it.
     @Test
     void a_stop_ends_a_catch_up_that_waits_for_a_live_event_still_being_applied() {
         // Given
@@ -74,10 +76,14 @@ class CatchupProjectionFeedStopWhileALiveEventIsAppliedTest {
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch applyingLive = new CountDownLatch(1);
         CountDownLatch releaseLive = new CountDownLatch(1);
+        AtomicReference<String> otherFoldedOn = new AtomicReference<>();
         MaterializedView<Counted> view = event -> {
             if (event.eventId().equals("live")) {
                 applyingLive.countDown();
                 awaitLatch(releaseLive);
+            }
+            if (event.eventId().equals("other")) {
+                otherFoldedOn.set(Thread.currentThread().getName());
             }
             folded.add(event.eventId());
         };
@@ -89,7 +95,7 @@ class CatchupProjectionFeedStopWhileALiveEventIsAppliedTest {
         awaitLatch(applyingLive);
         FutureTask<Void> catchUp = start("catch-up", feed::catchUp);
         Thread catchingUp = threads.get(threads.size() - 1);
-        await("the catch-up to wait for the live event").atMost(10, SECONDS).until(() -> catchingUp.getState() == Thread.State.WAITING);
+        await("the catch-up to wait for the live event").atMost(10, SECONDS).until(() -> (catchingUp.getState() == Thread.State.WAITING || catchingUp.getState() == Thread.State.TIMED_WAITING));
 
         // When
         feed.stopCatchUp();
@@ -98,15 +104,18 @@ class CatchupProjectionFeedStopWhileALiveEventIsAppliedTest {
         assertThat(catchUp).as("the stopped catch-up, with the live event still being applied").succeedsWithin(FIVE_SECONDS);
         assertThat(releaseLive.getCount()).as("live event still being applied").isEqualTo(1);
         assertThat(folded).as("events folded while the live event is applied").containsExactly("history-1");
-        assertThat(feed.isReadyForLiveDelivery()).as("feed live while the live event is applied").isTrue();
-        assertThat(start("other-event", () -> feed.acceptAndWait(new Counted("other")))).as("another live event while the live event is applied").succeedsWithin(FIVE_SECONDS);
-        assertThat(folded).as("events folded while the live event is applied").containsExactly("history-1", "other");
-        assertThat(releaseLive.getCount()).as("live event still being applied after the other one").isEqualTo(1);
+        assertThat(feed.isReadyForLiveDelivery()).as("feed live while the live event is applied").isFalse();
+        FutureTask<Void> other = start("other-event", () -> feed.acceptAndWait(new Counted("other")));
+        Thread feedingOther = threads.get(threads.size() - 1);
+        await("the other event to wait behind the live event").atMost(10, SECONDS).until(() -> (feedingOther.getState() == Thread.State.WAITING || feedingOther.getState() == Thread.State.TIMED_WAITING));
+        assertThat(folded).as("events folded while the live event is applied").containsExactly("history-1");
         releaseLive.countDown();
         assertThat(live).as("the live event").succeedsWithin(FIVE_SECONDS);
+        assertThat(other).as("the other event").succeedsWithin(FIVE_SECONDS);
+        assertThat(otherFoldedOn).as("thread the other event was folded on").hasValue("live-event");
         await("the feed to be live again").atMost(10, SECONDS).until(feed::isReadyForLiveDelivery);
         feed.acceptAndWait(new Counted("after"));
-        assertThat(folded).as("events folded").containsExactly("history-1", "other", "live", "after");
+        assertThat(folded).as("events folded").containsExactly("history-1", "live", "other", "after");
     }
 
     private static void awaitLatch(CountDownLatch latch) {

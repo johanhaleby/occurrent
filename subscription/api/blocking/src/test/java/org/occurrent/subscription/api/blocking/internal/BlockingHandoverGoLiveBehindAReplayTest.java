@@ -174,7 +174,7 @@ class BlockingHandoverGoLiveBehindAReplayTest {
             boolean wentLive = resultOf(g);
             assertThat(resultOf(first)).as("what the stopped first replay returned").isFalse();
             assertThat(resultOf(second)).as("what the stopped second replay returned").isFalse();
-            boolean waitedForR2 = goLiveWhileR2Replays.get() == Thread.State.WAITING;
+            boolean waitedForR2 = goLiveWhileR2Replays.get() == Thread.State.WAITING || goLiveWhileR2Replays.get() == Thread.State.TIMED_WAITING;
             if (waitedForR2) {
                 goLiveWaitedForR2++;
             }
@@ -293,7 +293,7 @@ class BlockingHandoverGoLiveBehindAReplayTest {
 
     private static void awaitWaiting(Thread thread, String what) {
         long deadline = System.nanoTime() + FIVE_SECONDS.toNanos();
-        while (thread.getState() != Thread.State.WAITING) {
+        while (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("timed out waiting for " + what);
             }
@@ -304,7 +304,7 @@ class BlockingHandoverGoLiveBehindAReplayTest {
     private static Thread.State waitingOrEnded(Thread thread) {
         long deadline = System.nanoTime() + FIVE_SECONDS.toNanos();
         Thread.State state = thread.getState();
-        while (state != Thread.State.WAITING && state != Thread.State.TERMINATED && System.nanoTime() < deadline) {
+        while (state != Thread.State.WAITING && state != Thread.State.TIMED_WAITING && state != Thread.State.TERMINATED && System.nanoTime() < deadline) {
             Thread.onSpinWait();
             state = thread.getState();
         }

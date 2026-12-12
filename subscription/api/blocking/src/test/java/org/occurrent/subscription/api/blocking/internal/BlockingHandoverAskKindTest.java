@@ -939,7 +939,7 @@ class BlockingHandoverAskKindTest {
     // Waiting on the handover's monitor, which an awaited accept does only once its payload is in the buffer
     private static void awaitWaiting(Thread thread) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (thread.getState() != Thread.State.WAITING) {
+        while (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError(thread.getName() + " did not start waiting within 5 seconds, it is " + thread.getState());
             }
