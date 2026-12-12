@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownListener;
@@ -292,6 +293,48 @@ class RabbitMqSourceWorkerHeldHeadTest {
 
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("held-from-the-dead-channel", "from-the-recovered-channel"));
         await().atMost(TIMEOUT).until(worker::isIdle);
+    }
+
+    @Test
+    void a_broker_cancel_drops_the_held_head_and_attempts_the_delivery_behind_it_once() throws Exception {
+        AtomicInteger headAttempts = new AtomicInteger();
+        AtomicInteger behindAttempts = new AtomicInteger();
+        Consumer consumer = intake.consumer(d -> {
+            if (d.getEnvelope().getDeliveryTag() == 1) {
+                headAttempts.incrementAndGet();
+                return HELD;
+            }
+            behindAttempts.incrementAndGet();
+            return SETTLED;
+        }, tag -> {
+        });
+        consumer.handleDelivery("tag", new Envelope(1, false, "exchange", "routingKey"), new BasicProperties(), new byte[0]);
+        consumer.handleDelivery("tag", new Envelope(2, false, "exchange", "routingKey"), new BasicProperties(), new byte[0]);
+        await().atMost(TIMEOUT).until(() -> headAttempts.get() == 1);
+        assertThat(worker.isIdle()).as("the head is held and one waits behind it").isFalse();
+
+        consumer.handleCancel("tag");
+        for (int i = 0; i < 5; i++) {
+            worker.retryHeld();
+        }
+
+        // Either the retry that must not happen or the drained worker, so a failure is an assertion below and not a timeout
+        await().atMost(TIMEOUT).until(() -> headAttempts.get() > 1 || worker.isIdle());
+        assertThat(headAttempts).as("attempts of the held head after the broker cancelled its consumer").hasValue(1);
+        assertThat(behindAttempts).as("attempts of the delivery behind the head").hasValue(1);
+        assertThat(worker.isIdle()).as("worker idle once the head is dropped and the rest attempted").isTrue();
+    }
+
+    @Test
+    void forgetting_a_channel_removes_the_shutdown_listener_discardOnShutdown_added_to_it() {
+        Channel channel = mock(Channel.class);
+        worker.discardOnShutdown(channel);
+        ArgumentCaptor<ShutdownListener> added = ArgumentCaptor.forClass(ShutdownListener.class);
+        verify(channel).addShutdownListener(added.capture());
+
+        worker.forget(channel);
+
+        verify(channel).removeShutdownListener(added.getValue());
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

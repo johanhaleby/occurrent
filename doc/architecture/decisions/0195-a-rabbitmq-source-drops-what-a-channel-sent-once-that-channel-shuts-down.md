@@ -78,16 +78,19 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    memory while the new one got a full `prefetchCount` of its own.
 6. **`discardOnRecovery(Channel)` stays.** It shipped in 0.34.0, and it stays as a deprecated method that calls
    `discardOnShutdown(Channel)`.
-7. **A broker cancel makes the source stop trusting its channel, and the worker still handles what it handed over.**
+7. **A broker cancel makes the source stop trusting its channel, and the worker stops trying the delivery it holds.**
    RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived `consumer_timeout`, keeps the channel open,
    and puts the consumer's unacknowledged deliveries back on the queue, where another consumer can get them. Its
    documentation doesn't say whether it puts them back before or after it sends the cancel. `handleCancel` raises a
    flag for the consumer's intake under the lock of `RabbitMqConsumerRecovery`, also for a cancel of a tag the source
    no longer holds, and retires the tag when the source holds it. The flag only goes up. While it's up the source
-   sends no acknowledgement for a delivery from that intake, and a `PARK` doesn't publish a copy. The worker goes on
-   with the delivery it holds and every one behind it, so none of them is dropped and handling never waits. Point 12
-   says what the source does once the worker has none left. RabbitMQ then delivers those messages again, so a message
-   can be handled twice, which at-least-once delivery allows, as in 0.34.0.
+   sends no acknowledgement for a delivery from that intake, and a `PARK` doesn't publish a copy. Once `handleCancel`
+   has run, the worker drops the delivery from that intake it holds, and every later one a handler doesn't settle,
+   instead of trying it again. A held delivery that kept failing would otherwise be tried on every poll, the worker
+   would never be idle, and the source would never reopen its channel, while another consumer could get the same
+   message from the queue. Every delivery waiting behind it still goes to the handler once, so handling never waits.
+   Point 12 says what the source does once the worker has none left. RabbitMQ then delivers those messages again, so a
+   message can be handled twice, which at-least-once delivery allows, as in 0.34.0.
 8. **A stopped worker holds no delivery.** Once the worker thread has exited, the worker drops the delivery held at
    the head and every one waiting behind it. A stopped source that stays in a Spring context keeps none of their
    bodies. A delivery still queued for the worker thread when it stops never starts, and the worker counts it as
@@ -193,9 +196,9 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
   with `404 NOT_FOUND`, and the source stops. A quorum queue can't be auto-delete.
 - With topology recovery on, the client gives the consumer it registers again a new `prefetchCount` of deliveries,
   also while a handler is blocked across the recovery. The worker queues them behind the blocked one.
-- After a broker cancel on RabbitMQ 4.3, the worker handles the deliveries RabbitMQ put back on the queue, and RabbitMQ
-  delivers those messages again after the reopen, so a message can be handled twice. The source sends no
-  acknowledgement for a delivery the broker put back, so the broker has no reason to close the channel with
+- After a broker cancel on RabbitMQ 4.3, the worker drops the delivery it holds and handles the ones waiting behind it
+  once, and RabbitMQ delivers those messages again after the reopen, so a message can be handled twice. The source
+  sends no acknowledgement for a delivery the broker put back, so the broker has no reason to close the channel with
   `406 PRECONDITION_FAILED`. A broker cancel that comes in after the source checked the flag and before it wrote the
   acknowledgement still lets that one acknowledgement out. No lock in the source can close that gap, since the client
   reads the cancel on its own thread. If RabbitMQ answers it with `406 PRECONDITION_FAILED`, which I haven't checked
@@ -261,9 +264,10 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
     blocked across a recovery, and checks that the recovery takes less than 2.5 seconds and the queue drains.
   - `RabbitMqCloudEventSourceBrokerCancelWhileHeldTest` deletes the quorum queue while the source holds a failing
     delivery and 4 more wait behind it, so the broker cancels the consumer on a channel that stays open, and then
-    declares the queue again. Deleting the queue deletes its messages too. It checks that all 5 reach the handler in
-    order with no acknowledgement on the cancelled consumer's channel, that the source closes that channel, and that a
-    consumer on a new channel handles a message published after the cancel. RabbitMQ 4.1 closes the channel on
+    declares the queue again. Deleting the queue deletes its messages too. It checks that the failing one isn't tried
+    again after the cancel, that the 4 behind it reach the handler in order with no acknowledgement on the cancelled
+    consumer's channel, that the source closes that channel, and that a consumer on a new channel handles a message
+    published after the cancel. RabbitMQ 4.1 closes the channel on
     `consumer_timeout`, so the test can't use it.
   - `RabbitMqCloudEventSourceFencedRedeliveryTest` and its domain twin call `handleCancel` on the client's consumer
     while the source holds a delivery on a quorum queue with a prefetch of 1, since RabbitMQ 4.1 sends that cancel only
@@ -276,11 +280,11 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
   - `RabbitMqCloudEventSourceCallbackOrderTest` and its domain twin hold the client's consumer callbacks on the
     client's own connection. They check that a source whose `handleConsumeOk` a connection loss discarded consumes
     again after a recovery with topology recovery off, and that the deliveries a recovered consumer handed over before
-    a stale `handleCancel` from the replaced channel are handled at most twice, with the queue drained and one
-    consumer left. They also check that a pause
-    and a resume register no second consumer while the cancelled one still has deliveries waiting in the client, and
-    that after a broker cancel of the live consumer the held delivery and those behind it are handled, and then a
-    message published after the cancel.
+    a stale `handleCancel` from the replaced channel are handled at most twice, the failing one after the others, with
+    the queue drained and one consumer left. They also check that a pause and a resume register no second consumer
+    while the cancelled one still has deliveries waiting in the client, and that after a broker cancel of the live
+    consumer the held delivery isn't tried again, those behind it are handled, and then a message published after the
+    cancel.
   - `RabbitMqCloudEventSourceAutoDeleteQueueRecordTest` checks, on a classic queue, that a recovery doesn't declare an
     auto-delete queue again after its last source stopped. It also checks that a recovery declares it again while a
     source still consumes it, also after another source or the application's own consumer on it was cancelled.

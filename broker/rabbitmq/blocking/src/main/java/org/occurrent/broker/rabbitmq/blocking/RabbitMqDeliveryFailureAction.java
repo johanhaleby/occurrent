@@ -44,7 +44,7 @@ import static java.util.Objects.requireNonNull;
  * acknowledges the original with {@link #ack(long)} only once that returns {@code true}. Under
  * {@link DeliveryFailurePolicy#REDELIVER}, and after a park that failed, it calls nothing here. It keeps the delivery
  * unacknowledged and tries it again itself, since a negative acknowledgement puts the delivery behind the ones after it
- * and, on a quorum queue, counts toward the queue's delivery limit.
+ * and, on a quorum queue on RabbitMQ 4.0 to 4.2, counts toward the queue's delivery limit.
  * <p>
  * {@link #publishToParking(BasicProperties, byte[])} always parks the delivery's own raw {@code properties} and
  * {@code body}, with {@link RabbitMqDestination#headers() parkingDestination}'s own configured headers layered on
@@ -168,9 +168,10 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * park that failed, it sends a negative acknowledgement with requeue.
      *
      * @deprecated A negative acknowledgement puts the delivery behind every message after it, and on a quorum queue
-     * each one counts toward the queue's delivery limit, 20 by default on RabbitMQ 4.x, after which the broker drops
-     * the message. Keep the delivery unacknowledged and try it again instead. For {@code PARK}, call
-     * {@link #publishToParking(BasicProperties, byte[])} and then {@link #ack(long)} once it returns {@code true}.
+     * RabbitMQ 4.0 to 4.2 counts each one toward the queue's delivery limit, 20 by default, after which the broker
+     * drops the message. RabbitMQ 4.3 no longer counts a {@code basic.nack} with requeue. Keep the delivery
+     * unacknowledged and try it again instead. For {@code PARK}, call {@link #publishToParking(BasicProperties, byte[])}
+     * and then {@link #ack(long)} once it returns {@code true}.
      */
     @Deprecated
     public void apply(long deliveryTag, BasicProperties properties, byte[] body) {

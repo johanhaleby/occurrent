@@ -6017,11 +6017,12 @@ waits for.
 
 `RabbitMqCloudEventSource` and `RabbitMqDomainEventSource` no longer send a negative acknowledgement. In 0.34.0 a
 delivery whose handler failed under the default `DeliveryFailurePolicy.REDELIVER` went back to the queue with requeue
-once per poll interval, and so did one whose `PARK` publish failed. On a quorum queue RabbitMQ 4.x drops a message
-once it has gone back 20 times, or as many times as the queue's `x-delivery-limit` says. A handler that failed 20
-times in a row lost its event, and without a dead-letter exchange nothing kept a copy. With a `prefetchCount` above
-one, the deliveries the broker had already sent after the failed one were applied before it. The report is
-[#1648](https://github.com/johanhaleby/occurrent/issues/1648).
+once per poll interval, and so did one whose `PARK` publish failed. On a quorum queue RabbitMQ 4.0 to 4.2 counts
+each of those returns toward the delivery limit, 20 unless the queue's `x-delivery-limit` says otherwise, and drops
+the message past it. A handler that failed 20 times in a row lost its event, and without a dead-letter exchange
+nothing kept a copy. RabbitMQ 4.3 no longer counts a `basic.nack` with requeue toward the limit. With a
+`prefetchCount` above one, the deliveries the broker had already sent after the failed one were applied before it.
+The report is [#1648](https://github.com/johanhaleby/occurrent/issues/1648).
 
 From 0.35.0 the source keeps the failed delivery unacknowledged and tries it again itself once per `pollInterval`,
 with the bytes it arrived with. Every delivery the broker sent after it waits, unacknowledged and not handed to the
@@ -6040,11 +6041,12 @@ delivery too, and the source tries the park again on the next poll.
   outlives it. That stops the source and hands every unacknowledged delivery back to the queue, which on a quorum
   queue counts toward the delivery limit.
 - **RabbitMQ 4.3 cancels the consumer instead, on a quorum queue.** The channel stays open, and the broker puts the
-  consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The source still hands
-  the delivery it holds and every one waiting behind it to your handler, but sends no acknowledgement for any of them
-  on that channel. Once your handler has had them all, the source closes the channel, opens a new one and registers a
-  new consumer there. The broker then delivers those messages again, so your handler can get one of them twice, which
-  at-least-once delivery allows, as in 0.34.0. RabbitMQ 4.3 doesn't apply `consumer_timeout` to classic queues.
+  consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The source stops
+  trying the delivery it holds, still hands every one waiting behind it to your handler once, and sends no
+  acknowledgement for any of them on that channel. Once your handler has had them, the source closes the channel,
+  opens a new one and registers a new consumer there. The broker then delivers those messages again, so your handler
+  can get one of them twice, which at-least-once delivery allows, as in 0.34.0. RabbitMQ 4.3 doesn't apply
+  `consumer_timeout` to classic queues.
 - **A source that can't tell whether the broker has its consumer opens a new channel.** That happens in 3 cases:
   - The broker doesn't answer a consumer registration or cancel within the channel's RPC timeout, ten minutes unless
     `ConnectionFactory#setChannelRpcTimeout` says otherwise. In 0.34.0 the source logged a `warn` line and called

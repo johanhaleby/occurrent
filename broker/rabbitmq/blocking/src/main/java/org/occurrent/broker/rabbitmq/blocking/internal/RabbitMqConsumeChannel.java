@@ -37,9 +37,10 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * Every delivery the broker hands the source is handled, and acknowledged only on a channel the source still trusts.
  * The source stops trusting its channel when the broker cancels its consumer, when a consumer registration or cancel
- * goes unanswered, and when it can't confirm which consumers the channel holds. It then never drops a delivery and
- * never pauses handling. {@link #retire(Generation)} holds back every acknowledgement on the channel, the worker
- * handles what it holds, and {@link #reopenOnceDrained()} closes the channel and opens a new one. The broker delivers
+ * goes unanswered, and when it can't confirm which consumers the channel holds. It then never pauses handling.
+ * {@link #retire(Generation)} holds back every acknowledgement on the channel, the worker handles what it holds, and
+ * {@link #reopenOnceDrained()} closes the channel and opens a new one. After a broker cancel the worker drops the
+ * delivery it holds instead of trying it again, see {@link RabbitMqSourceWorker.Intake#consumer}. The broker delivers
  * again every delivery the source had not acknowledged. The source stops only when the broker closed the channel for
  * good, or after {@link #MAX_REOPENS_IN_A_ROW} reopens with no consumer registration answered in between.
  * <p>
@@ -48,6 +49,8 @@ import static java.util.Objects.requireNonNull;
  * closes each one once. Every sign that the source can't trust a channel names the generation it came from. This
  * class registers a consumer on a generation, retires it, closes it or replaces it only under the lock of
  * {@link RabbitMqConsumerRecovery}, and only in the state that allows it. No call to the broker runs under that lock.
+ * A shutdown of a generation's channel before the poll publishes it reaches the source once the poll does, the same
+ * as a shutdown after it.
  * <p>
  * The source registers a consumer only on the current generation while it is open, checked under that lock, where a
  * broker cancel retires the generation too. The poll publishes a new generation and {@link #stop()} reads the current
@@ -342,21 +345,30 @@ public final class RabbitMqConsumeChannel {
         } catch (IOException | RuntimeException e) {
             log.warn("Failed to set up a new channel for the source on queue \"{}\". Trying again on the next poll.", queue, e);
             closeOnce(next);
+            worker.forget(opened);
             return Reopen.NOT_YET;
         }
         boolean published;
+        @Nullable ShutdownSignalException shutBeforePublication = null;
         synchronized (monitor) {
             published = !stopped;
             if (published) {
                 consumerRecovery.switchTo(opened);
                 current = next;
                 reopensInARow++;
+                shutBeforePublication = next.shutdown;
             }
         }
         if (!published) {
             // stop() came first and closed the retired channel, so the new one is this poll's to close
             closeOnce(next);
+            worker.forget(opened);
             return Reopen.NOT_YET;
+        }
+        if (shutBeforePublication != null) {
+            log.warn("The new channel of the source on queue \"{}\" shut down before the source consumed on it.", queue);
+            report(next, shutBeforePublication);
+            return Reopen.REOPENED;
         }
         log.info("The source on queue \"{}\" closed its channel and consumes on a new one. RabbitMQ delivers again every "
                 + "delivery it had not acknowledged.", queue);
@@ -386,14 +398,28 @@ public final class RabbitMqConsumeChannel {
         }
     }
 
+    // Records every shutdown on generation, and reports it once generation is current. The poll publishes a generation
+    // under monitor and reports what was recorded before, so a shutdown is reported once whichever comes first. The
+    // client calls a listener added to a channel that has already shut down at once.
     private void follow(Generation generation) {
         generation.channel.addShutdownListener(cause -> {
-            // The source's own close of a channel it retired. A close by the broker still counts.
-            if (generation != current || generation.retired && cause.isInitiatedByApplication()) {
-                return;
+            boolean published;
+            synchronized (monitor) {
+                generation.shutdown = cause;
+                published = generation == current;
             }
-            onShutdown.accept(cause);
+            if (published) {
+                report(generation, cause);
+            }
         });
+    }
+
+    private void report(Generation generation, ShutdownSignalException cause) {
+        // The source's own close of a channel it retired. A close by the broker still counts.
+        if (generation.retired && cause.isInitiatedByApplication()) {
+            return;
+        }
+        onShutdown.accept(cause);
     }
 
     /**
@@ -408,6 +434,8 @@ public final class RabbitMqConsumeChannel {
         // Both only ever raised, under monitor. Retired without closed is the retired state.
         private volatile boolean retired;
         private volatile boolean closed;
+        // The last shutdown of the channel, under monitor
+        private @Nullable ShutdownSignalException shutdown;
 
         private Generation(Channel channel) {
             this.channel = channel;

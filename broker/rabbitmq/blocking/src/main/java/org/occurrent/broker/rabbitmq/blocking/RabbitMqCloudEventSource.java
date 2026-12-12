@@ -97,15 +97,16 @@ import static java.util.Objects.requireNonNull;
  * {@link Builder#pollInterval(Duration)} the worker offers the held delivery again, with the bytes it arrived with,
  * and once that is acknowledged or parked it offers the waiting ones in the order the broker sent them. This source
  * never sends a negative acknowledgement. One would put the delivery behind the ones after it, and on a quorum queue
- * every return counts toward the queue's delivery limit, 20 by default on RabbitMQ 4.x, after which the broker drops
- * the message. A held delivery still stays unacknowledged for as long as it fails, and RabbitMQ 4.2 or older closes a
- * channel whose delivery stays unacknowledged past its {@code consumer_timeout}, 30 minutes by default. That close
- * stops this source and hands every unacknowledged delivery back to the broker, which on a quorum queue counts toward
- * the delivery limit too. On a quorum queue RabbitMQ 4.3 cancels the consumer instead and keeps the channel open. The
- * broker puts the consumer's unacknowledged deliveries back on the queue, so this source keeps offering the ones it
- * holds to {@code model} and acknowledges none of them. Once it has handled them it closes the channel and opens a new
- * one, and the broker sends those messages again, so {@code model} can receive one of them twice, which at-least-once
- * delivery allows.
+ * RabbitMQ 4.0 to 4.2 counts every such return toward the queue's delivery limit, 20 by default, after which the
+ * broker drops the message. RabbitMQ 4.3 no longer counts a {@code basic.nack} with requeue. A held delivery still
+ * stays unacknowledged for as long as it fails, and RabbitMQ 4.2 or older closes a channel whose delivery stays
+ * unacknowledged past its {@code consumer_timeout}, 30 minutes by default. That close stops this source and hands
+ * every unacknowledged delivery back to the broker, which on a quorum queue counts toward the delivery limit too. On a
+ * quorum queue RabbitMQ 4.3 cancels the consumer instead and keeps the channel open. The broker puts the consumer's
+ * unacknowledged deliveries back on the queue, so this source stops offering the delivery it holds, still offers the
+ * ones waiting behind it to {@code model} once, and acknowledges none of them. Once it has, it closes the channel and
+ * opens a new one, and the broker sends those messages again, so {@code model} can receive one of them twice, which
+ * at-least-once delivery allows.
  * <p>
  * <strong>Topology.</strong> By default this source declares its own queue (durable, not exclusive, not
  * auto-delete) and binds it to {@link Builder#bindings(Set)} if given, or else to
@@ -625,8 +626,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     // RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived consumer_timeout and requeues its deliveries
     // on a channel that stays open. The fence holds back every acknowledgement for that consumer's deliveries and
-    // retires the channel. The worker still handles what the consumer handed over, the poll closes the channel once it
-    // has, and the broker delivers those messages again, a duplicate at-least-once delivery allows.
+    // retires the channel. The worker then drops the delivery it holds instead of trying it again, still handles the
+    // ones waiting behind it once, and the poll closes the channel once it has. The broker delivers those messages
+    // again, a duplicate at-least-once delivery allows.
     //
     // Runs on a thread of the pool the client calls every consumer on the connection from, so it never waits for
     // consumeLock, which the poll holds across a basicConsume or basicCancel. The client keeps its record of a consumer
@@ -814,10 +816,10 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // Routes a genuine failure (UNAVAILABLE and a permanent catch-up refusal are both handled separately above, never
     // reaching here) to this source's configured DeliveryFailurePolicy, and returns whether the delivery was settled.
     // REDELIVER never settles it. The worker keeps it unacknowledged at its head and the next poll tries it again,
-    // with nothing sent to the broker, since a negative acknowledgement puts it behind the deliveries after it and
-    // counts toward a quorum queue's delivery limit. PARK publishes body, the delivery's original bytes, to the parking
-    // destination, and acknowledges the original only once that publish is confirmed. A park that fails settles nothing
-    // either.
+    // with nothing sent to the broker, since a negative acknowledgement puts it behind the deliveries after it and,
+    // on RabbitMQ 4.0 to 4.2, counts toward a quorum queue's delivery limit. PARK publishes body, the delivery's
+    // original bytes, to the parking destination, and acknowledges the original only once that publish is confirmed. A
+    // park that fails settles nothing either.
     //
     // The listener hears of the failure first, then of the park or of the delivery kept for another try.
     private boolean routeFailure(RabbitMqConsumeChannel.Fence fence, long deliveryTag, BasicProperties properties, byte[] body,
