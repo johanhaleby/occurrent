@@ -119,7 +119,9 @@ import java.util.stream.Stream;
  * <p>
  * The subscription model this wraps must not call any method of this model from inside its own {@code subscribe},
  * {@code subscribePaused}, {@code cancelSubscription}, {@code pauseSubscription}, {@code resumeSubscription},
- * {@code start} or {@code stop}. Its {@code isPaused}, {@code isRunning} and {@code canResumeFrom}, and the
+ * {@code start} or {@code stop}, except that its {@code start(false)} may call this model's {@code start(..)},
+ * {@code stop()} or {@code shutdown()}, as {@link org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions}
+ * and this model's {@code start(..)} describe. Its {@code isPaused}, {@code isRunning} and {@code canResumeFrom}, and the
  * {@code subscriptionIds} of its {@link org.occurrent.subscription.api.blocking.IntrospectableSubscriptions} when it
  * has one, must answer truthfully at every moment. Its {@code cancelSubscription} must not wait for a call to the
  * subscriber's action that is under way. That call can be waiting for a replay a cancel or a stop ended to return from
@@ -614,10 +616,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * returns, the wrapped model goes on running.
      * <p>
      * A paused subscription that a {@code start(true)} still has to resume, because the start's read of its stored
-     * position hadn't answered by the end of the start's turn, counts as resumed by that start, as
-     * {@link #pauseSubscription(String)} describes. Resuming it throws {@link SubscriptionAlreadyRunningException} and
-     * changes nothing, and the start then resumes it. After a {@link #stop()} that began since that start's turn, it is
-     * resumed as any other paused subscription is.
+     * position hadn't answered by the end of the start's turn, is resumed here as any other subscription is. The
+     * start's own resume changes nothing once it finds the subscription opened.
      * <p>
      * On a thread that runs a replay of this model outside the action, such as in a {@link CatchupListener}, or that is
      * in the middle of a call for one of its subscriptions, it neither waits nor runs alone, so it takes effect before
@@ -661,7 +661,6 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         if (opening != null) {
             return opening;
         }
-        anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
         return resumeAlone(subscriptionId, read, true, null);
     }
 
@@ -697,7 +696,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             boolean startedSoFar = started;
             try (AbstractCatchupSubscriptionModel.Claim ignored = anyCatchupModel().claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
-                // Asked again under the claim, which a pause or a cancel that takes the resume off holds
+                // Asked again under the claim, which a pause, a cancel or a subscribe that withdraws the resume holds
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
                     return null;
                 }
@@ -972,7 +971,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         // counting as one this model runs before the live delegate has the subscription.
         try (AbstractCatchupSubscriptionModel.Claim ignored = claim(subscriptionId);
              AbstractCatchupSubscriptionModel.HandoverLock alsoIgnored = anyCatchupModel().lockHandover(subscriptionId)) {
-            anyCatchupModel().pauseTakingOffTheOwedResume(subscriptionId, () -> {
+            anyCatchupModel().pauseWithdrawingTheOwedResume(subscriptionId, () -> {
                 AbstractCatchupSubscriptionModel replaying = presentCatchupModels().filter(model -> model.runsReplayHere(subscriptionId)).findFirst().orElse(null);
                 if (replaying != null) {
                     replaying.pauseSubscription(subscriptionId);

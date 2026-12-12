@@ -153,6 +153,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private final AtomicReference<LifecycleCall> lastLifecycleCall;
     private final AtomicLong stopsBegun;
     private final ConcurrentMap<String, OwedResume> owedResumes;
+    private final ConcurrentMap<String, Long> withdrawals;
+    private final AtomicLong withdrawalCount;
     private final ConcurrentMap<String, OpeningUnderTheClaim> openingsUnderTheClaimAlone;
     private final ConcurrentMap<String, Long> positionMoves;
     private final AtomicLong positionMoveCount;
@@ -399,6 +401,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.lastLifecycleCall = sharedState.lastLifecycleCall;
         this.stopsBegun = sharedState.stopsBegun;
         this.owedResumes = sharedState.owedResumes;
+        this.withdrawals = sharedState.withdrawals;
+        this.withdrawalCount = sharedState.withdrawalCount;
         this.openingsUnderTheClaimAlone = sharedState.openingsUnderTheClaimAlone;
         this.positionMoves = sharedState.positionMoves;
         this.positionMoveCount = sharedState.positionMoveCount;
@@ -465,10 +469,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Moves on with every stop() of these children or of their dispatcher, and with nothing else, so a resume a
         // start(true) left until after its turn can tell a stop() since that turn from a stopReplay()
         private final AtomicLong stopsBegun = new AtomicLong();
-        // Per id, the resume a start(true) left until after its turn owes the subscription, put in that turn. A pause
-        // or a cancel of the id takes it off under the id's claim, and the resume runs only while it is still here, see
-        // OwedResume
+        // Per id, the last resume a start(true) left until after its turn owes the subscription, put as that turn ends
+        // and taken off once that resume has run, so a pause can tell whether a start still owes one
         private final ConcurrentMap<String, OwedResume> owedResumes = new ConcurrentHashMap<>();
+        // Per id, the number from withdrawalCount of the last pause, cancel that returned or new subscribe of it, put
+        // under the id's claim. A resume a start owes changes nothing once it moved since the turn, see OwedResume
+        private final ConcurrentMap<String, Long> withdrawals = new ConcurrentHashMap<>();
+        private final AtomicLong withdrawalCount = new AtomicLong();
         // Per id, the resume that gave the model lock back and opens the subscription under its claim alone, put before
         // the lock is given back and taken off once the subscription is open, see openUnderTheClaimAlone
         private final ConcurrentMap<String, OpeningUnderTheClaim> openingsUnderTheClaimAlone = new ConcurrentHashMap<>();
@@ -806,6 +813,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 if (isInUse(subscriptionId)) {
                     throw new DuplicateSubscriptionIdException(subscriptionId);
                 }
+                // Before the record is made, so a start(true) whose turn finds the record finds the subscribe counted
+                withdraw(subscriptionId);
                 // Before the live delegate opens, since it can report a loss from another thread before subscribe returns
                 Subscribed made = new Subscribed(this, filter, startAt, action);
                 Subscribed before;
@@ -825,6 +834,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         putBack = subscribed.compute(subscriptionId, (id, now) -> now == made ? before : now);
                     }
                     if (putBack == before) {
+                        forgetWithdrawalsUnlessSubscribed(subscriptionId);
                         forgetPositionMovesUnlessSubscribed(subscriptionId);
                         waitForTheLiveCallsOf(subscriptionId, made);
                     }
@@ -1126,7 +1136,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * again, where the delegate's own {@code start(true)} went on from the position it had read to.
      * <p>
      * When the live delegate's {@code start(false)} throws, this start throws what it threw and leaves the model as it
-     * found it. A model that a {@link #stop()} or a {@link #stopReplay()} had stopped stops again, also when the live
+     * found it, unless a start made from inside that {@code start(false)} started the model again. A model that a {@link #stop()} or a {@link #stopReplay()} had stopped stops again, also when the live
      * delegate runs afterwards or a resume made directly on the live delegate started it, and a replay that ran in the
      * meantime is parked, as {@link #stopReplay()} parks it. Unlike {@link #stop()}, the start doesn't wait for a call
      * to the subscriber's action that such a replay let through, though it tells that call its event is no longer
@@ -1135,8 +1145,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * The start lists in its turn each subscription whose replay is parked, each one the live delegate holds paused,
      * and each one a cancel is under way for while they are listed, which is resumed once that cancel has returned. Each
-     * is listed with the record it has then. Each one is resumed after the turn, each on a thread of its
-     * own, and this start returns once all of them have. One that replays does so from the stored position first, one
+     * one is resumed after the turn on a thread of its own, unless a pause, a cancel that returned or a new subscribe of
+     * it came after the turn, and this start returns once all of them have. One that replays does so from the stored position first, one
      * whose cancelled replay hasn't returned waits for it as {@link #resumeSubscription(String)} does, and the live
      * delegate resumes each of the others as its own {@code resumeSubscription(String)} does. This start then waits for
      * each of those as the live delegate's own {@code start(true)} waits for a subscription it resumed, without the lock
@@ -1151,10 +1161,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Each resume holds the model lock only to decide, and opens its subscription holding that subscription's claim
      * alone. So a checkpoint storage that doesn't answer for one subscription, a {@link CatchupListener} of its replay
      * that doesn't return, or a live delegate slow to resume it, holds up that subscription's resume alone. It doesn't
-     * resume one that a pause, a cancel or a new subscribe of it made after the turn took off, nor any once a
-     * {@link #stop()} came after the turn, as {@link StartResumes} describes, and a {@link #resumeSubscription(String)} of
-     * one it is still to resume throws, as that method describes, unless it is made from inside that resume, such as
-     * from the listener of the replay it runs again, which gets the handle of that replay. A {@code StartAt.dynamic}
+     * resume one after a pause, a cancel that returned or a new subscribe of it made after the turn, nor any once a
+     * {@link #stop()} came after the turn, as {@link StartResumes} describes. A cancel that throws changes nothing, so
+     * the start still resumes that one. One that a {@link #resumeSubscription(String)} opened first is left as it is. A
+     * resume made from inside the start's own resume, such as from the listener of the replay it runs again, gets the
+     * handle of that replay. A {@code StartAt.dynamic}
      * function or a {@link CatchupListener} a resume runs runs on that resume's thread, where a {@link #stop()} it makes
      * throws {@link IllegalStateException} and changes nothing. The live delegate's {@code start(false)} runs under the
      * lock. A
@@ -1339,21 +1350,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * The resume a {@code start(true)} left until after its turn owes one subscription, made in that turn for the
-     * record the subscription had then. A subscription with no record as the turn ends, such as one a cancel that
-     * returned in the turn took the record of, is owed nothing, so a resume of it finds it unknown. It acts only while
-     * {@link #owedResumes} still holds it and the subscription still has that record, so it never resumes a subscription
-     * made again since the turn, and a pause or a cancel that counted since takes it off, so it never undoes either.
-     * Asked under the subscription's {@link #claim}, which the pause and the cancel hold as they take it off, and asked
-     * again after each {@code StartAt.dynamic(..)} function and {@link CatchupListener} the resume calls before it
-     * resumes the subscription, since such code can pause or cancel the subscription on the resuming thread, which holds
-     * the claim already.
+     * The resume a {@code start(true)} left until after its turn owes one subscription, made as the turn ends with the
+     * subscription's count in {@link #withdrawals} at that moment. It changes nothing once that count has moved, which a
+     * pause, a cancel that returned or a new subscribe of the subscription does under its {@link #claim}. So it never
+     * undoes a pause or a cancel made since the turn, and never resumes a subscription made again since. A cancel that
+     * throws changes nothing, so the resume stays owed. Asked under the claim, and asked again after each
+     * {@code StartAt.dynamic(..)} function and {@link CatchupListener} the resume calls before it resumes the
+     * subscription, since such code can pause or cancel the subscription on the resuming thread, which holds the claim
+     * already. A subscription that has no record as the turn ends, such as one a cancel that returned in the turn
+     * forgot, is owed a resume that finds it unknown, unless its replay is parked. That parked replay, such as one a
+     * subclass started through {@link #startCatchupAsync} outside a subscribe, is the only one the resume runs again.
      */
     static final class OwedResume {
         private final String subscriptionId;
-        // Moved only to the record a cancel that threw keeps in place of it, under the claim. Never null, so a
-        // subscription a cancel has taken the record of never counts as still owed
-        private volatile Subscribed made;
+        // The subscription's count in withdrawals as the turn ended, null when it had none
+        private final @Nullable Long withdrawalsAtTheTurn;
+        // Whether the subscription had a record as the turn ended
+        private final boolean recorded;
+        // The replay parked for a subscription with no record as the turn ended, the only replay this resume runs again
+        private final @Nullable ParkedReplay parkedWithoutARecord;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
         // The stop() calls of these models and their dispatcher begun, at the end of the turn
@@ -1362,18 +1377,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // start waits for once the resume has returned, see StartResumes
         private volatile @Nullable Subscription resumedInTheLiveDelegate;
 
-        private OwedResume(String subscriptionId, Subscribed made, List<AbstractCatchupSubscriptionModel> models, long stopsBegunAtTheTurn) {
+        private OwedResume(String subscriptionId, @Nullable Long withdrawalsAtTheTurn, boolean recorded, @Nullable ParkedReplay parkedWithoutARecord,
+                           List<AbstractCatchupSubscriptionModel> models, long stopsBegunAtTheTurn) {
             this.subscriptionId = subscriptionId;
-            this.made = made;
+            this.withdrawalsAtTheTurn = withdrawalsAtTheTurn;
+            this.recorded = recorded;
+            this.parkedWithoutARecord = parkedWithoutARecord;
             this.stopsBegunAtTheTurn = stopsBegunAtTheTurn;
             for (AbstractCatchupSubscriptionModel model : models) {
                 atTheTurn.put(model, new long[]{model.stopsAsked(), model.relaunchesBegun});
             }
         }
 
-        // Whether the resume still belongs to the start that left it, read through any of the models
+        // Whether no pause, cancel that returned or new subscribe of the subscription came since the turn, read through
+        // any of the models
         boolean stillOwed(AbstractCatchupSubscriptionModel model) {
-            return model.owedResumes.get(subscriptionId) == this && recordKept(model);
+            return Objects.equals(model.withdrawals.get(subscriptionId), withdrawalsAtTheTurn);
         }
 
         // Whether the live delegate runs the subscription already, which the handover of a replay a resume started
@@ -1382,18 +1401,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return model.getWrappedSubscriptionModel().isRunning(subscriptionId);
         }
 
-        // Whether the subscription still has the record the resume is owed for, so no cancel or new subscribe of it has
-        // counted since the turn
-        boolean recordKept(AbstractCatchupSubscriptionModel model) {
-            return model.subscribed.get(subscriptionId) == made;
-        }
-
-        // A cancel that threw changed nothing, so the resume stays owed for the record the cancel kept in place of the
-        // one it began with
-        void keptAs(@Nullable Subscribed began, Subscribed kept) {
-            if (made == began) {
-                made = kept;
-            }
+        // Whether this resume runs parked again. For a subscription with a record as the turn ended, only while it has
+        // one, and for one with no record then, only the replay parked for it as the turn ended
+        boolean runsAgain(AbstractCatchupSubscriptionModel model, ParkedReplay parked) {
+            return recorded ? model.subscribed.containsKey(subscriptionId) : parked == parkedWithoutARecord;
         }
 
         void resumedInTheLiveDelegate(Subscription resumed) {
@@ -1464,8 +1475,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             began = System.nanoTime();
         }
 
-        // In the turn. Each of these is resumed after the turn, on a thread of its own, for the record it has as the
-        // turn ends, so nothing in the turn reads storage or opens a subscription
+        // In the turn. Each of these is resumed after the turn, on a thread of its own, so nothing in the turn reads
+        // storage or opens a subscription
         void oweAfterTheTurn(Set<String> subscriptionIds) {
             afterTheTurn.addAll(subscriptionIds);
         }
@@ -1482,32 +1493,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return new IllegalStateException(kept.isEmpty() ? START_TOOK_EFFECT : kept + " " + START_TOOK_EFFECT, resumeFailed);
         }
 
-        // At the end of the turn, so a stop after it keeps the resumes left until then from starting the model again.
-        // Each of them is owed for the record its subscription has now, so a pause or a cancel after this takes it off
+        // At the end of the turn, so a stop after it keeps the resumes left until then from starting the model again,
+        // and a pause, a cancel or a new subscribe after it withdraws the resume, see OwedResume
         void turnEnds(LifecycleCall call, long shutdownsBegunBefore) {
             this.call = call;
             this.shutdownsBegunBefore = shutdownsBegunBefore;
             this.stopsAtTheTurn = stopsOf(models);
             this.stopsBegunAtTheTurn = stopsBegun.get();
             this.handedShutdownsReturnedAtTheTurn = handedShutdownsReturned.get();
-            for (Iterator<String> ids = afterTheTurn.iterator(); ids.hasNext(); ) {
-                String subscriptionId = ids.next();
-                OwedResume owedResume = null;
-                // Under the monitor a cancel that threw keeps its record under, so the cancel either moves this resume
-                // to the kept record or this resume is made for it
-                synchronized (subscribed) {
-                    Subscribed made = subscribed.get(subscriptionId);
-                    if (made != null) {
-                        owedResume = new OwedResume(subscriptionId, made, models, stopsBegunAtTheTurn);
-                        owedResumes.put(subscriptionId, owedResume);
-                    }
-                }
-                // A cancel that returned in the turn took the record, so nothing is owed, see OwedResume
-                if (owedResume == null) {
-                    ids.remove();
-                } else {
-                    owed.put(subscriptionId, owedResume);
-                }
+            for (String subscriptionId : afterTheTurn) {
+                // Read before the record, so a subscribe that comes between the two reads counts as one since the turn
+                Long withdrawalsAtTheTurn = withdrawals.get(subscriptionId);
+                boolean recorded = subscribed.containsKey(subscriptionId);
+                ParkedReplay parked = recorded ? null : models.stream().map(model -> model.parkedReplays.get(subscriptionId)).filter(Objects::nonNull).findFirst().orElse(null);
+                OwedResume owedResume = new OwedResume(subscriptionId, withdrawalsAtTheTurn, recorded, parked, models, stopsBegunAtTheTurn);
+                owedResumes.put(subscriptionId, owedResume);
+                owed.put(subscriptionId, owedResume);
             }
         }
 
@@ -1653,7 +1654,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * The subscriptions made through this model whose live delegate holds them paused, and those made through it that a
      * cancel is under way for at any moment while they are read. A {@code start(true)} resumes each of them one by one
-     * after its turn, for the record each has as the turn ends, so it never resumes one made again since. A resume of
+     * after its turn, unless a pause, a cancel or a new subscribe of it comes after the turn, see {@link OwedResume}. A resume of
      * one whose cancel is under way waits for the cancel, as every call for it does, so one the live delegate reports as
      * running during its own cancel and holds paused once that cancel throws is resumed too. A subscription the live
      * delegate holds that wasn't made through this model isn't listed, since only the model that made it may resume it.
@@ -1851,10 +1852,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link #replayToResume(String, String)} describes.
      * <p>
      * A paused subscription that a {@code start(true)} still has to resume, because the start's read of its stored
-     * position hadn't answered by the end of the start's turn, counts as resumed by that start, as
-     * {@link #pauseSubscription(String)} describes. Resuming it throws {@link SubscriptionAlreadyRunningException} and
-     * changes nothing, and the start then resumes it. After a {@link #stop()} that began since that start's turn, it is
-     * resumed as any other paused subscription is.
+     * position hadn't answered by the end of the start's turn, is resumed here as any other subscription is. The
+     * start's own resume changes nothing once it finds the subscription opened.
      * <p>
      * After a {@link #cancelSubscription(String)} that threw, the replay that cancel ended can still be in the
      * subscription's action or in a read of the history, also when a {@link #stop()} came before or after the cancel. A
@@ -1932,22 +1931,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (opening != null) {
             return opening;
         }
-        refuseWhileAStartOwesTheResume(subscriptionId);
         return resumeAlone(subscriptionId, read, true, null);
-    }
-
-    /**
-     * Throws {@link SubscriptionAlreadyRunningException} for a {@code resumeSubscription(id)} made while a
-     * {@code start(true)} still owes the subscription the resume it left until after its turn, see {@link OwedResume},
-     * unless a {@link #stop()} began since that turn. The subscription counts as resumed by that start from its turn on,
-     * as a pause made then finds, so this resume finds it running and changes nothing, and the start resumes it.
-     * Asked in the resume's turn, and no start's turn can owe a resume meanwhile.
-     */
-    void refuseWhileAStartOwesTheResume(String subscriptionId) {
-        OwedResume owed = owedResumes.get(subscriptionId);
-        if (owed != null && owed.stillOwed(this) && !owed.droppedByAStop(this)) {
-            throw new SubscriptionAlreadyRunningException(subscriptionId);
-        }
     }
 
     // With mayStart false a stopped model stays stopped, so a replay this starts parks itself. With owed set, see
@@ -1976,7 +1960,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             boolean startedSoFar = started;
             try (Claim ignored = claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? STARTED_BUT_NOT_RESUMED : whatChanged)) {
-                // Asked again under the claim, which a pause or a cancel that takes the resume off holds
+                // Asked again under the claim, which a pause, a cancel or a subscribe that withdraws the resume holds
                 if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
                     return null;
                 }
@@ -2396,6 +2380,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     void forgetPositionMovesUnlessSubscribed(String subscriptionId) {
         positionMoves.computeIfPresent(subscriptionId, (id, movedAt) -> subscribed.containsKey(id) ? movedAt : null);
+    }
+
+    // As forgetPositionMovesUnlessSubscribed, for withdrawals. Called under the claim once a cancel or a subscribe
+    // forgot the record. A resume owed since then finds no record, and runs again no parked replay but the one
+    // OwedResume.runsAgain allows
+    private void forgetWithdrawalsUnlessSubscribed(String subscriptionId) {
+        withdrawals.computeIfPresent(subscriptionId, (id, count) -> subscribed.containsKey(id) ? count : null);
     }
 
     /**
@@ -2924,7 +2915,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // As above. With parked set, a replay this starts is parked at once, as a stopReplay() parks one, see
     // OwedResume.parksOn. With owed set, the resume a start owes, it starts no replay once a pause or a cancel made from
-    // the StartAt.dynamic(..) function it asks took that resume off, and returns null. With since set, the shutdowns
+    // the StartAt.dynamic(..) function it asks withdrew that resume, and returns null. With since set, the shutdowns
     // read as the resume began, it changes nothing and returns null once a shutdown() has begun since, also when one
     // begins while this waits for the handover lock or asks the live delegate, which a shutdown() goes on past, and a
     // replay it starts is registered only while none has
@@ -3560,32 +3551,34 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return;
         }
         try (Claim ignored = claim(subscriptionId)) {
-            pauseTakingOffTheOwedResume(subscriptionId, () -> pauseHoldingTheClaim(subscriptionId));
+            pauseWithdrawingTheOwedResume(subscriptionId, () -> pauseHoldingTheClaim(subscriptionId));
         }
     }
 
     /**
-     * Runs {@code pause}, a pause of {@code subscriptionId} made under its {@link #claim}, and takes off the resume a
-     * {@code start(true)} owes the subscription after its turn, see {@link OwedResume}, so that resume doesn't undo the
-     * pause. The live delegate holds such a subscription paused until that resume, so a pause refused there as already
-     * paused counts, and returns, as a pause made after that resume would have. After a {@link #stop()} since the turn
-     * that resume changes nothing, so the refusal is thrown, as it is for a pause made after a start whose turn resumed
-     * the subscription and a stop after it. When the pause throws anything else, it changed nothing, and the resume
-     * stays owed. The resume is taken off only once the pause has counted, and a resume that waits for the claim
-     * meanwhile asks again once it holds it, so one that looked while the pause ran isn't lost when the pause throws.
+     * Runs {@code pause}, a pause of {@code subscriptionId} made under its {@link #claim}, and once the pause took effect
+     * counts it as a withdrawal, so the resume a {@code start(true)} owes the subscription after its turn changes nothing, see
+     * {@link OwedResume}. The live delegate holds such a subscription paused until that resume, so a pause refused there
+     * as already paused counts, and returns, as a pause made after that resume would have. After a {@link #stop()} since
+     * the turn that resume changes nothing, so the refusal is thrown, as it is for a pause made after a start whose turn
+     * resumed the subscription and a stop after it. A pause that throws anything else changed nothing, and the resume
+     * stays owed.
      */
-    void pauseTakingOffTheOwedResume(String subscriptionId, Runnable pause) {
-        OwedResume owed = owedResumes.get(subscriptionId);
+    void pauseWithdrawingTheOwedResume(String subscriptionId, Runnable pause) {
         try {
             pause.run();
         } catch (SubscriptionNotRunningException e) {
+            OwedResume owed = owedResumes.get(subscriptionId);
             if (owed == null || !owed.stillOwed(this) || owed.droppedByAStop(this)) {
                 throw e;
             }
         }
-        if (owed != null) {
-            owedResumes.remove(subscriptionId, owed);
-        }
+        withdraw(subscriptionId);
+    }
+
+    // Under the claim of subscriptionId, for a pause, a cancel that returned or a new subscribe of it, see OwedResume
+    private void withdraw(String subscriptionId) {
+        withdrawals.put(subscriptionId, withdrawalCount.incrementAndGet());
     }
 
     private void pauseHoldingTheClaim(String subscriptionId) {
@@ -4469,8 +4462,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (recordedHistoryLoss(subscriptionId) != null) {
                 return null;
             }
-            ParkedReplay held = parkedReplays.remove(subscriptionId);
-            if (held == null) {
+            // A resume a start owes for a subscription with no record runs only the replay parked for it as the turn
+            // ended, see OwedResume
+            ParkedReplay held = parkedReplays.get(subscriptionId);
+            if (held == null || owed != null && !owed.runsAgain(this, held) || !parkedReplays.remove(subscriptionId, held)) {
                 return null;
             }
             // Its handle fails, or already failed, when the live delegate lost its live start, so it runs again with a
@@ -5422,10 +5417,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * be deleted. False when a subscribe for the same id on this thread, made while {@code cancel} ran, is kept.
      */
     boolean cancelKeepingWhatWasSubscribedOnFailure(String subscriptionId, Runnable cancel) {
-        // Taken off under the claim once the cancel has counted, so the resume a start(true) owes the subscription after
-        // its turn changes nothing after a cancel that returned, and still resumes it after one that threw, see
-        // OwedResume
-        OwedResume owed = owedResumes.get(subscriptionId);
         Subscribed made = subscribed.get(subscriptionId);
         CancelUnderWay underWay = new CancelUnderWay(made == null ? CompletableFuture.completedFuture(null) : made.cancelledReplayReturned());
         // Before the cancel takes the replay away, so start(true) and every resume find it all through the cancel. A
@@ -5436,9 +5427,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         cancelsStarted.incrementAndGet();
         try {
             cancel.run();
-            if (owed != null) {
-                owedResumes.remove(subscriptionId, owed);
-            }
+            // Only once the cancel has returned, so the resume a start(true) owes the subscription after its turn changes
+            // nothing after it, and still resumes it after a cancel that threw, see OwedResume
+            withdraw(subscriptionId);
             // Only now, so start(true) finds the subscription through the cancel for as long as the live delegate can
             // still hold it paused. Only what this cancel started with or what a cancel that threw kept, never what a
             // subscribe the live delegate's cancel made for the same id on this thread put.
@@ -5451,6 +5442,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return now;
             }) == null;
             Subscribed forgottenNow = forgotten.get();
+            forgetWithdrawalsUnlessSubscribed(subscriptionId);
             if (forgottenNow != null) {
                 forgetPositionMovesUnlessSubscribed(subscriptionId);
                 waitForTheLiveCallsOf(subscriptionId, forgottenNow);
@@ -5463,22 +5455,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // a cancel the live delegate's cancel made for the same id on this thread went through.
                 Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls());
                 Subscribed now;
-                @Nullable OwedResume owedSince;
                 synchronized (subscribed) {
                     now = subscribed.compute(subscriptionId, (id, was) -> was == null || was == made ? kept : was);
-                    // The resume a start(true) owes when its turn ended while the cancel ran, made for the record the
-                    // cancel began with. Read under the monitor turnEnds puts it under, so that resume is either found
-                    // here or made for the kept record
-                    owedSince = owedResumes.get(subscriptionId);
                 }
                 if (now == kept) {
                     current.kept = kept;
-                    if (owed != null) {
-                        owed.keptAs(made, kept);
-                    }
-                    if (owedSince != null && owedSince != owed) {
-                        owedSince.keptAs(made, kept);
-                    }
                 }
             }
             throw e;
@@ -5913,6 +5894,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             subscribed.clear();
         }
         positionMoves.keySet().forEach(this::forgetPositionMovesUnlessSubscribed);
+        withdrawals.keySet().forEach(this::forgetWithdrawalsUnlessSubscribed);
         owedResumes.clear();
         handedOver.values().removeIf(made -> made.owner() == this);
         HistoryLossReportingSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.removeHistoryLossListener(historyLossListener));
@@ -7732,8 +7714,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * A cancel of the subscription that the {@link CatchupListener} makes on this thread as it is told that the replay
      * starts drops the replay, whether the listener then returns or throws, so it neither runs nor parks, and
      * waitUntilStarted on its handle returns false. With {@code owed} set, the resume a start owes, see
-     * {@link OwedResume}, the replay doesn't run either once the listener took that resume off by a pause of the
-     * subscription on this thread. It is parked then, so the subscription stays paused and a resume runs the replay.
+     * {@link OwedResume}, the replay doesn't run either once the listener withdrew that resume by a pause of the
+     * subscription on this thread. It is parked then, so the subscription stays paused and a resume runs the replay. A
+     * subscribe of the id the listener makes on this thread drops the replay.
      * <p>
      * A stop on another thread while the listener runs doesn't find the attempt, which is registered only once the
      * listener returns. The attempt then owes that stop's park, as one the stop found and gave up on does, so its
@@ -7773,6 +7756,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // fails is never registered without a thread to run it.
         ParkedReplay launching = new ParkedReplay(replay, earlierAttemptsDone);
         launchingReplays.computeIfAbsent(subscriptionId, id -> new ArrayList<>()).add(launching);
+        Subscribed madeBeforeTheListener = subscribed.get(subscriptionId);
         boolean told;
         try {
             told = tellCatchupStarted(subscriptionId, attempt);
@@ -7788,8 +7772,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (replay.cancelled) {
             return null;
         }
+        // Only the listener can have withdrawn the owed resume by now, since this thread holds the claim. After its pause
+        // the replay parks, and after its subscribe of the id the replay is dropped
         if (owed != null && !owed.stillOwed(this)) {
-            if (owed.recordKept(this)) {
+            if (subscribed.get(subscriptionId) == madeBeforeTheListener) {
                 parkUnlessShuttingDown(subscriptionId, new ParkedReplay(replay, earlierAttemptsDone), since);
             } else {
                 replay.cancelled = true;

@@ -37,7 +37,7 @@ import java.util.Optional;
  * such a call and then throws, the catch-up can be left replaying history for new subscriptions.
  * <p>
  * When {@code start(false)} throws after it started the model, a catch-up that was stopped before the start stays
- * stopped. A replay that handed over to this model while {@code start(false)} ran isn't taken back, so that
+ * stopped, unless a start of the catch-up made from inside that {@code start(false)} started it again. A replay that handed over to this model while {@code start(false)} ran isn't taken back, so that
  * subscription keeps getting events though the catch-up reports itself stopped.
  * <p>
  * A catch-up subscription model refuses to start, and so does a resume that would start it, when the model it wraps

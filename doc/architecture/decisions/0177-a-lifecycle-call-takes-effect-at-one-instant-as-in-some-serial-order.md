@@ -248,15 +248,17 @@ the wrapped model's resume. A resume that was reading when a `stop()` took effec
 resume made once the stop had returned would.
 
 A `start(true)` reads nothing before or in its turn. In its turn it starts the wrapped model with `start(false)`,
-which opens and resumes nothing, and lists each subscription made through the catch-up that it is to resume, a parked
-replay or one the wrapped model holds paused, with the registration it has then. Once its turn is over it resumes each
+which opens and resumes nothing, and lists each subscription that it is to resume, a parked replay or one the wrapped
+model holds paused. That includes a replay a subclass parked through `startCatchupAsync(..)` with no subscribe behind
+it, and for that subscription the start runs again only the replay parked as the turn ended. Once its turn is over it resumes each
 of them as `resumeSubscription(X)` does, reading first, without the lock, unless a `stop()` or a `shutdown()` came
 after the turn. It does so also when a resume of another one threw. After a `stopReplay()` since the
 turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
-it again. A pause, a cancel or a new subscribe of X after the turn takes the resume of X off, and it changes nothing
-then. A pause or a cancel of X made on the resuming thread, from a `StartAt.dynamic(..)` function or a
+it again. A pause of X, a cancel of X that returns or a new subscribe of X after the turn withdraws the resume of X,
+and it changes nothing then. Each of them counts as a withdrawal of X under X's claim, and the resume decides under
+that claim whether one came since the turn. A pause or a cancel of X made on the resuming thread, from a `StartAt.dynamic(..)` function or a
 `CatchupListener` the resume calls, keeps the resume from resuming X too, whether that code then returns or throws,
 since the resume asks again after each of them, before it resumes X or parks a replay whose listener threw. A pause or a
 cancel of X that throws changed nothing, so the resume stays owed. The exception is a cancel of X from the listener the
@@ -264,8 +266,8 @@ replay tells that it starts. That cancel ends the replay before it asks the wrap
 a running replay, so the replay doesn't run or park even when the cancel then throws. A pause of X while that resume is still owed
 returns, as a pause made once the resume had run would, and after a `stop()` since the turn it throws
 `SubscriptionNotRunningException`, as a pause of X in a stopped model does. A `resumeSubscription(X)` while that
-resume is still owed throws `SubscriptionAlreadyRunningException` and changes nothing, as a resume of a running X
-does, and after a `stop()` since the turn it resumes X. Each of those resumes runs on a thread of its own, at the same time as the others, so a checkpoint storage that never answers for X holds up the
+resume is still owed isn't refused. It does what a resume of X does at that moment, and an owed resume that then finds
+X opened changes nothing. Each of those resumes runs on a thread of its own, at the same time as the others, so a checkpoint storage that never answers for X holds up the
 resume of X and no other.
 
 The `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none of their
@@ -285,7 +287,7 @@ another start runs, lists the subscriptions in its turn as above. A thread of th
 the `start(true)` waited for them, and neither would return. So the resumes wait on a thread of their own until the
 thread that holds the lock has let go of it, and the `start(true)` returns without waiting for them. Each of them then
 runs as a resume after the turn of a `start(true)` made on any other thread does. A `pauseSubscription(id)` made before
-such a resume gets there, also from the wrapped model's `start(..)` before the lock is free, takes the resume off, and
+such a resume gets there, also from the wrapped model's `start(..)` before the lock is free, withdraws the resume, and
 the subscription stays paused. A `stop()` from a `StartAt.dynamic(..)` function that such a resume asks throws
 `IllegalStateException` and changes nothing, and a `start(..)` from it runs on a thread of its own, as one from a
 function that a resume of one subscription asks does.

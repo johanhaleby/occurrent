@@ -16,18 +16,21 @@
 
 package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.subscription.StartAt;
-import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 
 import java.time.Duration;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -36,9 +39,10 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Owed
 import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.OwedResumeDispatcherFixture.daemonExecutor;
 
 /**
- * x counts as resumed by a {@code start(true)} that owes it the resume, from its turn on. A {@code resumeSubscription(x)}
- * on the dispatcher from another thread while that resume still waits for its read therefore throws and changes nothing,
- * and x is resumed once, by the start. After a {@code stop()} the start no longer owns x, so the same resume resumes it.
+ * A {@code resumeSubscription(x)} on the dispatcher from another thread while a {@code start(true)} still owes x the
+ * resume it left until after its turn isn't refused. It may wait for the read the start holds, x is resumed once in the
+ * live model, by whichever of the two comes first, and the other changes nothing. After a {@code stop()} the same resume
+ * resumes x.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(120)
@@ -54,32 +58,39 @@ class CatchupSubscriptionModelResumeWhileAResumeIsOwedTest {
     }
 
     @Test
-    void a_resume_of_x_from_another_thread_while_the_start_still_waits_for_the_read_throws_and_changes_nothing_and_x_is_resumed_once_by_the_start() throws Exception {
-        // Given x is paused, and a start owes it the resume
+    void a_resume_of_x_from_another_thread_while_the_start_still_waits_for_the_read_is_not_refused_and_x_is_resumed_once() throws Exception {
+        // Given x is paused, a start owes it the resume, and the live model records each resume of x
         fixture.givenAPausedX(StartAt.dynamic(() -> null));
         CompletableFuture<Void> start = fixture.aStartThatOwesTheResumeOfX();
+        List<String> resumesInTheLiveModel = new CopyOnWriteArrayList<>();
+        fixture.live.beforeResumeOf = resumesInTheLiveModel::add;
 
-        // When x is resumed from another thread while the read is held
-        CompletableFuture<Void> resume = CompletableFuture.runAsync(() -> fixture.model.resumeSubscription(X), daemonExecutor("resume-of-x"));
-
-        // Then it throws saying x is running, and x stays paused and gets nothing
-        assertThat(resume).as("the resume of x while the start owes it the resume").failsWithin(BOUND_SECONDS, TimeUnit.SECONDS)
-                .withThrowableOfType(ExecutionException.class)
-                .havingCause().isInstanceOf(SubscriptionAlreadyRunningException.class);
-        fixture.publish("live-1");
-        await().during(LONG_ENOUGH_FOR_A_RESUME_TO_ACT).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> {
-            assertThat(fixture.model.isPaused(X)).as("whether x is paused while the read is held").isTrue();
-            assertThat(fixture.delivered).as("the events delivered to x while the read is held").isEmpty();
-        });
-
-        // And once the read answers, the start resumes x, which gets an event once
+        // When x is resumed from another thread while the read is held, and the read then answers
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        Thread resumeThread = new Thread(() -> {
+            try {
+                fixture.model.resumeSubscription(X);
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+        }, "resume-of-x");
+        resumeThread.setDaemon(true);
+        resumeThread.start();
+        EnumSet<Thread.State> waiting = EnumSet.of(Thread.State.WAITING, Thread.State.TIMED_WAITING, Thread.State.BLOCKED, Thread.State.TERMINATED);
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).until(() -> waiting.contains(resumeThread.getState()));
+        assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume once the resume of x has returned or waits").isTrue();
         fixture.storage.release.countDown();
+
+        // Then neither the resume nor the start throws, and x runs, resumed once in the live model, and gets an event once
+        resumeThread.join(TimeUnit.SECONDS.toMillis(BOUND_SECONDS));
+        assertThat(resumeThread.isAlive()).as("whether the resume of x is still running once the read answered").isFalse();
+        assertThat(thrown.get()).as("what the resume of x made while the start owed it the resume threw").isNull();
         assertThat(start).as("the start once its owed resume of x has run").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
-        assertThat(fixture.model.isRunning(X)).as("whether x runs once the start resumed it").isTrue();
-        fixture.publish("live-2");
-        // The live model holds back what it was given while x was paused, and gives it to x when x resumes
-        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.delivered).as("the events delivered to x").containsExactly("live-1", "live-2"));
-        await().during(LONG_ENOUGH_FOR_A_RESUME_TO_ACT).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.delivered).as("the events delivered to x, which is resumed once").containsExactly("live-1", "live-2"));
+        assertThat(fixture.model.isRunning(X)).as("whether x runs once both resumes have returned").isTrue();
+        fixture.publish("live-1");
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.delivered).as("the events delivered to x").containsExactly("live-1"));
+        await().during(LONG_ENOUGH_FOR_A_RESUME_TO_ACT).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.delivered).as("the events delivered to x, which is resumed once").containsExactly("live-1"));
+        assertThat(resumesInTheLiveModel).as("the resumes the live model got for x").containsExactly(X);
     }
 
     @Test
