@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.projection.Projection;
+import org.occurrent.dsl.projection.blocking.internal.DomainEventFeedFailures;
 import org.occurrent.dsl.projection.internal.ProjectionFilters;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.dsl.view.ViewStateRepository;
@@ -40,6 +41,7 @@ import org.occurrent.subscription.internal.SingleConsumerMessages;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -80,6 +82,11 @@ import java.util.function.Predicate;
  */
 @NullMarked
 public final class DomainEventFeed<E> {
+
+    static {
+        // The starter's PushCatchupStatus reads the failure through the internal package, so it is no public method
+        DomainEventFeedFailures.readWith(DomainEventFeed::permanentFailure);
+    }
 
     private final PositionOrderedReader reader;
     private final CloudEventConverter<E> converter;
@@ -192,7 +199,9 @@ public final class DomainEventFeed<E> {
         Objects.requireNonNull(id, "id cannot be null");
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
-        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
+        // Asked by the handover before every fold a drain starts, so none starts once the starter withdrew the key
+        BooleanSupplier registered = registrationKey == null ? () -> true : () -> CatchUpWanted.stillWanted(registrationKey);
+        CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence, registered);
         if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
@@ -282,15 +291,10 @@ public final class DomainEventFeed<E> {
         return registered != null && registered.catchupFeed().refusesPermanently();
     }
 
-    /**
-     * The failure {@link #refusesPermanently()} answers {@code true} for, which is the cause of every refusal from
-     * then on, or {@code null} while it answers {@code false}. When more than one attempt failed, it is the failure
-     * decided first.
-     *
-     * @return the failure that made this feed refuse every event, or {@code null} when it doesn't
-     */
-    public @Nullable Throwable permanentFailure() {
-        Registered<E> registered = feed.get();
+    // The failure refusesPermanently() answers true for, the one decided first, or null while it answers false. Read
+    // through DomainEventFeedFailures, see the static initializer
+    private static @Nullable Throwable permanentFailure(DomainEventFeed<?> domainEventFeed) {
+        Registered<?> registered = domainEventFeed.feed.get();
         return registered == null ? null : registered.catchupFeed().permanentFailure();
     }
 

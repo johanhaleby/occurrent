@@ -113,7 +113,7 @@ public final class CatchupProjectionFeed<E> {
     private CatchupProjectionFeed(String id, MaterializedView<E> view, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
                                         @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options,
-                                        LiveFeedFence liveFeedFence) {
+                                        LiveFeedFence liveFeedFence, BooleanSupplier registered) {
         this.id = id;
         this.liveFeedFence = liveFeedFence;
         this.view = view;
@@ -126,7 +126,7 @@ public final class CatchupProjectionFeed<E> {
         this.eventId = eventId;
         this.catchupMarker = catchupMarker;
         this.handover = BlockingHandover.create(
-                this::deliver, delivered -> eventKey(delivered.event()), options, "projection feed", id);
+                this::deliver, delivered -> eventKey(delivered.event()), options, "projection feed", id, registered);
     }
 
     /**
@@ -197,14 +197,16 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(converter, "converter cannot be null");
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
-        return create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence());
+        return create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence(), () -> true);
     }
 
-    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's sources open
+    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's sources open,
+    // and folds nothing more once its registration answers false, see CatchUpWanted
     static <E> CatchupProjectionFeed<E> create(
             String id, MaterializedView<E> view, Filter replayFilter,
             PositionOrderedReader reader, CloudEventConverter<E> converter, Function<E, String> eventId,
-            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence) {
+            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence,
+            BooleanSupplier registered) {
         Objects.requireNonNull(id, "id cannot be null");
         Objects.requireNonNull(view, "view cannot be null");
         Objects.requireNonNull(replayFilter, "replayFilter cannot be null");
@@ -213,7 +215,8 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(liveFeedFence, "liveFeedFence cannot be null");
-        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
+        Objects.requireNonNull(registered, "registered cannot be null");
+        return new CatchupProjectionFeed<>(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence, registered);
     }
 
     /**
@@ -573,7 +576,8 @@ public final class CatchupProjectionFeed<E> {
 
             @Override
             public boolean keepReplaying() {
-                return stops.get() == stopsWhenAsked;
+                // The registration too, so a replay of a withdrawn one folds no further event, on whichever thread
+                return stops.get() == stopsWhenAsked && stillWanted.getAsBoolean();
             }
 
             @Override
@@ -696,14 +700,17 @@ public final class CatchupProjectionFeed<E> {
     /**
      * Stop a replay still in flight. It notices at its next event and unwinds without writing the completion marker, so
      * a partial replay is never recorded as a finished one and the next {@link #catchUp()} replays the whole history
-     * again. A stop is not a failure: the feed stays usable rather than rejecting every later event.
+     * again. A stop is not a failure, so the feed stays usable rather than rejecting every later event.
      * <p>
      * It stops a catch-up asked for before it, whether its replay has started or not, and none asked for after it,
      * also when the view asks for one while the replay it stops is still running. The replay looks for a stop before
-     * each event and once more after the last one, also when the history is empty. The feed then looks again before
-     * each live event it held during the replay and once more right before it goes live, so a stop that comes while a
-     * view that buffers during a replay writes that buffer in {@code replayCompleted()} is noticed too. A stop after
-     * that last look is not noticed, and neither is a stop before a catch-up that finds the marker already written,
+     * each event and once more after the last one, also when the history is empty, and a stop it notices writes no
+     * marker. The feed then looks again before each live event it held during the replay and once more right before
+     * it goes live, so a stop that comes while a view that buffers during a replay writes that buffer in
+     * {@code replayCompleted()} is noticed too. A stop noticed from {@code replayCompleted()} on still writes the
+     * marker, since the view can have written the history there, and the next catch-up then starts after that history
+     * rather than applying it a second time. A stop after that last look is not noticed, and neither is a stop before a
+     * catch-up that finds the marker already written,
      * since that catch-up replays nothing. A catch-up that misses the stop goes live. A {@link #goLive()} and a
      * catch-up that finds the marker written are stopped too when they were called from code a feed is running and
      * have not gone live yet, see {@link #catchUp()}.

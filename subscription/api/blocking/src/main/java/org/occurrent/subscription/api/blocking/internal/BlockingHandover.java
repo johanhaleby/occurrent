@@ -102,14 +102,18 @@ public final class BlockingHandover<T, K> {
         /**
          * Record that the catch-up completed. Called after the replay has been consumed and the live buffer has been
          * drained, so an implementation that reads "the current head" reads it <em>after</em> the replay, not before.
-         * Called only when {@link #keepReplaying()} answered {@code true} right before the handover went live.
+         * Called only once {@link #keepReplaying()} has answered {@code true} after the last replayed payload and
+         * {@link #replayCompleted()} has returned. A stop or an interrupt that ends the drain after that still has it
+         * called, since a replay-aware view can have written the history in {@link #replayCompleted()}, and the next
+         * catch-up has to start after that history rather than fold it again. A drain that throws leaves it uncalled,
+         * also when a stop that came after the catch-up was asked for has it end as stopped.
          */
         void markCaughtUp();
 
         /**
          * Whether the catch-up should keep going. The replay asks it once per payload before it is folded, and once
          * more after the last one. The drain after it asks it before each buffered payload it delivers, and once more
-         * right before the handover goes live and {@link #markCaughtUp()} would run. A catch-up with nothing to replay
+         * right before the handover goes live. A catch-up with nothing to replay
          * asks it in its drain the same way. Return {@code false} to stop one already in flight, because the model was
          * stopped or is shutting down, or because whatever identifies this attempt (a subscription id, say) has since
          * been reassigned to a different one. A catch-up called directly also asks it each time it wakes while it waits
@@ -119,9 +123,11 @@ public final class BlockingHandover<T, K> {
          * monitor, so no live payload can buffer between the answer and going live. It must not block and must not
          * call into this handover.
          * <p>
-         * A stop is not a failure. {@link #markCaughtUp()} is not called and no failure is recorded, so the next
-         * catch-up replays the whole history and the handover stays usable, and {@link BlockingHandover#catchUp}
-         * returns {@code false}.
+         * A stop is not a failure, so no failure is recorded, the handover stays usable and
+         * {@link BlockingHandover#catchUp} returns {@code false}. A stop during the replay, up to the check after its
+         * last payload, leaves {@link #markCaughtUp()} uncalled, so the next catch-up replays the whole history. A stop
+         * noticed after {@link #replayCompleted()} has returned, in that call or in the drain after it, still has
+         * {@link #markCaughtUp()} called, since a view can have written the history there.
          * <p>
          * What the stop does with the live payloads depends on where the handover stood when the catch-up started. One
          * that had not gone live delivers no further buffered payload and does not go live. Every payload a caller is
@@ -433,6 +439,9 @@ public final class BlockingHandover<T, K> {
     private volatile long stopsAsked = 0;
     // Starts the thread handOffCatchUpsAskedByOwnCode() hands the asked catch-ups to. Thread::start outside tests.
     private final Consumer<Thread> startAskedCatchUpThread;
+    // False once whatever registered what this handover feeds has withdrawn it. Read from its owner before every fold
+    // a drain starts, never copied, see withdrawn(). Must not block and must not call into this handover
+    private final BooleanSupplier registered;
     // Runs on the thread of a failed catch-up once the drain after its replay has ended. Does nothing outside tests.
     private Runnable afterDrainOfFailedReplay = () -> {
     };
@@ -446,15 +455,21 @@ public final class BlockingHandover<T, K> {
     };
 
     private BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun,
-                             @Nullable String id) {
-        this(deliver, dedupId, options, noun, id, Thread::start);
+                             @Nullable String id, BooleanSupplier registered) {
+        this(deliver, dedupId, options, noun, id, Thread::start, registered);
     }
 
     // Package-private for the tests that make the start of the thread an acceptIfLive(..) hands its asked catch-ups to
     // fail.
     BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun,
                      @Nullable String id, Consumer<Thread> startAskedCatchUpThread) {
+        this(deliver, dedupId, options, noun, id, startAskedCatchUpThread, () -> true);
+    }
+
+    private BlockingHandover(Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun,
+                             @Nullable String id, Consumer<Thread> startAskedCatchUpThread, BooleanSupplier registered) {
         this.startAskedCatchUpThread = startAskedCatchUpThread;
+        this.registered = registered;
         this.deliver = deliver;
         this.dedupId = dedupId;
         this.maxBufferedEvents = options.maxBufferedEvents();
@@ -510,7 +525,7 @@ public final class BlockingHandover<T, K> {
         Objects.requireNonNull(dedupId, "dedupId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(noun, "noun cannot be null");
-        return new BlockingHandover<>(deliver, dedupId, options, noun, null);
+        return new BlockingHandover<>(deliver, dedupId, options, noun, null, () -> true);
     }
 
     /**
@@ -519,12 +534,29 @@ public final class BlockingHandover<T, K> {
      */
     public static <T, K> BlockingHandover<T, K> create(
             Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun, String id) {
+        return create(deliver, dedupId, options, noun, id, () -> true);
+    }
+
+    /**
+     * As {@link #create(Consumer, Function, CatchupThenLiveOptions, String, String)}, for what a registration that can
+     * be withdrawn feeds, a projection the Spring Boot starter registered say. Once {@code registered} answers
+     * {@code false}, a drain folds nothing more and does not go live. It stops where it is, on a handover that was
+     * live before too, and every payload a caller waits on in it is answered as not applied, so that call throws.
+     *
+     * @param registered Answers {@code false} once the registration is withdrawn, and never {@code true} again. Asked
+     *                   before every fold a drain starts and before it goes live, at times under this engine's monitor,
+     *                   so it must not block and must not call into this handover.
+     */
+    public static <T, K> BlockingHandover<T, K> create(
+            Consumer<T> deliver, Function<T, K> dedupId, CatchupThenLiveOptions options, String noun, String id,
+            BooleanSupplier registered) {
         Objects.requireNonNull(deliver, "deliver cannot be null");
         Objects.requireNonNull(dedupId, "dedupId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         Objects.requireNonNull(noun, "noun cannot be null");
         Objects.requireNonNull(id, "id cannot be null");
-        return new BlockingHandover<>(deliver, dedupId, options, noun, id);
+        Objects.requireNonNull(registered, "registered cannot be null");
+        return new BlockingHandover<>(deliver, dedupId, options, noun, id, registered);
     }
 
     /**
@@ -1061,7 +1093,8 @@ public final class BlockingHandover<T, K> {
      * any blocking handover, once the catch-up has been asked for. A source that is already caught up waits for every
      * replay and drain that runs or starts while it waits, and then drains the buffer itself. {@code false} when
      * {@link Source#keepReplaying()} stopped it partway, in that wait, in the wait for the deliveries, in the replay or while the buffer was
-     * delivered, and then no marker is written. A handover that was not live before stops with the payloads not yet
+     * delivered. A stop before {@link Source#replayCompleted()} has returned writes no marker, and a later one still
+     * writes it, see {@link Source#markCaughtUp()}. A handover that was not live before stops with the payloads not yet
      * delivered kept in the buffer, and one that was live delivers them and stays live, unless the stop ended the
      * drain's wait for a live delivery described above. {@code false} too when the calling thread was
      * interrupted while waiting for
@@ -1566,17 +1599,23 @@ public final class BlockingHandover<T, K> {
                 throw refusedForDecidedFailure(failedDuringReplay);
             }
             drain = new Drain<>(source, asked);
-            if (!deliverBufferAndGoLive(drain)) {
-                // Stopped or interrupted after the history was read. No marker, so the next catch-up replays the
-                // history again.
-                return notCaughtUp(drain);
-            }
+            boolean wentLive = deliverBufferAndGoLive(drain);
+            Drain<T> ended = drain;
             drain = null;
             handOffAsksOnOtherHandoversBetweenCalls();
             // The failure gate covers commits up to go-live. From here ADR 179 governs the marker, which a failure
-            // never touches
-            source.markCaughtUp();
-            return CatchUpOutcome.CAUGHT_UP;
+            // never touches.
+            //
+            // Written also when a stop, a withdrawn registration or an interrupt ended the drain, since
+            // replayCompleted() has returned and a view may have committed the history there. The next catch-up then
+            // starts after that history rather than folding it a second time, as in 0.34.0, where nothing stopped the
+            // drain after replayCompleted(). What the drain did not deliver stays in the buffer or is answered as not
+            // applied, the way any stop leaves it. A throw the drain ended as a stop writes none, as any throw there
+            // did in 0.34.0, see endsAsStopUnderLock(..)
+            if (ended.thrownAfterStop == null) {
+                source.markCaughtUp();
+            }
+            return wentLive ? CatchUpOutcome.CAUGHT_UP : notCaughtUp(ended);
         } catch (Throwable e) {
             // Record the failure so a live payload fed after a failed catch-up fails fast instead of buffering until
             // overflow and hiding the error.
@@ -1932,7 +1971,8 @@ public final class BlockingHandover<T, K> {
     private interface Cancellation {
         // A caller already stopped or interrupted
         Cancellation CANCELLED = () -> true;
-        // A drain no caller's stop ends, the one the thread ending the last live work runs
+        // A drain no caller's stop ends, the one the thread ending the last live work runs. A withdrawn registration
+        // still stops it, see withdrawn()
         Cancellation NONE = () -> false;
 
         boolean cancelledUnderLock();
@@ -2562,7 +2602,9 @@ public final class BlockingHandover<T, K> {
     // With a source it asks keepReplaying() before each delivery and once more under the lock right before going live.
     // On false a handover that was not live before stops where it is and goes back to the phase it had, with the
     // payloads not delivered back at the front of the buffer. One that was live before delivers the rest and goes live.
-    // Either way the answer is false, and the caller writes no marker.
+    // Either way the answer is false. Every drain, with a source or without, also asks withdrawn() at those points, and
+    // a withdrawn registration stops it where it is, also on a handover that was live before. The caller after a
+    // replay writes the marker whichever way this returns, the caller of any other drain writes none.
     //
     // Before each round it waits while the buffer holds a payload whose key a live delivery still delivers, see
     // awaitLiveDeliveriesOfHeldKeysUnderLock(..).
@@ -2739,12 +2781,22 @@ public final class BlockingHandover<T, K> {
                 + "so it ends as stopped and records no failure.", describe(), thrown);
     }
 
-    // Assumes lock is held. Called once the drain's source answered keepReplaying() with false. Answers whether the
-    // drain stops where it is, rather than delivering the rest unchecked and going live.
+    // Assumes lock is held. Called once the drain's source answered keepReplaying() with false, or the registration was
+    // withdrawn. Answers whether the drain stops where it is, rather than delivering the rest unchecked and going live.
+    // A withdrawn registration stops it on a handover that was live before too, so no fold starts once the withdrawal
+    // has returned, see withdrawn()
     private boolean stopsDrainUnderLock(Drain<T> drain) {
         drain.stopped = true;
         drain.checked = null;
-        return !liveWhenReplayStops;
+        return !liveWhenReplayStops || withdrawn();
+    }
+
+    // Whether the registration of what this handover feeds is withdrawn, read from its owner each time. Needs no lock,
+    // since a withdrawal is never taken back. Every drain asks before each round, before each fold and before it goes
+    // live, the one the thread ending the last live work runs among them, so no drain starts a fold after the
+    // withdrawal, on any thread
+    private boolean withdrawn() {
+        return !registered.getAsBoolean();
     }
 
     // Answers true when the drain ended, live or stopped, false once it delivered a round.
@@ -2760,6 +2812,13 @@ public final class BlockingHandover<T, K> {
         synchronized (lock) {
             throwIfBufferOverflowedUnderLock();
             if (awaitLiveDeliveriesOfHeldKeysUnderLock(drain)) {
+                return true;
+            }
+            if (withdrawn()) {
+                // Before the round is taken and before going live, so the payloads stay in the buffer and the ones a
+                // caller waits on are answered as not applied
+                stopsDrainUnderLock(drain);
+                stopDrainUnderLock(drain, List.of());
                 return true;
             }
             if (buffer.isEmpty()) {
@@ -2880,12 +2939,13 @@ public final class BlockingHandover<T, K> {
     // delivering, one that started before a catch-up took live away. That delivery settles the payloads of its key when
     // it applies it, and leaves them for this drain when it throws, so the drain applies none of them a second time and
     // loses none. Answers true when the wait ended the drain. The cancellation of the call the drain runs for, which is
-    // a stop its source answers, or a stopIfNotCatchingUp() since the drain started stops it where it is, the payloads left in the buffer, even on a
-    // handover that was live before, since that delivery can't be waited out after a stop. An interrupt ends it not live
-    // the same way, the interrupt left on the thread, and the caller answers it as interrupted.
+    // a stop its source answers, a stopIfNotCatchingUp() since the drain started or a withdrawn registration stops it
+    // where it is, the payloads left in the buffer, even on a handover that was live before, since that delivery can't
+    // be waited out after a stop. An interrupt ends it not live the same way, the interrupt left on the thread, and
+    // the caller answers it as interrupted.
     private boolean awaitLiveDeliveriesOfHeldKeysUnderLock(Drain<T> drain) {
         while (heldKeyInFlightUnderLock()) {
-            if (drain.cancellation.cancelledUnderLock() || stoppedSince(drain.stopsWhenStarted)) {
+            if (drain.cancellation.cancelledUnderLock() || stoppedSince(drain.stopsWhenStarted) || withdrawn()) {
                 drain.stopped = true;
                 drain.checked = null;
                 stopDrainUnderLock(drain, List.of());
@@ -2967,7 +3027,7 @@ public final class BlockingHandover<T, K> {
             for (; delivered < toDeliver.size(); delivered++) {
                 handOffAsksOnOtherHandoversBetweenCalls();
                 Source<T> checked = drain.checked;
-                if (checked != null && !checked.keepReplaying()) {
+                if (withdrawn() || (checked != null && !checked.keepReplaying())) {
                     synchronized (lock) {
                         if (stopsDrainUnderLock(drain)) {
                             // Released here rather than in the finally below, so a drain that starts after this stop

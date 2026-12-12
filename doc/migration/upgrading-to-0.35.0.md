@@ -278,6 +278,9 @@ other sections compile fine and behave differently, so read them first.
 - [`PushCatchupStatus` reports a domain feed projection as live only while its feed is live](#pushcatchupstatus-reports-a-domain-feed-projection-as-live-only-while-its-feed-is-live).
   A `@Projection` on a blocking `DomainEventFeed` that 0.34.0 kept reporting as `Live` once its catch-up returned is
   reported `NotStarted` or `Failed` while its feed isn't live. Compiles unchanged.
+- [A replay-aware view hears `replayAbandoned()` after a `replayStarted()` that throws](#a-replay-aware-view-hears-replayabandoned-after-a-replaystarted-that-throws).
+  A `ReplayAware` or `ReactiveReplayAware` view of your own gets `replayAbandoned()` when its `replayStarted()`
+  throws, where 0.34.0 called nothing. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -6124,7 +6127,7 @@ that.
 | --- | --- | --- |
 | Takes live events, whoever took it live | `Live` once the starter's catch-up returned | `Live` |
 | Replays a `catchUp(id)` the application called after it was live | `Live` | `NotStarted` |
-| Refuses every event for good, since a catch-up of it failed | `Failed` for the starter's own catch-up, `Live` otherwise | `Failed`, with the feed's `permanentFailure()` as the cause |
+| Refuses every event for good, since a catch-up of it failed | `Failed` for the starter's own catch-up, `Live` otherwise | `Failed`, with the failure that made the feed refuse every event as the cause |
 | Is off live once the starter's catch-up returned, a stopped one say | `Live` | `NotStarted` |
 | Belongs to a context that is closing | `Live` | `NotStarted` |
 
@@ -6142,6 +6145,23 @@ whether the startup catch-up ran once has to remember the first `Live` it saw.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell what a check expects. The
 reactor starter still reports `Live` as 0.34.0 did. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+
+## A replay-aware view hears `replayAbandoned()` after a `replayStarted()` that throws
+
+A view that implements `ReplayAware`, or `ReactiveReplayAware` on the reactor stack, can start buffering in
+`replayStarted()` and then throw. In 0.34.0 the catch-up then failed without calling `replayAbandoned()`, so the view
+was never told to discard what it had buffered. In 0.35.0 the catch-up calls `replayAbandoned()` before it fails, on
+both stacks, the way it does after a replay that a stop or a failure cuts short.
+
+### Who is affected
+
+A `ReplayAware` or `ReactiveReplayAware` implementation of your own whose `replayAbandoned()` counts on
+`replayStarted()` having returned, one that throws when the buffer `replayStarted()` creates is missing, for example.
+
+### What to do
+
+Make `replayAbandoned()` work whatever `replayStarted()` left behind, also when it threw before it set anything up.
+It still must not throw. The code compiles unchanged.
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 

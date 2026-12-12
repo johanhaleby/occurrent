@@ -33,6 +33,7 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.dsl.projection.blocking.ProjectionRunner;
 import org.occurrent.dsl.projection.blocking.Projections;
 import org.occurrent.dsl.projection.blocking.RecordingMaterializedView;
+import org.occurrent.dsl.projection.blocking.internal.DomainEventFeedFailures;
 import org.occurrent.dsl.projection.internal.ProjectionFilters;
 import org.occurrent.dsl.subscription.blocking.StreamSubscriptions;
 import org.occurrent.dsl.subscription.blocking.Subscriptions;
@@ -281,7 +282,7 @@ class ProjectionAnnotationRegistrar {
         // failed once the feed refuses for good, whichever call's catch-up failed
         try {
             withPushCatchupStatus(status -> status.followFeed(id, () -> CatchUpWanted.stillWanted(key) && feed.isReadyForLiveDelivery(),
-                    feed::permanentFailure));
+                    () -> DomainEventFeedFailures.permanentFailure(feed)));
         } catch (IllegalStateException contextClosed) {
             // A context closed since the check above has withdrawn the key, so there is nothing to follow
             if (CatchUpWanted.stillWanted(key)) {

@@ -67,7 +67,7 @@ replay waits then, on the thread that runs it. The feed handles the events fed d
 a replay, and a catch-up that finds its marker written doesn't wait. Nothing inside `BlockingHandover` changes, so the
 handover rules of ADRs 131, 177 and 187 apply unchanged.
 
-**Every stop, wait and status read follows three rules.**
+**Every stop, wait and status read follows five rules.**
 
 1. A call that offers an event to the handover at some moment decides what to do from the handover's own state at that
    moment, and the status of a projection read at some moment is the phase its feed is in at that moment. Nothing
@@ -76,6 +76,12 @@ handover rules of ADRs 131, 177 and 187 apply unchanged.
 2. A caller whose stop came at some moment applies no event to the view after it, with the one exception below.
 3. A catch-up or go-live that a caller accepted at some moment is ended by every stop made after that moment, whichever
    thread runs it and whenever.
+4. Once the application context withdraws the registration of a feed, no fold starts for that feed on any thread. That
+   includes the drain run by the thread that ends the last live fold. The handover asks `CatchUpWanted` each time
+   rather than keeping a copy of the answer.
+5. A history that a replay-aware view committed in `replayCompleted()` is applied once. A stop noticed after
+   `replayCompleted()` has returned still writes the marker, so the next catch-up starts after that history, as in
+   0.34.0, where nothing stopped the drain after `replayCompleted()`.
 
 Each wait, go-live, drain and status read was checked against them:
 
@@ -88,6 +94,9 @@ Each wait, go-live, drain and status read was checked against them:
 | A catch-up an interrupt ends while a live delivery runs | It drains on its own thread, as before. An interrupt is not a stop. |
 | `goLive(id)` that the Spring Boot starter runs on a thread of its own | The starter counts the stops when it accepts the call, as it already did for a catch-up. |
 | `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed` | `Live` only while the feed takes live events, `Failed` once it refuses every event for good, otherwise the recorded state with `Live` read as `NotStarted`. |
+| The drain that the thread ending the last live fold runs, after the starter's `close()` withdrew the registration | Every drain asks the registration before each round, before each fold and before going live, and that one too. A withdrawn registration stops it where it is, also on a feed that was live before, and an `acceptAndWait` waiting in it throws. This follows rule 4. |
+| A stop during `replayCompleted()` or during the drain after it | The drain stops the way rule 2 says, and the marker is still written, so the next `catchUp()` replays nothing the view already committed. A drain that throws writes no marker, as in 0.34.0. This follows rule 5. |
+| `ReactiveHandover` | Rule 5 holds there already, since it records the marker after `replayCompleted()` with no stop check in between. Rule 4 has nothing to apply to, since the reactive starter only stops its catch-ups at `close()` and withdraws no registration. |
 
 **A stop, a cancel or a shutdown ends the wait, with no replay and no marker.** On `CatchupThenPushSubscriptionModel`
 the wait asks the same question the replay asks before each event, whether the model is stopped or shutting down and

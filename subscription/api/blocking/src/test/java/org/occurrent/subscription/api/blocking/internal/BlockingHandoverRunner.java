@@ -328,10 +328,10 @@ final class BlockingHandoverRunner {
             replayed.addAll(replay.source().yielded);
             String result = replay.result().get();
             if (replay.source().markedWhileCancelled) {
-                markerFindings.add("the marker was written after the replay was cancelled");
+                markerFindings.add("the marker was written after the replay was cancelled before it completed");
             }
-            if ("false".equals(result) && replay.source().markerWritten) {
-                markerFindings.add("the marker was written by a catch-up that returned false");
+            if ("false".equals(result) && replay.source().markerWritten && !replay.source().replayCompletedReturned) {
+                markerFindings.add("the marker was written by a catch-up that returned false before its replay completed");
             }
         }
         try {

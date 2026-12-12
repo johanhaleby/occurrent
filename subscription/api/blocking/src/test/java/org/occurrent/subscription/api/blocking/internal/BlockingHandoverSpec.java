@@ -44,7 +44,7 @@ final class BlockingHandoverSpec {
     private BlockingHandoverSpec() {
     }
 
-    /** The marker is written only for a catch-up that nothing stopped or cancelled before the marker step */
+    /** The marker is written only for a catch-up that nothing stopped or cancelled before replayCompleted() returned, a cancel in the drain after it still writes it */
     static List<String> markerViolations(Trace trace) {
         return trace.markerFindings();
     }
