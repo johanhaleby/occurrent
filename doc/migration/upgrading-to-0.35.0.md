@@ -272,6 +272,9 @@ other sections compile fine and behave differently, so read them first.
 - [A catch-up asked for from a feed's code runs after that code returns](#a-catch-up-asked-for-from-a-feeds-code-runs-after-that-code-returns).
   A `catchUp()` or `goLive()` called from a view's fold returns before it has run, where 0.34.0 could take the feed
   live first or wait. Compiles unchanged.
+- [A blocking catch-up a stop ends doesn't go live for a call waiting behind it](#a-blocking-catch-up-a-stop-ends-doesnt-go-live-for-a-call-waiting-behind-it).
+  A replay that `stopCatchUp()` ends while a `goLive()` or `catchUp()` waits behind it no longer delivers the held
+  events and goes live, where 0.34.0 did. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -6041,6 +6044,39 @@ made and its own fold has returned.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls run inside a
 fold. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+
+## A blocking catch-up a stop ends doesn't go live for a call waiting behind it
+
+A `catchUp()` or `goLive()` on a `CatchupProjectionFeed`, and a `catchUp(id)` or `goLive(id)` on a `DomainEventFeed`,
+waits while another catch-up on the same feed replays. When a `stopCatchUp()` ends that replay, the replay ends without
+delivering the events the feed held meanwhile and doesn't take the feed live. In 0.34.0 the waiting call made the
+stopped replay deliver them and go live, even when the waiting call had been interrupted.
+
+### Who is affected
+
+Code that calls `stopCatchUp()` on a feed while a `goLive()` or `catchUp()` waits behind its replay, and expects the
+feed live afterwards.
+
+### What changes
+
+- Once the replay has ended, the waiting call delivers the held events itself and takes the feed live, unless the same
+  `stopCatchUp()` ends it too. A `goLive(id)` or `catchUp(id)` on a `DomainEventFeed` and a `catchUp()` on a
+  `CatchupProjectionFeed`, made before the stop, end there and leave the feed off live. A `goLive()` on
+  a `CatchupProjectionFeed` delivers the held events and goes live.
+- When the waiting call was interrupted, nothing delivers the held events after the stop, and the feed stays off live.
+- A `catchUp()` or `goLive()` also waits for a live delivery that is still running for an event the feed holds a copy
+  of, before it delivers that copy. When a `stopCatchUp()` or an interrupt ends that wait, the copy stays held and the
+  feed stays off live.
+
+While the feed is off live, `acceptOrDefer(..)` answers `DEFERRED`.
+
+### What to do
+
+Call `goLive()` or `catchUp()` on the feed again when you want it live after such a stop or interrupt. It delivers the
+held events before it goes live.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't tell which calls a stop or an
+interrupt reaches. See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 

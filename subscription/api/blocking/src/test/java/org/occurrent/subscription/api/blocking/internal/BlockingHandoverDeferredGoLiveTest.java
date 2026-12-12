@@ -43,10 +43,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
- * A catch-up that takes live away from a live handover waits for the live deliveries still running, issue #1605. When
- * it returns without a replay, refused by a stop or interrupted, while such a delivery still runs, the handover goes
- * live again once the last of them ends, through a go-live of its own, rather than draining next to a delivery whose
- * outcome it cannot know yet.
+ * A catch-up that takes live away from a live handover waits for the live deliveries still running, issue #1605. A
+ * go-live that holds a copy of a key whose live delivery still runs waits for that delivery to end before it drains,
+ * and applies each copy at most once.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -56,9 +55,9 @@ class BlockingHandoverDeferredGoLiveTest {
 
     // Red on 19a6a53b59: the stop does not end the asked run's wait, so feeding k0 does not return until k1 ends. Going
     // live again is the fallback for a refused run on a handover that was live, since the stop refused only the ask, so
-    // the handover is put back the way it was, and k2 waits for the end of k1 so its drain knows what k1 applied.
+    // the handover is put back the way it was and k2 is delivered beside k1.
     @Test
-    void a_stop_ends_the_wait_of_an_asked_catch_up_for_a_live_delivery_and_the_handover_goes_live_once_that_delivery_ends() {
+    void a_stop_ends_the_wait_of_an_asked_catch_up_for_a_live_delivery_and_the_handover_is_live_again_beside_that_delivery() {
         // Given
         View view = new View();
         Hold k1 = new Hold();
@@ -76,20 +75,19 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // Then
         assertThat(thrownWithin(x)).as("what feeding k0 threw, once the stop refused the catch-up it asked for").isNull();
-        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
+        assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery while k1 is still delivered").isTrue();
+        assertThat(thrownWithin(feed(h, "k2"))).as("what feeding k2 threw").isNull();
         k1.release.countDown();
         assertThat(thrownWithin(y)).as("what feeding k1 threw").isNull();
-        assertThat(eventually(h::isReadyForLiveDelivery)).as("H ready for live delivery once k1 ended").isTrue();
         assertThat(thrownWithin(feed(h, "k3"))).as("what feeding k3 threw").isNull();
-        assertThat(view.applied).as("what H applied").containsExactly("k0", "k1", "k2", "k3");
+        assertThat(view.applied).as("what H applied").containsExactly("k0", "k2", "k1", "k3");
     }
 
     // Red on 19a6a53b59: the interrupted catch-up drains next to the delivery of k still running, and answers the
-    // repeat of k from whether that delivery applied it. It throws, and nothing applies k. Going live again is the
-    // fallback for an interrupted catch-up on a live handover, since the interrupt is its caller giving up, not a
-    // failure of the handover. Red on 0.34.0 too.
+    // repeat of k from whether that delivery applied it. It throws, and nothing applies k. Red on 0.34.0 too. The
+    // failed delivery leaves the repeat buffered, so the next go-live applies it.
     @Test
-    void a_repeat_of_an_in_flight_key_fed_without_waiting_is_applied_when_the_original_delivery_throws_after_the_catch_up_waiting_for_it_is_interrupted() {
+    void a_repeat_of_an_in_flight_key_fed_without_waiting_is_applied_by_the_next_go_live_when_the_original_delivery_throws_after_the_catch_up_waiting_for_it_is_interrupted() {
         // Given
         View view = new View();
         Hold k = new Hold();
@@ -108,18 +106,20 @@ class BlockingHandoverDeferredGoLiveTest {
         k.release.countDown();
 
         // Then
-        thrownWithin(y);
-        boolean wentLive = eventually(() -> h.isReadyForLiveDelivery() && view.applied.contains("k"));
+        assertThat(thrownWithin(y)).as("what feeding k threw").isInstanceOf(IllegalStateException.class);
+        assertThat(view.applied).as("what H applied before the next go-live").isEmpty();
+        assertThat(resultOf(startDaemon(h::goLive, "goes-live"))).as("what the next go-live returned").isTrue();
         assertAll(
-                () -> assertThat(wentLive).as("H ready for live delivery with k applied").isTrue(),
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
                 () -> assertThat(view.applied).as("what H applied").containsExactly("k"));
     }
 
     // Red on 19a6a53b59: the go-live drains next to the delivery of k still running, answers the repeat of k from
     // whether that delivery applied it, and goes live. The delivery throws, and nothing applies k. Red on 85f73e1c8b:
-    // the go-live waits for the delivery of k, which the stop does not end, so it has not returned while k is held
+    // the go-live waits for the delivery of k, which the stop does not end, so it has not returned while k is held. The
+    // stop leaves the repeat buffered for the catch-up waiting for k.
     @Test
-    void a_direct_go_live_beside_a_live_delivery_still_running_returns_at_once_and_the_go_live_owed_to_its_end_applies_the_buffered_repeat() {
+    void a_stop_ends_the_wait_of_a_direct_go_live_for_a_live_delivery_still_running_and_the_catch_up_waiting_for_that_delivery_applies_the_buffered_repeat() {
         // Given
         View view = new View();
         Hold k = new Hold();
@@ -134,13 +134,13 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // When
         Call<Boolean> w = startDaemon(h::goLive, "goes-live");
-        awaitWaitingOrEnded(w.thread());
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
         h.stopIfNotCatchingUp();
         boolean wentLive = resultOf(w);
 
         // Then
         assertAll(
-                () -> assertThat(wentLive).as("what the go-live returned").isTrue(),
+                () -> assertThat(wentLive).as("what the go-live returned").isFalse(),
                 () -> assertThat(k.release.getCount()).as("k's delivery still held").isEqualTo(1),
                 () -> assertThat(view.applied).as("what H applied while k is held").isEmpty());
         k.release.countDown();
@@ -152,10 +152,9 @@ class BlockingHandoverDeferredGoLiveTest {
                 () -> assertThat(view.applied).as("what H applied").containsExactly("k"));
     }
 
-    // Red on 85f73e1c8b: the catch-up waits for the delivery of k, which the stop does not end, so it has not returned
-    // while k is held
+    // No delivery of b is in flight, so the direct catch-up applies b without waiting for the delivery of k
     @Test
-    void a_direct_catch_up_already_caught_up_beside_a_live_delivery_still_running_returns_at_once_and_a_stop_does_not_hold_it() {
+    void a_direct_catch_up_already_caught_up_beside_a_live_delivery_of_another_key_applies_the_buffer_before_it_returns() {
         // Given
         View view = new View();
         Hold k = new Hold();
@@ -169,29 +168,25 @@ class BlockingHandoverDeferredGoLiveTest {
         assertThat(resultOf(feedWithoutWaiting(h, "b"))).as("b buffered while k is delivered").isTrue();
 
         // When
-        Call<Boolean> d = startDaemon(() -> h.catchUp(new AlreadyCaughtUp()), "catches-up-directly");
-        awaitWaitingOrEnded(d.thread());
-        h.stopIfNotCatchingUp();
-        boolean caughtUp = resultOf(d);
+        boolean caughtUp = resultOf(startDaemon(() -> h.catchUp(new AlreadyCaughtUp()), "catches-up-directly"));
 
         // Then
         assertAll(
                 () -> assertThat(caughtUp).as("what the direct catch-up returned").isTrue(),
                 () -> assertThat(k.release.getCount()).as("k's delivery still held").isEqualTo(1),
-                () -> assertThat(view.applied).as("what H applied while k is held").isEmpty());
+                () -> assertThat(view.applied).as("what H applied while k is held").containsExactly("b"));
         k.release.countDown();
         assertThat(thrownWithin(y)).as("what feeding k threw").isNull();
         assertThat(thrownWithin(c)).as("what the catch-up threw").isNull();
-        boolean liveWithB = eventually(() -> h.isReadyForLiveDelivery() && view.applied.contains("b"));
         assertAll(
-                () -> assertThat(liveWithB).as("H ready for live delivery with b applied").isTrue(),
-                () -> assertThat(view.applied).as("what H applied").containsExactly("k", "b"));
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
+                () -> assertThat(view.applied).as("what H applied").containsExactly("b", "k"));
     }
 
-    // Red on 85f73e1c8b: the go-live owed to the end of j drains the repeat of k, which j evicted from the dedup cache,
-    // and applies k a second time
+    // The delivery of k answers the buffered repeat of k when it applies k, so the go-live after j finds no copy of k to
+    // apply, also once j evicted k from the dedup cache
     @Test
-    void a_repeat_buffered_beside_a_live_delivery_that_applies_its_key_is_not_applied_again_once_a_later_key_evicts_it_from_a_dedup_cache_of_one() {
+    void a_repeat_buffered_beside_a_live_delivery_that_applies_its_key_is_not_applied_again_by_the_next_go_live_once_a_later_key_evicts_it_from_a_dedup_cache_of_one() {
         // Given
         View view = new View();
         Hold k = new Hold();
@@ -218,9 +213,9 @@ class BlockingHandoverDeferredGoLiveTest {
         assertThat(thrownWithin(feedingJ)).as("what feeding j threw").isNull();
 
         // Then
-        boolean wentLive = eventually(h::isReadyForLiveDelivery);
+        assertThat(resultOf(startDaemon(h::goLive, "goes-live"))).as("what the next go-live returned").isTrue();
         assertAll(
-                () -> assertThat(wentLive).as("H ready for live delivery once j ended").isTrue(),
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
                 () -> assertThat(view.applied).as("what H applied").containsExactly("k", "j"));
     }
 
@@ -252,8 +247,8 @@ class BlockingHandoverDeferredGoLiveTest {
 
         // Then
         held.release.countDown();
-        Throwable directThrew = thrownWithin(d);
         k.release.countDown();
+        Throwable directThrew = thrownWithin(d);
         thrownWithin(y);
         Throwable replayingThrew = thrownWithin(c);
         boolean wentLive = eventually(h::isReadyForLiveDelivery);
@@ -329,9 +324,9 @@ class BlockingHandoverDeferredGoLiveTest {
     }
 
     // Red on 19a6a53b59 in its given, where the stop does not end the asked run's wait. The interrupt k1's delivery
-    // leaves is on the thread that fed k1, and the owed go-live runs on a thread of its own, so it does not see it.
+    // leaves is on the thread that fed k1, so the live delivery of k2 on a thread of its own does not see it.
     @Test
-    void an_interrupt_left_by_the_delivery_that_ends_the_wait_does_not_fail_the_owed_go_live() {
+    void an_interrupt_left_by_the_delivery_that_ends_the_wait_does_not_fail_the_live_delivery_of_a_later_key() {
         // Given
         View view = new View();
         Hold k1 = new Hold();
@@ -360,135 +355,10 @@ class BlockingHandoverDeferredGoLiveTest {
                 () -> assertThat(deferred.h().refusesPermanently()).as("H refuses for good").isFalse());
     }
 
-    // Red on 19a6a53b59 in its given, where the stop does not end the asked run's wait. An interrupt is someone
-    // stopping the thread, not a failure of the view, so the drain it ends keeps k2, fed without waiting and never
-    // offered again, for the next go-live rather than failing the handover for good. refusesPermanently() is read after
-    // that go-live, since a failure, once recorded, stays.
+    // The first go-live drains k, the repeat of k, j and x. j evicts k from the dedup cache, and x's interrupted throw
+    // ends that drain. The first go-live runs on a thread of its own, so x interrupts that thread, not the test thread.
     @Test
-    void an_interrupt_inside_the_drain_of_the_owed_go_live_is_not_a_permanent_failure() {
-        // Given
-        View view = new View();
-        Hold k1 = new Hold();
-        view.on("k1", k1::holdFirstAttempt);
-        CountDownLatch k2FirstAttempt = new CountDownLatch(1);
-        view.on("k2", attempt -> {
-            if (attempt == 1) {
-                k2FirstAttempt.countDown();
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("k2 failed on an interrupt");
-            }
-        });
-        Deferred deferred = askedCatchUpRefusedWhileK1IsDelivered(view, k1);
-        BlockingHandover<String, String> h = deferred.h();
-        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
-        k1.release.countDown();
-        assertThat(thrownWithin(deferred.feedingK1())).as("what feeding k1 threw").isNull();
-        awaitLatch(k2FirstAttempt);
-
-        // When
-        Call<Boolean> goingLive = startDaemon(h::goLive, "goes-live");
-
-        // Then
-        assertThat(thrownWithin(goingLive)).as("what the later go-live threw").isNull();
-        assertAll(
-                () -> assertThat(h.refusesPermanently()).as("H refuses for good").isFalse(),
-                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
-                () -> assertThat(view.applied).as("what H applied").containsExactly("k0", "k1", "k2"));
-    }
-
-    // Red on 19a6a53b59 in its given, like the two tests above, where the stop does not end the asked run's wait. With
-    // the owed go-live's thread not started, no thread is left to drain, so the caller waiting for k3 is answered and
-    // offers k3 again rather than waiting for a catch-up that may never come. k2, fed without waiting and never offered
-    // again, is kept for the next go-live.
-    @Test
-    void a_failed_start_of_the_owed_go_live_answers_a_waiting_caller_and_keeps_a_payload_fed_without_waiting_for_the_next_go_live() {
-        // Given
-        View view = new View();
-        Hold k1 = new Hold();
-        view.on("k1", k1::holdFirstAttempt);
-        BlockingHandover<String, String> h = new BlockingHandover<>(view, payload -> payload,
-                CatchupThenLiveOptions.defaults(), "T", null, thread -> {
-            if (thread.getName().startsWith("occurrent-owed-go-live-")) {
-                throw new IllegalStateException("owed go-live thread did not start");
-            }
-            thread.start();
-        });
-        Deferred deferred = askedCatchUpRefusedWhileK1IsDelivered(h, view, k1);
-        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
-        Call<Void> w = feed(h, "k3");
-        awaitWaiting(w.thread(), "the offer of k3 to wait");
-
-        // When
-        k1.release.countDown();
-
-        // Then
-        assertThat(thrownWithin(deferred.feedingK1())).as("what feeding k1 threw").isNull();
-        assertThat(thrownWithin(w)).as("what the waiting offer of k3 threw")
-                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
-        assertThat(h.refusesPermanently()).as("H refuses for good").isFalse();
-        assertThat(resultOf(startDaemon(h::goLive, "goes-live"))).as("what the later go-live returned").isTrue();
-        assertThat(view.applied).as("what H applied by the later go-live").containsExactly("k0", "k1", "k2");
-        assertThat(thrownWithin(feed(h, "k3"))).as("what feeding k3 again threw").isNull();
-        assertThat(view.applied).as("what H applied once k3 was fed again").containsExactly("k0", "k1", "k2", "k3");
-    }
-
-    // Red on a53e6271da: the direct go-live answers caught up at once, and the first owed go-live thread is the one the
-    // end of k1 starts. It does not start, so k2, fed without waiting, stays in the buffer. Here the go-live starts that
-    // thread itself and answers the failed start as a stop, and the end of k1 still starts a go-live of its own.
-    @Test
-    void a_direct_go_live_whose_owed_go_live_thread_does_not_start_returns_false_and_the_end_of_the_live_delivery_still_goes_live() {
-        // Given
-        View view = new View();
-        Hold k1 = new Hold();
-        view.on("k1", k1::holdFirstAttempt);
-        BlockingHandover<String, String> h = firstOwedGoLiveThreadNotStarted(view);
-        Deferred deferred = askedCatchUpRefusedWhileK1IsDelivered(h, view, k1);
-        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
-
-        // When
-        boolean wentLive = resultOf(startDaemon(h::goLive, "goes-live"));
-
-        // Then
-        assertThat(wentLive).as("what the go-live returned once its thread did not start").isFalse();
-        k1.release.countDown();
-        assertThat(thrownWithin(deferred.feedingK1())).as("what feeding k1 threw").isNull();
-        boolean liveWithK2 = eventually(() -> h.isReadyForLiveDelivery() && view.applied.contains("k2"));
-        assertAll(
-                () -> assertThat(liveWithK2).as("H ready for live delivery with k2 applied").isTrue(),
-                () -> assertThat(view.applied).as("what H applied").containsExactly("k0", "k1", "k2"));
-    }
-
-    // Red on a53e6271da: the direct catch-up answers caught up at once, and the first owed go-live thread is the one the
-    // end of k1 starts. It does not start, so k2, fed without waiting, stays in the buffer.
-    @Test
-    void a_direct_catch_up_already_caught_up_whose_owed_go_live_thread_does_not_start_reports_stopped_and_the_end_of_the_live_delivery_still_goes_live() {
-        // Given
-        View view = new View();
-        Hold k1 = new Hold();
-        view.on("k1", k1::holdFirstAttempt);
-        BlockingHandover<String, String> h = firstOwedGoLiveThreadNotStarted(view);
-        Deferred deferred = askedCatchUpRefusedWhileK1IsDelivered(h, view, k1);
-        assertThat(resultOf(feedWithoutWaiting(h, "k2"))).as("k2 buffered while k1 is still delivered").isTrue();
-
-        // When
-        BlockingHandover.CatchUpOutcome outcome = resultOf(startDaemon(() -> h.catchUpReportingOutcome(new AlreadyCaughtUp()), "catches-up-directly"));
-
-        // Then
-        assertThat(outcome).as("what the direct catch-up reported once its thread did not start")
-                .isEqualTo(BlockingHandover.CatchUpOutcome.STOPPED);
-        k1.release.countDown();
-        assertThat(thrownWithin(deferred.feedingK1())).as("what feeding k1 threw").isNull();
-        boolean liveWithK2 = eventually(() -> h.isReadyForLiveDelivery() && view.applied.contains("k2"));
-        assertAll(
-                () -> assertThat(liveWithK2).as("H ready for live delivery with k2 applied").isTrue(),
-                () -> assertThat(view.applied).as("what H applied").containsExactly("k0", "k1", "k2"));
-    }
-
-    // Red on a53e6271da: the owed go-live drains k, the repeat of k, j and x. j evicts k from the dedup cache, and x's
-    // interrupted throw puts back the repeat of k, unanswered until the end of the round, so the next go-live applies
-    // k a second time. The owed go-live runs on a thread of its own, so x interrupts that thread, not the test thread.
-    @Test
-    void a_repeat_of_a_key_an_interrupted_drain_applied_is_not_applied_again_once_a_later_key_evicts_it_from_a_dedup_cache_of_one() {
+    void a_repeat_of_a_key_an_interrupted_drain_applied_is_not_applied_again_by_the_next_go_live_once_a_later_key_evicts_it_from_a_dedup_cache_of_one() {
         // Given
         View view = new View();
         Hold k = new Hold();
@@ -508,14 +378,16 @@ class BlockingHandoverDeferredGoLiveTest {
         awaitLatch(k.started);
         Call<Boolean> c = startDaemon(() -> h.catchUp(new NothingToReplay()), "catches-up");
         awaitWaiting(c.thread(), "the catch-up to wait for the delivery of k");
-        c.thread().interrupt();
-        assertThat(resultOf(c)).as("what the interrupted catch-up returned").isFalse();
         for (String payload : List.of("k", "k", "j", "x")) {
             assertThat(resultOf(feedWithoutWaiting(h, payload))).as(payload + " buffered while k is still delivered").isTrue();
         }
+        c.thread().interrupt();
+        assertThat(resultOf(c)).as("what the interrupted catch-up returned").isFalse();
         k.release.countDown();
         assertThat(thrownWithin(feedingK)).as("what feeding k threw").isInstanceOf(IllegalStateException.class);
-        awaitLatch(xFirstAttempt);
+        assertThat(thrownWithin(startDaemon(h::goLive, "goes-live-first"))).as("what the first go-live threw")
+                .hasMessage("x failed on an interrupt");
+        assertThat(xFirstAttempt.getCount()).as("x attempted by the first go-live").isZero();
 
         // When
         Call<Boolean> goingLive = startDaemon(h::goLive, "goes-live");
@@ -527,22 +399,131 @@ class BlockingHandoverDeferredGoLiveTest {
                 () -> assertThat(view.applied).as("what H applied").containsExactly("k", "j", "x"));
     }
 
-    // A handover whose first owed go-live thread does not start, and every later one does
-    private static BlockingHandover<String, String> firstOwedGoLiveThreadNotStarted(View view) {
-        AtomicInteger owedGoLiveStarts = new AtomicInteger();
-        return new BlockingHandover<>(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T", null, thread -> {
-            if (thread.getName().startsWith("occurrent-owed-go-live-") && owedGoLiveStarts.incrementAndGet() == 1) {
-                throw new IllegalStateException("first owed go-live thread did not start");
+    // Red on 5c953f8f3d: the go-live returns at once, before the delivery of k applied k
+    @Test
+    void a_direct_go_live_beside_a_live_delivery_of_a_buffered_key_returns_true_only_once_that_delivery_applied_the_key_and_applies_it_once() {
+        // Given
+        View view = new View();
+        Hold k = new Hold();
+        view.on("k", k::holdFirstAttempt);
+        BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
+        assertThat(h.catchUp(new AlreadyCaughtUp())).as("H went live").isTrue();
+        Call<Void> y = feed(h, "k");
+        awaitLatch(k.started);
+        Call<Boolean> c = startDaemon(() -> h.catchUp(new NothingToReplay()), "catches-up");
+        awaitWaiting(c.thread(), "the catch-up to wait for the delivery of k");
+        assertThat(resultOf(feedWithoutWaiting(h, "k"))).as("the repeat of k buffered").isTrue();
+
+        // When
+        Call<Boolean> w = startDaemon(h::goLive, "goes-live");
+
+        // Then
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        k.release.countDown();
+        assertThat(resultOf(w)).as("what the go-live returned once the delivery of k ended").isTrue();
+        assertThat(view.applied).as("what H applied when the go-live returned").containsExactly("k");
+        assertThat(thrownWithin(y)).as("what feeding k threw").isNull();
+        assertThat(thrownWithin(c)).as("what the catch-up threw").isNull();
+        assertAll(
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
+                () -> assertThat(view.applied).as("what H applied").containsExactly("k"));
+    }
+
+    // Red on 5c953f8f3d: the go-live returns at once, while the delivery of k is held
+    @Test
+    void a_direct_go_live_beside_a_live_delivery_of_a_buffered_key_that_throws_applies_the_buffered_repeat_before_it_returns_true() {
+        // Given
+        View view = new View();
+        Hold k = new Hold();
+        view.on("k", k::holdFirstAttemptThenThrow);
+        BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
+        assertThat(h.catchUp(new AlreadyCaughtUp())).as("H went live").isTrue();
+        Call<Void> y = feed(h, "k");
+        awaitLatch(k.started);
+        Call<Boolean> c = startDaemon(() -> h.catchUp(new NothingToReplay()), "catches-up");
+        awaitWaiting(c.thread(), "the catch-up to wait for the delivery of k");
+        assertThat(resultOf(feedWithoutWaiting(h, "k"))).as("the repeat of k buffered").isTrue();
+
+        // When
+        Call<Boolean> w = startDaemon(h::goLive, "goes-live");
+
+        // Then
+        assertThat(awaitWaitingOrEnded(w.thread())).as("the go-live while k is held").isEqualTo(Thread.State.WAITING);
+        k.release.countDown();
+        assertThat(resultOf(w)).as("what the go-live returned once the delivery of k threw").isTrue();
+        assertThat(view.applied).as("what H applied when the go-live returned").containsExactly("k");
+        assertThat(thrownWithin(y)).as("what feeding k threw").isInstanceOf(IllegalStateException.class);
+        assertThat(thrownWithin(c)).as("what the catch-up threw").isNull();
+        assertAll(
+                () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery").isTrue(),
+                () -> assertThat(view.applied).as("what H applied").containsExactly("k"));
+    }
+
+    // Red on 5c953f8f3d: the go-live does not throw the interrupted failure of x. An interrupt is someone stopping the
+    // thread, so x stays buffered for the next go-live
+    @Test
+    void a_direct_go_live_whose_drain_is_interrupted_reports_it_to_its_caller_and_the_next_go_live_applies_the_payload() {
+        // Given
+        View view = new View();
+        Hold k = new Hold();
+        view.on("k", k::holdFirstAttempt);
+        view.on("x", attempt -> {
+            if (attempt == 1) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("x failed on an interrupt");
             }
-            thread.start();
         });
+        BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
+        assertThat(h.catchUp(new AlreadyCaughtUp())).as("H went live").isTrue();
+        Call<Void> y = feed(h, "k");
+        awaitLatch(k.started);
+        Call<Boolean> c = startDaemon(() -> h.catchUp(new NothingToReplay()), "catches-up");
+        awaitWaiting(c.thread(), "the catch-up to wait for the delivery of k");
+        for (String payload : List.of("k", "x")) {
+            assertThat(resultOf(feedWithoutWaiting(h, payload))).as(payload + " buffered while k is still delivered").isTrue();
+        }
+        c.thread().interrupt();
+        assertThat(resultOf(c)).as("what the interrupted catch-up returned").isFalse();
+
+        // When
+        Call<Boolean> w = startDaemon(h::goLive, "goes-live");
+        awaitWaitingOrEnded(w.thread());
+        k.release.countDown();
+        Throwable thrown = thrownWithin(w);
+
+        // Then
+        assertThat(thrown == null ? null : thrown.getMessage()).as("what the go-live threw").isEqualTo("x failed on an interrupt");
+        assertThat(thrownWithin(y)).as("what feeding k threw").isNull();
+        assertThat(view.applied).as("what H applied before the next go-live").containsExactly("k");
+        assertThat(h.refusesPermanently()).as("H refuses for good").isFalse();
+        assertThat(resultOf(startDaemon(h::goLive, "goes-live-again"))).as("what the next go-live returned").isTrue();
+        assertThat(view.applied).as("what H applied").containsExactly("k", "x");
+    }
+
+    // Red on 5c953f8f3d: j evicts k from the dedup cache, so the drain applies the buffered copy of k a second time
+    @Test
+    void a_buffered_copy_of_a_key_the_replay_applied_is_answered_through_the_replay_source_once_a_later_key_evicts_it_from_a_dedup_cache_of_one() {
+        // Given
+        View view = new View();
+        BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload,
+                new CatchupThenLiveOptions(1, CatchupThenLiveOptions.DEFAULT_MAX_BUFFERED_EVENTS), "T");
+        assertThat(resultOf(feedWithoutWaiting(h, "k"))).as("k buffered before the catch-up").isTrue();
+        Replays replays = new Replays("k", "j");
+
+        // When
+        boolean caughtUp = h.catchUp(replays);
+
+        // Then
+        assertAll(
+                () -> assertThat(caughtUp).as("what the catch-up returned").isTrue(),
+                () -> assertThat(view.applied).as("what H applied").containsExactly("k", "j"),
+                () -> assertThat(replays.alreadyDelivered).as("what H answered as already delivered by the replay").containsExactly("k"));
     }
 
     private record Deferred(BlockingHandover<String, String> h, Call<Void> feedingK1) {
     }
 
-    // H live, k1's delivery held, and the catch-up k0's fold asked for refused by a stop while it waited for k1. Leaves
-    // the go-live owed to the end of k1.
+    // H live, k1's delivery held, and the catch-up k0's fold asked for refused by a stop while it waited for k1
     private static Deferred askedCatchUpRefusedWhileK1IsDelivered(View view, Hold k1) {
         return askedCatchUpRefusedWhileK1IsDelivered(
                 BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T"), view, k1);
@@ -763,6 +744,7 @@ class BlockingHandoverDeferredGoLiveTest {
 
     private static final class Replays implements BlockingHandover.Source<String> {
         private final List<String> history;
+        final List<String> alreadyDelivered = new CopyOnWriteArrayList<>();
 
         Replays(String... history) {
             this.history = List.of(history);
@@ -776,6 +758,11 @@ class BlockingHandoverDeferredGoLiveTest {
         @Override
         public Stream<String> replay() {
             return history.stream();
+        }
+
+        @Override
+        public void alreadyDeliveredByReplay(String payload) {
+            alreadyDelivered.add(payload);
         }
 
         @Override

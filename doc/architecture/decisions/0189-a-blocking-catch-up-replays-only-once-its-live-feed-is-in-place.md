@@ -87,22 +87,21 @@ runs once that catch-up has ended, and a `catchUp()` asked after a `goLive()` ru
 fold has not returned holds up the asks behind it. Each of those whose fold has returned is given up and logged once
 10 seconds, the same bound as `LIFECYCLE_WAIT`, have passed since it was made, so a later ask moves no earlier ask's
 deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. That
-includes an ask that waits for a live delivery to end. A catch-up takes the feed off live before that wait, so when
-the feed was live, the stop leaves it buffering until the last live delivery that started before the catch-up ends.
-The handover then takes the feed live again on a virtual thread of its own, the same way `goLive()` does, so the
-events it buffered are never delivered while a delivery that can still apply or throw for one of their keys runs. An
-interrupted `catchUp()` on a live feed does the same, and so do a `goLive()` and a `catchUp()` with nothing to replay
-that find such a delivery still running. They return without waiting for it, as in 0.34.0, since a stop can't end
-that wait. Before they return `true`, they start the thread that takes the feed live once that delivery ends, and they
-return `false` when it doesn't start. An event fed again counts as applied once a delivery applied it after the feed went
-off live, its first delivery or a drain, one an interrupt cut short included, even after later events pushed
-it out of the de-dup cache. A catch-up that replays takes the feed off live only once a
-`goLive()` or a `catchUp()` with nothing to replay that started on the live feed has gone live, so nothing buffers for
-that call while a live delivery still runs. Until it is live again the feed counts as live for a stop, so a stop made in between doesn't stop it. When
-that thread doesn't start, the handover stops the feed instead, and a caller waiting for its event is refused and
-offers it again. A `catchUp()` on another thread waits for the replay before it to
-end and then replays on its own, so it doesn't keep that replay waiting, and a stop made before it doesn't end its
-own replay. The
+includes an ask that waits for a live delivery to end. A catch-up takes the feed off live before that wait, so a live
+feed buffers while it waits, and when a stop refuses the ask, the feed delivers what it buffered and goes live again.
+Every drain, whether after that refusal, in a `goLive()` or in a `catchUp()` with nothing to replay, first waits for
+each live delivery that started before the feed went off live and still delivers an event the feed holds a copy of, so
+the feed never delivers such a copy while the delivery that can still apply or throw for its key runs. When that
+delivery applies the event, every copy the feed holds of it counts as applied there and then, and when it throws, the
+drain delivers the copy. A replay marks each copy of an event it applied the same way, so no copy is applied twice,
+however soon later events push its key out of the de-dup cache. A stop or an interrupt ends that wait, and the feed then
+stays off live with the copies buffered for the next `catchUp()` or `goLive()`, which returns only once it delivered
+them. A `goLive()` or a `catchUp()` with nothing to replay that waits behind a replay sets nothing on it, so a stop that
+ends that replay doesn't make it deliver the buffer and go live. Once the replay ends, the call drains the buffer itself
+under its own stop. When it finds that another replay or drain started meanwhile, it delivers nothing and lets that one
+deliver the buffer, and the annotation registrar doesn't record the call as live. A `catchUp()` on another thread waits
+for the replay before it to end and then replays on its own, so it doesn't keep that replay waiting, and a stop made
+before it doesn't end its own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
 `@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
 it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
