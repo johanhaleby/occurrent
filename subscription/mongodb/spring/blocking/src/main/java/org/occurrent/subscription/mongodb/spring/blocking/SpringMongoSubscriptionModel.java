@@ -75,18 +75,6 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * each subscription's change stream on a thread of its own from the configured executor.
  * This Subscription doesn't maintain the checkpoint, you need to store it yourself in order to continue the stream
  * from where it's left off on application restart/crash etc.
- * <p>
- * Each lifecycle call reads and changes the model's subscriptions in one step under the model's monitor. A custom
- * checkpoint's {@code asString()} is read before that step, so it never runs under the monitor. Two calls for the same id
- * can therefore take the monitor in either order. A {@code cancelSubscription(id)} that overlaps a
- * {@code subscribe(id, ..)} can run first, so the subscription is registered after the cancel returned. A delayed
- * {@code resumeSubscription(id, startAt)} applies to whichever subscription holds the id when it takes the monitor.
- * {@code ManualStartSubscriptionModel} handles the cancel case, by cancelling a subscription that registered after its own
- * {@code cancelSubscription(id)}. A subscribe and a resume hand the change stream to the
- * executor once they have let go of the monitor, so an executor that runs it on the calling thread when it is full
- * doesn't run it under the monitor. {@code start()}, {@code stop()} and {@code shutdown()} hold the monitor only while
- * they take the ids they act on, and call {@code resumeSubscription(id)}, {@code pauseSubscription(id)} and
- * {@code cancelSubscription(id)} after they have let go of it, so an override of one of those runs without the monitor.
  */
 @NullMarked
 public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
@@ -273,15 +261,10 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
         public void cancelSubscription(String subscriptionId) {
             SpringMongoSubscriptionModel.this.cancelSubscription(subscriptionId);
         }
-
-        @Override
-        public RuntimeException refusalWhenShutDown(String subscriptionId) {
-            return new UnknownSubscriptionException(subscriptionId);
-        }
     }
 
     @Override
-    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, false);
     }
 
@@ -291,7 +274,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * is delivered the events written from this call on.
      */
     @Override
-    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, true);
     }
 
@@ -448,7 +431,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * @see #resumeSubscription(String, StartAt)
      */
     @Override
-    public Subscription resumeSubscription(String subscriptionId) {
+    public synchronized Subscription resumeSubscription(String subscriptionId) {
         requireNotShutdown(subscriptionId);
         return subscriptions.resumeSubscription(subscriptionId, null);
     }
@@ -474,7 +457,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * @see RepositionableSubscriptions#resumeSubscription(String, StartAt)
      */
     @Override
-    public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+    public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, "StartAt cannot be null");
         subscriptions.checkStartPosition(startAt);
         requireNotShutdown(subscriptionId);

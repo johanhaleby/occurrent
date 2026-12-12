@@ -58,11 +58,9 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    its `asString()`, which is application code that can wait on a lock a pausing thread holds. So the model decodes the
    position while it prepares the change stream, before it takes the lock of the run, and compares two operation times
    under the lock. It decodes there whether the change stream opens at the present too, which it reads under the lock
-   when it records where a dynamic position opened, so none of the caller's code runs while it holds that lock. The
-   same goes for the model's own monitor. A subscribe or a resume at a custom checkpoint reads its `asString()` before
-   the model takes the monitor, so a call that enters another synchronized method of the model, such as
-   `subscriptionIds()`, doesn't wait for application code. The model drops the record once a document or a position no document matched moves the
-   subscription on, once a restart after a loss of history moves it to the present, and once the change stream opens at any other position.
+   when it records where a dynamic position opened, so none of the caller's code runs while it holds that lock. It
+   drops the record once a document or a position no document matched moves the subscription on, once a restart after a loss of history moves it to the
+   present, and once the change stream opens at any other position.
 
 ## Consequences
 

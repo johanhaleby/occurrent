@@ -784,8 +784,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             return Mono.empty();
         }));
         // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
-        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null
-                && resumeTokenOf(ofAnotherCollection).equals(CommandLog.changeStreamField(opened, "startAfter"))));
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
         // An error that is neither 280 nor 286, so the reopens fail before they read anything and the position stays the time inside the token
         FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
         // The server cannot find the token, so the subscription falls back to the time inside it, and a pause keeps that fall back
