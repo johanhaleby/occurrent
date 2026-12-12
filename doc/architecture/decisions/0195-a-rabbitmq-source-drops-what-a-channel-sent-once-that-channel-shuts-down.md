@@ -113,21 +113,29 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     default consumer leaves the delivery unacknowledged, the source stops on its next poll, and closing its channel
     puts the message back on the queue. A `basic.nack` with requeue could hand the message straight back to the same
     unknown consumer. A broker cancel for an unknown consumer tag reaches the default consumer too, which ignores it.
-11. **A consumer that topology recovery doesn't report registered again stops the source.** With topology recovery
-    on, the client registers the source's consumer again during a recovery and calls `consumerRecovered` once the
-    broker answered. When the recovery ends without that call for the consumer the source holds or has retired, the
-    replayed `basicConsume` may have timed out after the broker registered it. The source keeps the tag, logs an error
-    and stops on its next poll instead of registering a second consumer, and closing its channel ends the replayed
-    one if the broker has it. The client records a new consumer before `basicConsume` returns, so a recovery that
-    starts during the source's `basicConsume` can register that consumer again too. Once the call returns, the source
-    checks that consumer the same way, against what the client reported and recorded by the end of the recovery. A
-    replay can give the consumer a new tag, so when several recoveries run before the call returns, the source follows
-    every tag the client gave the consumer and checks it under the last of them. From the end of that recovery until
-    the stop, the poll neither cancels a retired consumer
-    nor registers a new one, also when the recovery ends while a poll runs. The client's `basicCancel` deletes its
-    record of a consumer before it writes the cancel, and topology recovery registers only the consumers the client
-    has a record of. So a consumer whose cancel was still running when the recovery started doesn't count, and after the
-    recovery the poll lets go of its tag and registers a new consumer.
+11. **A consumer that topology recovery doesn't report registered again stops the source.** Each source consumes on
+    a channel of its own, so every consumer the client records on that channel is the source's, whatever its tag. The
+    source reads them from `getRecordedConsumers()`, as the records whose `RecordedConsumer.getChannel()` is its
+    channel, each time it decides whether it has a consumer. It doesn't follow the tags `consumerRecovered` reports,
+    since amqp-client 5.37.0 moves a record to its new tag before it calls the listeners, stops calling them at the
+    first that throws, and calls none for a consumer a `topologyRecoveryFilter` leaves out.
+
+    With topology recovery on, the client registers the source's consumer again during a recovery and calls
+    `consumerRecovered` once the broker answered. When the recovery ends and the client records a consumer on the
+    source's channel that it didn't report under its current tag, the replayed `basicConsume` may have timed out after
+    the broker registered it. The source keeps the tag, logs an error and stops on its next poll instead of registering
+    a second consumer, and closing its channel ends the replayed one if the broker has it. From the end of that
+    recovery until the stop, the poll neither cancels a retired consumer nor registers a new one, also when the
+    recovery ends while a poll runs. The client's `basicCancel` deletes its record of a consumer before it writes the
+    cancel, and topology recovery registers only the consumers the client has a record of. So a consumer whose cancel
+    was still running when the recovery started doesn't count, and after the recovery the poll lets go of its tag and
+    registers a new consumer.
+
+    The client records a new consumer before `basicConsume` returns, so a recovery that starts during the source's
+    `basicConsume` can register that consumer again too, and the end of the recovery checks it the same way. When a
+    recovery started during the call, the source retires the tag the call returns and every consumer the client
+    records on its channel once the call returns. The poll registers no consumer while the client records one on the
+    source's channel, and stops the source the same way when it finds one there that the source doesn't hold.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
 on the recovered channel, and RabbitMQ delivers the message again, as before this decision. A handler already running
@@ -156,7 +164,8 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
   on its next poll, as it does for any channel closed for good.
 - A source that stops for points 9 to 11 stays stopped until the application builds it again, also when the broker
   recovers right after. Point 11 also stops it after a recovery whose replay of the consumer failed outright, and after
-  every recovery when a `topologyRecoveryFilter` leaves the source's consumer out. It stops it too when the client
+  every recovery when a `topologyRecoveryFilter` leaves the source's consumer out or a `ConsumerRecoveryListener` that
+  the client calls before the source's throws. It stops it too when the client
   recorded the consumer of the source's `basicConsume` after topology recovery had read its records but before the
   recovery ended, although nothing registered that consumer again.
 - When closing the channel fails and the channel isn't shut down, for example because a `TrafficListener` throws on
@@ -251,8 +260,12 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
     starts during `basicConsume` and doesn't report the consumer leaves it unconfirmed, also when the recovery ends
     after the call returned, and that a consumer it reported is cancelled under the tag the client reported. It also
     checks the case where two recoveries run during `basicConsume` and the first gives the consumer a new tag. When the
-    second gives it another new tag, the source cancels that tag. When the second doesn't report the consumer, the
-    source stops on the tag from the first.
+    second gives it another new tag, the source cancels that tag before it registers another consumer. When the second
+    doesn't report the consumer, the source stops on the tag from the first. When the second records a tag it doesn't
+    report, three polls register no second consumer, both when the recoveries run during `basicConsume` and when the
+    source already holds the tag. A consumer that a recovery gives a new tag on another channel is never cancelled,
+    and a poll that finds a consumer recorded on the source's channel while the source holds none registers nothing
+    and stops the source on that tag.
   - `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag cutoff of `submit(long, Runnable)` on a real
     `AutorecoveringChannel`.
   - `RabbitMqCloudEventSourceUnansweredConsumeTest` and its domain twin hold the broker's `basic.consume-ok` on the

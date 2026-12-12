@@ -25,6 +25,7 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import com.rabbitmq.client.impl.recovery.RecordedConsumer;
@@ -73,10 +74,19 @@ class RabbitMqConsumerRecoveryTest {
 
     private final AtomicReference<String> consumerTag = new AtomicReference<>();
     private final AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
-    private final Channel channel = mock(Channel.class);
+    private final Map<String, RecordedConsumer> recorded = new HashMap<>();
+    private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
     private final ch.qos.logback.classic.Logger log = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("consumer-recovery-test");
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
     private final RabbitMqConsumerRecovery recovery = new RabbitMqConsumerRecovery(consumerTag, QUEUE, log);
+
+    @BeforeEach
+    void dropTheRecordOfACancelledConsumer() throws IOException {
+        doAnswer(invocation -> {
+            recorded.remove(invocation.<String>getArgument(0));
+            return null;
+        }).when(channel).basicCancel(anyString());
+    }
 
     @BeforeEach
     void attachLogAppender() {
@@ -136,6 +146,7 @@ class RabbitMqConsumerRecoveryTest {
         ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
 
         recoveryListener.handleRecoveryStarted(connection);
+        recordedConsumers("tag-2");
         consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
 
@@ -259,6 +270,7 @@ class RabbitMqConsumerRecoveryTest {
 
         for (int recoveries = 1; recoveries <= 2; recoveries++) {
             recoveryListener.handleRecoveryStarted(connection);
+            recordedConsumers("amq.ctag-1");
             consumerListener.consumerRecovered(registered, new String("amq.ctag-1"));
             recoveryListener.handleRecovery(connection);
         }
@@ -472,6 +484,7 @@ class RabbitMqConsumerRecoveryTest {
 
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleTopologyRecoveryStarted(connection);
+        recordedConsumers("tag-2");
         consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
 
@@ -515,6 +528,7 @@ class RabbitMqConsumerRecoveryTest {
 
         recovery.retire("tag-1");
         boolean noneLeftDuringRecovery = recovery.cancelRetired(channel);
+        recordedConsumers("tag-2");
         consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
         boolean noneLeftAfterRecovery = recovery.cancelRetired(channel);
@@ -769,7 +783,7 @@ class RabbitMqConsumerRecoveryTest {
 
     @Test
     void attachTo_logs_nothing_for_a_connection_that_does_not_recover() {
-        recovery.attachTo(mock(Connection.class), channel);
+        recovery.attachTo(mock(Connection.class), mock(Channel.class));
 
         assertThat(logged.list).isEmpty();
     }
@@ -1091,6 +1105,7 @@ class RabbitMqConsumerRecoveryTest {
         recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
             recordedConsumers("tag-1");
             startRecoveryWithTopologyRecovery(recoveryListener);
+            recordedConsumers("tag-2");
             consumerListener.consumerRecovered("tag-1", "tag-2");
             recoveryListener.handleRecovery(connection);
         }));
@@ -1112,6 +1127,7 @@ class RabbitMqConsumerRecoveryTest {
         recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
             recordedConsumers("tag-1");
             startRecoveryWithTopologyRecovery(recoveryListener);
+            recordedConsumers("tag-2");
             consumerListener.consumerRecovered("tag-1", "tag-2");
             recoveryListener.handleRecovery(connection);
         }));
@@ -1131,6 +1147,7 @@ class RabbitMqConsumerRecoveryTest {
             recordedConsumers("tag-1");
             startRecoveryWithTopologyRecovery(recoveryListener);
         }));
+        recordedConsumers("tag-2");
         consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
 
@@ -1193,28 +1210,33 @@ class RabbitMqConsumerRecoveryTest {
         recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
             recordedConsumers("tag-1");
             startRecoveryWithTopologyRecovery(recoveryListener);
+            recordedConsumers("tag-2");
             consumerListener.consumerRecovered("tag-1", "tag-2");
             startRecoveryWithTopologyRecovery(recoveryListener);
             recoveryListener.handleRecovery(connection);
         }));
 
-        assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-1");
+        assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-2");
     }
 
     @Test
-    void two_recoveries_that_rename_the_consumer_while_basicConsume_ran_cancel_the_latest_tag_and_never_the_returned_one() throws Exception {
+    void two_recoveries_that_rename_the_consumer_while_basicConsume_ran_cancel_the_latest_tag_before_a_second_consumer_registers() throws Exception {
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
         ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
-        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        AtomicInteger callsWhenTheLatestTagIsCancelled = countingBasicConsumeCallsWhenCancelled("tag-3", basicConsumeCalls);
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
             renamedByTwoRecoveries(recoveryListener, consumerListener);
         }));
 
+        recovery.consume(registering(basicConsumeCalls, "tag-4", () -> {
+        }));
         recovery.cancelRetired(channel);
 
         assertAll(
                 () -> verify(channel).basicCancel("tag-3"),
-                () -> verify(channel, never()).basicCancel("tag-1"));
+                () -> assertThat(callsWhenTheLatestTagIsCancelled).as("basicConsume calls when tag-3 is cancelled").hasValue(1));
     }
 
     @Test
@@ -1286,36 +1308,131 @@ class RabbitMqConsumerRecoveryTest {
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
         ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
-        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        AtomicInteger callsWhenTheLatestTagIsCancelled = countingBasicConsumeCallsWhenCancelled("tag-3", basicConsumeCalls);
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
             renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
         }));
+        recordedConsumers("tag-3");
         consumerListener.consumerRecovered("tag-2", "tag-3");
         recoveryListener.handleRecovery(connection);
 
+        recovery.consume(registering(basicConsumeCalls, "tag-4", () -> {
+        }));
         recovery.cancelRetired(channel);
 
         assertAll(
                 () -> verify(channel).basicCancel("tag-3"),
-                () -> verify(channel, never()).basicCancel("tag-1"));
+                () -> assertThat(callsWhenTheLatestTagIsCancelled).as("basicConsume calls when tag-3 is cancelled").hasValue(1));
+    }
+
+    @Test
+    void no_second_consumer_is_registered_after_a_second_recovery_records_a_consumer_it_does_not_report_while_basicConsume_ran() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        clientKnowsConsumers("tag-3");
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+            renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+            recordedConsumers("tag-3");
+            recoveryListener.handleRecovery(connection);
+        }));
+
+        pollThreeTimes(basicConsumeCalls);
+
+        assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(1);
+    }
+
+    @Test
+    void no_second_consumer_is_registered_after_a_second_recovery_records_a_consumer_it_does_not_report_for_a_held_tag() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        clientKnowsConsumers("tag-3");
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+        }));
+        renamedByOneRecoveryThenRecoveredWithoutReport(recoveryListener, consumerListener);
+        recordedConsumers("tag-3");
+        recoveryListener.handleRecovery(connection);
+
+        pollThreeTimes(basicConsumeCalls);
+
+        assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(1);
+    }
+
+    @Test
+    void a_consumer_of_another_channel_renamed_by_a_recovery_while_basicConsume_ran_is_never_cancelled() throws Exception {
+        AutorecoveringChannel otherChannel = mock(AutorecoveringChannel.class);
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        recovery.consume(registering(new AtomicInteger(), "tag-1", () -> {
+            recordedConsumersOn(otherChannel, "tag-1");
+            startRecoveryWithTopologyRecovery(recoveryListener);
+            consumerListener.consumerRecovered("tag-1", "tag-2");
+            recordedConsumersOn(otherChannel, "tag-2");
+            recoveryListener.handleRecovery(connection);
+        }));
+
+        recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> verify(channel).basicCancel("tag-1"),
+                () -> verify(channel, never()).basicCancel("tag-2"));
+    }
+
+    @Test
+    void consume_registers_nothing_and_leaves_the_recorded_tag_as_an_unconfirmed_replay_when_the_client_records_a_consumer_on_the_channel_of_a_source_that_holds_none() throws Exception {
+        recovery.attachTo(connection, channel);
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recordedConsumers("tag-1");
+
+        recovery.consume(registering(basicConsumeCalls, "tag-2", () -> {
+        }));
+
+        assertAll(
+                () -> assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(0),
+                () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-1"));
+    }
+
+    private AtomicInteger countingBasicConsumeCallsWhenCancelled(String tag, AtomicInteger basicConsumeCalls) throws IOException {
+        AtomicInteger callsWhenCancelled = new AtomicInteger(-1);
+        clientKnowsConsumers(tag);
+        doAnswer(invocation -> {
+            callsWhenCancelled.set(basicConsumeCalls.get());
+            recorded.remove(tag);
+            return null;
+        }).when(channel).basicCancel(tag);
+        return callsWhenCancelled;
+    }
+
+    private void pollThreeTimes(AtomicInteger basicConsumeCalls) throws IOException {
+        for (int i = 0; i < 3; i++) {
+            recovery.cancelRetired(channel);
+            recovery.consume(registering(basicConsumeCalls, "tag-4", () -> {
+            }));
+        }
     }
 
     private void renamedByTwoRecoveries(RecoveryListener recoveryListener, ConsumerRecoveryListener consumerListener) {
         recordedConsumers("tag-1");
         startRecoveryWithTopologyRecovery(recoveryListener);
-        consumerListener.consumerRecovered("tag-1", "tag-2");
         recordedConsumers("tag-2");
+        consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
         startRecoveryWithTopologyRecovery(recoveryListener);
-        consumerListener.consumerRecovered("tag-2", "tag-3");
         recordedConsumers("tag-3");
+        consumerListener.consumerRecovered("tag-2", "tag-3");
         recoveryListener.handleRecovery(connection);
     }
 
     private void renamedByOneRecoveryThenRecoveredWithoutReport(RecoveryListener recoveryListener, ConsumerRecoveryListener consumerListener) {
         recordedConsumers("tag-1");
         startRecoveryWithTopologyRecovery(recoveryListener);
-        consumerListener.consumerRecovered("tag-1", "tag-2");
         recordedConsumers("tag-2");
+        consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
         startRecoveryWithTopologyRecovery(recoveryListener);
     }
@@ -1334,11 +1451,26 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     private void recordedConsumers(String... tags) {
-        Map<String, RecordedConsumer> recorded = new HashMap<>();
+        recordedConsumersOn(channel, tags);
+    }
+
+    private void recordedConsumersOn(AutorecoveringChannel on, String... tags) {
+        recorded.clear();
         for (String tag : tags) {
-            recorded.put(tag, mock(RecordedConsumer.class));
+            recorded.put(tag, new RecordedConsumer(on, QUEUE).consumerTag(tag));
         }
         when(connection.getRecordedConsumers()).thenReturn(recorded);
+    }
+
+    // ChannelN throws this for a tag the client has no consumer for
+    private void clientKnowsConsumers(String... tags) throws IOException {
+        List<String> known = List.of(tags);
+        doAnswer(invocation -> {
+            if (!known.contains(invocation.<String>getArgument(0))) {
+                throw new IOException("Unknown consumerTag");
+            }
+            return null;
+        }).when(channel).basicCancel(anyString());
     }
 
     private RecoveryListener capturedRecoveryListener() {

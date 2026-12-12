@@ -102,8 +102,8 @@ public final class RabbitMqConsumeChannelGuard {
             return reason;
         }
         String unconfirmed = consumerRecovery.unconfirmedReplay();
-        return unconfirmed == null ? null : "topology recovery didn't confirm that it registered consumer \"" + unconfirmed
-                + "\" again, so the broker may hold a consumer the client has no record of";
+        return unconfirmed == null ? null : "the source can't confirm consumer \"" + unconfirmed
+                + "\" on its channel, so the broker may hold a consumer the client has no record of";
     }
 
     /**

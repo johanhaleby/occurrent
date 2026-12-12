@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import com.rabbitmq.client.impl.recovery.RecordedConsumer;
@@ -66,7 +67,7 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
 
     private static final String CONSUMER_TAG = "consumer-tag-1";
 
-    private final Channel channel = mock(Channel.class);
+    private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
     private final AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
     private RabbitMqCloudEventSource source;
     private RecoveryListener recoveryListener;
@@ -110,7 +111,7 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
     @Test
     void a_recovery_whose_topology_recovery_did_not_report_the_consumer_registered_again_stops_the_source_without_registering_another() throws Exception {
         // Given
-        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
+        when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleTopologyRecoveryStarted(connection);
         recoveryListener.handleRecovery(connection);
@@ -153,7 +154,7 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
     @Test
     void a_recovery_that_completes_during_the_poll_neither_cancels_the_consumer_it_did_not_confirm_nor_registers_another_and_the_next_poll_stops_the_source() throws Exception {
         // Given
-        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
+        when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
         registered.get().handleCancel(CONSUMER_TAG);
         AtomicBoolean recoveryDuringThePoll = new AtomicBoolean(true);
@@ -185,10 +186,10 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
         // Given
         source.close();
         clearInvocations(channel, connection);
-        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
         doAnswer(invocation -> {
             com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
             consumer.handleConsumeOk(CONSUMER_TAG);
+            when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
             recoveryListener.handleRecoveryStarted(connection);
             recoveryListener.handleTopologyRecoveryStarted(connection);
             recoveryListener.handleRecovery(connection);
@@ -206,6 +207,10 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
                 () -> verify(channel).close(),
                 () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
         );
+    }
+
+    private Map<String, RecordedConsumer> recordedConsumers() {
+        return new HashMap<>(Map.of(CONSUMER_TAG, new RecordedConsumer(channel, "queue").consumerTag(CONSUMER_TAG)));
     }
 
     private void poll() throws ReflectiveOperationException {
