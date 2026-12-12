@@ -459,7 +459,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     opening.opened(openedAt);
                 })
                 .flatMapMany(position -> Flux.usingWhen(
-                        changeStreamAt(position, internalSubscription.filter).flatMap(DriverChangeStreamCursor::open).doOnNext(__ -> internalSubscription.changeStreamOpened(run)).doOnSubscribe(__ -> run.opened()),
+                        changeStreamAt(position, internalSubscription.filter).flatMap(changeStream -> DriverChangeStreamCursor.open(changeStream).doOnError(opening::raisedByCursor)).doOnNext(__ -> internalSubscription.changeStreamOpened(run)).doOnSubscribe(__ -> run.opened()),
                         cursor -> Mono.defer(() -> nextBatch(internalSubscription, run, cursor, opening)).repeat(),
                         cursor -> Mono.fromRunnable(cursor::close)))
                 .onErrorMap(throwable -> opening.refusedResumeTokenOrItself(internalSubscription.subscriptionId, throwable, internalSubscription.refusedResumeTokens))
@@ -475,7 +475,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // read ahead, since a token read while a batch is still being handled could be past an event its action hasn't had.
     private Mono<Void> nextBatch(InternalSubscription internalSubscription, Run run, DriverChangeStreamCursor cursor, Opening opening) {
         Sinks.One<List<ChangeStreamDocument<Document>>> batch = Sinks.one();
-        cursor.next().subscribe(batch::tryEmitValue, batch::tryEmitError, () -> batch.tryEmitValue(List.of()));
+        cursor.next().subscribe(batch::tryEmitValue, throwable -> {
+            opening.raisedByCursor(throwable);
+            batch.tryEmitError(throwable);
+        }, () -> batch.tryEmitValue(List.of()));
         TokenWatch tokenWatch = new TokenWatch();
         return Mono.defer(() -> quietPositionHandlers(internalSubscription.subscriptionId, run)
                         .flatMap(quietPositionHandlers -> Mono.firstWithSignal(batch.asMono().map(Optional::of), Mono.delay(QUIET_POSITION_CHECK_INTERVAL).thenReturn(Optional.<List<ChangeStreamDocument<Document>>>empty()))
@@ -604,6 +607,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             // the command and the cursor is positioned. Weaker than NativeMongoSubscriptionModel's latch,
             // which only fires after that round trip completes.
             return changeStream
+                    .doOnError(opening::raisedByCursor)
                     .doOnSubscribe(subscription -> onSubscribe.run())
                     .flatMap(changeEvent -> {
                         ChangeStreamDocument<Document> raw = changeEvent.getRaw();
@@ -1510,6 +1514,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private static final class Opening {
         private volatile @Nullable OpenedAt openedAt;
         private volatile boolean readSinceOpened;
+        // What the change stream's own cursor last failed with, so a 280 that a listener, an action or a position
+        // function threw is never taken for MongoDB refusing the resume token
+        private volatile @Nullable Throwable raisedByCursor;
+
+        void raisedByCursor(Throwable throwable) {
+            raisedByCursor = throwable;
+        }
 
         void opened(OpenedAt openedAt) {
             this.openedAt = openedAt;
@@ -1532,7 +1543,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // refused and returns a ResumeTokenRefused for the retry, or a StartPositionRefused, which stops the
         // subscription, for a token with no time to read. Anything else returns throwable as it is
         Throwable refusedResumeTokenOrItself(@Nullable String subscriptionId, Throwable throwable, RefusedResumeTokens refused) {
-            BsonDocument resumeToken = MongoCommons.refusedResumeToken(throwable, openedAt, readSinceOpened);
+            BsonDocument resumeToken = throwable == raisedByCursor ? MongoCommons.refusedResumeToken(throwable, openedAt, readSinceOpened) : null;
             if (resumeToken == null) {
                 return throwable;
             }

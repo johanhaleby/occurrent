@@ -3516,6 +3516,14 @@ the way it refuses a start position it can't open, so a `Flux` fails with it, an
 an error and stops.
 `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
+A 280 that comes after empty batches can still lose an event, as it did on `main` before this change. Say one
+transaction writes a matching event and then the event of the resume token, and the subscription's filter excludes the
+token's event. MongoDB can pass over the matching event while it looks for the token, return empty batches with a later
+resume token, and answer 280 only when another matching event arrives. The model has moved the subscription's position
+to that later token by then, so the 280 comes after a later position and goes to the `RetryStrategy`, or on the reactor
+to its backoff. The retry resumes from the later token, past the matching event, and the event is never delivered.
+[#1672](https://github.com/johanhaleby/occurrent/issues/1672) tracks it.
+
 ## A subscription whose resume token is gone stops instead of restarting from now
 
 A MongoDB subscription continues from a resume token, a position in the oplog, which is MongoDB's log of recent writes.

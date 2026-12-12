@@ -23,6 +23,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoClient;
@@ -33,6 +34,7 @@ import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonString;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
@@ -71,6 +73,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
@@ -256,6 +259,36 @@ class NativeMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
+    void error_280_thrown_by_a_quiet_position_listener_is_not_taken_for_mongodb_refusing_the_resume_token_so_the_retry_reopens_after_the_token_and_delivers_nothing_twice() {
+        // Given
+        Checkpoint captured = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID);
+        AtomicBoolean listenerThrew = new AtomicBoolean();
+        subscriptionModel.addQuietPositionListener(subscriptionId -> {
+            if (listenerThrew.compareAndSet(false, true)) {
+                throw changeStreamFatalError();
+            }
+            return null;
+        });
+        Restart restart = new Restart();
+
+        // When
+        restart.begin(SOMETHING_ONLY, captured);
+        await().atMost(Duration.ofSeconds(10)).untilTrue(listenerThrew);
+        write(eventStore, event("b", "Something"));
+        restart.awaitDelivered("b");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the events delivered by the restart, the one handled before it among them if it reopened at the time of the token" + restart.observations()).containsExactly("b");
+        List<BsonDocument> opened = restart.changeStreamsOpened();
+        assertThat(opened).as("the change streams opened by the restart, the first one and the retry" + restart.observations()).hasSize(2);
+        BsonDocument resumeToken = ((MongoResumeTokenCheckpoint) captured).resumeToken;
+        assertThat(opened).as("each opened after the resume token of the event handled before the restart, never at an operation time" + restart.observations())
+                .allSatisfy(stage -> assertThat(stage).containsEntry("startAfter", resumeToken).doesNotContainKey("startAtOperationTime"));
+    }
+
+    @Test
     void an_unreadable_resume_token_that_mongodb_refuses_stops_the_subscription_with_an_error_and_the_change_stream_is_not_opened_again() {
         // Given a token from the server with its cluster time set to zero seconds, which the server answers 280 for and no time can be read from
         Checkpoint real = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
@@ -423,6 +456,13 @@ class NativeMongoSubscriptionModelResumeTokenRefusedTest {
     private List<String> logLines(Level atLeast) {
         return modelLog.list.stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
                 .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage() + (entry.getThrowableProxy() == null ? "" : " [" + entry.getThrowableProxy().getClassName() + ": " + entry.getThrowableProxy().getMessage() + "]")).toList();
+    }
+
+    private static MongoCommandException changeStreamFatalError() {
+        BsonDocument response = new BsonDocument("ok", new BsonInt32(0))
+                .append("code", new BsonInt32(MongoCommons.CHANGE_STREAM_FATAL_ERROR_CODE))
+                .append("errmsg", new BsonString("ChangeStreamFatalError thrown by a listener, not by the change stream"));
+        return new MongoCommandException(response, new ServerAddress());
     }
 
     private static CloudEvent event(String id, String type) {

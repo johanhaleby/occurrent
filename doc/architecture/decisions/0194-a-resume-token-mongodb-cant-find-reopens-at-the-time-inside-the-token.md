@@ -54,8 +54,11 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    catch-up subscription compares the lost position with the live start it handed over, so it finds the token, replays
    again and goes live.
 9. The model decides whether an error is a 280 for its opening's token, decodes the token's time and builds the
-   exception outside every lock it holds. A blocking run does it in the catch of its own read loop, from the `OpenedAt`
-   of its opening and whether it has read since. The reactor does it in `onErrorMap`, after the run's lock is released.
+   exception outside every lock it holds. It decides that only for an exception the change stream's own cursor threw,
+   when it opened the cursor or read a batch. A 280 thrown by a quiet position listener, an action or a checkpoint write
+   goes to the `RetryStrategy`, or on the reactor to its backoff, like any other failure, and the next opening sends the
+   same token. A blocking run does it in the catch of its own read loop, from the `OpenedAt` of its opening and whether
+   it has read since. The reactor does it in `onErrorMap`, after the run's lock is released.
    Decoding a caller's `Checkpoint` calls its `asString()`, which is application code that can wait on a lock a pausing
    thread holds, so the model decodes the opening position when it prepares the change stream, before it takes a lock.
    A pause or a cancel from that thread therefore returns.
@@ -68,7 +71,13 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
 ## Consequences
 
 - A subscription whose filter changed, or whose stored token belongs to another collection, delivers the events its
-  filter matches at or after the token's time instead of nothing.
+  filter matches at or after the token's time instead of nothing, apart from the order described in the next item.
+- A 280 that comes after empty batches can still lose a matching event, as it did on `main` before this change. One
+  transaction writes a matching event and then the event of the token, and the filter excludes the token's event.
+  MongoDB can pass over the matching event while it looks for the token, return empty batches with a later resume token,
+  and answer 280 only when another matching event arrives. The model has moved the position to that later token by
+  then, the 280 comes after a later position and goes to the `RetryStrategy`, and the retry resumes past the matching
+  event. #1672 tracks it.
 - The events written at exactly the token's time can reach an action twice.
 - The model depends on the layout of a field MongoDB doesn't document. A server that changes it makes the token
   unreadable, and the subscription then stops with the error in decision 4 instead of guessing. The decoder is checked

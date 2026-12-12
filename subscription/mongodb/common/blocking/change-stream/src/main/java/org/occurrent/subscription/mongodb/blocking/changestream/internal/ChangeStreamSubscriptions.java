@@ -534,6 +534,9 @@ public final class ChangeStreamSubscriptions {
         // Whether this opening has read a document or reached a position other than its resume token, after which a
         // 280 isn't about the token it opened at
         boolean readSinceOpened = false;
+        // What this opening's own cursor threw, when it threw. A listener, an action or a checkpoint write can throw an
+        // exception with the same code, and that one says nothing about the resume token
+        RuntimeException raisedByCursor = null;
         try {
             ChangeStreamIterable<Document> changeStreamDocuments = configured(model.watch(internalSubscription.pipeline));
             SubscriptionModelContext subscriptionModelContext = subscriptionModelContext();
@@ -546,7 +549,12 @@ public final class ChangeStreamSubscriptions {
             openedAt = OpenedAt.of(openingPosition, currentStartAt.get(), internalSubscription.refusedResumeTokens);
             boolean startsOnceTheFirstReplyCame = startsOnceTheFirstReplyCame(subscriptionId, internalSubscription, openingPosition, presentToOpenAt.get(), answerCameForThisOpen);
             ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = MongoCommons.applyStartPosition(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime, openedAt.changeStreamPosition(), subscriptionModelContext);
-            cursor = changeStreamDocumentsAtPosition.cursor();
+            try {
+                cursor = changeStreamDocumentsAtPosition.cursor();
+            } catch (RuntimeException e) {
+                raisedByCursor = e;
+                throw e;
+            }
             if (!internalSubscription.opened(cursor, openedAt)) {
                 // Closed while the change stream was opening, and the finally block closes the cursor
                 return false;
@@ -566,7 +574,13 @@ public final class ChangeStreamSubscriptions {
                 // Asked before the read, so a listener decides what it may write before it knows what the read returns
                 List<Consumer<Checkpoint>> quietPositionConsumers = quietPositionConsumersFor(subscriptionId);
                 // Waits on the server for at most maxAwaitTime, and returns null when that batch has no document
-                ChangeStreamDocument<Document> changeStreamDocument = cursor.tryNext();
+                final ChangeStreamDocument<Document> changeStreamDocument;
+                try {
+                    changeStreamDocument = cursor.tryNext();
+                } catch (RuntimeException e) {
+                    raisedByCursor = e;
+                    throw e;
+                }
                 if (startsOnceTheFirstReplyCame) {
                     internalSubscription.started();
                     startsOnceTheFirstReplyCame = false;
@@ -595,8 +609,9 @@ public final class ChangeStreamSubscriptions {
                 }
             }
         } catch (RuntimeException e) {
-            // Judged from this opening alone, never from the shared position, which a resume can have set meanwhile
-            BsonDocument refusedResumeToken = MongoCommons.refusedResumeToken(e, openedAt, readSinceOpened);
+            // Judged from this opening alone, never from the shared position, which a resume can have set meanwhile, and
+            // only for what its own cursor threw
+            BsonDocument refusedResumeToken = e == raisedByCursor ? MongoCommons.refusedResumeToken(e, openedAt, readSinceOpened) : null;
             BsonTimestamp refusedTokenTime = refusedResumeToken == null ? null : MongoCommons.clusterTimeOf(refusedResumeToken);
             // Also for a run a pause closed or a resume replaced, since it records a fact about the token and moves no
             // position. An opening that selects the token from then on opens at its time

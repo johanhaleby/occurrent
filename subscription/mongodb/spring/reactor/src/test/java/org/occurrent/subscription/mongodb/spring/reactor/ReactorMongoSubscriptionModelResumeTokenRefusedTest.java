@@ -23,6 +23,8 @@ import ch.qos.logback.classic.spi.ThrowableProxy;
 import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoCommandException;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
@@ -30,6 +32,7 @@ import com.mongodb.reactivestreams.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonString;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
@@ -309,6 +312,31 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
+    void error_280_from_a_quiet_position_listener_is_not_taken_for_mongodb_refusing_the_resume_token_so_the_retry_reopens_after_the_token_and_delivers_nothing_twice() {
+        // Given
+        Checkpoint captured = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        AtomicBoolean listenerFailed = new AtomicBoolean();
+        subscriptionModel.addQuietPositionListener(subscriptionId -> listenerFailed.compareAndSet(false, true) ? Mono.error(changeStreamFatalError()) : Mono.empty());
+        Restart restart = new Restart();
+
+        // When
+        restart.begin(SOMETHING_ONLY, captured);
+        await().atMost(Duration.ofSeconds(10)).untilTrue(listenerFailed);
+        write(eventStore, event("b", "Something"));
+        restart.awaitDelivered("b");
+        restart.letARetryLoopShowItself();
+
+        // Then
+        assertThat(restart.delivered).as("the events delivered by the restart, the one handled before it among them if it reopened at the time of the token" + restart.observations()).containsExactly("b");
+        List<CommandLog.Sent> opened = restart.changeStreamsOpened();
+        assertThat(opened).as("the change streams opened by the restart, the first one and the retry" + restart.observations()).hasSize(2);
+        BsonDocument resumeToken = ((MongoResumeTokenCheckpoint) captured).resumeToken;
+        assertThat(opened).as("each opened after the resume token of the event handled before the restart, never at an operation time" + restart.observations())
+                .allSatisfy(sent -> assertThat(sent.changeStreamStage()).containsEntry("startAfter", resumeToken).doesNotContainKey("startAtOperationTime"));
+    }
+
+    @Test
     void an_unreadable_resume_token_that_mongodb_refuses_stops_the_subscription_with_an_unsupported_start_position_and_the_change_stream_is_not_opened_again() {
         // Given a token from the server with its cluster time set to zero seconds, which the server answers 280 for and no time can be read from
         Checkpoint real = deliverAndCaptureTheCheckpointOfTheFirstEvent(SOMETHING_ONLY, eventStore, List.of(event("a", "Something")));
@@ -432,6 +460,13 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     private List<String> logLines(Level atLeast) {
         return modelLog.list.stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
                 .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage() + (entry.getThrowableProxy() == null ? "" : " [" + entry.getThrowableProxy().getClassName() + ": " + entry.getThrowableProxy().getMessage() + "]")).toList();
+    }
+
+    private static MongoCommandException changeStreamFatalError() {
+        BsonDocument response = new BsonDocument("ok", new BsonInt32(0))
+                .append("code", new BsonInt32(MongoCommons.CHANGE_STREAM_FATAL_ERROR_CODE))
+                .append("errmsg", new BsonString("ChangeStreamFatalError thrown by a listener, not by the change stream"));
+        return new MongoCommandException(response, new ServerAddress());
     }
 
     private static CloudEvent event(String id, String type) {
