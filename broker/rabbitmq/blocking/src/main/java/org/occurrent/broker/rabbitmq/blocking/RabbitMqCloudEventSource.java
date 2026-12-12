@@ -30,6 +30,7 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.api.blocking.DestinationResolver;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannelGuard;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
@@ -47,7 +48,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -224,10 +227,12 @@ import static java.util.Objects.requireNonNull;
  * underneath recovers, since a recovery may reopen the channel. If nothing reopens it, this source stays up and
  * consumes nothing. This source logs a warning when it's built on such a channel.
  * <p>
- * It stops for good too when the broker doesn't answer the poll's {@code basicConsume} or {@code basicCancel} within
- * the channel's RPC timeout, ten minutes unless {@code ConnectionFactory#setChannelRpcTimeout} says otherwise. The
- * consumer may or may not be registered by then, and closing the channel is the only way this source can be sure it
- * neither registers a second one nor drops a delivery the broker didn't put back.
+ * It stops for good too when the poll's {@code basicConsume} or {@code basicCancel} fails for any reason other than a
+ * shut down channel, such as the broker not answering within the channel's RPC timeout, ten minutes unless
+ * {@code ConnectionFactory#setChannelRpcTimeout} says otherwise. The consumer may or may not be registered by then,
+ * and closing the channel is the only way this source can be sure it neither registers a second one nor drops a
+ * delivery the broker didn't put back. The same goes for a delivery to a consumer the client has no record of, and for
+ * a recovery after which topology recovery didn't report this source's consumer registered again.
  * <p>
  * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
@@ -264,6 +269,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     private final Lock consumeLock = new ReentrantLock();
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
+    private final RabbitMqConsumeChannelGuard channelGuard;
+    // Broker cancels handleCancel couldn't apply because the lock was taken. The poll applies them under consumeLock.
+    private final Queue<String> deferredCancels = new ConcurrentLinkedQueue<>();
 
     private volatile boolean permanentlyStopped;
     // Set first thing in close(), which sets permanentlyStopped too, so status() tells the two apart
@@ -332,6 +340,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         this.scheduler = scheduler;
         this.worker = new RabbitMqSourceWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
+        this.channelGuard = new RabbitMqConsumeChannelGuard(queue, log, consumerRecovery);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
     }
@@ -404,6 +413,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             throw new RabbitMqSourceException("Failed to declare topology for queue \"" + queue + "\"", e);
         }
         worker.discardOnShutdown(consumeChannel);
+        channelGuard.installOn(consumeChannel);
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
@@ -446,9 +456,10 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             boolean shouldConsume = !permanentlyStopped && subscriptionId != null && model.isRunning(subscriptionId) && readinessSource.test(subscriptionId);
             consumeLock.lock();
             try {
-                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
+                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped() || stopIfUnknownConsumer()) {
                     return;
                 }
+                applyDeferredCancels();
                 // Before anything here can throw, so a cancel that keeps failing never stops a held delivery's retries.
                 // Not while the channel is down, since its shutdown drops what it held. A delivery whose
                 // acknowledgement failed is held as UNCERTAIN, which the worker never tries again, whenever this runs.
@@ -471,9 +482,15 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                             && worker.isDrained() && worker.isIdle()) {
                         consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
                     }
-                } catch (ChannelContinuationTimeoutException unanswered) {
-                    stopAfterUnansweredCall(unanswered);
+                } catch (Throwable failed) {
+                    if (RabbitMqConsumeChannelGuard.isChannelShutdown(failed)) {
+                        throw failed;
+                    }
+                    stopAfterFailedCall(failed);
+                    return;
                 }
+                // A broker cancel of the consumer just registered can come in while basicConsume waits for its reply
+                applyDeferredCancels();
             } finally {
                 consumeLock.unlock();
             }
@@ -524,14 +541,37 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     // Under consumeLock. The client may have registered or removed the consumer of a basicConsume or basicCancel that
-    // timed out, without saying so. Closing the channel removes every consumer on it and puts back every delivery this
-    // source holds, so nothing is dropped and no second consumer is registered.
-    private void stopAfterUnansweredCall(ChannelContinuationTimeoutException timeout) {
-        log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
-                + "timeout, so this source can't tell whether its consumer is registered. Stopping this source and "
-                + "closing its channel, which puts every delivery this source had not acknowledged back on the queue.",
-                queue, timeout);
+    // timed out or failed, without saying so, and a call that failed after it was queued blocks every later call on the
+    // channel. Closing the channel ends that call, removes every consumer on it and puts back every delivery this source
+    // holds, so nothing is dropped and no second consumer is registered. No cancel first, since it would wait behind
+    // the failed call.
+    private void stopAfterFailedCall(Throwable failure) {
+        if (failure instanceof ChannelContinuationTimeoutException) {
+            log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
+                    + "timeout, so this source can't tell whether its consumer is registered. Stopping this source and "
+                    + "closing its channel, which puts every delivery this source had not acknowledged back on the queue.",
+                    queue, failure);
+        } else {
+            log.error("A consumer registration or cancel on queue \"{}\" failed, so this source can't tell whether its "
+                    + "consumer is registered. Stopping this source and closing its channel, which puts every delivery "
+                    + "this source had not acknowledged back on the queue.", queue, failure);
+        }
+        consumerTag.set(null);
         stopPermanently();
+    }
+
+    // Under consumeLock. A delivery for a consumer the client has no record of, or a topology recovery that didn't
+    // confirm the consumer, means the broker may hold a consumer this source can't cancel. Closing the channel removes it.
+    private boolean stopIfUnknownConsumer() {
+        String reason = channelGuard.stopReason();
+        if (reason == null) {
+            return false;
+        }
+        log.error("Stopping the source on queue \"{}\" and closing its channel, since {}. Closing the channel puts every "
+                + "delivery this source had not acknowledged back on the queue.", queue, reason);
+        consumerTag.set(null);
+        stopPermanently();
+        return true;
     }
 
     // Under consumeLock. The broker closes a channel after a channel error, such as 406 PRECONDITION_FAILED when a
@@ -559,17 +599,38 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // on a channel that stays open, so another consumer can get them while this source still holds them. The cancel can
     // also come from a channel a recovery replaced, so the worker waits until the poll's own cancel of the tag tells
     // the two apart.
+    //
+    // Runs on a thread of the pool the client calls every consumer on the connection from, so it never waits for
+    // consumeLock. The poll holds that lock across a basicConsume or basicCancel the broker may take up to the channel's
+    // RPC timeout to answer. The worker stops at once, and the poll applies the cancel once it has the lock.
     private void handleCancel(String cancelledConsumerTag) {
-        consumeLock.lock();
+        if (!consumeLock.tryLock()) {
+            worker.suspend();
+            deferredCancels.add(cancelledConsumerTag);
+            return;
+        }
         try {
-            // The client keeps its record of a consumer the broker cancelled, and a recovery with topology recovery on
-            // would register it again, so it is retired for a cancel that removes the record. A tag this source no longer
-            // owns was already cancelled by the poll, which also told the worker
-            if (consumerRecovery.retireIfOwned(cancelledConsumerTag)) {
-                worker.suspend();
-            }
+            applyBrokerCancel(cancelledConsumerTag);
         } finally {
             consumeLock.unlock();
+        }
+    }
+
+    // Under consumeLock
+    private void applyDeferredCancels() {
+        String cancelledConsumerTag;
+        while ((cancelledConsumerTag = deferredCancels.poll()) != null) {
+            applyBrokerCancel(cancelledConsumerTag);
+        }
+    }
+
+    // Under consumeLock
+    private void applyBrokerCancel(String cancelledConsumerTag) {
+        // The client keeps its record of a consumer the broker cancelled, and a recovery with topology recovery on
+        // would register it again, so it is retired for a cancel that removes the record. A tag this source no longer
+        // owns was already cancelled by the poll, which also told the worker
+        if (consumerRecovery.retireIfOwned(cancelledConsumerTag)) {
+            worker.suspend();
         }
     }
 
@@ -799,15 +860,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         }
     }
 
-    // Best effort, mirroring close()'s own channel teardown. The channel is going away either way, and an
-    // already-failed or already-closed channel has nothing further this source can do about it. RuntimeException
-    // also catches ShutdownSignalException, which extends it.
     private void closeChannelIgnoringFailure() {
-        try {
-            consumeChannel.close();
-        } catch (IOException | TimeoutException | RuntimeException ignored) {
-            // See above.
-        }
+        channelGuard.closeChannel(consumeChannel);
     }
 
     /**

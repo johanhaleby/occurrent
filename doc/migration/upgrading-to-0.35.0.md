@@ -6044,12 +6044,16 @@ delivery too, and the source tries the park again on the next poll.
   delivery it holds and every one waiting behind it without handing them to your handler, and registers a new consumer
   on a later poll. A handler that is already running when the cancel arrives still finishes. RabbitMQ 4.3 doesn't
   apply `consumer_timeout` to classic queues.
-- **A consumer registration or cancel the broker doesn't answer in time stops the source.** The client waits for the
-  broker's reply as long as the channel's RPC timeout, ten minutes unless `ConnectionFactory#setChannelRpcTimeout`
-  says otherwise. In 0.34.0 the source logged a `warn` line and called `basicConsume` again on the next poll, so the
-  queue could end up with two consumers of the same source. From 0.35.0 it logs at `error` and stops, and closing its
-  channel puts every delivery it hadn't acknowledged back on the queue. The source stays stopped until the
-  application builds it again.
+- **A consumer registration or cancel that fails or that the broker doesn't answer in time stops the source.** The
+  client waits for the broker's reply as long as the channel's RPC timeout, ten minutes unless
+  `ConnectionFactory#setChannelRpcTimeout` says otherwise. In 0.34.0 the source logged a `warn` line and called
+  `basicConsume` again on the next poll, so the queue could end up with two consumers of the same source. From 0.35.0
+  it logs at `error` and stops, and closing its channel puts every delivery it hadn't acknowledged back on the queue.
+  A call that fails for another reason than a closed channel, such as a `TrafficListener` of yours that throws, stops the source the same way. So does a delivery
+  to a consumer the client has no record of, which in 0.34.0 made the client shut down the connection and every other
+  source on it, and a recovery after which topology recovery didn't report the source's consumer registered again. A
+  `topologyRecoveryFilter` that leaves the source's consumer out therefore stops the source on every recovery. The
+  source stays stopped until the application builds it again.
 - **A parked copy is persistent and never expires.** The source publishes it with `deliveryMode` 2 and without the
   original's `expiration`. Bind the parking destination to a durable queue with no message TTL or length limit, since
   a copy that queue drops is gone once the original is acknowledged.

@@ -82,6 +82,8 @@ public final class RabbitMqConsumerRecovery {
     private boolean openDuringRecovery;
     private long openDuringRecoverySinceNanos;
     private boolean warnedAboutRecovery;
+    // See unconfirmedReplay(). Under lock.
+    private @Nullable String unconfirmedReplay;
 
     static final long UNFINISHED_RECOVERY_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
 
@@ -240,7 +242,8 @@ public final class RabbitMqConsumerRecovery {
      * {@link ShutdownSignalException}, with an {@link IOException} caused by one, or with the {@code IOException} the
      * client throws for a tag it has no consumer for. In each of those the client no longer has the consumer, or the
      * channel it was on is closing. Any other failure, an {@code IOException} from a {@code TrafficListener} written in
-     * Kotlin say, may leave the consumer registered, and the next call cancels it again.
+     * Kotlin say, may leave the consumer registered and is thrown with the consumer kept retired. The source then
+     * stops and closes its channel.
      * <p>
      * A {@link ChannelContinuationTimeoutException} is thrown with the consumer kept retired, and the source closes its
      * channel before it calls this again. The client may have taken the broker's reply after the wait gave up, so the
@@ -408,10 +411,26 @@ public final class RabbitMqConsumerRecovery {
         String consume() throws IOException;
     }
 
+    /**
+     * A consumer of the source that topology recovery replayed and did not confirm, or {@code null}. Set when the
+     * client started topology recovery and finished the recovery without reporting the consumer registered again,
+     * which is what a {@code basicConsume} that timed out during the replay leaves. The broker may then hold a consumer
+     * the client has no record of. The source stops on its next poll and closes its channel, which removes it.
+     */
+    public @Nullable String unconfirmedReplay() {
+        synchronized (lock) {
+            return unconfirmedReplay;
+        }
+    }
+
     private final class Registration implements RecoveryListener, ConsumerRecoveryListener {
         // The tag the source held when the recovery started, and whether the client re-registered it since. Under lock.
         private @Nullable String tagAtStart;
         private boolean reRegistered;
+        // Whether the client started topology recovery, and the consumers of the source it has yet to report registered
+        // again. Under lock.
+        private boolean topologyRecoveryStarted;
+        private final Set<String> awaitingReplay = new LinkedHashSet<>();
 
         @Override
         public void handleRecoveryStarted(Recoverable recoverable) {
@@ -422,6 +441,20 @@ public final class RabbitMqConsumerRecovery {
                 startWatchingRecovery();
                 reRegistered = false;
                 tagAtStart = consumerTag.get();
+                topologyRecoveryStarted = false;
+                awaitingReplay.clear();
+                if (tagAtStart != null) {
+                    awaitingReplay.add(tagAtStart);
+                }
+                awaitingReplay.addAll(retired);
+            }
+        }
+
+        @Override
+        public void handleTopologyRecoveryStarted(Recoverable recoverable) {
+            // The client calls this only when topology recovery is turned on
+            synchronized (lock) {
+                topologyRecoveryStarted = true;
             }
         }
 
@@ -429,6 +462,7 @@ public final class RabbitMqConsumerRecovery {
         public void consumerRecovered(String oldConsumerTag, String newConsumerTag) {
             // The listener is connection wide, so this is also called for every other consumer on the connection.
             synchronized (lock) {
+                awaitingReplay.remove(oldConsumerTag);
                 if (replaceHeldTag(oldConsumerTag, newConsumerTag)) {
                     reRegistered = true;
                 } else if (retired.remove(oldConsumerTag)) {
@@ -441,6 +475,7 @@ public final class RabbitMqConsumerRecovery {
         @Override
         public void handleRecovery(Recoverable recoverable) {
             String cleared = null;
+            String unconfirmed = null;
             synchronized (lock) {
                 if (isRecovering()) {
                     recoveryCount++;
@@ -448,11 +483,24 @@ public final class RabbitMqConsumerRecovery {
                 startWatchingRecovery();
                 String tag = tagAtStart;
                 tagAtStart = null;
-                if (tag != null && !reRegistered && replaceHeldTag(tag, null)) {
+                if (topologyRecoveryStarted && !awaitingReplay.isEmpty()) {
+                    // The replay may have registered the consumer at the broker after its basicConsume timed out. The
+                    // tag stays held, so no poll registers a second consumer before the source stops.
+                    if (unconfirmedReplay == null) {
+                        unconfirmedReplay = awaitingReplay.iterator().next();
+                        unconfirmed = unconfirmedReplay;
+                    }
+                } else if (tag != null && !reRegistered && replaceHeldTag(tag, null)) {
                     // The client keeps its record of the consumer, and the callbacks with it, until a cancel removes it
                     retired.add(tag);
                     cleared = tag;
                 }
+            }
+            if (unconfirmed != null) {
+                log.error("The connection under queue \"{}\" recovered, and topology recovery didn't report consumer \"{}\" "
+                        + "registered again. Its basicConsume may have timed out after the broker registered it. This source "
+                        + "stops on its next poll and closes its channel, which puts every unacknowledged delivery back on "
+                        + "the queue.", queue, unconfirmed);
             }
             if (cleared != null) {
                 log.info("The connection under queue \"{}\" recovered without registering consumer \"{}\" again, which is "

@@ -19,7 +19,10 @@ package org.occurrent.broker.rabbitmq.blocking;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.params.provider.Arguments;
+import org.occurrent.filtermatching.DataFieldReader;
+import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -28,8 +31,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
+
+import static org.awaitility.Awaitility.await;
 
 /**
  * Setup shared by the tests that hold a failing delivery at the head of a source against a real broker. Everything
@@ -70,6 +77,48 @@ public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
 
     protected String declareQueue(QueueType type) throws Exception {
         return declareQueue(type, Map.of());
+    }
+
+    /**
+     * Declares a durable quorum queue bound to nothing, so only {@link #publishTo(String, String)} puts a message on it.
+     */
+    protected String declareUnboundQuorumQueue() throws Exception {
+        String queue = "unbound-quorum-" + UUID.randomUUID();
+        adminChannel.queueDeclare(queue, true, false, false, Map.of("x-queue-type", "quorum"));
+        return queue;
+    }
+
+    /**
+     * Publishes an event with {@code id} straight to {@code queue} through the default exchange.
+     */
+    protected void publishTo(String queue, String id) throws Exception {
+        CloudEvent cloudEvent = cloudEvent(id, id.getBytes(StandardCharsets.UTF_8));
+        adminChannel.basicPublish("", queue, RabbitMqCloudEventMapper.toBasicProperties(cloudEvent, Map.of()), RabbitMqCloudEventMapper.toBody(cloudEvent));
+    }
+
+    protected long consumers(String queue) throws Exception {
+        return adminChannel.queueDeclarePassive(queue).getConsumerCount();
+    }
+
+    /**
+     * A model with one running subscription that adds the id of every event it gets to {@code received}.
+     */
+    protected static PushSubscriptionModel recordingModel(BlockingQueue<String> received) {
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> received.add(cloudEvent.getId()));
+        return model;
+    }
+
+    /**
+     * Waits up to {@link #TIMEOUT} for {@code condition} and returns at the timeout too, so the assertions after it
+     * report what went wrong.
+     */
+    protected static void awaitQuietly(Callable<Boolean> condition) {
+        try {
+            await().atMost(TIMEOUT).until(condition);
+        } catch (ConditionTimeoutException ignored) {
+            // See above
+        }
     }
 
     protected static CloudEvent cloudEvent(String id, byte[] data) {

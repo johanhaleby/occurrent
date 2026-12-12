@@ -324,6 +324,81 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
+    void a_held_tag_topology_recovery_did_not_report_registered_again_stays_held_and_is_not_cancelled() throws Exception {
+        consumerTag.set("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+        boolean noneRetired = recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> assertThat(consumerTag.get()).isEqualTo("tag-1"),
+                () -> assertThat(noneRetired).isTrue(),
+                () -> verify(channel, never()).basicCancel(anyString()));
+    }
+
+    @Test
+    void a_held_tag_topology_recovery_did_not_report_registered_again_is_the_unconfirmed_replay() {
+        consumerTag.set("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        consumerListener.consumerRecovered("another-consumers-old-tag", "another-consumers-new-tag");
+        recoveryListener.handleRecovery(connection);
+
+        assertThat(recovery.unconfirmedReplay()).isEqualTo("tag-1");
+    }
+
+    @Test
+    void a_retired_tag_topology_recovery_did_not_report_registered_again_is_the_unconfirmed_replay() {
+        consumerTag.set("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        recovery.retire("tag-1");
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+
+        assertThat(recovery.unconfirmedReplay()).isEqualTo("tag-1");
+    }
+
+    @Test
+    void a_held_tag_topology_recovery_reported_registered_again_leaves_no_unconfirmed_replay() {
+        consumerTag.set("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        consumerListener.consumerRecovered("tag-1", "tag-2");
+        recoveryListener.handleRecovery(connection);
+
+        assertAll(
+                () -> assertThat(recovery.unconfirmedReplay()).isNull(),
+                () -> assertThat(consumerTag.get()).isEqualTo("tag-2"));
+    }
+
+    @Test
+    void a_recovery_with_topology_recovery_off_leaves_no_unconfirmed_replay() {
+        consumerTag.set("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+
+        assertThat(recovery.unconfirmedReplay()).isNull();
+    }
+
+    @Test
     void a_tag_cleared_by_a_recovery_with_topology_recovery_off_is_cancelled_by_the_next_cancel() throws Exception {
         consumerTag.set("tag-1");
         recovery.attachTo(connection, channel);

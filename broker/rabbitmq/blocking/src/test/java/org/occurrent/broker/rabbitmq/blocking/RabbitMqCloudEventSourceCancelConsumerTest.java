@@ -71,9 +71,8 @@ import static org.mockito.Mockito.when;
  * What the lifecycle poll believes about its consumer after a cancel that threw. A cancel that fails with the
  * connection recovered underneath it throws for a consumer the client no longer has, and a source that kept the tag
  * would think it was still consuming and never register another. A cancel that failed in a way that says nothing about
- * the consumer may have left it registered, so the next poll cancels again. A cancel whose reply timed out stops the
- * source and closes its channel, since the client may have forgotten the consumer without the broker putting its
- * deliveries back. A cancel made while a recovery runs could race the recovery's own registrations, so it waits for the
+ * the consumer, or whose reply timed out, stops the source and closes its channel, since the consumer may still be
+ * registered, or the client may have forgotten it without the broker putting its deliveries back. A cancel made while a recovery runs could race the recovery's own registrations, so it waits for the
  * recovery to finish. The poll is driven directly against a mocked {@link Channel}, since nothing schedules it on a
  * source built this way. A cancel that fails while the source stops for good is logged at debug when the channel is
  * already closed, since it has no consumer left, and as a warning otherwise.
@@ -162,17 +161,23 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_cancel_that_fails_with_a_runtime_exception_is_made_again_before_the_next_poll_that_should_consume_registers_another() throws Exception {
+    void a_cancel_that_fails_with_a_runtime_exception_stops_the_source_and_closes_its_channel_instead_of_cancelling_again() throws Exception {
+        // Given
         doThrow(new IllegalStateException("thrown by a TrafficListener")).doAnswer(cancelOk).when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
-        poll();
 
+        // When
+        poll();
         ready.set(true);
         poll();
 
-        InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        // Then
+        assertAll(
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> verify(channel).close(),
+                () -> verify(channel).basicCancel(CONSUMER_TAG),
+                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
+        );
     }
 
     @Test
