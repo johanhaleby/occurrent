@@ -612,7 +612,10 @@ public final class DomainEventFeed<E> {
      * withdrawal unless the starter made it, so stop one of your own with {@link #stopCatchUp()}. Once the withdrawal
      * has returned, the feed applies no further event to that projection, live, replayed or held, and
      * {@link #isReadyForLiveDelivery()} answers {@code false}. An event the projection is applying when the withdrawal
-     * comes still finishes, and the withdrawal doesn't wait for it. An {@link #acceptAndWait(Object)} that waits when
+     * comes still finishes, and the withdrawal doesn't wait for it. So does the flush of a catch-up that has made its
+     * last {@code keepReplaying()} call and has not called {@code replayCompleted()} yet. An event offered while
+     * {@code register(..)} is still running, before the feed is tied to the registration, is still applied. An
+     * {@link #acceptAndWait(Object)} that waits when
      * the withdrawal comes returns if a finished replay already applied its event, and throws an
      * {@link IllegalStateException} otherwise, so the broker delivers it again.
      * <p>

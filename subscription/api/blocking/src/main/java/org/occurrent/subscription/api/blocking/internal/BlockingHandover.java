@@ -86,11 +86,16 @@ import java.util.stream.Stream;
  * own code reaches {@code deliver} ahead of one that waited, even when the one that waited was fed first.
  * <p>
  * A handover that {@link CatchUpWanted#withdraw(Object)} closes admits no fold once that call has returned, in any
- * order of the withdrawal, a stop, a cancel, a live payload and a call to {@link #accept(Object)}. A fold admitted
- * before it may still finish, and the withdrawal waits for none. Every payload a caller waits on in
- * {@link #accept(Object)} is answered when the withdrawal runs, except one whose
- * {@link Source#alreadyDeliveredByReplay(Object)} call a drain has started, which that drain answers once the call
- * returns. The withdrawal answers one as applied only when the replay applied its key and that replay's
+ * order of the withdrawal, a stop, a cancel, a live payload and a call to {@link #accept(Object)}, with two
+ * exceptions. A replay that has asked {@link Source#keepReplaying()} for the last time and has not called
+ * {@link Source#replayCompleted()} yet still has the view flush what it buffered, since {@code replayCompleted()}
+ * reads no withdrawal. A payload fed before {@link CatchUpWanted#closesOnWithdrawal(Object, BlockingHandover)} has
+ * tied this handover to its registration is admitted too, since the withdrawal has not reached the handover yet. A
+ * fold admitted before the withdrawal may still finish, and the withdrawal waits for none. Every payload a caller
+ * waits on in {@link #accept(Object)} is answered when the withdrawal runs, except one whose
+ * {@link Source#alreadyDeliveredByReplay(Object)} call a drain has started. That drain answers it once the call
+ * returns, and as refused when an interrupt ended the call, so the call runs once for that payload. The withdrawal
+ * answers one as applied only when the replay applied its key and that replay's
  * {@link Source#replayCompleted()} has returned, and as not applied otherwise, so that call throws and the caller
  * offers it again.
  */
@@ -2816,7 +2821,8 @@ public final class BlockingHandover<T, K> {
      * The payloads a caller waits on are answered here, in the buffer or in the round of the drain running now. The
      * call {@link Source#alreadyDeliveredByReplay(Object)} the source is owed for one answered as applied runs on the
      * caller's thread before {@link #accept(Object)} returns, and a throw there refuses that call. One whose call a
-     * drain has started already is answered by that drain once the call returns. One answered as not applied can
+     * drain has started already is answered by that drain once the call returns, or as refused when an interrupt
+     * ended the call. One answered as not applied can
      * still be applied by a fold a drain admitted before this ran, which at-least-once delivery allows. A payload
      * {@link #acceptReportingDelivery(Object)} buffered stays in the buffer, the way a stop leaves it.
      */
@@ -3076,13 +3082,8 @@ public final class BlockingHandover<T, K> {
                         reportHeldAlreadyDeliveredByReplay(replayedBy, replayedPayload);
                     } finally {
                         synchronized (lock) {
+                            // A payload a caller waits on is answered by now, so a withdrawal owes its caller nothing
                             replayedPayload.reportingOnDrain = false;
-                            // Unanswered only after an interrupt, and a withdrawal that came during the call left it
-                            // to this drain
-                            if (withdrawn && replayedPayload.awaited && replayedPayload.answer == Answer.PENDING) {
-                                answerUnderLock(replayedPayload, Answer.STOPPED, null);
-                                lock.notifyAll();
-                            }
                         }
                     }
                 }
@@ -3141,12 +3142,17 @@ public final class BlockingHandover<T, K> {
     //
     // A throw on an interrupted thread is the interrupt's, not the payload's, so it ends the drain the way an
     // interrupted delivery does. The payloads not answered go back to the buffer, for the drain of a later catch-up.
+    // A payload a caller waits on is answered as refused, since the call ran for it already. Left unanswered, a
+    // withdrawal or a later drain would run the call a second time for the same offer.
     private void reportHeldAlreadyDeliveredByReplay(Source<T> replayedBy, Held<T, K> held) {
         Throwable failure = null;
         try {
             replayedBy.alreadyDeliveredByReplay(held.payload);
         } catch (Throwable e) {
             if (isInterruption()) {
+                if (held.awaited) {
+                    answer(held, Answer.RECORDING_FAILED, e);
+                }
                 throw e;
             }
             failure = e;

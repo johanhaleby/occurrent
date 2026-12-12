@@ -6104,9 +6104,12 @@ Spring Boot starter registered while the starter's context closes is affected to
   the thread that ran the delivery delivers what the feed held meanwhile. In 0.34.0 the `catchUp()` waited until the
   delivery ended.
 - Once the starter's context has closed, a `DomainEventFeed` applies no further live, replayed or held event to a
-  `@Projection` the starter registered, and `isReadyForLiveDelivery()` answers `false`. An `acceptAndWait(..)` that
-  waits when the context closes throws an `IllegalStateException`, so the broker delivers the event again, unless a
-  finished replay already applied that event. An event the view is applying when the context closes still finishes.
+  `@Projection` the starter registered, apart from two cases, and `isReadyForLiveDelivery()` answers `false`. An
+  `acceptAndWait(..)` that waits when the context closes throws an `IllegalStateException`, so the broker delivers the
+  event again, unless a finished replay already applied that event. An event the view is applying when the context
+  closes still finishes, and so does the flush of a catch-up that has made its last `keepReplaying()` call and not yet
+  called `replayCompleted()`. An event offered while `register(..)` is still running, before the feed is tied to its
+  registration, is still applied.
   In 0.34.0 the close stopped only the catch-ups the starter ran, and a feed that was live went on applying live
   events.
 - `PushCatchupStatus` reports `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before

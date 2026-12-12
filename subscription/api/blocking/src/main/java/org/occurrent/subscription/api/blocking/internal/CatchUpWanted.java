@@ -42,7 +42,7 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * Withdrawing a key also closes the handover that {@code DomainEventFeed} named for it with
  * {@link #closesOnWithdrawal(Object, BlockingHandover)}, so that handover admits no fold once {@link #withdraw(Object)}
- * returns, live, replayed or drained, see {@link BlockingHandover}.
+ * returns, live, replayed or drained, with the two exceptions {@link BlockingHandover} names.
  * <p>
  * A key is withdrawn before {@code register(..)} has run, or while it runs, and only the registration that call makes
  * holds it. A {@code register(..)} that throws, or never runs, makes no registration with the key, and a registration
@@ -107,8 +107,8 @@ public final class CatchUpWanted {
     /**
      * Withdraws every catch-up of the registration that holds {@code key} that asks after this call, whenever it was
      * asked for, and closes the handover {@link #closesOnWithdrawal(Object, BlockingHandover)} named for it, so that
-     * handover admits no fold once this returns, see {@code BlockingHandover.withdraw()}. Calling it again does
-     * nothing.
+     * handover admits no fold once this returns, apart from the two cases {@link BlockingHandover} names. Calling it
+     * again does nothing.
      */
     public static void withdraw(Object key) {
         requireNonNull(key, "key cannot be null");
