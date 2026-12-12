@@ -148,8 +148,8 @@ other sections compile fine and behave differently, so read them first.
   On the Spring MongoDB stores a template whose `prepareCollection` returns a collection in another database or with
   another name makes a DCB `read`, `exists`, `count` and an `append` throw `IllegalStateException`. A collection of
   another `MongoClient` under the same name gives only its settings, and the DCB commands still run through the store's
-  client. Choose the
-  client and database with the `MongoDatabaseFactory` instead. A store whose position counter is missing, of another
+  client. A store that also has the STREAM capability refuses such a collection at startup, since its stream writes
+  would insert into it. Choose the client and database with the `MongoDatabaseFactory` instead. A store whose position counter is missing, of another
   type or below the highest position of its events refuses to start too. Nothing is appended while it refuses, so
   stop every writer and subscriber, stay on 0.34.0 or restore a backup from before the damage, and open an issue.
   Moving a store whose 0.34.0 override moved only the event collection is tracked in
@@ -6038,6 +6038,11 @@ A `prepareCollection` that returns the collection of another `MongoClient` under
 name doesn't move a DCB command to that client. The store takes only the settings from it, so a DCB `read`, `exists`,
 `count`, `append`, `isConfirmed`, catch-up read and startup check run through the client of the database the factory
 answered, and send nothing to the other client. That holds for a read that can't start a session too, which reads without one as in 0.34.0.
+
+A store with both the STREAM and the DCB capability inserts the events of a stream `write` through the collection the
+override returns. Its startup checks, DCB commands and catch-up read the database the factory answered, so they would
+never read stream events written to another client. The constructor of such a store throws `IllegalStateException` when
+the override returns the event collection of another `MongoClient`. A store with only the DCB capability starts.
 
 A factory that answers one append a session of another client than its database makes the append throw
 `IllegalStateException`, since the MongoDB driver refuses a command whose session comes from another client than its

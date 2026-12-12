@@ -840,15 +840,16 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             return Mono.defer(() -> Mono.from(cursor(query, collectionName).first())).onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated);
         }
 
-        // Counts at most one, as the template's exists does
+        // Finds the _id of one event, as the template's exists does, since a count refuses operators a find takes, such as $near
         Mono<Boolean> exists(Query query, String collectionName) {
             return Mono.defer(() -> {
                         DriverFind find = DriverFind.of(query, queryMapper, null);
                         MongoCollection<Document> collection = collection(collectionName, find);
-                        CountOptions options = new CountOptions().limit(1).collation(find.collation());
-                        return Mono.from(session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options));
+                        FindPublisher<Document> first = (session == null ? collection.find(find.filter()) : collection.find(session, find.filter()))
+                                .projection(Projections.include(ID))
+                                .limit(1);
+                        return Flux.from(find.collation() == null ? first : first.collation(find.collation())).hasElements();
                     })
-                    .map(count -> count > 0)
                     .onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated);
         }
 
@@ -1029,7 +1030,14 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         (clientSession, error) -> Mono.fromRunnable(clientSession::close),
                         clientSession -> Mono.fromRunnable(clientSession::close));
             }
-            return sessionTheTemplateBinds().flatMap(bound -> commands.apply(new OneDatabase(database, bound.orElse(null)), bound.map(ClientSession::hasActiveTransaction).orElse(false)));
+            return sessionTheTemplateBinds().flatMap(bound -> {
+                boolean inTransaction = bound.map(ClientSession::hasActiveTransaction).orElse(false);
+                if (inTransaction) {
+                    // A transaction the template bound for this call gets the check a caller's gets, as it does on the next call
+                    readableTransaction(bound.get());
+                }
+                return commands.apply(new OneDatabase(database, bound.orElse(null)), inTransaction);
+            });
         });
     }
 
@@ -1858,6 +1866,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // requireRepairedEvents runs the damage check on a store that writes no position too, since the two ways
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned history,
         // and an operator who asked to be refused meant both.
+        if (dcbEnabled && eventStoreCapabilities.contains(STREAM)) {
+            chain = chain.then(refuseStreamWritesOnAnotherClient());
+        }
         if (writesPosition || requireRepairedEvents) {
             // After the indexes exist, since a store that writes position hints the counter check on the position index
             chain = chain.then(warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName))
@@ -1928,6 +1939,28 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             collections = name -> mongoTemplate.execute(name, Mono::just).next();
         }
         return name -> collections.apply(name).map(collection -> collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY));
+    }
+
+    // A stream write inserts through the template, while the startup checks, the DCB commands and catch-up run on the
+    // factory's client. A collection of another client from prepareCollection would get stream events that no check
+    // reads, so a store with both capabilities refuses it. A collection shows its client only when a command runs, and
+    // the driver refuses a command on it in a session of another client before it sends anything. Where no session can
+    // start, no stream write can run its transaction either.
+    private Mono<Void> refuseStreamWritesOnAnotherClient() {
+        return mongoTemplate.execute(eventStoreCollectionName, Mono::just).next().flatMap(streamWrites ->
+                        Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
+                                .map(Optional::of)
+                                .onErrorResume(RuntimeException.class, e -> Mono.just(Optional.empty()))
+                                .flatMap(started -> started.isEmpty() ? Mono.empty() : Mono.usingWhen(Mono.just(started.get()),
+                                        session -> Mono.from(streamWrites.withReadPreference(ReadPreference.primary()).find(session).limit(1).projection(Projections.include(ID)).first()),
+                                        session -> Mono.fromRunnable(session::close),
+                                        (session, error) -> Mono.fromRunnable(session::close),
+                                        session -> Mono.fromRunnable(session::close)))
+                                .onErrorMap(RuntimeException.class, e -> {
+                                    NotTheStoresCollection ofAnotherClient = NotTheStoresCollection.ofStreamWritesOnAnotherClient(mongoTemplate, streamWrites.getNamespace(), e);
+                                    return ofAnotherClient == null ? translated(e) : ofAnotherClient;
+                                }))
+                .then();
     }
 
     private Mono<Boolean> hasAny(String collectionName, Bson filter) {
@@ -2273,8 +2306,20 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             super(template.getMongoDatabaseFactory().getClass().getName() + " gives one DCB command a session of another MongoClient than its database, and every DCB command of one read, append or catch-up must run through one client. Have the ReactiveMongoDatabaseFactory answer one client for the sessions and databases of one operation.", driverRefusal);
         }
 
+        private NotTheStoresCollection(String message, IllegalStateException driverRefusal) {
+            super(message, driverRefusal);
+        }
+
         static @Nullable NotTheStoresCollection ofAnotherClient(ReactiveMongoTemplate template, RuntimeException e) {
             return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
+        }
+
+        static @Nullable NotTheStoresCollection ofStreamWritesOnAnotherClient(ReactiveMongoTemplate template, MongoNamespace streamWrites, RuntimeException e) {
+            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage())
+                    ? new NotTheStoresCollection(template.getClass().getName() + ".prepareCollection returns " + streamWrites + " of another MongoClient than the sessions of "
+                                                 + template.getMongoDatabaseFactory().getClass().getName() + ". A store with the STREAM and DCB capabilities inserts stream events through that collection, while its startup checks, DCB commands and catch-up read the database the factory answers, so they would miss those events. "
+                                                 + "Return a collection of the factory's client, or choose the client with the ReactiveMongoDatabaseFactory instead.", refusal)
+                    : null;
         }
     }
 }

@@ -129,7 +129,7 @@ class ReactorMongoEventStoreDcbReadTimeoutOfTheStoresClientTest {
                 .eventStoreCollectionName(EVENTS)
                 .transactionConfig(new ReactiveMongoTransactionManager(databaseFactory))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
-                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .eventStoreCapabilities(EventStoreCapability.DCB)
                 .build();
     }
 

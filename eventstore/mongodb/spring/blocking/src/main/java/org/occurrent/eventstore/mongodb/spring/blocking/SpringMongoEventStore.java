@@ -243,6 +243,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // requireRepairedEvents runs the damage check on a store that writes no position too, since the two ways
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
+        if (dcbEnabled && eventStoreCapabilities.contains(STREAM)) {
+            refuseStreamWritesOnAnotherClient();
+        }
         if (writesPosition() || config.requireRepairedEvents) {
             warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
             // After the indexes exist, since a store that writes position hints the lookup on the position index
@@ -793,7 +796,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             }
         }
         ClientSession bound = TransactionSynchronizationManager.isSynchronizationActive() ? sessionTheTemplateBinds() : null;
-        return commands.apply(new OneDatabase(database, bound), bound != null && bound.hasActiveTransaction());
+        boolean inTransaction = bound != null && bound.hasActiveTransaction();
+        if (inTransaction) {
+            // A transaction the template bound for this call gets the check a caller's gets, as it does on the next call
+            readableTransaction(bound);
+        }
+        return commands.apply(new OneDatabase(database, bound), inTransaction);
     }
 
     private long lowerBound(DcbReadOptions options) {
@@ -2164,6 +2172,27 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return collections.andThen(collection -> collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY));
     }
 
+    // A stream write inserts through the template, while the startup checks, the DCB commands and catch-up run on the
+    // factory's client. A collection of another client from prepareCollection would get stream events that no check
+    // reads, so a store with both capabilities refuses it. A collection shows its client only when a command runs, and
+    // the driver refuses a command on it in a session of another client before it sends anything. Where no session can
+    // start, no stream write can run its transaction either.
+    private void refuseStreamWritesOnAnotherClient() {
+        MongoCollection<Document> streamWrites = requireNonNull(mongoTemplate.execute(eventStoreCollectionName, collection -> collection));
+        ClientSession started;
+        try {
+            started = sessionBindingNothing();
+        } catch (RuntimeException e) {
+            return;
+        }
+        try (ClientSession session = started) {
+            streamWrites.withReadPreference(ReadPreference.primary()).find(session).limit(1).projection(Projections.include(ID)).first();
+        } catch (RuntimeException e) {
+            NotTheStoresCollection ofAnotherClient = NotTheStoresCollection.ofStreamWritesOnAnotherClient(mongoTemplate, streamWrites.getNamespace(), e);
+            throw ofAnotherClient == null ? translated(e) : ofAnotherClient;
+        }
+    }
+
     private boolean hasAny(MongoCollection<Document> collection, Bson filter) {
         try {
             return collection.find(filter).limit(1).projection(Projections.include(ID)).first() != null;
@@ -2236,8 +2265,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             super(template.getMongoDatabaseFactory().getClass().getName() + " gives one DCB command a session of another MongoClient than its database, and every DCB command of one read, append or catch-up must run through one client. Have the MongoDatabaseFactory answer one client for the sessions and databases of one operation.", driverRefusal);
         }
 
+        private NotTheStoresCollection(String message, IllegalStateException driverRefusal) {
+            super(message, driverRefusal);
+        }
+
         static @Nullable NotTheStoresCollection ofAnotherClient(MongoTemplate template, RuntimeException e) {
             return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
+        }
+
+        static @Nullable NotTheStoresCollection ofStreamWritesOnAnotherClient(MongoTemplate template, MongoNamespace streamWrites, RuntimeException e) {
+            return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage())
+                    ? new NotTheStoresCollection(template.getClass().getName() + ".prepareCollection returns " + streamWrites + " of another MongoClient than the sessions of "
+                                                 + template.getMongoDatabaseFactory().getClass().getName() + ". A store with the STREAM and DCB capabilities inserts stream events through that collection, while its startup checks, DCB commands and catch-up read the database the factory answers, so they would miss those events. "
+                                                 + "Return a collection of the factory's client, or choose the client with the MongoDatabaseFactory instead.", refusal)
+                    : null;
         }
     }
 }

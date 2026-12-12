@@ -127,7 +127,7 @@ class SpringMongoEventStoreDcbReadTimeoutOfTheStoresClientTest {
                 .eventStoreCollectionName(EVENTS)
                 .transactionConfig(new MongoTransactionManager(databaseFactory))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
-                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .eventStoreCapabilities(EventStoreCapability.DCB)
                 .build();
     }
 
