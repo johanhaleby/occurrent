@@ -148,7 +148,8 @@ other sections compile fine and behave differently, so read them first.
   On the Spring MongoDB stores a template whose `prepareCollection` returns a collection in another database or with
   another name makes a DCB `read` and an `append` throw `IllegalStateException`. A collection of another `MongoClient`
   under the same name gives only its settings, and the DCB commands still run through the store's client. Choose the
-  client and database with the `MongoDatabaseFactory` instead. Compiles unchanged.
+  client and database with the `MongoDatabaseFactory` instead. If your 0.34.0 override moved only the event collection,
+  move the position counter and the markers to the new name too. Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
@@ -6006,14 +6007,16 @@ database the factory answered, with the settings the template's `prepareCollecti
 too. A subclass of `MongoTemplate` or `ReactiveMongoTemplate` that sets a read preference, a read concern, a write
 concern, a codec registry or a timeout there keeps working. Inside a transaction the MongoDB driver takes the read
 preference, the read concern and the write concern from the transaction, so there those settings of the collection
-make no difference.
+make no difference. The startup checks of a store with the DCB capability read the event and position collections the
+same way, so they check the history that DCB reads.
 
 The store calls `prepareCollection` once for each collection a read, an append or a catch-up read scope uses. It copies
 those settings from the collection the hook returns onto its own collection of the same name, and every command of that
 read, append or scope runs on that collection.
 
 A `prepareCollection` that returns a collection in another database, or with another name, makes a DCB `read`, an
-`append` and every read of a catch-up read scope throw `IllegalStateException` before the command runs. A consistency
+`append` and every read of a catch-up read scope throw `IllegalStateException` before the command runs. It makes the
+constructor of the store throw too, since the startup checks read the event collection the same way. A consistency
 token names the database the factory answered and the event collection the store is configured with, so an append that
 ran on another collection could accept a token read somewhere else. In 0.34.0 every DCB command went through the
 template, so such an override moved them all.
@@ -6026,8 +6029,8 @@ stream write.
 
 A `prepareCollection` that returns the collection of another `MongoClient` under the same database and collection
 name doesn't move a DCB command to that client. The store takes only the settings from it, so a DCB `read`, `append`,
-`isConfirmed` and catch-up read run through the client of the database the factory answered, and send nothing to the
-other client. That holds for a read that can't start a session too, which reads without one as in 0.34.0.
+`isConfirmed`, catch-up read and startup check run through the client of the database the factory answered, and send
+nothing to the other client. That holds for a read that can't start a session too, which reads without one as in 0.34.0.
 
 A factory that answers one append a session of another client than its database makes the append throw
 `IllegalStateException`, since the MongoDB driver refuses a command whose session comes from another client than its
@@ -6046,6 +6049,41 @@ Pick the client and database with the `MongoDatabaseFactory` or `ReactiveMongoDa
 example `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and set the collection name with
 `eventStoreCollectionName(..)` on `EventStoreConfig`. Remove the redirect from `prepareCollection`. The events stay
 where they are, so point the factory at the database and client the override sent them to.
+
+The store keeps its position counter in `<name>_position` and its markers in `<name>_dcb_checkpoints`, where `<name>` is
+the event collection name it's configured with. In 0.34.0 the store asked `prepareCollection` for those two collections
+as well, so an override that redirected only the event collection left them under the name you configured then. A
+store configured with the redirected name doesn't find them. It creates an empty counter, so a catch-up read starts
+from a head of 0 and skips the history, and an append reserves positions the stored events already use and fails on the
+unique position index. Move the counter
+and the markers to the names derived from the new event collection name before the first 0.35.0 writer appends:
+
+1. Stop every writer of the event collection.
+2. Find the counter and the markers. They are the collections your override returned for `<oldName>_position` and
+   `<oldName>_dcb_checkpoints`, which is those names in the database of your 0.34.0 factory when the override left
+   them alone.
+3. Rename them to `<newName>_position` and `<newName>_dcb_checkpoints` in the database the new factory answers. The
+   `true` drops a collection that already has the target name. A 0.35.0 store that only started under the new name
+   has created both of them empty, and that is all it drops here.
+
+   ```javascript
+   db.orders_position.renameCollection("orders_v2_position", true)
+   db.orders_dcb_checkpoints.renameCollection("orders_v2_dcb_checkpoints", true)
+   ```
+
+4. Check that the counter is at least the highest position of the stored events. The first query returns the event
+   with the highest position and the second the counter, whose `position` field must not be lower.
+
+   ```javascript
+   db.orders_v2.find({ position: { $type: "number" } }, { position: 1 }).sort({ position: -1 }).limit(1)
+   db.orders_v2_position.findOne({ _id: "dcb" })
+   ```
+
+   A store started with `requireRepairedEvents(true)` makes the same check at startup and fails when the counter is
+   missing or lower than the highest position.
+
+The rename works within one database. If your override sent the counter or the markers to another database than the
+events, copy them into the events' database first.
 
 ## A second push registration on a feed a parent context holds fails at startup
 

@@ -221,6 +221,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private final boolean streamPositionEnabled;
     private final boolean requireBackfilledPosition;
     private final boolean requireRepairedEvents;
+    // The collections the startup checks read, see startupCollections
+    private final Function<String, Mono<MongoCollection<Document>>> startup;
     private final boolean resumeFromMarkerVersions;
     private final boolean spreadTypeMarkerWrites;
     private final MongoDeployment deployment;
@@ -248,6 +250,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         this.queryOptions = config.queryOptions;
         this.readOptions = config.readOptions;
         this.eventStoreCapabilities = config.eventStoreCapabilities;
+        this.startup = startupCollections(mongoTemplate, eventStoreCapabilities.contains(DCB));
         this.dcbStreamIdGenerator = config.dcbStreamIdGenerator;
         // Resolve the effective stream-position setting before the position collection and index are created, so an
         // upgrade over an existing un-backfilled collection does not build the position index at startup.
@@ -521,7 +524,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     // The collection on its own client with the settings of the other. A registry is wrapped again on every copy, so the
-    // one the collection already has is kept.
+    // one the collection already has is kept. A collection of the store's own client has a null timeout only when that
+    // client sets none, since withTimeout takes a long and no collection can be given a null one. So a null timeout from
+    // the hook means it set none, and the client's own timeout stays. A zero would mean an infinite one instead.
     private static MongoCollection<Document> withSettingsOf(MongoCollection<Document> settings, MongoCollection<Document> collection) {
         MongoCollection<Document> withRegistry = settings.getCodecRegistry() == collection.getCodecRegistry() ? collection : collection.withCodecRegistry(settings.getCodecRegistry());
         MongoCollection<Document> withSettings = withRegistry.withReadPreference(settings.getReadPreference())
@@ -736,7 +741,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // markers read already shows. Where no session can start, the read runs without one on the store's database, as
     // 0.34.0 did, and no append accepts its token since its client isn't known.
     private Mono<DcbEventStream> readWithoutMarkerVersionsOnSessionOfItsOwn(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
-        return mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build())
+        return Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
                 .map(Optional::of)
                 .onErrorResume(RuntimeException.class, e -> Mono.just(Optional.empty()))
                 .flatMap(started -> started.isEmpty()
@@ -1770,7 +1775,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // check runs only under requireRepairedEvents, where a damaged event fails startup instead of being warned about.
     // Without that setting this warning is the only one the operator sees. An event whose position updateEvent dropped
     // is enough to reach it, so the shared message includes the repair caveat rather than naming the backfill alone.
-    private static boolean resolveStreamPositionEnabled(EventStoreConfig config, String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+    private boolean resolveStreamPositionEnabled(EventStoreConfig config, String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         if (!config.streamPositionEnabled) {
             return false;
         }
@@ -1787,14 +1792,16 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // A cheap probe for an existing un-backfilled store. Backfill assigns positions in _id order, oldest first, so if
     // the oldest event has no position the collection predates position and has not been backfilled. Sort by _id, which
     // is always indexed, so the probe does not need the position index.
-    private static boolean hasPreExistingUnpositionedEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+    private boolean hasPreExistingUnpositionedEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Boolean exists = mongoTemplate.collectionExists(eventStoreCollectionName).block();
         if (exists == null || !exists) {
             return false;
         }
-        Query oldest = new Query().with(Sort.by(Sort.Direction.ASC, ID)).limit(1);
-        oldest.fields().include(OccurrentCloudEventExtension.POSITION);
-        Document oldestEvent = mongoTemplate.findOne(oldest, Document.class, eventStoreCollectionName).block();
+        Document oldestEvent = startup.apply(eventStoreCollectionName)
+                .flatMap(collection -> Mono.from(collection.find().sort(com.mongodb.client.model.Sorts.ascending(ID)).limit(1)
+                        .projection(Projections.include(OccurrentCloudEventExtension.POSITION)).first()))
+                .onErrorMap(RuntimeException.class, this::translated)
+                .block();
         return oldestEvent != null && !oldestEvent.containsKey(OccurrentCloudEventExtension.POSITION);
     }
 
@@ -1905,22 +1912,34 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // events are invisible to position-based catch-up. Warns, or fails when configured, so nobody silently runs with
     // un-backfilled history.
     private Mono<Void> warnIfUnpositionedEventsExist(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
-        Query unpositionedQuery = new Query(where(OccurrentCloudEventExtension.POSITION).exists(false));
-        return mongoTemplate.exists(new Query(), eventStoreCollectionName).flatMap(collectionNonEmpty -> {
-            if (!collectionNonEmpty) {
+        return hasAny(eventStoreCollectionName, Filters.exists(OccurrentCloudEventExtension.POSITION, false)).flatMap(hasUnpositionedEvents -> {
+            if (!hasUnpositionedEvents) {
                 return Mono.empty();
             }
-            return mongoTemplate.exists(unpositionedQuery, eventStoreCollectionName).flatMap(hasUnpositionedEvents -> {
-                if (!hasUnpositionedEvents) {
-                    return Mono.empty();
-                }
-                if (requireBackfilledPosition) {
-                    return Mono.error(PositionBackfillValidator.unpositionedEventsExist(eventStoreCollectionName));
-                }
-                LOGGER.warn(PositionBackfillValidator.unpositionedEventsMessage(eventStoreCollectionName));
-                return Mono.empty();
-            });
+            if (requireBackfilledPosition) {
+                return Mono.error(PositionBackfillValidator.unpositionedEventsExist(eventStoreCollectionName));
+            }
+            LOGGER.warn(PositionBackfillValidator.unpositionedEventsMessage(eventStoreCollectionName));
+            return Mono.empty();
         });
+    }
+
+    // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
+    // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
+    // without DCB reads through the template, as its stream commands do.
+    private Function<String, Mono<MongoCollection<Document>>> startupCollections(ReactiveMongoTemplate mongoTemplate, boolean dcbEnabled) {
+        if (!dcbEnabled) {
+            return name -> mongoTemplate.execute(name, Mono::just).next();
+        }
+        OneDatabase own = new OneDatabase(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().block()), null);
+        return name -> Mono.fromSupplier(() -> own.collection(name));
+    }
+
+    private Mono<Boolean> hasAny(String collectionName, Bson filter) {
+        return startup.apply(collectionName)
+                .flatMap(collection -> Mono.from(collection.find(filter).limit(1).projection(Projections.include(ID)).first()))
+                .hasElement()
+                .onErrorMap(RuntimeException.class, this::translated);
     }
 
     // Warns, or errors when requireRepairedEvents is set, when the collection holds events whose position or tag
@@ -1930,8 +1949,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.find(damaged).limit(1).projection(Projections.include(ID)).first()).hasElements()
+        return hasAny(eventStoreCollectionName, damaged)
                 .flatMap(hasDamagedEvents -> hasDamagedEvents || !requireRepairedEvents ? Mono.just(hasDamagedEvents) : wrongCounter(eventStoreCollectionName, mongoTemplate))
                 .flatMap(hasDamagedEvents -> {
             if (!hasDamagedEvents) {
@@ -1948,19 +1966,20 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // Reads the highest position before the counter, which is what keeps an append in flight from looking like a
     // position above it. UpdateEventDamage.wrongCounter says why.
     private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
-        return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.find(UpdateEventDamage.positionIsANumber())
-                                .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
-                                .limit(1)
-                                .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
-                                .first())
-                .next()
+        return startup.apply(eventStoreCollectionName)
+                .flatMap(collection -> Mono.from(collection.find(UpdateEventDamage.positionIsANumber())
+                        .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
+                        .limit(1)
+                        .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
+                        .first()))
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+                .flatMap(highestPositioned -> startup.apply(dcbPositionCollectionName)
+                        .flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))));
+                        .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))))
+                .onErrorMap(RuntimeException.class, this::translated);
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

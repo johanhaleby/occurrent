@@ -53,10 +53,12 @@ import java.net.URI;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
@@ -123,6 +125,46 @@ class ReactorMongoEventStoreDcbSessionlessReadTest {
         assertThat(read.events()).as("events of the read without a session").extracting(CloudEvent::getId).containsExactly("seeded");
         assertThatThrownBy(() -> store.append(List.of(taggedEvent("refused")), failIfEventsMatch(token)).block())
                 .as("conditional append with the token of a read without a session, after sessions start again")
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("couldn't start a session");
+        DcbEventStream afterwards = store.read(DcbCriteria.all()).block();
+        assertThat(afterwards.events()).as("events after the refused append").extracting(CloudEvent::getId).containsExactly("seeded");
+        assertThat(afterwards.lastSequencePosition()).as("position counter after the refused append").isEqualTo(positionBefore);
+    }
+
+    @Test
+    void reads_without_a_session_when_the_factory_throws_instead_of_returning_a_failed_publisher_and_refuses_every_conditional_append_with_the_token() {
+        AtomicBoolean throwing = new AtomicBoolean();
+        SimpleReactiveMongoDatabaseFactory injecting = new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
+            @Override
+            public Mono<ClientSession> getSession(ClientSessionOptions options) {
+                if (throwing.get()) {
+                    throw new IllegalStateException("injected synchronous failure to start a session");
+                }
+                return super.getSession(options);
+            }
+        };
+        ReactorMongoEventStore store = new ReactorMongoEventStore(new ReactiveMongoTemplate(injecting), new EventStoreConfig.Builder()
+                .eventStoreCollectionName(EVENTS)
+                .transactionConfig(new ReactiveMongoTransactionManager(injecting))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM, DCB)
+                .build());
+        store.append(List.of(taggedEvent("seeded"))).block();
+        throwing.set(true);
+
+        AtomicReference<DcbEventStream> readWhileThrowing = new AtomicReference<>();
+        assertThatCode(() -> readWhileThrowing.set(store.read(BOUNDARY_A).block()))
+                .as("read when the factory throws on a session instead of returning a failed publisher")
+                .doesNotThrowAnyException();
+        DcbEventStream read = readWhileThrowing.get();
+        DcbConsistencyToken token = read.consistencyToken();
+        throwing.set(false);
+        long positionBefore = store.read(DcbCriteria.all()).block().lastSequencePosition();
+
+        assertThat(read.events()).as("events of the read when the factory throws on a session").extracting(CloudEvent::getId).containsExactly("seeded");
+        assertThatThrownBy(() -> store.append(List.of(taggedEvent("refused")), failIfEventsMatch(token)).block())
+                .as("conditional append with the token of a read whose session the factory failed to start by throwing, after sessions start again")
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("couldn't start a session");
         DcbEventStream afterwards = store.read(DcbCriteria.all()).block();

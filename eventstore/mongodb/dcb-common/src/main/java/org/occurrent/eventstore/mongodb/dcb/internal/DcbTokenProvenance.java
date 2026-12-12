@@ -61,8 +61,10 @@ import java.util.Objects;
  * {@code currentPosition}, {@code readInPositionOrder} and the events of a stream write return no token and still run
  * through the template, on the collection its {@code prepareCollection} returns. The position counter that
  * {@code readInPositionOrder} reads inside a transaction, and the positions a stream write reserves, are the exceptions
- * and run on the store's own collection. A token built by hand through this class holds whatever namespace and client
- * it's given.
+ * and run on the store's own collection. The startup checks for unpositioned events, damaged events and a counter below
+ * the highest position of a Spring store with the DCB capability run on the database's own collections with the hook's
+ * settings too, so a hook can't make them pass over history that DCB reads. A token built by hand through this class
+ * holds whatever namespace and client it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {

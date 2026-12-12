@@ -219,8 +219,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         this.queryOptions = config.queryOptions;
         this.readOptions = config.readOptions;
         this.eventStoreCapabilities = config.eventStoreCapabilities;
+        Function<String, MongoCollection<Document>> startup = startupCollections(mongoTemplate, eventStoreCapabilities.contains(DCB));
         this.dcbStreamIdGenerator = config.dcbStreamIdGenerator;
-        this.streamPositionEnabled = resolveStreamPositionEnabled(config, eventStoreCollectionName, mongoTemplate);
+        this.streamPositionEnabled = resolveStreamPositionEnabled(config, eventStoreCollectionName, mongoTemplate, startup);
         this.resumeFromMarkerVersions = config.resumeFromMarkerVersions;
         this.spreadTypeMarkerWrites = config.spreadTypeMarkerWrites;
         this.markerVersionsTransactionOptions = DcbMarkerVersionsDocuments.readOnlySnapshotTransactionOptions(config.markerVersionsCommitTimeout);
@@ -238,10 +239,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
         if (writesPosition() || config.requireRepairedEvents) {
-            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, config.requireRepairedEvents);
+            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
         }
         if (writesPosition()) {
-            checkForUnpositionedEvents(eventStoreCollectionName, mongoTemplate, config.requireBackfilledPosition);
+            checkForUnpositionedEvents(eventStoreCollectionName, mongoTemplate, startup, config.requireBackfilledPosition);
         }
     }
 
@@ -516,7 +517,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     // The collection on its own client with the settings of the other. A registry is wrapped again on every copy, so the
-    // one the collection already has is kept.
+    // one the collection already has is kept. A collection of the store's own client has a null timeout only when that
+    // client sets none, since withTimeout takes a long and no collection can be given a null one. So a null timeout from
+    // the hook means it set none, and the client's own timeout stays. A zero would mean an infinite one instead.
     private static MongoCollection<Document> withSettingsOf(MongoCollection<Document> settings, MongoCollection<Document> collection) {
         MongoCollection<Document> withRegistry = settings.getCodecRegistry() == collection.getCodecRegistry() ? collection : collection.withCodecRegistry(settings.getCodecRegistry());
         MongoCollection<Document> withSettings = withRegistry.withReadPreference(settings.getReadPreference())
@@ -1990,14 +1993,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // check runs only under requireRepairedEvents, where a damaged event fails startup instead of being warned about.
     // Without that setting this warning is the only one the operator sees. An event whose position updateEvent dropped
     // is enough to reach it, so the shared message includes the repair caveat rather than naming the backfill alone.
-    private static boolean resolveStreamPositionEnabled(EventStoreConfig config, String eventStoreCollectionName, MongoTemplate mongoTemplate) {
+    private boolean resolveStreamPositionEnabled(EventStoreConfig config, String eventStoreCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup) {
         if (!config.streamPositionEnabled) {
             return false;
         }
         if (config.eventStoreCapabilities.contains(DCB) || config.streamPositionExplicitlyEnabled) {
             return true;
         }
-        if (hasPreExistingUnpositionedEvents(eventStoreCollectionName, mongoTemplate)) {
+        if (hasPreExistingUnpositionedEvents(eventStoreCollectionName, mongoTemplate, startup)) {
             log.warn(PositionBackfillValidator.positionDisabledByUnpositionedEventsMessage(eventStoreCollectionName));
             return false;
         }
@@ -2006,13 +2009,17 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     // A cheap probe for an existing un-backfilled store. Backfill assigns positions in _id order, oldest first, so if
     // the oldest event has no position the collection predates position and has not been backfilled.
-    private static boolean hasPreExistingUnpositionedEvents(String eventStoreCollectionName, MongoTemplate mongoTemplate) {
+    private boolean hasPreExistingUnpositionedEvents(String eventStoreCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup) {
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return false;
         }
-        Query oldest = new Query().with(Sort.by(Sort.Direction.ASC, "_id")).limit(1);
-        oldest.fields().include(OccurrentCloudEventExtension.POSITION);
-        Document oldestEvent = mongoTemplate.findOne(oldest, Document.class, eventStoreCollectionName);
+        Document oldestEvent;
+        try {
+            oldestEvent = startup.apply(eventStoreCollectionName).find().sort(com.mongodb.client.model.Sorts.ascending(ID)).limit(1)
+                    .projection(Projections.include(OccurrentCloudEventExtension.POSITION)).first();
+        } catch (RuntimeException e) {
+            throw translated(e);
+        }
         return oldestEvent != null && !oldestEvent.containsKey(OccurrentCloudEventExtension.POSITION);
     }
 
@@ -2021,12 +2028,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * events are invisible to position-ordered reads and catch-up. Warns, or fails when {@code requireBackfilledPosition}
      * is set, so nobody silently runs with un-backfilled history.
      */
-    private static void checkForUnpositionedEvents(String eventStoreCollectionName, MongoTemplate mongoTemplate, boolean requireBackfilledPosition) {
+    private void checkForUnpositionedEvents(String eventStoreCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup, boolean requireBackfilledPosition) {
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
-        Query unpositionedQuery = new Query(where(OccurrentCloudEventExtension.POSITION).exists(false));
-        boolean hasUnpositionedEvents = mongoTemplate.exists(unpositionedQuery, eventStoreCollectionName);
+        boolean hasUnpositionedEvents = hasAny(startup.apply(eventStoreCollectionName), Filters.exists(OccurrentCloudEventExtension.POSITION, false));
         if (!hasUnpositionedEvents) {
             return;
         }
@@ -2044,14 +2050,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * no writer would store and a position above the counter, a missing one counting as zero, at the cost of a
      * collection scan.
      */
-    private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents) {
+    private void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        Boolean hasDamagedEvents = mongoTemplate.execute(eventStoreCollectionName, collection ->
-                collection.find(damaged).limit(1).projection(Projections.include(ID)).first() != null);
-        if (!Boolean.TRUE.equals(hasDamagedEvents) && !(requireRepairedEvents && wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate))) {
+        boolean hasDamagedEvents = hasAny(startup.apply(eventStoreCollectionName), damaged);
+        if (!hasDamagedEvents && !(requireRepairedEvents && wrongCounter(eventStoreCollectionName, positionCollectionName, startup))) {
             return;
         }
         if (requireRepairedEvents) {
@@ -2064,15 +2069,39 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * Reads the highest position before the counter, which is what keeps an append in flight from looking like a
      * position above it. {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
      */
-    private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate) {
-        Document highestPositioned = mongoTemplate.execute(eventStoreCollectionName, collection ->
-                collection.find(UpdateEventDamage.positionIsANumber())
-                        .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
-                        .limit(1)
-                        .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
-                        .first());
-        Document counter = mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName);
+    private boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, Function<String, MongoCollection<Document>> startup) {
+        Document highestPositioned;
+        Document counter;
+        try {
+            highestPositioned = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
+                    .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
+                    .limit(1)
+                    .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
+                    .first();
+            counter = startup.apply(positionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        } catch (RuntimeException e) {
+            throw translated(e);
+        }
         return UpdateEventDamage.wrongCounter(highestPositioned, counter);
+    }
+
+    // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
+    // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
+    // without DCB reads through the template, as its stream commands do.
+    private Function<String, MongoCollection<Document>> startupCollections(MongoTemplate mongoTemplate, boolean dcbEnabled) {
+        if (!dcbEnabled) {
+            return name -> mongoTemplate.execute(name, collection -> collection);
+        }
+        OneDatabase own = new OneDatabase(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), null);
+        return own::collection;
+    }
+
+    private boolean hasAny(MongoCollection<Document> collection, Bson filter) {
+        try {
+            return collection.find(filter).limit(1).projection(Projections.include(ID)).first() != null;
+        } catch (RuntimeException e) {
+            throw translated(e);
+        }
     }
 
     private void requireStreamCapability() {
