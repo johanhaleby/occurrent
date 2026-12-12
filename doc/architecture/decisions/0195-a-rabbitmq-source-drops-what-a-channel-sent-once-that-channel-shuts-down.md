@@ -113,7 +113,9 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     the timeout, or a consumer that topology recovery registered again without telling the client, makes the broker
     deliver to a consumer tag the client doesn't know. The client then shuts down the whole connection with
     `Unsolicited delivery`, which stops every other source on that connection too. So the source sets a default
-    consumer on its channel before its first `basicConsume`, and again each time the client recovers the channel. The
+    consumer on each channel it opens before its first `basicConsume` there, and a new one each time the client
+    recovers the channel. Each default consumer keeps its own record of what reached it, so a late delivery to the
+    default consumer of a channel the source closed never makes it stop trusting the channel it opened next. The
     default consumer leaves the delivery unacknowledged, the source reopens its channel as point 12 says, and closing
     the old channel puts the message back on the queue. A `basic.nack` with requeue could hand the message straight back to the same
     unknown consumer. A broker cancel for an unknown consumer tag reaches the default consumer too, which ignores it.
@@ -157,6 +159,17 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     broker closed for good stops the source with no reopen. The source also stops after 3 reopens in a row with no
     `basicConsume` answered in between, and when closing the old channel fails. A failure to open the new channel is
     logged at `warn` and tried again on the next poll.
+
+    The source closes each channel it consumes on once, and once the source is built only `RabbitMqConsumeChannel`
+    closes it. A `build()` that fails closes the first channel itself, before the poll can use it. Every sign that
+    the source can't trust a channel, a broker cancel, an unanswered call or a delivery to its default consumer, names
+    the channel it came from. The source registers a consumer on a channel, stops trusting it, closes it or opens the
+    next one only under the lock of `RabbitMqConsumerRecovery`, and only while the channel is in the state that allows
+    it. So the poll registers a consumer only on the channel it consumes on while it still trusts it, and a broker
+    cancel that comes in after the poll read the channel and before it starts `basicConsume` stops that registration.
+    A `close()` of the source while the poll opens a new channel closes that new channel too. A second close of a
+    closed channel would make the client unregister the channel that took its number since, and the next connection
+    recovery would leave that channel out.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
 on the recovered channel, and RabbitMQ delivers the message again, as before this decision. A handler already running

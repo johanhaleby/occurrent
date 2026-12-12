@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 import static java.util.Objects.requireNonNull;
@@ -198,11 +199,23 @@ public final class RabbitMqConsumerRecovery {
      * broker may have registered the consumer anyway. The source closes its channel before it calls this again.
      */
     public void consume(Consume basicConsume) throws IOException {
+        consume(() -> true, basicConsume);
+    }
+
+    /**
+     * Does what {@link #consume(Consume)} does, and also nothing unless {@code admitted} says so, read in the same lock
+     * section as the checks there. {@code RabbitMqConsumeChannel} passes whether the channel is still the current one
+     * and open, so a broker cancel that retires it under this lock never races the check. {@code admitted} must not
+     * wait.
+     */
+    public void consume(BooleanSupplier admitted, Consume basicConsume) throws IOException {
+        requireNonNull(admitted, "admitted cannot be null");
         requireNonNull(basicConsume, "basicConsume cannot be null");
         long before;
         String unaccounted = null;
         synchronized (lock) {
-            if (isRecovering() || unconfirmedReplay != null || consumerTag.get() != null || !retired.isEmpty()) {
+            if (!admitted.getAsBoolean() || isRecovering() || unconfirmedReplay != null || consumerTag.get() != null
+                    || !retired.isEmpty()) {
                 return;
             }
             Set<String> recorded = recordedOnChannel();
@@ -335,6 +348,12 @@ public final class RabbitMqConsumerRecovery {
         synchronized (lock) {
             return recoveryCount;
         }
+    }
+
+    // The lock every method here takes. RabbitMqConsumeChannel moves its channel's state under it too, so a broker
+    // cancel's fence and a consumer registration's admission never interleave.
+    Object lock() {
+        return lock;
     }
 
     /**

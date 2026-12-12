@@ -72,6 +72,7 @@ public final class RabbitMqHandPolledConnection {
     private final List<FakeChannel> channels = new CopyOnWriteArrayList<>();
     private final Set<Integer> unansweredConsumes = ConcurrentHashMap.newKeySet();
     private final Map<Integer, Runnable> beforeConsumeReturns = new ConcurrentHashMap<>();
+    private final Map<Integer, Runnable> beforeIsOpenAnswers = new ConcurrentHashMap<>();
     private final AtomicInteger channelsOpened = new AtomicInteger();
     private final AtomicInteger openChannelFailuresLeft = new AtomicInteger();
     private final AtomicInteger consumerTags = new AtomicInteger();
@@ -144,6 +145,14 @@ public final class RabbitMqHandPolledConnection {
      */
     public RabbitMqHandPolledConnection beforeConsumeReturns(int index, Runnable hook) {
         beforeConsumeReturns.put(index, hook);
+        return this;
+    }
+
+    /**
+     * Runs {@code hook} in the next {@code isOpen()} on the channel at {@code index}, before it answers.
+     */
+    public RabbitMqHandPolledConnection beforeIsOpenAnswers(int index, Runnable hook) {
+        beforeIsOpenAnswers.put(index, hook);
         return this;
     }
 
@@ -231,7 +240,13 @@ public final class RabbitMqHandPolledConnection {
         }
 
         private void stub() throws Exception {
-            when(mock.isOpen()).thenAnswer(invocation -> open);
+            when(mock.isOpen()).thenAnswer(invocation -> {
+                Runnable hook = beforeIsOpenAnswers.remove(index);
+                if (hook != null) {
+                    hook.run();
+                }
+                return open;
+            });
             doAnswer(invocation -> {
                 shutdownListeners.add(invocation.getArgument(0));
                 return null;

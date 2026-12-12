@@ -53,7 +53,6 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -275,7 +274,6 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     private final Lock consumeLock = new ReentrantLock();
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
-    private final RabbitMqConsumeChannelGuard channelGuard;
     // The channel this source consumes and acknowledges on, and the one it opens in its place, see reopenOnceDrained()
     private final RabbitMqConsumeChannel channels;
 
@@ -345,9 +343,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         this.scheduler = scheduler;
         this.worker = new RabbitMqSourceWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
-        this.channelGuard = new RabbitMqConsumeChannelGuard(queue, log, consumerRecovery);
         this.closeTimeout = closeTimeout;
-        this.channels = new RabbitMqConsumeChannel(consumeChannel, queue, log, prefetchCount, worker, channelGuard,
+        this.channels = new RabbitMqConsumeChannel(consumeChannel, queue, log, prefetchCount, worker,
+                new RabbitMqConsumeChannelGuard(queue, log, consumerRecovery),
                 consumerRecovery, this::onChannelShutdown);
     }
 
@@ -420,7 +418,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             throw new RabbitMqSourceException("Failed to declare topology for queue \"" + queue + "\"", e);
         }
         worker.discardOnShutdown(consumeChannel);
-        channelGuard.installOn(consumeChannel);
+        channels.installGuard();
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         channels.attachTo(builder.connection);
         if (failureAction.mayHideRecovery()) {
@@ -467,8 +465,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
                     return;
                 }
-                retireIfUnknownConsumer();
-                Channel consumeChannel = channels.channel();
+                RabbitMqConsumeChannel.Generation generation = channels.current();
+                retireIfUnknownConsumer(generation);
+                Channel consumeChannel = generation.channel();
                 // Before anything here can throw, so a cancel that keeps failing never stops a held delivery's retries.
                 // Not while the channel is down, since its shutdown drops what it held. A delivery whose
                 // acknowledgement failed is held as UNCERTAIN, which the worker never tries again, whenever this runs.
@@ -490,18 +489,14 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                     consumerRecovery.cancelRetired(consumeChannel, () -> worker.consumerCancelled(consumeChannel));
                     if (shouldConsume && consumerTag.get() == null
                             && consumeChannel.isOpen() && worker.isDrained() && worker.isIdle()) {
-                        consumerRecovery.consume(() -> {
-                            String registered = consumeChannel.basicConsume(queue, false, newConsumer());
-                            channels.consumeAnswered();
-                            return registered;
-                        });
+                        channels.consume(generation, () -> consumeChannel.basicConsume(queue, false, newConsumer(generation)));
                     }
                 } catch (Throwable failed) {
                     if (RabbitMqConsumeChannelGuard.isChannelShutdown(failed)) {
                         throw failed;
                     }
                     if (failed instanceof ChannelContinuationTimeoutException) {
-                        retireAfterUnansweredCall(failed);
+                        retireAfterUnansweredCall(generation, failed);
                         return;
                     }
                     stopAfterFailedCall(failed);
@@ -560,12 +555,12 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // timed out, without saying so, and a call that failed after it was queued blocks every later call on the channel.
     // Closing the channel ends that call, removes every consumer on it and puts back every delivery this source holds,
     // so no second consumer is registered. No cancel first, since it would wait behind the failed call.
-    private void retireAfterUnansweredCall(Throwable failure) {
+    private void retireAfterUnansweredCall(RabbitMqConsumeChannel.Generation generation, Throwable failure) {
         log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
                 + "timeout, so this source can't tell whether its consumer is registered. This source closes its channel "
                 + "and opens a new one once it has handled what it holds, and RabbitMQ delivers again every delivery it "
                 + "had not acknowledged.", queue, failure);
-        channels.retire();
+        channels.retire(generation);
         reopenOnceDrained();
     }
 
@@ -582,23 +577,23 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     // Under consumeLock. A delivery for a consumer the client has no record of, or a topology recovery that didn't
     // confirm the consumer, means the broker may hold a consumer this source can't cancel. Closing the channel removes it.
-    private void retireIfUnknownConsumer() {
+    private void retireIfUnknownConsumer(RabbitMqConsumeChannel.Generation generation) {
         if (channels.isRetired()) {
             return;
         }
-        String reason = channelGuard.stopReason();
+        String reason = channels.stopReason(generation);
         if (reason == null) {
             return;
         }
         log.error("The source on queue \"{}\" closes its channel and opens a new one once it has handled what it holds, "
                 + "since {}. RabbitMQ delivers again every delivery this source had not acknowledged.", queue, reason);
-        channels.retire();
+        channels.retire(generation);
     }
 
     // Under consumeLock. Once the worker has handled every delivery it holds, with every acknowledgement on the retired
     // channel held back, closes that channel and opens a new one. The next poll registers a consumer on it.
     private void reopenOnceDrained() {
-        if (channels.reopenOnceDrained(() -> permanentlyStopped) == RabbitMqConsumeChannel.Reopen.STOP) {
+        if (channels.reopenOnceDrained() == RabbitMqConsumeChannel.Reopen.STOP) {
             log.error("Stopping the source on queue \"{}\" and closing its channel, which puts every delivery this source "
                     + "had not acknowledged back on the queue.", queue);
             // A cancel would wait behind a call the broker never answered
@@ -642,9 +637,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     // A new intake for every consumer. The callbacks run on the client's shared consumer thread, so they only hand the
     // delivery over.
-    private Consumer newConsumer() {
-        RabbitMqConsumeChannel.Fence fence = channels.newFence();
-        return worker.intake(channels.channel()).consumer(delivery -> handleDeliveryOrStop(delivery, fence),
+    private Consumer newConsumer(RabbitMqConsumeChannel.Generation generation) {
+        RabbitMqConsumeChannel.Fence fence = channels.newFence(generation);
+        return worker.intake(generation.channel()).consumer(delivery -> handleDeliveryOrStop(delivery, fence),
                 cancelledConsumerTag -> handleCancel(cancelledConsumerTag, fence));
     }
 
@@ -863,8 +858,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // that order, all under the same lock, then stops the coarse poll for good. Closing the channel here, rather than
     // leaving that to close() as an earlier revision did, is what hands a held delivery and every one waiting behind it
     // back to the broker. The poll this method also shuts down was the only thing that would otherwise ever retry it.
-    // Nothing here sends a negative acknowledgement. Closing an already-closing or already-closed channel is tolerated
-    // the same as close() already tolerates it, since an application may still call close() afterward.
+    // Nothing here sends a negative acknowledgement. RabbitMqConsumeChannel closes the channel once, so a close() the
+    // application calls afterward leaves it alone.
     private void stopPermanently() {
         consumeLock.lock();
         // Every step runs, also after one throws, since the channel close is what requeues a held delivery and the
@@ -877,7 +872,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
                 .run(this::cancelConsumerWhileStopping)
-                .run(this::closeChannelIgnoringFailure)
+                .run(channels::stop)
                 .run(consumeLock::unlock)
                 .run(scheduler::shutdown)
                 .finish();
@@ -896,10 +891,6 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 log.warn("Failed to cancel the consumer on queue \"{}\" while stopping permanently.", queue, e);
             }
         }
-    }
-
-    private void closeChannelIgnoringFailure() {
-        channelGuard.closeChannel(channels.channel());
     }
 
     /**
@@ -990,7 +981,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                         worker.interruptRunningWork(closeTimeout);
                     }
                 })
-                .run(this::closeChannelIgnoringIoFailure)
+                .run(channels::close)
                 .run(failureAction::close)
                 .finish();
     }
@@ -1013,14 +1004,6 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             } finally {
                 consumeLock.unlock();
             }
-        }
-    }
-
-    private void closeChannelIgnoringIoFailure() {
-        try {
-            channels.channel().close();
-        } catch (IOException | ShutdownSignalException | TimeoutException ignored) {
-            // Best effort, mirroring RabbitMqCloudEventSink#close's own channel teardown.
         }
     }
 

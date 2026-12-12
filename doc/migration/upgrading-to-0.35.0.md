@@ -6087,6 +6087,7 @@ A source logs new lines at `warn`, `error` and `info`, and a search or an alert 
 | None, the client shut down the connection | `On queue "{}" the broker sent delivery {} to consumer "{}", which the client has no record of. The delivery stays unacknowledged, and this source closes its channel, which puts it back on the queue, and opens a new one.`, at `error`, and on the next poll `The source on queue "{}" closes its channel and opens a new one once it has handled what it holds, since {}. RabbitMQ delivers again every delivery this source had not acknowledged.`, at `error` |
 | None | `The source on queue "{}" closed its channel and consumes on a new one. RabbitMQ delivers again every delivery it had not acknowledged.`, at `info` |
 | None | `The source on queue "{}" has opened a new channel {} times in a row without a consumer registration being answered.`, at `error`, followed by `Stopping the source on queue "{}" and closing its channel, which puts every delivery this source had not acknowledged back on the queue.` |
+| None | `Closing the channel of the source on queue "{}" failed, so the broker may not have been told to close it. Every delivery this source had not acknowledged stays unacknowledged until the connection closes or the broker's consumer_timeout ends it, and is delivered again after that.`, at `error`, when the source stops for good |
 
 ### Code that calls `RabbitMqDeliveryFailureAction`
 
