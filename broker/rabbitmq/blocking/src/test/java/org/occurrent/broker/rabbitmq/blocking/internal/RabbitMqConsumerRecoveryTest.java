@@ -1397,6 +1397,105 @@ class RabbitMqConsumerRecoveryTest {
                 () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-1"));
     }
 
+    @Test
+    void a_retired_tag_the_client_records_on_another_channel_is_let_go_without_a_cancel_and_its_record_stays() throws Exception {
+        AutorecoveringChannel otherChannel = mock(AutorecoveringChannel.class);
+        recovery.attachTo(connection, channel);
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+        }));
+        recovery.retire("tag-1");
+        recordedConsumersOn(otherChannel, "tag-1");
+
+        recovery.cancelRetired(channel);
+        recovery.consume(registering(basicConsumeCalls, "tag-2", () -> {
+        }));
+
+        assertAll(
+                () -> verify(channel, never()).basicCancel("tag-1"),
+                () -> assertThat(recorded).as("client records").containsKey("tag-1"),
+                () -> assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(2),
+                () -> assertThat(consumerTag).as("held tag").hasValue("tag-2"));
+    }
+
+    @Test
+    void switching_to_a_new_channel_after_a_recovery_during_basicConsume_left_the_replay_unconfirmed_and_a_later_one_confirmed_it_lets_consume_register_there() throws Exception {
+        AutorecoveringChannel newChannel = mock(AutorecoveringChannel.class);
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+            recordedConsumers("tag-1");
+            startRecoveryWithTopologyRecovery(recoveryListener);
+            recoveryListener.handleRecovery(connection);
+            startRecoveryWithTopologyRecovery(recoveryListener);
+            consumerListener.consumerRecovered("tag-1", "tag-1");
+            recoveryListener.handleRecovery(connection);
+        }));
+        recordedConsumersOn(newChannel);
+
+        recovery.switchTo(newChannel);
+        recovery.cancelRetired(newChannel);
+        recovery.consume(registering(basicConsumeCalls, "tag-2", () -> {
+        }));
+
+        assertAll(
+                () -> assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(2),
+                () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isNull(),
+                () -> assertThat(consumerTag).as("held tag").hasValue("tag-2"),
+                () -> verify(channel, never()).basicCancel(anyString()),
+                () -> verify(newChannel, never()).basicCancel(anyString()));
+    }
+
+    @Test
+    void switching_to_a_new_channel_after_a_recovery_during_basicConsume_left_the_replay_unconfirmed_and_one_after_it_returned_confirmed_it_lets_consume_register_there() throws Exception {
+        AutorecoveringChannel newChannel = mock(AutorecoveringChannel.class);
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicInteger basicConsumeCalls = new AtomicInteger();
+        recovery.consume(registering(basicConsumeCalls, "tag-1", () -> {
+            recordedConsumers("tag-1");
+            startRecoveryWithTopologyRecovery(recoveryListener);
+            recoveryListener.handleRecovery(connection);
+        }));
+        startRecoveryWithTopologyRecovery(recoveryListener);
+        consumerListener.consumerRecovered("tag-1", "tag-1");
+        recoveryListener.handleRecovery(connection);
+        recordedConsumersOn(newChannel);
+
+        recovery.switchTo(newChannel);
+        recovery.cancelRetired(newChannel);
+        recovery.consume(registering(basicConsumeCalls, "tag-2", () -> {
+        }));
+
+        assertAll(
+                () -> assertThat(basicConsumeCalls).as("basicConsume calls").hasValue(2),
+                () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isNull(),
+                () -> assertThat(consumerTag).as("held tag").hasValue("tag-2"),
+                () -> verify(channel, never()).basicCancel(anyString()),
+                () -> verify(newChannel, never()).basicCancel(anyString()));
+    }
+
+    @Test
+    void recoveries_is_odd_while_a_recovery_runs_and_changes_with_its_start_and_its_end() {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        long before = recovery.recoveries();
+
+        recoveryListener.handleRecoveryStarted(connection);
+        long during = recovery.recoveries();
+        recoveryListener.handleRecovery(connection);
+        long after = recovery.recoveries();
+
+        assertAll(
+                () -> assertThat(before % 2).as("parity before").isZero(),
+                () -> assertThat(during % 2).as("parity during").isOne(),
+                () -> assertThat(after % 2).as("parity after").isZero(),
+                () -> assertThat(after).as("after").isNotEqualTo(before));
+    }
+
     private AtomicInteger countingBasicConsumeCallsWhenCancelled(String tag, AtomicInteger basicConsumeCalls) throws IOException {
         AtomicInteger callsWhenCancelled = new AtomicInteger(-1);
         clientKnowsConsumers(tag);

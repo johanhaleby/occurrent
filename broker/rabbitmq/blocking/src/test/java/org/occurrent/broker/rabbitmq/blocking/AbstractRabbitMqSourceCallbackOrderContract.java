@@ -19,6 +19,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 import com.rabbitmq.client.Connection;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,9 +30,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * What a source does when amqp-client calls its consumer back in an order a connection loss or a broker cancel
@@ -78,11 +81,12 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     /**
      * The client still holds the broker's cancel of the consumer on the old channel when the connection drops.
      * Recovery registers the same consumer tag on the new channel, the recovered consumer hands over deliveries, and
-     * only then the stale cancel runs. Cancelling the tag then finds the recovered consumer, so its deliveries are still the source's to
-     * handle.
+     * only then the stale cancel runs. The source can't tell it from a cancel of the recovered consumer, so it handles
+     * what it holds without acknowledging it, closes the channel and registers on a new one. RabbitMQ then delivers
+     * those messages again, and each is handled at most twice.
      */
     @Test
-    void deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_and_one_consumer_remains() throws Exception {
+    void deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_at_least_once_and_one_consumer_remains() throws Exception {
         int prefetch = 5;
         probe.failing("d0");
 
@@ -110,10 +114,19 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
             probe.succeeding("d0");
 
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied()).as("messages handled")
-                    .containsExactly("warm-up", "d0", "d1", "d2", "d3", "d4"));
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).as("unacknowledged messages").isZero());
-            await().during(POLL_INTERVAL.multipliedBy(10)).atMost(TIMEOUT)
-                    .untilAsserted(() -> assertThat(consumerCount()).as("consumers on the queue").isOne());
+                    .startsWith("warm-up", "d0", "d1", "d2", "d3", "d4"));
+            await().atMost(TIMEOUT).until(() -> ready() == 0 && unacknowledged() == 0);
+            await().during(POLL_INTERVAL.multipliedBy(10)).atMost(TIMEOUT).untilAsserted(() -> assertAll(
+                    () -> assertThat(ready()).as("ready messages").isZero(),
+                    () -> assertThat(unacknowledged()).as("unacknowledged messages").isZero(),
+                    () -> assertThat(consumerCount()).as("consumers on the queue").isOne()));
+            List<String> handled = probe.applied();
+            assertAll(
+                    () -> assertThat(handled).as("messages handled").startsWith("warm-up", "d0", "d1", "d2", "d3", "d4"),
+                    () -> assertThat(handled).as("messages handled").containsOnly("warm-up", "d0", "d1", "d2", "d3", "d4"),
+                    () -> assertThat(handled).as("messages handled").containsOnlyOnce("warm-up"),
+                    () -> assertThat(Stream.of("d0", "d1", "d2", "d3", "d4").filter(id -> Collections.frequency(handled, id) > 2))
+                            .as("messages handled more than twice").isEmpty());
         }
     }
 
@@ -171,7 +184,7 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
      * RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived {@code consumer_timeout} and keeps the
      * channel open. Deleting the queue makes RabbitMQ 4.1 send the same cancel, and deletes the messages too, so the
      * deliveries the source holds are their only copies. A cancel from a channel generation a recovery replaced is
-     * covered by {@link #deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_and_one_consumer_remains()}.
+     * covered by {@link #deliveries_the_recovered_consumer_handed_over_before_a_stale_broker_cancel_are_handled_at_least_once_and_one_consumer_remains()}.
      */
     @Test
     void deliveries_held_when_the_broker_cancels_the_live_consumer_are_still_handled_and_a_new_consumer_handles_later_messages() throws Exception {

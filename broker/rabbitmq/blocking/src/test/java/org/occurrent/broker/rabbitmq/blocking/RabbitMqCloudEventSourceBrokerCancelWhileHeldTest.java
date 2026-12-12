@@ -35,10 +35,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * A broker cancel of the source's consumer on a channel that stays open. The worker still handles the delivery it
- * holds and the ones behind it, and once it has settled them the source registers a new consumer.
+ * holds and the ones behind it, with no acknowledgement on that channel, and once it has settled them the source
+ * closes the channel and registers a new consumer on a new one.
  * <p>
  * Deleting the queue makes RabbitMQ 4.1 send the cancel, and deletes the messages too, so the deliveries the source
  * holds are their only copies. RabbitMQ 4.3 sends the same cancel when a quorum queue consumer outlives
@@ -98,6 +100,12 @@ class RabbitMqCloudEventSourceBrokerCancelWhileHeldTest extends RabbitMqHeldHead
 
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(handled).as("messages handled")
                     .containsExactly("d0", "d1", "d2", "d3", "d4", "after-the-cancel"));
+            assertAll(
+                    () -> assertThat(instrumented.channel(0).acknowledgedTags()).as("tags acknowledged on the cancelled consumer's channel").isEmpty(),
+                    () -> assertThat(instrumented.channel(0).delegate().isOpen()).as("cancelled consumer's channel open").isFalse(),
+                    () -> assertThat(instrumented.channel(0).calls("basicConsume")).as("basicConsume calls on the cancelled consumer's channel").isOne(),
+                    () -> assertThat(instrumented.channel(1).calls("basicConsume")).as("basicConsume calls on the new channel").isOne()
+            );
         } finally {
             secondHeadAttemptMayFinish.countDown();
         }

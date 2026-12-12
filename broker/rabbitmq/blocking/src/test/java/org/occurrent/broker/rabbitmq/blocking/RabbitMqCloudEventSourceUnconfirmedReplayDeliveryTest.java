@@ -58,7 +58,8 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 /**
  * A delivery on the recovered channel to the consumer topology recovery registered again, whose
  * {@code basic.consume-ok} came after the channel's RPC timeout with a message already on the queue, leaves the
- * connection up for a sibling source on it, stops the source, and leaves the message on its queue.
+ * connection up for a sibling source on it. The source closes the recovered channel, which puts the message back, and
+ * registers its consumer on a new channel, which gets the message.
  * <p>
  * Its own container, because {@code rabbitmqctl close_all_connections} closes every connection on the broker.
  */
@@ -99,12 +100,13 @@ class RabbitMqCloudEventSourceUnconfirmedReplayDeliveryTest {
     }
 
     @Test
-    void a_delivery_to_a_replayed_consumer_whose_consume_ok_came_late_leaves_the_connection_up_for_a_sibling_and_stops_the_source_with_the_message_kept() throws Exception {
+    void a_delivery_to_a_replayed_consumer_whose_consume_ok_came_late_leaves_the_connection_up_for_a_sibling_and_reaches_the_source_on_a_new_channel() throws Exception {
         // Given
         AtomicReference<Channel> probe = new AtomicReference<>();
         AtomicReference<Throwable> publishFailure = new AtomicReference<>();
         AtomicBoolean firstTopologyRecovery = new AtomicBoolean(true);
         BlockingQueue<String> siblingReceived = new LinkedBlockingQueue<>();
+        BlockingQueue<String> targetReceived = new LinkedBlockingQueue<>();
         List<ShutdownSignalException> connectionShutdowns = new CopyOnWriteArrayList<>();
         ConnectionFactory connectionFactory = traffic.connectionFactory(rabbitMQContainer.getAmqpUrl());
         connectionFactory.setAutomaticRecoveryEnabled(true);
@@ -151,7 +153,7 @@ class RabbitMqCloudEventSourceUnconfirmedReplayDeliveryTest {
                     .pollInterval(POLL_INTERVAL)
                     .build()) {
                 await().atMost(TIMEOUT).until(() -> consumers(siblingQueue) == 1);
-                try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, recordingModel(new LinkedBlockingQueue<>()), targetQueue)
+                try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, recordingModel(targetReceived), targetQueue)
                         .declareTopology(false)
                         .pollInterval(POLL_INTERVAL)
                         .build()) {
@@ -162,18 +164,20 @@ class RabbitMqCloudEventSourceUnconfirmedReplayDeliveryTest {
                     forceCloseAllConnectionsOrFail();
 
                     // Then
-                    awaitQuietly(() -> source.status() == RabbitMqSourceStatus.STOPPED);
+                    String receivedBySource = targetReceived.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
                     publish("after");
                     String receivedBySibling = siblingReceived.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-                    awaitQuietly(() -> ready(targetQueue) == 1 && consumers(targetQueue) == 0);
+                    awaitQuietly(() -> ready(targetQueue) == 0 && consumers(targetQueue) == 1);
                     assertAll(
                             () -> assertThat(publishFailure.get()).as("publish to the source's queue before the replay").isNull(),
                             () -> assertThat(traffic.heldConsumeOk()).as("replayed consume-ok held past the RPC timeout").isTrue(),
                             () -> assertThat(connectionShutdowns).as("connection shutdowns, the forced one only").hasSize(1),
                             () -> assertThat(receivedBySibling).as("received by the sibling").isEqualTo("after"),
-                            () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
-                            () -> assertThat(ready(targetQueue)).as("messages ready on the source's queue").isEqualTo(1),
-                            () -> assertThat(consumers(targetQueue)).as("consumers on the source's queue").isZero()
+                            () -> assertThat(receivedBySource).as("received by the source").isEqualTo("queued"),
+                            () -> assertThat(targetReceived).as("received by the source after the queued message").isEmpty(),
+                            () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN),
+                            () -> assertThat(ready(targetQueue)).as("messages ready on the source's queue").isZero(),
+                            () -> assertThat(consumers(targetQueue)).as("consumers on the source's queue").isOne()
                     );
                 }
             }

@@ -16,7 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
-import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
@@ -41,16 +41,14 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -58,49 +56,34 @@ import static org.mockito.Mockito.when;
 
 /**
  * A connection recovery with topology recovery on that ends without the client reporting the source's consumer
- * registered again stops the source and closes its channel, with no second consumer registered. One the client
- * reported registered again keeps the source consuming. The poll is driven directly against a mocked {@link Channel},
- * since nothing schedules it on a source built this way.
+ * registered again makes the source stop trusting its channel. It closes that channel, which ends the replayed
+ * consumer if the broker has it, and registers its consumer on a new one, with no second consumer on the old one. One
+ * the client reported registered again keeps the source consuming. A source with no connection to open another
+ * channel on stops instead. The source is built on a mocked {@code AutorecoveringConnection}, and its poll runs only
+ * when the test calls it.
  */
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
 class RabbitMqCloudEventSourceUnconfirmedReplayTest {
 
-    private static final String CONSUMER_TAG = "consumer-tag-1";
-
-    private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
-    private final AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
+    private final RabbitMqHandPolledConnection broker = new RabbitMqHandPolledConnection();
     private RabbitMqCloudEventSource source;
     private RecoveryListener recoveryListener;
     private ConsumerRecoveryListener consumerRecoveryListener;
-    private final AtomicReference<com.rabbitmq.client.Consumer> registered = new AtomicReference<>();
 
-    @BeforeEach
-    void startConsuming() throws Exception {
-        when(channel.isOpen()).thenReturn(true);
-        when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenAnswer(invocation -> {
-            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
-            registered.set(consumer);
-            consumer.handleConsumeOk(CONSUMER_TAG);
-            return CONSUMER_TAG;
-        });
-        startSource();
-        poll();
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    RabbitMqCloudEventSourceUnconfirmedReplayTest() throws IOException {
     }
 
-    private void startSource() throws Exception {
+    @BeforeEach
+    void buildSource() {
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> { });
-        RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
-                LoggerFactory.getLogger(RabbitMqCloudEventSourceUnconfirmedReplayTest.class));
-        source = new RabbitMqCloudEventSource(model, channel, "queue", 1, Duration.ofSeconds(1), failureAction, subscriptionId -> true, Duration.ofSeconds(1));
-        consumerRecovery().attachTo(connection, channel);
-        ArgumentCaptor<RecoveryListener> recoveryListenerCaptor = ArgumentCaptor.forClass(RecoveryListener.class);
-        verify(connection).addRecoveryListener(recoveryListenerCaptor.capture());
-        recoveryListener = recoveryListenerCaptor.getValue();
-        ArgumentCaptor<ConsumerRecoveryListener> consumerRecoveryListenerCaptor = ArgumentCaptor.forClass(ConsumerRecoveryListener.class);
-        verify(connection).addConsumerRecoveryListener(consumerRecoveryListenerCaptor.capture());
-        consumerRecoveryListener = consumerRecoveryListenerCaptor.getValue();
+        source = RabbitMqCloudEventSource.builder(broker.connection(), model, "queue")
+                .declareTopology(false)
+                .readinessSource(subscriptionId -> true)
+                .pollScheduler(broker.pollScheduler())
+                .build();
+        recoveryListener = broker.recoveryListener();
+        consumerRecoveryListener = broker.consumerRecoveryListener();
     }
 
     @AfterEach
@@ -109,119 +92,205 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
     }
 
     @Test
-    void a_recovery_whose_topology_recovery_did_not_report_the_consumer_registered_again_stops_the_source_without_registering_another() throws Exception {
+    void a_recovery_whose_topology_recovery_did_not_report_the_consumer_registered_again_has_the_source_register_it_on_a_new_channel_instead_of_a_second_on_the_old_one() {
         // Given
-        when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
-        recoveryListener.handleRecoveryStarted(connection);
-        recoveryListener.handleTopologyRecoveryStarted(connection);
-        recoveryListener.handleRecovery(connection);
+        broker.poll();
+        unconfirmedRecovery();
 
         // When
-        poll();
-        poll();
+        broker.poll();
+        broker.poll();
 
         // Then
         assertAll(
-                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
-                () -> verify(channel).close(),
-                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
+                () -> verify(broker.channel(0)).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> verify(broker.channel(0)).close(),
+                () -> verify(broker.channel(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> assertThat(consumersAtTheBroker()).as("consumers the source has registered").isOne(),
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN)
         );
     }
 
     @Test
-    void a_recovery_whose_topology_recovery_reported_the_consumer_registered_again_keeps_the_source_consuming() throws Exception {
+    void a_recovery_whose_topology_recovery_reported_the_consumer_registered_again_keeps_the_source_consuming() {
         // Given
-        recoveryListener.handleRecoveryStarted(connection);
-        recoveryListener.handleTopologyRecoveryStarted(connection);
-        consumerRecoveryListener.consumerRecovered(CONSUMER_TAG, "consumer-tag-2");
-        recoveryListener.handleRecovery(connection);
+        broker.poll();
+        String tag = broker.consumerTagsOn(0).get(0);
+        recoveryListener.handleRecoveryStarted(broker.connection());
+        recoveryListener.handleTopologyRecoveryStarted(broker.connection());
+        consumerRecoveryListener.consumerRecovered(tag, tag);
+        recoveryListener.handleRecovery(broker.connection());
 
         // When
-        poll();
+        broker.poll();
 
         // Then
         assertAll(
-                () -> assertThat(source.status()).isNotEqualTo(RabbitMqSourceStatus.STOPPED),
-                () -> verify(channel, never()).close()
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN),
+                () -> verify(broker.channel(0), never()).close(),
+                () -> assertThat(broker.channelsOpened()).as("channels opened").isOne()
         );
     }
 
-    /**
-     * The recovery completes after the poll's check for an unconfirmed replay found none and before its cancel of a
-     * consumer the broker cancelled. That cancel would fail with {@code Unknown consumerTag} whether or not the replay
-     * left the consumer at the broker, so the poll neither cancels nor registers, and the next poll stops the source.
-     */
     @Test
-    void a_recovery_that_completes_during_the_poll_neither_cancels_the_consumer_it_did_not_confirm_nor_registers_another_and_the_next_poll_stops_the_source() throws Exception {
+    void a_recovery_that_completes_during_the_poll_neither_cancels_the_consumer_it_did_not_confirm_nor_registers_another_on_its_channel_and_a_later_poll_registers_on_a_new_one() throws Exception {
         // Given
-        when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
-        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
-        registered.get().handleCancel(CONSUMER_TAG);
+        broker.poll();
+        AutorecoveringChannel channel = broker.channel(0);
+        broker.brokerCancels(0);
         AtomicBoolean recoveryDuringThePoll = new AtomicBoolean(true);
         doAnswer(invocation -> {
             if (recoveryDuringThePoll.compareAndSet(true, false)) {
-                recoveryListener.handleRecoveryStarted(connection);
-                recoveryListener.handleTopologyRecoveryStarted(connection);
-                recoveryListener.handleRecovery(connection);
+                unconfirmedRecovery();
             }
             return true;
         }).when(channel).isOpen();
 
         // When
-        poll();
-        poll();
+        broker.poll();
+        broker.poll();
 
         // Then
         assertAll(
                 () -> assertThat(recoveryDuringThePoll).as("recovery ran during the poll").isFalse(),
                 () -> verify(channel, never()).basicCancel(anyString()),
-                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class)),
-                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
-                () -> verify(channel).close()
+                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> verify(channel).close(),
+                () -> verify(broker.channel(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN)
         );
     }
 
     @Test
-    void a_recovery_that_started_and_ended_while_basicConsume_ran_stops_the_source_without_registering_another() throws Exception {
+    void a_recovery_that_started_and_ended_while_basicConsume_ran_has_the_source_register_its_consumer_on_a_new_channel_instead_of_a_second_on_the_old_one() {
         // Given
-        source.close();
-        clearInvocations(channel, connection);
-        doAnswer(invocation -> {
-            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
-            consumer.handleConsumeOk(CONSUMER_TAG);
-            when(connection.getRecordedConsumers()).thenReturn(recordedConsumers());
-            recoveryListener.handleRecoveryStarted(connection);
-            recoveryListener.handleTopologyRecoveryStarted(connection);
-            recoveryListener.handleRecovery(connection);
-            return CONSUMER_TAG;
-        }).when(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
-        startSource();
+        broker.beforeConsumeReturns(0, this::unconfirmedRecovery);
 
         // When
-        poll();
-        poll();
+        broker.poll();
+        broker.poll();
+        broker.poll();
 
         // Then
         assertAll(
-                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
-                () -> verify(channel).close(),
-                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
+                () -> verify(broker.channel(0)).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> verify(broker.channel(0)).close(),
+                () -> verify(broker.channel(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class)),
+                () -> assertThat(consumersAtTheBroker()).as("consumers the source has registered").isOne(),
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN)
         );
     }
 
-    private Map<String, RecordedConsumer> recordedConsumers() {
-        return new HashMap<>(Map.of(CONSUMER_TAG, new RecordedConsumer(channel, "queue").consumerTag(CONSUMER_TAG)));
+    @Test
+    void a_recovery_that_confirms_the_consumer_after_an_earlier_one_during_basicConsume_did_not_leaves_the_source_consuming_with_one_consumer() {
+        // Given
+        broker.beforeConsumeReturns(0, () -> {
+            unconfirmedRecovery();
+            confirmingRecovery();
+        });
+
+        // When
+        broker.poll();
+        broker.poll();
+        broker.poll();
+
+        // Then
+        assertAll(
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN),
+                () -> assertThat(consumersAtTheBroker()).as("consumers the source has registered").isOne()
+        );
     }
 
-    private void poll() throws ReflectiveOperationException {
+    @Test
+    void a_recovery_that_confirms_the_consumer_after_basicConsume_returned_from_an_unconfirmed_one_leaves_the_source_consuming_with_one_consumer() {
+        // Given
+        broker.beforeConsumeReturns(0, this::unconfirmedRecovery);
+        broker.poll();
+        confirmingRecovery();
+
+        // When
+        broker.poll();
+        broker.poll();
+
+        // Then
+        assertAll(
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN),
+                () -> assertThat(consumersAtTheBroker()).as("consumers the source has registered").isOne()
+        );
+    }
+
+    @Test
+    void a_source_with_no_connection_to_open_another_channel_on_stops_after_a_recovery_that_did_not_report_its_consumer_registered_again() throws Exception {
+        // Given
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            invocation.<Consumer>getArgument(2).handleConsumeOk("consumer-tag-1");
+            return "consumer-tag-1";
+        });
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> { });
+        RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
+                LoggerFactory.getLogger(RabbitMqCloudEventSourceUnconfirmedReplayTest.class));
+        try (RabbitMqCloudEventSource overChannelAlone = new RabbitMqCloudEventSource(model, channel, "queue", 1, Duration.ofSeconds(1),
+                failureAction, subscriptionId -> true, Duration.ofSeconds(1))) {
+            consumerRecovery(overChannelAlone).attachTo(connection, channel);
+            RecoveryListener listener = captured(RecoveryListener.class, captor -> verify(connection).addRecoveryListener(captor.capture()));
+            poll(overChannelAlone);
+            when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of("consumer-tag-1",
+                    new RecordedConsumer(channel, "queue").consumerTag("consumer-tag-1"))));
+            listener.handleRecoveryStarted(connection);
+            listener.handleTopologyRecoveryStarted(connection);
+            listener.handleRecovery(connection);
+
+            // When
+            poll(overChannelAlone);
+            poll(overChannelAlone);
+
+            // Then
+            assertAll(
+                    () -> assertThat(overChannelAlone.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                    () -> verify(channel).close(),
+                    () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(Consumer.class))
+            );
+        }
+    }
+
+    // Ends without the client reporting any consumer registered again
+    private void unconfirmedRecovery() {
+        recoveryListener.handleRecoveryStarted(broker.connection());
+        recoveryListener.handleTopologyRecoveryStarted(broker.connection());
+        recoveryListener.handleRecovery(broker.connection());
+    }
+
+    // Reports every consumer the client records registered again under its own tag
+    private void confirmingRecovery() {
+        recoveryListener.handleRecoveryStarted(broker.connection());
+        recoveryListener.handleTopologyRecoveryStarted(broker.connection());
+        broker.recordedConsumers().keySet().forEach(tag -> consumerRecoveryListener.consumerRecovered(tag, tag));
+        recoveryListener.handleRecovery(broker.connection());
+    }
+
+    private int consumersAtTheBroker() {
+        return IntStream.range(0, broker.channelsOpened()).map(index -> broker.consumerTagsOn(index).size()).sum();
+    }
+
+    private static void poll(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
         Method reconcileConsumption = RabbitMqCloudEventSource.class.getDeclaredMethod("reconcileConsumption");
         reconcileConsumption.setAccessible(true);
         reconcileConsumption.invoke(source);
     }
 
-    private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {
+    private static RabbitMqConsumerRecovery consumerRecovery(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
         Field consumerRecovery = RabbitMqCloudEventSource.class.getDeclaredField("consumerRecovery");
         consumerRecovery.setAccessible(true);
         return (RabbitMqConsumerRecovery) consumerRecovery.get(source);
+    }
+
+    private static <T> T captured(Class<T> type, java.util.function.Consumer<ArgumentCaptor<T>> verification) {
+        ArgumentCaptor<T> captor = ArgumentCaptor.forClass(type);
+        verification.accept(captor);
+        return captor.getValue();
     }
 }

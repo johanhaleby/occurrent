@@ -83,9 +83,12 @@ public final class RabbitMqSourceWorker {
     private final AtomicInteger unfinishedDeliveries = new AtomicInteger();
     // Raised by every shutdown of a channel passed to discardOnShutdown, for submit(long, Runnable), which has no intake
     private final AtomicLong shutdowns = new AtomicLong();
-    // The highest delivery tag a native AutorecoveringChannel passed to discardOnShutdown had issued when it shut down.
-    // Its replacement numbers its deliveries after it.
+    // The highest delivery tag any native AutorecoveringChannel passed to discardOnShutdown had issued when it shut
+    // down, for submit(long, Runnable), which has no channel to tell them apart by
     private final AtomicLong discardUpToDeliveryTag = new AtomicLong();
+    // The delivery tags of each native AutorecoveringChannel, by identity. A channel the source opens to replace one it
+    // closed numbers its deliveries from one again, so a tag only means something next to its channel.
+    private final Map<Channel, ChannelTags> tagsByChannel = new IdentityHashMap<>();
     // The flag the intakes of each channel share until that channel shuts down. By identity, since a channel that wraps
     // another may answer equals for the one it wraps.
     private final Map<Channel, AtomicBoolean> openChannels = new IdentityHashMap<>();
@@ -97,11 +100,6 @@ public final class RabbitMqSourceWorker {
     private final Deque<Pending> inOrder = new ArrayDeque<>();
     private @Nullable Settlement held;
     private final AtomicBoolean retryQueued = new AtomicBoolean();
-    // The highest delivery tag an intake was handed. An AutorecoveringChannel numbers its deliveries upwards across
-    // recoveries, and a plain channel has a single numbering.
-    private final AtomicLong handedOverUpTo = new AtomicLong();
-    // The highest tag the channel had issued when the source's last cancel of a consumer returned, see isDrained()
-    private final AtomicLong drainUpTo = new AtomicLong();
     // On a channel other than a native AutorecoveringChannel, which has no tag to read, the intake made last, and the
     // one of the consumer the source cancelled last
     private volatile @Nullable Intake latest;
@@ -201,7 +199,9 @@ public final class RabbitMqSourceWorker {
     private void onShutdown(Channel channel) {
         // The delegate is still the closed channel here, and the client reads no more deliveries for it
         if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN closed) {
-            discardUpToDeliveryTag.accumulateAndGet(closed.getActiveDeliveryTagOffset() + closed.getMaxSeenDeliveryTag(), Math::max);
+            long issued = closed.getActiveDeliveryTagOffset() + closed.getMaxSeenDeliveryTag();
+            tags(channel).discardUpTo.accumulateAndGet(issued, Math::max);
+            discardUpToDeliveryTag.accumulateAndGet(issued, Math::max);
         }
         shutdowns.incrementAndGet();
         AtomicBoolean channelShutDown;
@@ -282,7 +282,7 @@ public final class RabbitMqSourceWorker {
         requireNonNull(channel, "channel cannot be null");
         if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN open) {
             long issued = open.getActiveDeliveryTagOffset() + open.getMaxSeenDeliveryTag();
-            drainUpTo.accumulateAndGet(issued, Math::max);
+            tags(channel).drainUpTo.accumulateAndGet(issued, Math::max);
         } else {
             Intake cancelled = latest;
             if (cancelled != null) {
@@ -296,19 +296,45 @@ public final class RabbitMqSourceWorker {
      * {@link #consumerCancelled(Channel)}. A source starts a new consumer only once this is {@code true}, since
      * a delivery the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
      * {@code prefetchCount} of its own.
+     * <p>
+     * A native {@code AutorecoveringChannel} is judged by its own tags, so a channel the source opened to replace one
+     * it closed reads as drained once its own cancelled consumers have handed over everything.
      */
     public boolean isDrained() {
         Draining awaited = draining;
         if (awaited != null && !awaited.intake.isDone() && !awaited.channelShutDown.get()) {
             return false;
         }
-        long upTo = drainUpTo.get();
-        return handedOverUpTo.get() >= upTo || discardUpToDeliveryTag.get() >= upTo;
+        synchronized (tagsByChannel) {
+            for (ChannelTags tags : tagsByChannel.values()) {
+                if (!tags.isDrained()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Stops keeping anything about {@code channel}, which the source has closed and replaced. Its intakes still drop a
+     * delivery the client calls back late, by the tag its shutdown recorded.
+     */
+    public void forget(Channel channel) {
+        requireNonNull(channel, "channel cannot be null");
+        synchronized (tagsByChannel) {
+            tagsByChannel.remove(channel);
+        }
     }
 
     private AtomicBoolean channelShutDown(Channel channel) {
         synchronized (openChannels) {
             return openChannels.computeIfAbsent(channel, ignored -> new AtomicBoolean());
+        }
+    }
+
+    private ChannelTags tags(Channel channel) {
+        synchronized (tagsByChannel) {
+            return tagsByChannel.computeIfAbsent(channel, ignored -> new ChannelTags());
         }
     }
 
@@ -322,9 +348,11 @@ public final class RabbitMqSourceWorker {
         // later handleConsumeOk is a recovery registering the consumer again
         private final AtomicInteger registrations = new AtomicInteger(1);
         private final AtomicBoolean consumeOkSeen = new AtomicBoolean();
+        private final ChannelTags tags;
 
         private Intake(Channel channel) {
             this.channel = channel;
+            this.tags = tags(channel);
         }
 
         /**
@@ -400,14 +428,14 @@ public final class RabbitMqSourceWorker {
                 enqueue(delivery, attempt, deliveryTag);
             } finally {
                 // After the delivery is counted, so isDrained() never reads true while isIdle() misses it
-                handedOverUpTo.accumulateAndGet(deliveryTag, Math::max);
+                tags.handedOverUpTo.accumulateAndGet(deliveryTag, Math::max);
             }
         }
 
         private void enqueue(Delivery delivery, Attempt attempt, long deliveryTag) {
             // Read before the tag is compared, since a shutdown records the tag before it replaces the flag
             AtomicBoolean channelShutDown = channelShutDown(channel);
-            if (channelShutDown.get() || deliveryTag <= discardUpToDeliveryTag.get()) {
+            if (channelShutDown.get() || deliveryTag <= tags.discardUpTo.get()) {
                 log.debug("Dropping delivery tag {} on queue \"{}\", it came from a channel that has shut down. " +
                         "RabbitMQ delivers it again once the channel is recovered.", deliveryTag, queue);
                 return;
@@ -696,5 +724,20 @@ public final class RabbitMqSourceWorker {
 
     private static boolean isDropped(Pending pending) {
         return pending.channelShutDown.get();
+    }
+
+    // The tags of one native AutorecoveringChannel, which numbers its deliveries upwards across recoveries
+    private static final class ChannelTags {
+        // The highest tag the channel had issued when it last shut down. Its recovered delegate numbers after it.
+        private final AtomicLong discardUpTo = new AtomicLong();
+        // The highest tag an intake on the channel was handed
+        private final AtomicLong handedOverUpTo = new AtomicLong();
+        // The highest tag the channel had issued when the source's last cancel of a consumer on it returned
+        private final AtomicLong drainUpTo = new AtomicLong();
+
+        private boolean isDrained() {
+            long upTo = drainUpTo.get();
+            return handedOverUpTo.get() >= upTo || discardUpTo.get() >= upTo;
+        }
     }
 }

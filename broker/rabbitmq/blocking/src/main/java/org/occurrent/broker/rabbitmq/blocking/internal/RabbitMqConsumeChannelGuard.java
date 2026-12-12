@@ -34,16 +34,16 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Keeps a delivery for a consumer the client has no record of from shutting down the connection the source shares
- * with other sources, and tells the source to stop when one arrives. Internal, not API.
+ * with other sources, and tells the source to reopen its channel when one arrives. Internal, not API.
  * <p>
  * The client loses track of a consumer the broker registered when the reply to a {@code basicConsume} arrives after the
  * call timed out, the source's own call or the one topology recovery makes. A delivery for that consumer then reaches
  * the channel's default consumer. With none set, the client throws on the thread that reads from the socket and shuts
  * down the whole connection, and every source on it with it.
  * <p>
- * {@link #installOn(Channel)} sets a default consumer that leaves such a delivery unacknowledged and records a stop.
- * The source's next poll stops it and closes its channel, which puts every unacknowledged delivery back on the queue
- * and removes every consumer on the channel at the broker. It never sends a negative acknowledgement with requeue,
+ * {@link #installOn(Channel)} sets a default consumer that leaves such a delivery unacknowledged and records a reason.
+ * The source then closes its channel, which puts every unacknowledged delivery back on the queue and removes every
+ * consumer on the channel at the broker, and opens a new one. It never sends a negative acknowledgement with requeue,
  * since the broker would hand the delivery straight back to the consumer the client cannot cancel. It ignores a
  * broker cancel for a consumer the client has no record of.
  * <p>
@@ -94,7 +94,7 @@ public final class RabbitMqConsumeChannelGuard {
     }
 
     /**
-     * Why the source has to stop and close its channel, or {@code null} when nothing says so.
+     * Why the source has to close its channel and open a new one, or {@code null} when nothing says so.
      */
     public @Nullable String stopReason() {
         String reason = stopReason.get();
@@ -107,24 +107,35 @@ public final class RabbitMqConsumeChannelGuard {
     }
 
     /**
+     * Forgets the reason {@link #stopReason()} gave from a delivery, once the source has closed the channel it came on.
+     */
+    public void clearStopReason() {
+        stopReason.set(null);
+    }
+
+    /**
      * Closes {@code channel} and logs a failure rather than throwing it. A channel that has already shut down is logged
      * at {@code debug}. Any other failure is logged at {@code error}, since the broker may then not have been told to
      * close the channel. Every delivery the source had not acknowledged then stays unacknowledged at the broker until
      * the connection closes or the broker's {@code consumer_timeout} ends it, and is delivered again after that.
+     *
+     * @return Whether the channel is closed, by this call or before it.
      */
-    public void closeChannel(Channel channel) {
+    public boolean closeChannel(Channel channel) {
         requireNonNull(channel, "channel cannot be null");
         try {
             channel.close();
+            return true;
         } catch (IOException | TimeoutException | RuntimeException e) {
             if (isChannelShutdown(e)) {
                 log.debug("The channel of the source on queue \"{}\" had already shut down when the source closed it.", queue, e);
-            } else {
-                log.error("Closing the channel of the source on queue \"{}\" failed, so the broker may not have been told "
-                        + "to close it. Every delivery this source had not acknowledged stays unacknowledged until the "
-                        + "connection closes or the broker's consumer_timeout ends it, and is delivered again after that.",
-                        queue, e);
+                return true;
             }
+            log.error("Closing the channel of the source on queue \"{}\" failed, so the broker may not have been told "
+                    + "to close it. Every delivery this source had not acknowledged stays unacknowledged until the "
+                    + "connection closes or the broker's consumer_timeout ends it, and is delivered again after that.",
+                    queue, e);
+            return false;
         }
     }
 
@@ -149,8 +160,8 @@ public final class RabbitMqConsumeChannelGuard {
             String reason = "the broker sent delivery " + envelope.getDeliveryTag() + " to consumer \"" + consumerTag
                     + "\", which the client has no record of";
             if (stopReason.compareAndSet(null, reason)) {
-                log.error("On queue \"{}\" {}. The delivery stays unacknowledged, and this source stops on its next poll "
-                        + "and closes its channel, which puts it back on the queue.", queue, reason);
+                log.error("On queue \"{}\" {}. The delivery stays unacknowledged, and this source closes its channel, which "
+                        + "puts it back on the queue, and opens a new one.", queue, reason);
             }
         }
 

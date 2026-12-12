@@ -40,6 +40,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannel;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannelGuard;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
@@ -106,9 +107,9 @@ import static java.util.Objects.requireNonNull;
  * {@code consumer_timeout}, 30 minutes by default. That close stops this source and hands every unacknowledged delivery
  * back to the broker, which on a quorum queue counts toward the delivery limit too. On a quorum queue RabbitMQ 4.3
  * cancels the consumer instead and keeps the channel open. The broker puts the consumer's unacknowledged deliveries
- * back on the queue, and this source keeps offering the ones it holds to the feed. Once it has settled them it
- * registers a new consumer, and the broker sends those messages again, so the feed can receive one of them twice,
- * which at-least-once delivery allows.
+ * back on the queue, so this source keeps offering the ones it holds to the feed and acknowledges none of them. Once it
+ * has handled them it closes the channel and opens a new one, and the broker sends those messages again, so the feed
+ * can receive one of them twice, which at-least-once delivery allows.
  * <p>
  * <strong>{@link UnreadableLiveFilterException} is different, and permanent.</strong> It means the projection this
  * feed carries was registered with a {@code data} payload filter this feed has no {@link org.occurrent.filtermatching.DataFieldReader}
@@ -237,14 +238,20 @@ import static java.util.Objects.requireNonNull;
  * underneath recovers, since a recovery may reopen the channel. If nothing reopens it, this source stays up and
  * consumes nothing. This source logs a warning when it's built on such a channel.
  * <p>
- * It stops for good too when the poll's {@code basicConsume} or {@code basicCancel} fails for any reason other than a
- * shut down channel, such as the broker not answering within the channel's RPC timeout, ten minutes unless
- * {@code ConnectionFactory#setChannelRpcTimeout} says otherwise. The consumer may or may not be registered by then,
- * and closing the channel is the only way this source can be sure it neither registers a second one nor drops a
- * delivery the broker didn't put back. The same goes for a delivery to a consumer the client has no record of, and for
- * a recovery after which topology recovery didn't report this source's consumer registered again.
+ * <strong>Trust in the channel.</strong> Every delivery the broker hands this source is handled, and acknowledged
+ * only on a channel this source still trusts. It stops trusting its channel when the broker cancels its consumer,
+ * when the broker doesn't answer the poll's {@code basicConsume} or {@code basicCancel} within the channel's RPC
+ * timeout, ten minutes unless {@code ConnectionFactory#setChannelRpcTimeout} says otherwise, when the broker sends a
+ * delivery to a consumer the client has no record of, and when topology recovery didn't report this source's consumer
+ * registered again. The consumer may or may not be registered then. This source drops no delivery and keeps handling.
+ * It holds back every acknowledgement on that channel, lets the worker handle what it holds, closes the channel and
+ * opens a new one. The close removes every consumer on the channel, and the broker delivers again every delivery this
+ * source didn't acknowledge. This source stops for good only when the broker closed the channel for good, or after 3
+ * reopens in a row with no {@code basicConsume} answered in between. A {@code basicConsume} or {@code basicCancel} that
+ * fails any other way, such as from a {@code TrafficListener} that throws, still stops it, and so does a close of
+ * the old channel the broker doesn't answer.
  * <p>
- * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
+ * Under {@link DeliveryFailurePolicy#PARK} a connection recovery costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
  * nothing, so RabbitMQ requeues the message as well. You end up with a parked copy and a copy still on the original
  * queue, which is the same at-least-once delivery this source gives you everywhere else. A delivery still waiting
@@ -262,7 +269,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
 
     private final DomainEventFeed<E> feed;
-    private final Channel consumeChannel;
     private final String queue;
     private final int prefetchCount;
     private final Duration pollInterval;
@@ -279,6 +285,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
     private final RabbitMqConsumeChannelGuard channelGuard;
+    // The channel this source consumes and acknowledges on, and the one it opens in its place, see reopenOnceDrained()
+    private final RabbitMqConsumeChannel channels;
 
     private volatile boolean permanentlyStopped;
     // Set first thing in close(), which sets permanentlyStopped too, so status() tells the two apart
@@ -342,7 +350,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.listener = listener;
         this.inboundMapper = inboundMapper;
         this.feed = feed;
-        this.consumeChannel = consumeChannel;
         this.queue = queue;
         this.prefetchCount = prefetchCount;
         this.pollInterval = pollInterval;
@@ -352,7 +359,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
         this.channelGuard = new RabbitMqConsumeChannelGuard(queue, log, consumerRecovery);
         this.closeTimeout = closeTimeout;
-        consumeChannel.addShutdownListener(this::onChannelShutdown);
+        this.channels = new RabbitMqConsumeChannel(consumeChannel, queue, log, prefetchCount, worker, channelGuard,
+                consumerRecovery, this::onChannelShutdown);
     }
 
     private static ScheduledExecutorService defaultPollScheduler(String queue) {
@@ -403,6 +411,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     private void start(Builder<E> builder, Set<RabbitMqDestination> destinations, RabbitMqBuildHolder<RabbitMqDomainEventSource<E>> holder) {
+        Channel consumeChannel = channels.channel();
         try {
             if (builder.declareTopology) {
                 consumeChannel.queueDeclare(queue, true, false, false, null);
@@ -420,6 +429,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         worker.discardOnShutdown(consumeChannel);
         channelGuard.installOn(consumeChannel);
         consumerRecovery.attachTo(builder.connection, consumeChannel);
+        channels.attachTo(builder.connection);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
                     + "channel, so after a connection close that amqp-client's default recovery-triggering condition "
@@ -460,9 +470,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         try {
             consumeLock.lock();
             try {
-                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped() || stopIfUnknownConsumer()) {
+                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
                     return;
                 }
+                retireIfUnknownConsumer();
+                Channel consumeChannel = channels.channel();
                 boolean readyForLiveDelivery = feed.isReadyForLiveDelivery();
                 if (readyForLiveDelivery) {
                     everReadyForLiveDelivery = true;
@@ -480,8 +492,13 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // Before anything here can throw, so a cancel that keeps failing never stops a held delivery's retries.
                 // Not while the channel is down, since its shutdown drops what it held. A delivery whose
                 // acknowledgement failed is held as UNCERTAIN, which the worker never tries again, whenever this runs.
+                // Also on a retired channel, since the worker handles every delivery it holds before the channel closes.
                 if (consumeChannel.isOpen()) {
                     worker.retryHeld();
+                }
+                if (channels.isRetired()) {
+                    reopenOnceDrained();
+                    return;
                 }
                 String tag = consumerTag.get();
                 if (!shouldConsume && tag != null) {
@@ -493,11 +510,19 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     consumerRecovery.cancelRetired(consumeChannel, () -> worker.consumerCancelled(consumeChannel));
                     if (shouldConsume && consumerTag.get() == null
                             && consumeChannel.isOpen() && worker.isDrained() && worker.isIdle()) {
-                        consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
+                        consumerRecovery.consume(() -> {
+                            String registered = consumeChannel.basicConsume(queue, false, newConsumer());
+                            channels.consumeAnswered();
+                            return registered;
+                        });
                     }
                 } catch (Throwable failed) {
                     if (RabbitMqConsumeChannelGuard.isChannelShutdown(failed)) {
                         throw failed;
+                    }
+                    if (failed instanceof ChannelContinuationTimeoutException) {
+                        retireAfterUnansweredCall(failed);
+                        return;
                     }
                     stopAfterFailedCall(failed);
                     return;
@@ -551,37 +576,54 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     // Under consumeLock. The client may have registered or removed the consumer of a basicConsume or basicCancel that
-    // timed out or failed, without saying so, and a call that failed after it was queued blocks every later call on the
-    // channel. Closing the channel ends that call, removes every consumer on it and puts back every delivery this source
-    // holds, so nothing is dropped and no second consumer is registered. No cancel first, since it would wait behind
-    // the failed call.
+    // timed out, without saying so, and a call that failed after it was queued blocks every later call on the channel.
+    // Closing the channel ends that call, removes every consumer on it and puts back every delivery this source holds,
+    // so no second consumer is registered. No cancel first, since it would wait behind the failed call.
+    private void retireAfterUnansweredCall(Throwable failure) {
+        log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
+                + "timeout, so this source can't tell whether its consumer is registered. This source closes its channel "
+                + "and opens a new one once it has handled what it holds, and RabbitMQ delivers again every delivery it "
+                + "had not acknowledged.", queue, failure);
+        channels.retire();
+        reopenOnceDrained();
+    }
+
+    // Under consumeLock. A consumer call that failed any other way, such as from a TrafficListener that throws, may
+    // fail again on a new channel, so this source stops. Closing the channel ends the call, removes every consumer on it
+    // and puts back every delivery this source holds. No cancel first, since it would wait behind the failed call.
     private void stopAfterFailedCall(Throwable failure) {
-        if (failure instanceof ChannelContinuationTimeoutException) {
-            log.error("The broker didn't answer a consumer registration or cancel on queue \"{}\" within the channel's RPC "
-                    + "timeout, so this source can't tell whether its consumer is registered. Stopping this source and "
-                    + "closing its channel, which puts every delivery this source had not acknowledged back on the queue.",
-                    queue, failure);
-        } else {
-            log.error("A consumer registration or cancel on queue \"{}\" failed, so this source can't tell whether its "
-                    + "consumer is registered. Stopping this source and closing its channel, which puts every delivery "
-                    + "this source had not acknowledged back on the queue.", queue, failure);
-        }
+        log.error("A consumer registration or cancel on queue \"{}\" failed, so this source can't tell whether its "
+                + "consumer is registered. Stopping this source and closing its channel, which puts every delivery "
+                + "this source had not acknowledged back on the queue.", queue, failure);
         consumerTag.set(null);
         stopPermanently();
     }
 
     // Under consumeLock. A delivery for a consumer the client has no record of, or a topology recovery that didn't
     // confirm the consumer, means the broker may hold a consumer this source can't cancel. Closing the channel removes it.
-    private boolean stopIfUnknownConsumer() {
+    private void retireIfUnknownConsumer() {
+        if (channels.isRetired()) {
+            return;
+        }
         String reason = channelGuard.stopReason();
         if (reason == null) {
-            return false;
+            return;
         }
-        log.error("Stopping the source on queue \"{}\" and closing its channel, since {}. Closing the channel puts every "
-                + "delivery this source had not acknowledged back on the queue.", queue, reason);
-        consumerTag.set(null);
-        stopPermanently();
-        return true;
+        log.error("The source on queue \"{}\" closes its channel and opens a new one once it has handled what it holds, "
+                + "since {}. RabbitMQ delivers again every delivery this source had not acknowledged.", queue, reason);
+        channels.retire();
+    }
+
+    // Under consumeLock. Once the worker has handled every delivery it holds, with every acknowledgement on the retired
+    // channel held back, closes that channel and opens a new one. The next poll registers a consumer on it.
+    private void reopenOnceDrained() {
+        if (channels.reopenOnceDrained(() -> permanentlyStopped) == RabbitMqConsumeChannel.Reopen.STOP) {
+            log.error("Stopping the source on queue \"{}\" and closing its channel, which puts every delivery this source "
+                    + "had not acknowledged back on the queue.", queue);
+            // A cancel would wait behind a call the broker never answered
+            consumerTag.set(null);
+            stopPermanently();
+        }
     }
 
     // Under consumeLock. The broker closes a channel after a channel error, such as 406 PRECONDITION_FAILED when a
@@ -606,20 +648,23 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     // RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived consumer_timeout and requeues its deliveries
-    // on a channel that stays open. The worker still handles what that consumer handed over, and the broker delivers
-    // those messages again, a duplicate at-least-once delivery allows.
+    // on a channel that stays open. The fence holds back every acknowledgement for that consumer's deliveries and
+    // retires the channel. The worker still handles what the consumer handed over, the poll closes the channel once it
+    // has, and the broker delivers those messages again, a duplicate at-least-once delivery allows.
     //
     // Runs on a thread of the pool the client calls every consumer on the connection from, so it never waits for
     // consumeLock, which the poll holds across a basicConsume or basicCancel. The client keeps its record of a consumer
-    // the broker cancelled, so the tag is retired for the poll's cancel to remove that record.
-    private void handleCancel(String cancelledConsumerTag) {
-        consumerRecovery.retireIfOwned(cancelledConsumerTag);
+    // the broker cancelled until the poll closes the channel.
+    private void handleCancel(String cancelledConsumerTag, RabbitMqConsumeChannel.Fence fence) {
+        consumerRecovery.retireIfOwned(cancelledConsumerTag, fence::raise);
     }
 
     // A new intake for every consumer. The callbacks run on the client's shared consumer thread, so they only hand the
     // delivery over.
     private Consumer newConsumer() {
-        return worker.intake(consumeChannel).consumer(this::handleDeliveryOrStop, this::handleCancel);
+        RabbitMqConsumeChannel.Fence fence = channels.newFence();
+        return worker.intake(channels.channel()).consumer(delivery -> handleDeliveryOrStop(delivery, fence),
+                cancelledConsumerTag -> handleCancel(cancelledConsumerTag, fence));
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,
@@ -639,12 +684,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // deliveries after it keep waiting until the shutdown of their channel drops them or a stop closes it. One whose
     // acknowledgement failed on a recovering connection is UNCERTAIN, since the broker has either taken it or sends it
     // again, and trying it again would run the projection a second time and could acknowledge the same tag twice.
-    private Settlement handleDeliveryOrStop(Delivery delivery) {
+    private Settlement handleDeliveryOrStop(Delivery delivery, RabbitMqConsumeChannel.Fence fence) {
         long deliveryTag = delivery.getEnvelope().getDeliveryTag();
         // Before the acknowledgement, and after the delivery arrived, see awaitConnectionDrop
         long dropsBeforeAcknowledging = connectionDrops.get();
         try {
-            return handleDelivery(delivery) ? Settlement.SETTLED : Settlement.HELD;
+            return handleDelivery(delivery, fence) ? Settlement.SETTLED : Settlement.HELD;
         } catch (Throwable e) {
             if (permanentlyStopped) {
                 boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
@@ -692,7 +737,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // The mapper gets a copy of the body for this attempt alone, so a mapper, a projection or a converter that changes
     // the bytes it was given can't change what a later attempt reads or what a park publishes. The original stays with
     // the delivery.
-    private boolean handleDelivery(Delivery delivery) {
+    private boolean handleDelivery(Delivery delivery, RabbitMqConsumeChannel.Fence fence) {
         long deliveryTag = delivery.getEnvelope().getDeliveryTag();
         CloudEvent cloudEvent;
         try {
@@ -706,7 +751,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
             log.debug("Failed to rebuild a CloudEvent from a message on queue \"{}\", delivery tag {}.", queue, deliveryTag, e);
-            return routeFailure(deliveryTag, delivery.getProperties(), delivery.getBody(), e);
+            return routeFailure(fence, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
         }
 
         RoutingOutcome outcome;
@@ -743,9 +788,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             // failure policy like any other projection failure. Any other Error stops this source instead, see
             // handleDeliveryOrStop.
             log.debug("The projection registered on queue \"{}\"'s feed failed for delivery tag {}.", queue, deliveryTag, e);
-            return routeFailure(deliveryTag, delivery.getProperties(), delivery.getBody(), e);
+            return routeFailure(fence, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
         }
-        return route(outcome, deliveryTag, delivery.getProperties(), delivery.getBody());
+        return route(outcome, fence, deliveryTag, delivery.getProperties(), delivery.getBody());
     }
 
     // Acts on one outcome and returns whether the delivery was settled, see RabbitMqSourceWorker.Attempt.
@@ -753,8 +798,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // broker behind it. A switch expression rather than a switch statement because javac only checks an expression for
     // exhaustiveness, so a statement here would compile clean with a disposition missing.
     boolean route(RoutingOutcome outcome, long deliveryTag, BasicProperties properties, byte[] body) {
+        return route(outcome, channels.newFence(), deliveryTag, properties, body);
+    }
+
+    private boolean route(RoutingOutcome outcome, RabbitMqConsumeChannel.Fence fence, long deliveryTag, BasicProperties properties, byte[] body) {
         return switch (outcome.disposition()) {
-            case ACKNOWLEDGE -> ackNow(deliveryTag);
+            case ACKNOWLEDGE -> ackNow(fence, deliveryTag);
             // DomainEventFeed#acceptOrDeferCloudEvent reports DEFERRED for this, not UNAVAILABLE, per its own javadoc,
             // and both share this disposition either way. The worker keeps the delivery unacknowledged at its head, with
             // every later one waiting behind it, and the next poll tries it again.
@@ -764,7 +813,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // this branch is what a later one would reach rather than a path a shipped feed takes.
                 log.debug("A message on queue \"{}\", delivery tag {}, could not be delivered. Routing it " +
                         "through the configured delivery failure policy.", queue, deliveryTag);
-                yield routeFailure(deliveryTag, properties, body, null);
+                yield routeFailure(fence, deliveryTag, properties, body, null);
             }
             case STOP -> {
                 // Same permanent stop UnreadableLiveFilterException and a permanently failed catch-up get, for a
@@ -784,26 +833,35 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // Under consumeLock, the lock reconcileConsumption also holds across its own blocking Channel calls, so two
     // threads never talk to consumeChannel at once. The listener runs after the lock is released. Returns whether the
     // acknowledgement was handed to the client, which close() fences on its deadline.
-    private boolean ackNow(long deliveryTag) {
-        if (!ackUnderLock(deliveryTag)) {
-            return false;
+    private boolean ackNow(RabbitMqConsumeChannel.Fence fence, long deliveryTag) {
+        Ack ack = ackUnderLock(fence, deliveryTag);
+        if (ack == Ack.SENT) {
+            listener.delivered();
         }
-        listener.delivered();
-        return true;
+        return ack != Ack.FENCED_BY_CLOSE;
     }
 
-    // Takes consumeLock. Returns whether the acknowledgement was handed to the client.
-    private boolean ackUnderLock(long deliveryTag) {
+    // Takes consumeLock. A fence that holds acknowledgements back settles the delivery with nothing sent, since the
+    // broker delivers it again.
+    private Ack ackUnderLock(RabbitMqConsumeChannel.Fence fence, long deliveryTag) {
         consumeLock.lock();
         try {
             if (closeDeadlinePassed()) {
-                return false;
+                return Ack.FENCED_BY_CLOSE;
             }
-            failureAction.ack(deliveryTag);
-            return true;
+            return channels.ack(fence, deliveryTag) ? Ack.SENT : Ack.HELD_BACK;
         } finally {
             consumeLock.unlock();
         }
+    }
+
+    private enum Ack {
+        // Handed to the client
+        SENT,
+        // Not sent, since this source no longer trusts the delivery's channel
+        HELD_BACK,
+        // Not sent, since close() has stopped waiting, and the delivery stays unsettled
+        FENCED_BY_CLOSE
     }
 
     // Routes a genuine failure (UnreadableLiveFilterException and a permanent catch-up refusal are both handled
@@ -815,8 +873,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // A park that fails settles nothing either.
     //
     // The listener hears of the failure first, then of the park or of the delivery kept for another try.
-    private boolean routeFailure(long deliveryTag, BasicProperties properties, byte[] body, @Nullable Throwable failure) {
+    private boolean routeFailure(RabbitMqConsumeChannel.Fence fence, long deliveryTag, BasicProperties properties, byte[] body,
+                                 @Nullable Throwable failure) {
         listener.failed(failure);
+        if (failureAction.policy() == DeliveryFailurePolicy.PARK && fence.holdsBackAcks()) {
+            // The original couldn't be acknowledged after the park, so the parking destination would get a copy for
+            // every delivery of it
+            log.debug("Not parking delivery tag {} on queue \"{}\", since this source no longer trusts the channel it "
+                    + "arrived on. RabbitMQ delivers it again.", deliveryTag, queue);
+            return true;
+        }
         boolean parked = failureAction.policy() == DeliveryFailurePolicy.PARK && !closeDeadlinePassed()
                 && failureAction.publishToParking(properties, body);
         if (!parked) {
@@ -825,8 +891,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             listener.retained();
             return false;
         }
-        if (!ackUnderLock(deliveryTag)) {
+        Ack ack = ackUnderLock(fence, deliveryTag);
+        if (ack == Ack.FENCED_BY_CLOSE) {
             return false;
+        }
+        if (ack == Ack.HELD_BACK) {
+            log.warn("Parked a copy of delivery tag {} on queue \"{}\", and didn't acknowledge the original, since this "
+                    + "source stopped trusting its channel meanwhile. RabbitMQ delivers it again.", deliveryTag, queue);
+            listener.parked();
+            return true;
         }
         log.warn("Parked a copy of delivery tag {} on queue \"{}\" and sent the acknowledgement for the original.",
                 deliveryTag, queue);
@@ -867,7 +940,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         String tag = consumerTag.getAndSet(null);
         if (tag != null) {
             try {
-                consumeChannel.basicCancel(tag);
+                channels.channel().basicCancel(tag);
             } catch (AlreadyClosedException e) {
                 // A closed channel has no consumer left at the broker
                 log.debug("Didn't cancel the consumer on queue \"{}\" while stopping permanently, since its channel is "
@@ -879,7 +952,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     private void closeChannelIgnoringFailure() {
-        channelGuard.closeChannel(consumeChannel);
+        channelGuard.closeChannel(channels.channel());
     }
 
     /**
@@ -904,7 +977,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
      * recovery is under way, and {@code true} again once it has reopened the channel.
      */
     public boolean isConnected() {
-        Connection connection = consumeChannel.getConnection();
+        Connection connection = channels.channel().getConnection();
         return connection != null && connection.isOpen();
     }
 
@@ -979,7 +1052,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         String tag = consumerTag.getAndSet(null);
         if (tag != null) {
             try {
-                consumeChannel.basicCancel(tag);
+                channels.channel().basicCancel(tag);
             } catch (IOException | RuntimeException ignored) {
                 // Best effort, the channel is about to be closed either way
             }
@@ -998,7 +1071,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
     private void closeChannelIgnoringIoFailure() {
         try {
-            consumeChannel.close();
+            channels.channel().close();
         } catch (IOException | ShutdownSignalException | TimeoutException ignored) {
             // Best effort, mirroring RabbitMqCloudEventSink#close's own channel teardown.
         }

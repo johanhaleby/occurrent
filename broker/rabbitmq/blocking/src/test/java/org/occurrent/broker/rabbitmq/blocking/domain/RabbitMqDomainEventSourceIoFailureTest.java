@@ -31,6 +31,7 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannel;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
@@ -302,9 +303,11 @@ class RabbitMqDomainEventSourceIoFailureTest {
     }
 
     private static void handleDeliveryOrStop(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
-        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class);
+        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class, RabbitMqConsumeChannel.Fence.class);
         method.setAccessible(true);
-        method.invoke(source, delivery());
+        Field channels = RabbitMqDomainEventSource.class.getDeclaredField("channels");
+        channels.setAccessible(true);
+        method.invoke(source, delivery(), ((RabbitMqConsumeChannel) channels.get(source)).newFence());
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

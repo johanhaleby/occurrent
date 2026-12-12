@@ -6041,30 +6041,52 @@ delivery too, and the source tries the park again on the next poll.
   queue counts toward the delivery limit.
 - **RabbitMQ 4.3 cancels the consumer instead, on a quorum queue.** The channel stays open, and the broker puts the
   consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The source still hands
-  the delivery it holds and every one waiting behind it to your handler, and registers a new consumer once it has none
-  left. The broker then delivers those messages again, so your handler can get one of them twice, which at-least-once
-  delivery allows, as in 0.34.0. RabbitMQ 4.3 doesn't apply `consumer_timeout` to classic queues.
-- **A consumer registration or cancel that fails or that the broker doesn't answer in time stops the source.** The
-  client waits for the broker's reply as long as the channel's RPC timeout, ten minutes unless
-  `ConnectionFactory#setChannelRpcTimeout` says otherwise. In 0.34.0 the source logged a `warn` line and called
-  `basicConsume` again on the next poll, so the queue could end up with two consumers of the same source. From 0.35.0
-  it logs at `error` and stops, and closing its channel puts every delivery it hadn't acknowledged back on the queue.
-  A call that fails for another reason than a closed channel, such as a `TrafficListener` of yours that throws, stops the source the same way. So does a delivery
-  to a consumer the client has no record of, which in 0.34.0 made the client shut down the connection and every other
-  source on it, and a recovery after which topology recovery didn't report the source's consumer registered again. A
-  `topologyRecoveryFilter` that leaves the source's consumer out therefore stops the source on every recovery. The
-  source stays stopped until the application builds it again.
+  the delivery it holds and every one waiting behind it to your handler, but sends no acknowledgement for any of them
+  on that channel. Once your handler has had them all, the source closes the channel, opens a new one and registers a
+  new consumer there. The broker then delivers those messages again, so your handler can get one of them twice, which
+  at-least-once delivery allows, as in 0.34.0. RabbitMQ 4.3 doesn't apply `consumer_timeout` to classic queues.
+- **A source that can't tell whether the broker has its consumer opens a new channel.** That happens in 3 cases:
+  - The broker doesn't answer a consumer registration or cancel within the channel's RPC timeout, ten minutes unless
+    `ConnectionFactory#setChannelRpcTimeout` says otherwise. In 0.34.0 the source logged a `warn` line and called
+    `basicConsume` again on the next poll, so the queue could end up with two consumers of the same source.
+  - The broker sends a delivery to a consumer the client has no record of. In 0.34.0 the client then shut down the
+    connection and every other source on it.
+  - Topology recovery didn't report the source's consumer registered again after a recovery. A
+    `topologyRecoveryFilter` that leaves the source's consumer out makes the source open a new channel after every
+    recovery.
+
+  From 0.35.0 the source logs at `error` and keeps handing your handler what it holds, with no acknowledgement on the
+  old channel. Once your handler has had all of it, the source closes that channel, which removes every consumer on
+  it, and registers a new consumer on a new channel. RabbitMQ delivers again every delivery the source hadn't
+  acknowledged, so your handler can get one of them twice.
+- **A stale broker cancel costs one more delivery.** When the connection drops while the client still holds a broker
+  cancel for the old channel, topology recovery registers the consumer again and the cancel runs after that. The
+  source can't tell it from a cancel of the recovered consumer, so it opens a new channel, and RabbitMQ delivers again
+  what the recovered consumer had handed over, up to the prefetch count. On a quorum queue each of those deliveries
+  counts toward the delivery limit, and a message past that limit is dead-lettered or dropped. Each extra delivery
+  takes one broker cancel that the client still held when the connection dropped. That bound comes from how the
+  client calls a consumer back, and no test checks it.
+- **A source stops for good only in a few cases.** It stops when the broker closes its channel for good, as RabbitMQ
+  4.2 does on `consumer_timeout`, and when it has opened a new channel 3 times in a row with no consumer registration
+  answered in between. It also stops when a registration or cancel fails for another reason than a closed channel or
+  a timeout, such as a `TrafficListener` of yours that throws, and when closing the old channel fails. Closing its
+  channel puts every delivery it hadn't acknowledged back on the queue, and the source stays stopped until the
+  application builds it again.
 - **A parked copy is persistent and never expires.** The source publishes it with `deliveryMode` 2 and without the
   original's `expiration`. Bind the parking destination to a durable queue with no message TTL or length limit, since
   a copy that queue drops is gone once the original is acknowledged.
 
-A source logs new lines at `warn`, and a search or an alert on the old text stops matching.
+A source logs new lines at `warn`, `error` and `info`, and a search or an alert on the old text stops matching.
 
 | Before | From 0.35.0 |
 |---|---|
 | `Redelivered delivery tag {} with requeue; nothing consumed it.` | `Delivery tag {} on queue "{}" failed. Keeping it unacknowledged, ahead of every delivery after it, and trying it again on the next poll.` |
 | `Failed to park a delivery nothing consumed. Redelivering it instead of losing it.` | `Failed to park a delivery nothing consumed to exchange "{}" routing key "{}".`, followed by the line above |
 | `Parked delivery tag {} to exchange "{}" routing key "{}" and acknowledged the original; nothing consumed it.` | `Parked a copy of delivery tag {} on queue "{}" and sent the acknowledgement for the original.` |
+| `Failed to reconcile consumption for queue "{}" against the subscription model's running state. Retrying on the next poll.`, at `warn`, for a `basicConsume` the broker didn't answer in time | `The broker didn't answer a consumer registration or cancel on queue "{}" within the channel's RPC timeout, so this source can't tell whether its consumer is registered. This source closes its channel and opens a new one once it has handled what it holds, and RabbitMQ delivers again every delivery it had not acknowledged.`, at `error` |
+| None, the client shut down the connection | `On queue "{}" the broker sent delivery {} to consumer "{}", which the client has no record of. The delivery stays unacknowledged, and this source closes its channel, which puts it back on the queue, and opens a new one.`, at `error`, and on the next poll `The source on queue "{}" closes its channel and opens a new one once it has handled what it holds, since {}. RabbitMQ delivers again every delivery this source had not acknowledged.`, at `error` |
+| None | `The source on queue "{}" closed its channel and consumes on a new one. RabbitMQ delivers again every delivery it had not acknowledged.`, at `info` |
+| None | `The source on queue "{}" has opened a new channel {} times in a row without a consumer registration being answered.`, at `error`, followed by `Stopping the source on queue "{}" and closing its channel, which puts every delivery this source had not acknowledged back on the queue.` |
 
 ### Code that calls `RabbitMqDeliveryFailureAction`
 

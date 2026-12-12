@@ -26,10 +26,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannel;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
@@ -257,10 +259,12 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
     }
 
     private static boolean handleDelivery(RabbitMqCloudEventSource source, Delivery delivery) throws Exception {
-        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", Delivery.class);
+        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", Delivery.class, RabbitMqConsumeChannel.Fence.class);
         method.setAccessible(true);
+        Field channels = RabbitMqCloudEventSource.class.getDeclaredField("channels");
+        channels.setAccessible(true);
         try {
-            return (boolean) method.invoke(source, delivery);
+            return (boolean) method.invoke(source, delivery, ((RabbitMqConsumeChannel) channels.get(source)).newFence());
         } catch (InvocationTargetException e) {
             if (e.getTargetException() instanceof Exception exception) {
                 throw exception;
