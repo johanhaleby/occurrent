@@ -856,7 +856,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             return Mono.defer(() -> {
                         DriverFind find = DriverFind.of(query, queryMapper, null);
                         MongoCollection<Document> collection = collection(collectionName, find);
-                        CountOptions options = new CountOptions().collation(find.collation());
+                        // The options the template's count sends, so a hint or a maximum time of the query options bounds the count too
+                        CountOptions options = find.countOptions();
                         return Mono.from(session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options));
                     })
                     .onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated);
@@ -953,12 +954,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 Filters.eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
                 Filters.gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
                 Filters.lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
-        // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes
+        // A session of the store's own, since the factory of a template from withSession reads in the caller's session and sees its uncommitted writes.
+        // A hook that moves the event collection is a configuration fault, not an append that failed to commit, so it isn't turned into false.
         return Mono.defer(() -> onDatabaseInSessionOfItsOwn(database -> Mono.from(boundedWhenUnlimited(database.collection(eventStoreCollectionName))
                         .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                         .find(requireNonNull(database.session), filter).projection(Projections.include(ID)).limit(1).first())))
                 .hasElement()
-                .onErrorResume(e -> {
+                .onErrorResume(e -> !(e instanceof NotTheStoresCollection), e -> {
                     LOGGER.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
                     return Mono.just(false);
                 });
@@ -1847,7 +1849,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
 
         if (dcbEnabled && !eventStoreCapabilities.contains(STREAM)) {
-            chain = chain.then(warnOnPositionedStreamEventsWithoutDcbTagsIndex(eventStoreCollectionName, mongoTemplate));
+            chain = chain.then(warnOnPositionedStreamEventsWithoutDcbTagsIndex(eventStoreCollectionName));
         }
 
         // Damage check first. The unpositioned check errors when requireBackfilledPosition is set, and an event
@@ -1870,10 +1872,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return chain;
     }
 
-    // Runs after the (dcbTags, position) index exists, since the lookup is hinted on it. A failed check only logs.
+    // Runs after the (dcbTags, position) index exists, since the lookup is hinted on it. A failed check only logs, and
+    // the collection is taken before the check, so a hook that moves the event collection fails startup.
     // The indexes are listed only when a stream event exists, so a collection without one needs no listIndexes privilege.
-    private static Mono<Void> warnOnPositionedStreamEventsWithoutDcbTagsIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
-        return mongoTemplate.getCollection(eventStoreCollectionName)
+    private Mono<Void> warnOnPositionedStreamEventsWithoutDcbTagsIndex(String eventStoreCollectionName) {
+        return startup.apply(eventStoreCollectionName)
                 .flatMap(collection -> Mono.from(collection.find(DcbTagsIndexCheck.positionedStreamEvent())
                                 .hint(DcbTagsIndexCheck.hint())
                                 .min(DcbTagsIndexCheck.min())
@@ -1882,13 +1885,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                 .projection(Projections.include(ID))
                                 .first())
                         .flatMap(positionedStreamEvent -> Flux.from(collection.listIndexes()).collectList())
-                        .flatMap(indexes -> Mono.justOrEmpty(DcbTagsIndexCheck.warningFor(eventStoreCollectionName, indexes))))
+                        .flatMap(indexes -> Mono.justOrEmpty(DcbTagsIndexCheck.warningFor(eventStoreCollectionName, indexes)))
+                        .onErrorResume(RuntimeException.class, e -> {
+                            LOGGER.warn(DcbTagsIndexCheck.checkFailedMessage(eventStoreCollectionName), e);
+                            return Mono.empty();
+                        }))
                 .doOnNext(LOGGER::warn)
-                .then()
-                .onErrorResume(RuntimeException.class, e -> {
-                    LOGGER.warn(DcbTagsIndexCheck.checkFailedMessage(eventStoreCollectionName), e);
-                    return Mono.empty();
-                });
+                .then();
     }
 
     // Startup guard: when this store writes position but the event collection already has events without one, those

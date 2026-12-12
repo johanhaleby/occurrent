@@ -29,6 +29,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
@@ -178,6 +179,18 @@ class SpringMongoEventStoreDcbPreparedNamespaceTest {
     @Test
     void leaves_the_head_and_the_position_counter_as_they_were_when_an_append_is_refused_because_the_template_redirects_only_the_markers_to_another_database() {
         assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(DcbMarkerModel.checkpointCollectionName(EVENTS));
+    }
+
+    @Test
+    void refuses_to_confirm_an_append_when_the_template_has_started_to_redirect_the_event_collection_to_another_database() {
+        DcbAppendResult appended = store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT)));
+        assertThat(store.isConfirmed(appended)).as("The control of the check below: the append is confirmed before the template redirects the event collection").isTrue();
+        template.redirect(Set.of(EVENTS));
+
+        assertThatThrownBy(() -> store.isConfirmed(appended))
+                .as("Confirmation of an append over a template that moves the event collection to another database")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(".prepareCollection returns");
     }
 
     private void assertARefusedAppendLeavesTheHeadAndTheCounterAsTheyWere(String redirectedCollection) {

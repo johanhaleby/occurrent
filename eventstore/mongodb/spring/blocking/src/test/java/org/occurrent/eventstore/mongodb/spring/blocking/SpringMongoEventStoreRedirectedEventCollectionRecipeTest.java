@@ -17,6 +17,7 @@ package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -55,6 +56,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -101,6 +104,7 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
             database.getCollection(eventCollection).drop();
             database.getCollection(DcbMarkerModel.positionCollectionName(eventCollection)).drop();
             database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollection)).drop();
+            database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollection) + "_precreated").drop();
         }
 
         newStore(NEW_NAME, false).append(List.of(
@@ -246,6 +250,126 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
         assertThat(snapshot()).as("Counter and marker collections after the second run").isEqualTo(afterOne);
     }
 
+    @Test
+    void the_script_refuses_and_changes_nothing_when_it_is_connected_to_a_node_that_is_not_the_primary() {
+        Map<String, List<Document>> before = snapshot();
+        ExecResult result;
+        try {
+            stepTheNodeDownFor(10);
+            result = runScript(scriptOfTheGuide());
+        } finally {
+            waitUntilTheNodeIsWritablePrimary();
+        }
+
+        assertThat(result.getExitCode()).as("Exit code of the script run against a node that stepped down, output: %s %s", result.getStdout(), result.getStderr()).isNotZero();
+        assertThat(result.getStdout() + result.getStderr()).as("Output of the script run against a node that stepped down").contains("not the primary");
+        assertThat(snapshot()).as("Counter and marker collections of both names after the script ran against a node that stepped down").isEqualTo(before);
+    }
+
+    @Test
+    void the_script_refuses_and_changes_nothing_when_a_writer_is_still_appending_events() {
+        Map<String, List<Document>> before = snapshot();
+        AtomicBoolean writing = new AtomicBoolean(true);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                for (long position = 100; writing.get(); position++) {
+                    database.getCollection(NEW_NAME).insertOne(new Document("id", "w" + position).append("streamid", "w" + position).append("streamversion", 1L).append("position", position));
+                    Thread.sleep(200);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                writerFailure.set(e);
+            }
+        });
+        ExecResult result;
+        writer.start();
+        try {
+            result = runScript(scriptOfTheGuide());
+        } finally {
+            writing.set(false);
+            joinWriter(writer);
+        }
+
+        assertThat(writerFailure.get()).as("Failure of the writer that appended events while the script ran").isNull();
+        assertThat(result.getExitCode()).as("Exit code of the script run while a writer appended events, output: %s %s", result.getStdout(), result.getStderr()).isNotZero();
+        assertThat(result.getStdout() + result.getStderr()).as("Output of the script run while a writer appended events").contains("a writer is still running");
+        assertThat(snapshot()).as("Counter and marker collections of both names after the script met a writer").isEqualTo(before);
+    }
+
+    @Test
+    void the_script_keeps_a_higher_counter_and_every_marker_through_a_second_run_after_a_partial_write_to_the_destination() {
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).insertOne(counter(7L));
+        database.createCollection(DcbMarkerModel.checkpointCollectionName(NEW_NAME));
+        String script = scriptOfTheGuide();
+        ExecResult first = runScript(script);
+        database.getCollection(DcbMarkerModel.checkpointCollectionName(NEW_NAME)).insertOne(marker("tag:account:a2", 1L, 1L));
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).updateOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID),
+                new Document("$set", new Document(DcbMarkerModel.COUNTER_POSITION, 9L)));
+
+        ExecResult second = runScript(script);
+
+        assertThat(first.getExitCode()).as("Exit code of the first run, output: %s %s", first.getStdout(), first.getStderr()).isZero();
+        assertThat(second.getExitCode()).as("Exit code of the second run, output: %s %s", second.getStdout(), second.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(NEW_NAME))).as("Counter documents under the new name after the second run").containsExactly(counter(9L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name after the second run")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("tag:account:a2", 1L, 1L), marker("type:" + DEPOSITED, 3L, 3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(OLD_NAME))).as("Marker documents left under the old name").isEmpty();
+    }
+
+    @Test
+    void the_script_moves_an_empty_precreated_markers_destination_aside_instead_of_dropping_it_and_moves_the_markers_to_the_new_name() {
+        database.createCollection(DcbMarkerModel.checkpointCollectionName(NEW_NAME));
+
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        String aside = DcbMarkerModel.checkpointCollectionName(NEW_NAME) + "_precreated";
+        assertThat(database.listCollectionNames()).as("Collections after the script moved the empty destination aside").contains(aside);
+        assertThat(documentsOf(aside)).as("Documents of the collection the empty destination moved to").isEmpty();
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(OLD_NAME))).as("Marker documents left under the old name").isEmpty();
+    }
+
+    private void stepTheNodeDownFor(int seconds) {
+        try {
+            client.getDatabase("admin").runCommand(new Document("replSetStepDown", seconds).append("force", true));
+        } catch (MongoException e) {
+            // The node closes its connections when it steps down, so the answer may never arrive
+        }
+    }
+
+    private void waitUntilTheNodeIsWritablePrimary() {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(90);
+        while (System.nanoTime() < deadline) {
+            try {
+                if (client.getDatabase("admin").runCommand(new Document("hello", 1)).getBoolean("isWritablePrimary", false)) {
+                    return;
+                }
+            } catch (MongoException e) {
+                // Not reachable yet
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+        throw new IllegalStateException("The node did not become the writable primary again within 90 seconds");
+    }
+
+    private static void joinWriter(Thread writer) {
+        try {
+            writer.join(5000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
     private String scriptOfTheGuide() {
         return mongoshScriptIn(guide());
     }
@@ -283,7 +407,7 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
             if (block == null && line.strip().startsWith("```")) {
                 block = new ArrayList<>();
             } else if (block != null && line.strip().equals("```")) {
-                if (block.stream().anyMatch(l -> l.contains("const sizeOf"))) {
+                if (block.stream().anyMatch(l -> l.contains("const markers = {"))) {
                     scripts.add(String.join("\n", block));
                 }
                 block = null;
@@ -291,7 +415,7 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
                 block.add(line.replaceFirst("^ {0,3}", ""));
             }
         }
-        assertThat(scripts).as("Fenced blocks of the guide that define sizeOf").hasSize(1);
+        assertThat(scripts).as("Fenced blocks of the guide that define the markers collection names").hasSize(1);
         return scripts.get(0);
     }
 

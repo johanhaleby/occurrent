@@ -232,6 +232,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
         this.deployment = dcbEnabled ? MongoDeployment.detect(mongoTemplate::executeCommand) : MongoDeployment.OTHER;
         initializeEventStore(eventStoreCollectionName, dcbPositionCollectionName, dcbCheckpointCollectionName, eventStoreCapabilities, streamPositionEnabled, mongoTemplate);
+        // After the indexes exist, since the probe is hinted on one, and on the store's own collection like the checks below
+        if (dcbEnabled && !eventStoreCapabilities.contains(STREAM)) {
+            warnOnPositionedStreamEventsWithoutDcbTagsIndex(startup.apply(eventStoreCollectionName), eventStoreCollectionName);
+        }
         // Before the unpositioned check, which throws when requireBackfilledPosition is set. An event whose
         // position updateEvent dropped has no position field either, so that check would fail startup
         // naming the position backfill, and backfilling such an event assigns a wrong position for good.
@@ -712,6 +716,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             return boundedWhenUnlimited(new OneDatabase(mongoTemplate.getMongoDatabaseFactory().withSession(session).getMongoDatabase(), session).collection(eventStoreCollectionName))
                     .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(session, filter).projection(Projections.include(ID)).limit(1).first() != null;
+        } catch (NotTheStoresCollection e) {
+            // A hook that moves the event collection is a configuration fault, not an append that failed to commit
+            throw e;
         } catch (RuntimeException e) {
             log.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
             return false;
@@ -1533,7 +1540,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         long count(Query query, String collectionName) {
             DriverFind find = DriverFind.of(query, queryMapper, null);
             MongoCollection<Document> collection = collection(collectionName, find);
-            CountOptions options = new CountOptions().collation(find.collation());
+            // The options the template's count sends, so a hint or a maximum time of the query options bounds the count too
+            CountOptions options = find.countOptions();
             try {
                 return session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options);
             } catch (RuntimeException e) {
@@ -1937,16 +1945,14 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (positionWritten) {
             eventStoreCollection.createIndex(Indexes.ascending(OccurrentCloudEventExtension.POSITION), new IndexOptions().unique(true).sparse(true));
         }
-        if (dcbEnabled && !eventStoreCapabilities.contains(STREAM)) {
-            warnOnPositionedStreamEventsWithoutDcbTagsIndex(eventStoreCollection, eventStoreCollectionName);
-        }
 
         // SessionSynchronization must be ALWAYS for TransactionTemplate to work with MongoTemplate. See
         // https://docs.spring.io/spring-data/mongodb/docs/current/reference/html/#mongo.transactions.transaction-template
         mongoTemplate.setSessionSynchronization(ALWAYS);
     }
 
-    // Runs after the (dcbTags, position) index exists, since the lookup is hinted on it. A failed check only logs.
+    // Runs after the (dcbTags, position) index exists, since the lookup is hinted on it. A failed check only logs, and
+    // the collection is taken before the check, so a hook that moves the event collection fails startup.
     // The indexes are listed only when a stream event exists, so a collection without one needs no listIndexes privilege.
     private static void warnOnPositionedStreamEventsWithoutDcbTagsIndex(MongoCollection<Document> eventStoreCollection, String eventStoreCollectionName) {
         try {

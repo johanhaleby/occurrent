@@ -19,6 +19,7 @@ package org.occurrent.mongodb.spring.filterqueryconversion.internal;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.CountOptions;
 import org.bson.Document;
 import org.jspecify.annotations.Nullable;
 import org.springframework.data.mongodb.MongoExpression;
@@ -29,6 +30,8 @@ import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.util.BsonUtils;
 import org.springframework.util.StringUtils;
+
+import java.util.concurrent.TimeUnit;
 
 /**
  * What a Spring Data template sends for a find of raw documents with a {@link Query}, for a caller that runs the find on a
@@ -105,6 +108,32 @@ public record DriverFind(Document filter, Document projection, Document sort, lo
                 partial,
                 query.hasReadConcern() ? query.getReadConcern() : null,
                 query.hasReadPreference() ? query.getReadPreference() : templateReadPreference);
+    }
+
+    /**
+     * The options a template's {@code count} sends for the query, which are the collation, limit, skip, the maximum time, the comment and the
+     * index hint, each only when the query sets it. The cursor settings of a find have no meaning for a count.
+     */
+    public CountOptions countOptions() {
+        CountOptions options = new CountOptions().collation(collation);
+        if (limit > 0) {
+            options.limit(limit);
+        }
+        if (skip > 0) {
+            options.skip((int) skip);
+        }
+        if (maxTimeMillis != null && maxTimeMillis > 0) {
+            options.maxTime(maxTimeMillis, TimeUnit.MILLISECONDS);
+        }
+        if (comment != null) {
+            options.comment(comment);
+        }
+        if (hint != null) {
+            options.hint(hint);
+        } else if (hintName != null) {
+            options.hintString(hintName);
+        }
+        return options;
     }
 
     // Each computed field written as its aggregation expression, as the template sends the projection of a find for Document

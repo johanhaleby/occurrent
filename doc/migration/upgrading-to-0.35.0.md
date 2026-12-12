@@ -6022,8 +6022,9 @@ token names the database the factory answered and the event collection the store
 ran on another collection could accept a token read somewhere else. In 0.34.0 every DCB command went through the
 template, so such an override moved them all.
 
-A read, `exists` or `count` throws even when it would have matched no events. `isConfirmed` doesn't throw, and returns
-`false` instead. The stream `exists(..)` and `count(..)` methods, `currentPosition`, `readInPositionOrder` and the events
+A read, `exists` or `count` throws even when it would have matched no events. So does `isConfirmed`, since a moved event
+collection is a configuration fault and not an append that failed to commit. Any other failure of `isConfirmed` returns
+`false`. The stream `exists(..)` and `count(..)` methods, `currentPosition`, `readInPositionOrder` and the events
 of a stream write return no consistency token, and still run through the template on the collection the override
 returns. `readInPositionOrder` inside a
 transaction reads the counter in a session of its own and throws too, and so does the position reservation of a
@@ -6064,41 +6065,84 @@ and the markers to the names derived from the new event collection name before t
 2. Find the counter and the markers. They are the collections your override returned for `<oldName>_position` and
    `<oldName>_dcb_checkpoints`, which is those names in the database of your 0.34.0 factory when the override left
    them alone.
-3. Run this script in `mongosh`, connected to the database the new factory answers. Change the four names to yours. It
-   moves nothing until it has counted the documents in all four collections, and it never replaces a collection that
-   holds documents.
+3. Run this script in `mongosh`, connected to the primary of the replica set and to the database the new factory
+   answers. Change the five names to yours. It stops before it changes anything unless it's connected to the primary and
+   the events, the counters and the new markers stay the same for 2 seconds. It never drops a collection.
 
    ```javascript
-   const sizeOf = name => db.getCollectionInfos({ name }).length === 0 ? 0 : db.getCollection(name).countDocuments({})
+   const events = "orders_v2"
    const counter = { from: "orders_position", to: "orders_v2_position" }
    const markers = { from: "orders_dcb_checkpoints", to: "orders_v2_dcb_checkpoints" }
 
-   printjson([counter, markers].map(c => ({ ...c, fromDocuments: sizeOf(c.from), toDocuments: sizeOf(c.to) })))
+   const hello = db.hello()
+   if (hello.isWritablePrimary !== true || hello.setName === undefined) {
+     throw new Error("This is not the primary of a replica set. Connect to the primary. Nothing was changed.")
+   }
+   db.getMongo().setReadPref("primary")
 
-   if (sizeOf(markers.from) > 0 && sizeOf(markers.to) > 0) {
+   // Every read goes to the primary at read concern linearizable, so no answer comes from a copy that lags behind
+   const read = query => db.runCommand({
+     ...query, limit: 1, singleBatch: true, readConcern: { level: "linearizable" }, maxTimeMS: 30000
+   }).cursor.firstBatch[0] ?? null
+   const firstDocument = (name, filter = {}) => read({ find: name, filter })
+   // With dropTarget false the server refuses a rename onto a collection that exists
+   const rename = (from, to) => db.adminCommand({
+     renameCollection: db.getName() + "." + from, to: db.getName() + "." + to, dropTarget: false, writeConcern: { w: "majority" }
+   })
+   const refusedAsOccupied = e => e.codeName === "NamespaceExists"
+
+   const written = () => JSON.stringify([
+     read({ find: events, filter: {}, sort: { position: -1 }, projection: { position: 1 } }),
+     firstDocument(counter.from), firstDocument(counter.to), firstDocument(markers.to)
+   ])
+   const before = written()
+   sleep(2000)
+   if (written() !== before) {
+     throw new Error("The events, a counter or the markers changed while the script waited, so a writer is still running. Nothing was changed.")
+   }
+
+   const counterToMove = firstDocument(counter.from, { _id: "dcb" })
+   const markersToMove = firstDocument(markers.from) !== null
+   if (markersToMove && firstDocument(markers.to) !== null) {
      throw new Error(markers.to + " already holds markers. Nothing was changed.")
    }
 
-   const counterToMove = db.getCollection(counter.from).findOne({ _id: "dcb" })
    if (counterToMove !== null) {
-     if (sizeOf(counter.to) > 0) {
-       db.getCollection(counter.to).updateOne({ _id: "dcb" }, { $max: { position: counterToMove.position } })
-     } else {
-       db.getCollection(counter.from).renameCollection(counter.to, true)
+     try {
+       rename(counter.from, counter.to)
+     } catch (e) {
+       if (!refusedAsOccupied(e)) throw e
+       db.getCollection(counter.to).updateOne({ _id: "dcb" }, { $max: { position: counterToMove.position } }, { upsert: true, writeConcern: { w: "majority" } })
      }
    }
 
-   if (sizeOf(markers.from) > 0) {
-     db.getCollection(markers.from).renameCollection(markers.to, true)
+   if (markersToMove) {
+     try {
+       rename(markers.from, markers.to)
+     } catch (e) {
+       if (!refusedAsOccupied(e)) throw e
+       // The destination exists and held no marker, so it moves aside instead of being dropped
+       const aside = markers.to + "_precreated"
+       rename(markers.to, aside)
+       if (firstDocument(aside) !== null) {
+         rename(aside, markers.to)
+         throw new Error(markers.to + " gained markers while the script ran. Stop every writer and run the script again.")
+       }
+       rename(markers.from, markers.to)
+     }
    }
    ```
 
-   The `true` in `renameCollection` drops the destination, and the script only passes it for a destination that has no
-   documents. A 0.35.0 store that only started under the new name has created both destinations empty, and an empty
-   collection is all it replaces.
+   The script reads from the primary at read concern `linearizable`, so no answer comes from a copy that lags behind.
+   It renames with `dropTarget` false, so the server refuses a rename onto a collection that exists. The counter is only
+   ever raised with `$max`. That means no step deletes a document, even when a read turns out to be wrong.
 
-   Run the script again if it's interrupted, at any point. A collection that has already moved has no documents under
-   its old name, so the script skips it. The two moves are separate, so an interruption between them can end with the
+   The 2 second check sees a writer that writes within those 2 seconds, and not one that is idle, so stop the writers
+   before you run it.
+
+   Run the script again if it's interrupted, at any point. A collection that has been renamed no longer exists under its
+   old name, so the script skips it. A counter that was merged with `$max` stays under the old name, and the next run
+   merges it again to the same value. The two moves are separate, so an interruption between them can end with the
    counter moved and the markers not, and the next run moves the markers.
 
 4. Check that the counter is at least the highest position of the stored events. The first query returns the event
@@ -6117,13 +6161,15 @@ events, copy them into the events' database first.
 
 ### When a destination already holds documents
 
-A 0.35.0 writer that tried to append under the new name before you ran the script may have written to a destination.
-The script handles the two collections differently.
+A 0.35.0 store that started or tried to append under the new name before you ran the script may have created or
+written to a destination. The script handles each case differently.
 
 | Destination | What it holds | What the script does |
 | --- | --- | --- |
-| Counter | A document from an append that reserved positions under the new name and failed on the unique position index, because the stored events already use those positions. | Raises the destination counter to the position of the old counter. It never lowers it, and it keeps the old counter as it is. The positions the failed append reserved stay unused, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md) permits. |
-| Markers | Markers a 0.35.0 writer wrote under the new name. | Throws and changes nothing. Both collections hold markers that a token can depend on, so neither is dropped and the script doesn't merge them. Leave both as they are and open an issue on the Occurrent repository with the script's output. |
+| Counter, no document | The empty collection a 0.35.0 store creates when it starts. | Writes the old counter into it with `$max`. The old counter stays where it is. |
+| Counter with a document | A document from an append that reserved positions under the new name and failed on the unique position index, because the stored events already use those positions. | Raises the destination counter to the position of the old counter with `$max`. It never lowers it, and it keeps the old counter as it is. The positions the failed append reserved stay unused, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md) permits. |
+| Markers, no document | The empty collection a 0.35.0 store creates when it starts. | Renames it to `<new markers name>_precreated`, then renames the old markers to the new name. The empty collection under the other name is yours to drop. When it already exists from an earlier run, the server refuses the rename. Check that it's empty, drop it and run the script again. |
+| Markers with a document | Markers a 0.35.0 writer wrote under the new name. | Throws and changes nothing. Both collections hold markers that a token can depend on, so neither is dropped and the script doesn't merge them. Leave both as they are and open an issue on the Occurrent repository with the script's output. |
 
 ## A second push registration on a feed a parent context holds fails at startup
 
