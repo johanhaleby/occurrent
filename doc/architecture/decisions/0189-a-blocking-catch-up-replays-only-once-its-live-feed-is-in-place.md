@@ -208,7 +208,12 @@ build, as ADR 191 decides.
   `acceptOrDefer(..)` the replay waits on a virtual thread of its own.
 * A `goLive()` on a `CatchupProjectionFeed` whose catch-up waits for the fence waits too, as it waits for a replay.
 * A catch-up that a stop ends before the feed is live records `NotStarted` in `PushCatchupStatus` for a `@Projection` on
-  a `DomainEventFeed`, where 0.34.0 recorded `Live`.
+  a `DomainEventFeed`, where 0.34.0 recorded `Live`. `PushCatchupStatus` reports `Live` whenever that feed is live and
+  the starter hasn't withdrawn the registration, so a `catchUp(id)` or `goLive(id)` the application makes after the
+  stop shows as `Live` once it takes the feed live.
+* A `stopCatchUp()` ends a `DomainEventFeed.goLive(id)` that waits behind another catch-up or delivers the held events,
+  also on a projection the application registered itself, and the call then doesn't take the feed live. 0.34.0 took
+  the feed live through the stop on such a projection.
 * `DomainEventFeed.goLive` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history,
   so a source built after them still misses what was published before its bind. Their javadoc says so.
 * The reactor catch-up has the same build order and no fence. That, and a restart that adds a binding behind a written

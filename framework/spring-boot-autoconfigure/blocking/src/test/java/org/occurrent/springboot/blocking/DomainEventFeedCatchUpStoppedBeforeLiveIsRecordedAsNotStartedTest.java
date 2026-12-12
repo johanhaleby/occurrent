@@ -33,6 +33,7 @@ import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.blocking.DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest.TestEvent;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus.Live;
 import org.occurrent.springboot.common.PushCatchupStatus.NotStarted;
 import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -89,6 +90,39 @@ class DomainEventFeedCatchUpStoppedBeforeLiveIsRecordedAsNotStartedTest {
                             () -> assertThat(reader.firstEventRead).as("the first event of the history read").isTrue(),
                             () -> assertThat(feed.isReadyForLiveDelivery()).as("feed ready for live delivery").isFalse(),
                             () -> assertThat(status.of(ID)).as("status of a projection whose catch-up a stop ended").isEqualTo(new NotStarted(ID)));
+                });
+    }
+
+    @Test
+    void a_catch_up_the_application_makes_after_the_stopped_one_takes_the_feed_live_and_is_reported_as_live() {
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, PushCatchupStatusImpl::new)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withUserConfiguration(CatchingUpConfiguration.class)
+                .run(context -> {
+                    // Given the starter's catch-up stopped before the feed was live
+                    assertThat(context).hasNotFailed();
+                    DomainEventFeed<?> feed = context.getBean(DomainEventFeed.class);
+                    ManualStartPushSources sources = context.getBean(ManualStartPushSources.class);
+                    PushCatchupStatusImpl status = context.getBean(PushCatchupStatusImpl.class);
+                    StoppingReader reader = context.getBean(StoppingReader.class);
+                    reader.onFirstEventRead.set(feed::stopCatchUp);
+                    feed.liveFeedReady();
+                    sources.start(ID);
+                    assertThat(status.of(ID)).as("status before the application catches up").isEqualTo(new NotStarted(ID));
+                    reader.onFirstEventRead.set(() -> {
+                    });
+
+                    // When the application catches the feed up outside any fold
+                    feed.catchUp(ID);
+
+                    // Then
+                    assertAll(
+                            () -> assertThat(feed.isReadyForLiveDelivery()).as("feed ready for live delivery").isTrue(),
+                            () -> assertThat(status.of(ID)).as("status of a projection the application took live").isEqualTo(new Live(ID)),
+                            () -> assertThat(status.isCaughtUp(ID)).as("projection caught up").isTrue());
                 });
     }
 

@@ -556,12 +556,10 @@ public final class DomainEventFeed<E> {
             }
         }
 
-        // A go-live the Spring Boot starter can withdraw is stopped the way its catch-up is. A direct call on a
-        // registration the application made goes live through a stop, as in 0.34.0
+        // Stopped the way a catch-up is, whoever made the registration, so a stop ends a call that waits behind another
+        // replay or drain
         private void goLive() {
-            if (key == null) {
-                catchupFeed.goLive();
-            } else if (catchupFeed.goLive(this::stillWanted)) {
+            if (catchupFeed.goLive(this::stillWanted) && key != null) {
                 CatchUpWanted.completed(key);
             }
         }
@@ -664,6 +662,11 @@ public final class DomainEventFeed<E> {
      * waited. An interrupt ends the wait early and stays on the thread. During a replay, a call the view hands to
      * another thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
+     * A {@link #stopCatchUp()} called after the call and before the projection goes live ends the call, also while it
+     * waits for another catch-up or delivers the events this feed held, and the call doesn't take the projection live.
+     * The events it had not delivered are handled as {@link CatchupProjectionFeed#stopCatchUp()} describes for a feed
+     * that had not gone live.
+     * <p>
      * A call made from code any feed is running, this feed or another, returns at once, and the projection goes live
      * later. So {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return
      * {@link RoutingOutcome#DEFERRED} right after it, and {@link #isReadyForLiveDelivery()} answers whether it has gone
@@ -672,11 +675,7 @@ public final class DomainEventFeed<E> {
      * <p>
      * When the Spring Boot starter closes the context that registered a {@code @Projection} on this feed, it withdraws
      * that registration, and a call made after that returns at once without delivering anything, the way
-     * {@link #catchUpAll()} does. A {@link #stopCatchUp()} called after a call on such a registration and before the
-     * projection goes live keeps the call from taking it live, also while it delivers the events this feed held, and
-     * the events it had not delivered are handled as {@link CatchupProjectionFeed#stopCatchUp()} describes for a feed
-     * that had not gone live. A projection you registered yourself is never withdrawn, and a stop doesn't keep a call
-     * made outside the code of every feed from taking it live.
+     * {@link #catchUpAll()} does. A projection you registered yourself is never withdrawn.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */

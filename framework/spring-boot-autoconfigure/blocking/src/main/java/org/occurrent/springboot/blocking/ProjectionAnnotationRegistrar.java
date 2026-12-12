@@ -277,6 +277,15 @@ class ProjectionAnnotationRegistrar {
                 domainFeedRegistrations.remove(key);
             }
         }
+        // Live whichever call took the feed live, the application's included, until close() withdraws the key
+        try {
+            withPushCatchupStatus(status -> status.followFeed(id, () -> CatchUpWanted.stillWanted(key) && feed.isReadyForLiveDelivery()));
+        } catch (IllegalStateException contextClosed) {
+            // A context closed since the check above has withdrawn the key, so there is nothing to follow
+            if (CatchUpWanted.stillWanted(key)) {
+                throw contextClosed;
+            }
+        }
         return key;
     }
 
@@ -570,7 +579,8 @@ class ProjectionAnnotationRegistrar {
     // can be live without that, since the application can take it live before the registration is withdrawn, and then a
     // stop or the withdrawal refuses this replay and it stays live. A stop ends a catch-up without an error before
     // it goes live, and so does a call from handover code, which only asks for one. A stopped replay on a feed that
-    // isn't live records NotStarted, since nothing replays it again until something starts it. A call that only asked
+    // isn't live records NotStarted, since nothing replays it again until something starts it, and the status reports
+    // Live once a later call takes the feed live, see registeredForActivation. A call that only asked
     // leaves CatchingUp, since the catch-up it asked for still runs
     private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Object registration, Runnable replay) {
         return () -> {

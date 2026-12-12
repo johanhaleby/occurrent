@@ -31,8 +31,8 @@ import java.util.function.BooleanSupplier;
  * projection and saga.
  * <p>
  * This type is {@code public} only so that the annotation registrars, which live in the two starter packages, can
- * construct it and call {@link #register}, {@link #recordCatchingUp}, {@link #recordLive}, {@link #recordNotStarted}
- * and {@link #recordFailure}.
+ * construct it and call {@link #register}, {@link #followFeed}, {@link #recordCatchingUp}, {@link #recordLive},
+ * {@link #recordNotStarted} and {@link #recordFailure}.
  * It is not a user-facing API: an application injects {@link PushCatchupStatus}, whose read-only surface is the whole
  * point, the same split {@code SagaInstancesRegistryImpl} uses for {@code SagaInstancesRegistry}.
  */
@@ -46,6 +46,8 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     // Ids whose state has to be recorded instead: a failure, which no model reports, and the DomainEventFeed path,
     // which has no model to ask.
     private final Map<String, CatchupStatus> recorded = new LinkedHashMap<>();
+    // Ids on a DomainEventFeed, which can say whether it is live but not whether it replays
+    private final Map<String, BooleanSupplier> feedLive = new LinkedHashMap<>();
 
     /**
      * Track {@code id} by asking the model it runs on where it is. Public only because the annotation processors that
@@ -85,6 +87,23 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     }
 
     private record Liveness(BooleanSupplier catchingUp, BooleanSupplier running) {
+    }
+
+    /**
+     * Report {@code id} as {@link Live} whenever {@code live} answers {@code true}, whatever is recorded for it. Use it
+     * for a feed that can be asked whether it is live but not whether it replays, so a catch-up or go-live the
+     * application runs on that feed after a recorded stop or failure is reported as live once it is. Processor-facing,
+     * see {@link #register}. A second call for the same id replaces the first.
+     *
+     * @param id   The projection id.
+     * @param live Answers whether the feed takes live events for {@code id} now.
+     */
+    public void followFeed(String id, BooleanSupplier live) {
+        Objects.requireNonNull(id, "id cannot be null");
+        Objects.requireNonNull(live, "live cannot be null");
+        synchronized (lock) {
+            feedLive.put(id, live);
+        }
     }
 
     /**
@@ -131,21 +150,29 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     @Override
     public CatchupStatus of(String id) {
         Objects.requireNonNull(id, "id cannot be null");
+        final CatchupStatus recordedStatus;
         final Liveness asked;
+        final BooleanSupplier followed;
         synchronized (lock) {
-            CatchupStatus recordedStatus = recorded.get(id);
-            // A failure wins over anything a model would say. It is terminal, and a model forgets a replay that
-            // failed, so asking would report the id as Live.
-            if (recordedStatus instanceof Failed) {
-                return recordedStatus;
-            }
+            recordedStatus = recorded.get(id);
             asked = liveness.get(id);
-            if (asked == null) {
-                return recordedStatus == null ? new Unknown(id) : recordedStatus;
-            }
+            followed = feedLive.get(id);
         }
-        // Asked outside the lock, since these read a subscription model and holding this lock across them would tie
-        // every reader of this bean to whatever that model synchronizes on.
+        // Asked outside the lock, since these read a subscription model or a feed and holding this lock across them
+        // would tie every reader of this bean to whatever that model or feed synchronizes on.
+        // Asked before a failure, since a feed that failed for good never goes live again, and one that is live again
+        // after a failure takes live events.
+        if (followed != null && followed.getAsBoolean()) {
+            return new Live(id);
+        }
+        // A failure wins over anything a model would say. It is terminal, and a model forgets a replay that failed, so
+        // asking would report the id as Live.
+        if (recordedStatus instanceof Failed) {
+            return recordedStatus;
+        }
+        if (asked == null) {
+            return recordedStatus == null ? new Unknown(id) : recordedStatus;
+        }
         if (asked.catchingUp().getAsBoolean()) {
             return new CatchingUp(id);
         }
@@ -165,12 +192,19 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
         synchronized (lock) {
             ids = new LinkedHashSet<>(liveness.keySet());
             ids.addAll(recorded.keySet());
+            ids.addAll(feedLive.keySet());
         }
         // A LinkedHashMap rather than Map.copyOf, which would drop the registration order this promises.
         Map<String, CatchupStatus> statuses = new LinkedHashMap<>();
         // of(..) rather than a snapshot taken under the lock, so a derived state is read the same way here as it is
         // one id at a time.
-        ids.forEach(id -> statuses.put(id, of(id)));
+        // An id only followed on a feed that isn't live has nothing to report yet, and is left out as before
+        ids.forEach(id -> {
+            CatchupStatus status = of(id);
+            if (!(status instanceof Unknown)) {
+                statuses.put(id, status);
+            }
+        });
         return Collections.unmodifiableMap(statuses);
     }
 

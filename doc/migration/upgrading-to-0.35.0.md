@@ -5437,9 +5437,9 @@ submits to an executor and then waits on, waits forever the same way.
 wired with `readinessSource(..)` stays paused until the catch-up holds nothing.
 A projection that calls `acceptAndWait(..)` on its own feed while it applies an event gets an `IllegalStateException`
 for a held event, as it already did during the replay.
-A projection, view or handler of a blocking catch-up feed or subscription that calls `acceptAndWait(..)` on another
-blocking feed gets an `IllegalStateException` while that other feed isn't live. In 0.34.0 the call waited for that
-feed's catch-up, or applied the event at once while the feed delivered what it held, and two catch-ups whose handlers
+A projection, view or handler of a blocking catch-up feed or subscription that calls `acceptAndWait(..)` or
+`acceptAndWaitCloudEvent(..)` on another blocking feed gets an `IllegalStateException` while that other feed isn't
+live. In 0.34.0 the call waited for that feed's catch-up, or applied the event at once while the feed delivered what it held, and two catch-ups whose handlers
 fed each other this way could wait for each other forever. The call stays refused.
 Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that catch-up
 for good, and its feed or subscription then refuses every later event. Feeding the event from another thread instead
@@ -6008,6 +6008,8 @@ could then wait for each other forever, and so could a fold that held a lock the
 - Code in a view's fold, or in a subscription's action, that takes another feed live or catches it up and then reads
   that feed, or delivers to it, expecting it live.
 - Code in a view's fold that calls `goLive()` on the view's own feed and expects the feed live when the call returns.
+- Code in a view's fold, or in a subscription's action, that delivers to another feed with `acceptAndWait(..)` or
+  `acceptAndWaitCloudEvent(..)` while that feed isn't live, also when it never asked for that feed's catch-up.
 
 A call from code outside every feed, such as the startup code that runs `catchUpAll()`, waits and throws as before.
 
@@ -6030,12 +6032,23 @@ A call from code outside every feed, such as the startup code that runs `catchUp
   behind it whose fold has returned is given up without running and logged at `ERROR` once 10 seconds have passed
   since that call was made, and a call made later doesn't change that time. The call whose fold had not returned runs once that fold returns. A call that a `stopCatchUp()` or a failed catch-up
   has ended holds up nothing, even while its fold runs.
+- An `acceptAndWait(..)` or `acceptAndWaitCloudEvent(..)` from the fold on another feed that isn't live throws an
+  `IllegalStateException`, also while that feed's catch-up runs on another thread. In 0.34.0 the call waited for that
+  catch-up to deliver the event.
 
 ### What to do
 
 Move the code that reads the target or delivers to it out of the fold, to where the thread has left every feed. To
 know when the target is live, check `isReadyForLiveDelivery()` on its `DomainEventFeed`. To know whether its
 catch-up failed, check `refusesPermanently()`.
+
+Don't deliver to another feed from a fold with `acceptAndWait(..)` or `acceptAndWaitCloudEvent(..)`. Write the event
+to the event store instead, as
+[Writing a refused event to the event store](https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store)
+describes, so the other feed's catch-up reads it. A fold that lets the `IllegalStateException` escape fails its own
+feed's catch-up, as
+[A blocking catch-up holds live events until it has delivered what it held](#a-blocking-catch-up-holds-live-events-until-it-has-delivered-what-it-held)
+says.
 
 Don't wait in a fold for a catch-up that a fold on another thread asked for on the same target. When your fold asked
 for one on that target earlier, the other call runs only after your fold returns, or once a `stopCatchUp()` made
@@ -6055,14 +6068,20 @@ stopped replay deliver them and go live, even when the waiting call had been int
 ### Who is affected
 
 Code that calls `stopCatchUp()` on a feed while a `goLive()` or `catchUp()` waits behind its replay or for a live
-delivery, and expects the feed live afterwards or reads `PushCatchupStatus` after the stop.
+delivery, or while a `goLive(id)` on a `DomainEventFeed` delivers the events the feed held, and expects the feed live
+afterwards or reads `PushCatchupStatus` after the stop.
 
 ### What changes
 
 - Once the replay has ended, and every replay that started on the feed while the call waited, the waiting call delivers
   the held events itself and takes the feed live, unless the same `stopCatchUp()` ends it too. A `goLive(id)` or `catchUp(id)` on a `DomainEventFeed` and a `catchUp()` on a
-  `CatchupProjectionFeed`, made before the stop, end there and leave the feed off live. A `goLive()` on
+  `CatchupProjectionFeed`, made before the stop, end there and leave the feed off live, whoever registered the
+  projection on the `DomainEventFeed`. A `goLive()` on
   a `CatchupProjectionFeed` delivers the held events and goes live.
+- A `stopCatchUp()` while a `goLive(id)` on a `DomainEventFeed` delivers the held events ends the call before the next
+  one, also on a projection the application registered itself, and the feed stays off live. An `acceptAndWait(..)` that
+  waits on an event the call didn't deliver throws an `IllegalStateException`, so the broker delivers the event again.
+  In 0.34.0 that call delivered every held event and took the feed live through the stop.
 - When the waiting call was interrupted, nothing delivers the held events after the stop, and the feed stays off live.
 - A `catchUp()` or `goLive()` also waits for a live delivery that is still running for an event the feed holds a copy
   of, before it delivers that copy. When a `stopCatchUp()` or an interrupt ends that wait, the copy stays held and the
@@ -6070,7 +6089,8 @@ delivery, and expects the feed live afterwards or reads `PushCatchupStatus` afte
 - A `catchUp()` that waits for a live delivery still running returns when `stopCatchUp()` is called, while that
   delivery runs, and a feed that was live goes live again. In 0.34.0 it waited until the delivery ended.
 - `PushCatchupStatus` records `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before
-  the feed is live. 0.34.0 recorded `Live`.
+  the feed is live. 0.34.0 recorded `Live`. Once a later `catchUpAll()`, `catchUp(id)` or `goLive(id)` takes the feed
+  live, whoever makes the call, it reports `Live`.
 
 While the feed is off live, `acceptOrDefer(..)` answers `DEFERRED`.
 
