@@ -205,8 +205,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         this.mongoTemplate = mongoTemplate;
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
-        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
-        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(eventStoreCollectionName);
+        this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(config.dcbCollectionBaseName);
+        this.dcbCheckpointCollectionName = DcbMarkerModel.checkpointCollectionName(config.dcbCollectionBaseName);
         this.transactionTemplate = config.transactionTemplate;
         PlatformTransactionManager transactionManager = transactionTemplate.getTransactionManager();
         // A template without a manager fails on its first transaction anyway

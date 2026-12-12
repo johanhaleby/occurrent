@@ -185,6 +185,10 @@ public class OccurrentMongoAutoConfiguration<E> {
         } else if (Boolean.FALSE.equals(streamPosition) && !eventStoreProperties.getCapabilities().contains(EventStoreCapability.DCB)) {
             builder.withoutStreamPosition();
         }
+        String dcbCollectionBaseName = eventStoreProperties.getMongodb().getDcbCollectionBaseName();
+        if (dcbCollectionBaseName != null) {
+            builder.dcbCollectionBaseName(dcbCollectionBaseName);
+        }
         return builder.build();
     }
 

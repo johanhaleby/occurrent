@@ -308,6 +308,31 @@ class OccurrentMongoAutoConfigurationCharacterizationTest {
     }
 
     @Test
+    void passes_the_dcb_collection_base_name_property_to_the_event_store_config() {
+        eventStoreConfigContextRunner()
+                .withPropertyValues(
+                        "occurrent.event-store.collection=orders_v2",
+                        "occurrent.event-store.mongodb.dcb-collection-base-name=orders")
+                .run(context -> {
+                    EventStoreConfig eventStoreConfig = context.getBean(EventStoreConfig.class);
+
+                    assertThat(eventStoreConfig.eventStoreCollectionName).isEqualTo("orders_v2");
+                    assertThat(eventStoreConfig.dcbCollectionBaseName).isEqualTo("orders");
+                });
+    }
+
+    @Test
+    void uses_the_event_collection_name_as_the_dcb_collection_base_name_when_the_property_is_unset() {
+        eventStoreConfigContextRunner()
+                .withPropertyValues("occurrent.event-store.collection=orders_v2")
+                .run(context -> {
+                    EventStoreConfig eventStoreConfig = context.getBean(EventStoreConfig.class);
+
+                    assertThat(eventStoreConfig.dcbCollectionBaseName).isEqualTo("orders_v2");
+                });
+    }
+
+    @Test
     void opts_a_stream_store_out_of_position_when_the_position_property_is_false() {
         eventStoreConfigContextRunner()
                 .withPropertyValues("occurrent.event-store.stream.position=false")

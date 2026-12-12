@@ -150,7 +150,8 @@ other sections compile fine and behave differently, so read them first.
   another `MongoClient` under the same name gives only its settings, and the DCB commands still run through the store's
   client. Choose the
   client and database with the `MongoDatabaseFactory` instead. If your 0.34.0 override moved only the event collection,
-  move the position counter and the markers to the new name too. Compiles unchanged.
+  set `dcbCollectionBaseName(..)` to the name you gave 0.34.0, so the counter and the markers stay where they are.
+  Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
@@ -6053,123 +6054,38 @@ example `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and set the
 `eventStoreCollectionName(..)` on `EventStoreConfig`. Remove the redirect from `prepareCollection`. The events stay
 where they are, so point the factory at the database and client the override sent them to.
 
-The store keeps its position counter in `<name>_position` and its markers in `<name>_dcb_checkpoints`, where `<name>` is
-the event collection name it's configured with. In 0.34.0 the store asked `prepareCollection` for those two collections
-as well, so an override that redirected only the event collection left them under the name you configured then. A
-store configured with the redirected name doesn't find them. It creates an empty counter, so a catch-up read starts
-from a head of 0 and skips the history, and an append reserves positions the stored events already use and fails on the
-unique position index. Move the counter
-and the markers to the names derived from the new event collection name before the first 0.35.0 writer appends:
+The store keeps its position counter in `<name>_position` and its markers in `<name>_dcb_checkpoints`. In 0.34.0 `<name>`
+was the event collection name you configured, and the store asked `prepareCollection` for those two collections as well.
+An override that redirected only the event collection left them under that name.
 
-1. Stop every writer of the event collection.
-2. Find the counter and the markers. They are the collections your override returned for `<oldName>_position` and
-   `<oldName>_dcb_checkpoints`, which is those names in the database of your 0.34.0 factory when the override left
-   them alone.
-3. Run this script in `mongosh`, connected to the primary of the replica set and to the database the new factory
-   answers. Change the five names to yours. It stops before it changes anything unless it's connected to the primary and
-   the events, the counters and the new markers stay the same for 2 seconds. It never drops a collection.
+If that's your case, nothing moves. Set `dcbCollectionBaseName(..)` on `EventStoreConfig` to the event collection name you
+gave 0.34.0, so the store keeps using the counter and the markers where they are. If 0.34.0 was configured with `orders`
+and the override returned `orders_v2`, the 0.35.0 configuration is:
 
-   ```javascript
-   const events = "orders_v2"
-   const counter = { from: "orders_position", to: "orders_v2_position" }
-   const markers = { from: "orders_dcb_checkpoints", to: "orders_v2_dcb_checkpoints" }
+```java
+EventStoreConfig config = new EventStoreConfig.Builder()
+        .eventStoreCollectionName("orders_v2")
+        .dcbCollectionBaseName("orders")
+        .transactionConfig(transactionManager)
+        .timeRepresentation(TimeRepresentation.DATE)
+        .build();
+```
 
-   const hello = db.hello()
-   if (hello.isWritablePrimary !== true || hello.setName === undefined) {
-     throw new Error("This is not the primary of a replica set. Connect to the primary. Nothing was changed.")
-   }
-   db.getMongo().setReadPref("primary")
+The store then reads and writes the events in `orders_v2`, the counter in `orders_position` and the markers in
+`orders_dcb_checkpoints`. In the Spring Boot starters the same two settings are
+`occurrent.event-store.mongodb.collection=orders_v2` and `occurrent.event-store.mongodb.dcb-collection-base-name=orders`.
 
-   // Every read goes to the primary at read concern linearizable, so no answer comes from a copy that lags behind
-   const read = query => db.runCommand({
-     ...query, limit: 1, singleBatch: true, readConcern: { level: "linearizable" }, maxTimeMS: 30000
-   }).cursor.firstBatch[0] ?? null
-   const firstDocument = (name, filter = {}) => read({ find: name, filter })
-   // With dropTarget false the server refuses a rename onto a collection that exists
-   const rename = (from, to) => db.adminCommand({
-     renameCollection: db.getName() + "." + from, to: db.getName() + "." + to, dropTarget: false, writeConcern: { w: "majority" }
-   })
-   const refusedAsOccupied = e => e.codeName === "NamespaceExists"
+Without the option the store looks for the counter in `orders_v2_position` and creates an empty one. A catch-up read then
+starts from a head of 0 and skips the history, and an append reserves positions the stored events already use and fails on
+the unique position index.
 
-   const written = () => JSON.stringify([
-     read({ find: events, filter: {}, sort: { position: -1 }, projection: { position: 1 } }),
-     firstDocument(counter.from), firstDocument(counter.to), firstDocument(markers.to)
-   ])
-   const before = written()
-   sleep(2000)
-   if (written() !== before) {
-     throw new Error("The events, a counter or the markers changed while the script waited, so a writer is still running. Nothing was changed.")
-   }
+`PositionBackfill` and `UpdateEventRepair` derive the counter name in the same way. Give them the same base name with the
+constructor that takes `dcbCollectionBaseName`.
 
-   const counterToMove = firstDocument(counter.from, { _id: "dcb" })
-   const markersToMove = firstDocument(markers.from) !== null
-   if (markersToMove && firstDocument(markers.to) !== null) {
-     throw new Error(markers.to + " already holds markers. Nothing was changed.")
-   }
-
-   if (counterToMove !== null) {
-     try {
-       rename(counter.from, counter.to)
-     } catch (e) {
-       if (!refusedAsOccupied(e)) throw e
-       db.getCollection(counter.to).updateOne({ _id: "dcb" }, { $max: { position: counterToMove.position } }, { upsert: true, writeConcern: { w: "majority" } })
-     }
-   }
-
-   if (markersToMove) {
-     try {
-       rename(markers.from, markers.to)
-     } catch (e) {
-       if (!refusedAsOccupied(e)) throw e
-       // The destination exists and held no marker, so it moves aside instead of being dropped
-       const aside = markers.to + "_precreated"
-       rename(markers.to, aside)
-       if (firstDocument(aside) !== null) {
-         rename(aside, markers.to)
-         throw new Error(markers.to + " gained markers while the script ran. Stop every writer and run the script again.")
-       }
-       rename(markers.from, markers.to)
-     }
-   }
-   ```
-
-   The script reads from the primary at read concern `linearizable`, so no answer comes from a copy that lags behind.
-   It renames with `dropTarget` false, so the server refuses a rename onto a collection that exists. The counter is only
-   ever raised with `$max`. That means no step deletes a document, even when a read turns out to be wrong.
-
-   The 2 second check sees a writer that writes within those 2 seconds, and not one that is idle, so stop the writers
-   before you run it.
-
-   Run the script again if it's interrupted, at any point. A collection that has been renamed no longer exists under its
-   old name, so the script skips it. A counter that was merged with `$max` stays under the old name, and the next run
-   merges it again to the same value. The two moves are separate, so an interruption between them can end with the
-   counter moved and the markers not, and the next run moves the markers.
-
-4. Check that the counter is at least the highest position of the stored events. The first query returns the event
-   with the highest position and the second the counter, whose `position` field must not be lower.
-
-   ```javascript
-   db.orders_v2.find({ position: { $type: "number" } }, { position: 1 }).sort({ position: -1 }).limit(1)
-   db.orders_v2_position.findOne({ _id: "dcb" })
-   ```
-
-   A store started with `requireRepairedEvents(true)` makes the same check at startup and fails when the counter is
-   missing or lower than the highest position.
-
-The rename works within one database. If your override sent the counter or the markers to another database than the
-events, copy them into the events' database first.
-
-### When a destination already holds documents
-
-A 0.35.0 store that started or tried to append under the new name before you ran the script may have created or
-written to a destination. The script handles each case differently.
-
-| Destination | What it holds | What the script does |
-| --- | --- | --- |
-| Counter, no document | The empty collection a 0.35.0 store creates when it starts. | Writes the old counter into it with `$max`. The old counter stays where it is. |
-| Counter with a document | A document from an append that reserved positions under the new name and failed on the unique position index, because the stored events already use those positions. | Raises the destination counter to the position of the old counter with `$max`. It never lowers it, and it keeps the old counter as it is. The positions the failed append reserved stay unused, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md) permits. |
-| Markers, no document | The empty collection a 0.35.0 store creates when it starts. | Renames it to `<new markers name>_precreated`, then renames the old markers to the new name. The empty collection under the other name is yours to drop. When it already exists from an earlier run, the server refuses the rename. Check that it's empty, drop it and run the script again. |
-| Markers with a document | Markers a 0.35.0 writer wrote under the new name. | Throws and changes nothing. Both collections hold markers that a token can depend on, so neither is dropped and the script doesn't merge them. Leave both as they are and open an issue on the Occurrent repository with the script's output. |
+If your override gave the counter or the markers other names than `<name>_position` and `<name>_dcb_checkpoints`, rename
+those two collections to `<base>_position` and `<base>_dcb_checkpoints` with `renameCollection` while no writer runs,
+where `<base>` is the name you pass to `dcbCollectionBaseName(..)`. An override that moved them to another database needs
+them copied into the events' database first.
 
 ## A second push registration on a feed a parent context holds fails at startup
 

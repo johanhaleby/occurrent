@@ -163,13 +163,28 @@ public final class UpdateEventRepair {
      *                      which errors to retry.
      */
     public UpdateEventRepair(MongoDatabase database, String eventStoreCollectionName, UpdateEventRepairOptions options, RetryStrategy retryStrategy) {
+        this(database, eventStoreCollectionName, requireNonNull(eventStoreCollectionName, "eventStoreCollectionName cannot be null"), options, retryStrategy);
+    }
+
+    /**
+     * Like the constructor without {@code dcbCollectionBaseName}, but the DCB counter is {@code <dcbCollectionBaseName>_position} instead of {@code <eventStoreCollectionName>_position}. Use it if you ran 0.34.0 with a {@code MongoTemplate} whose {@code prepareCollection} returned the event collection under another name. Pass that collection's real name as {@code eventStoreCollectionName} and the event collection name you gave 0.34.0 as {@code dcbCollectionBaseName}, the same value as {@code dcbCollectionBaseName(..)} on the {@code EventStoreConfig} of your store.
+     */
+    public UpdateEventRepair(MongoDatabase database, String eventStoreCollectionName, String dcbCollectionBaseName, UpdateEventRepairOptions options) {
+        this(database, eventStoreCollectionName, dcbCollectionBaseName, options, defaultRetryStrategy());
+    }
+
+    /**
+     * Like the constructor without {@code dcbCollectionBaseName}, but the DCB counter is {@code <dcbCollectionBaseName>_position} instead of {@code <eventStoreCollectionName>_position}. Use it if you ran 0.34.0 with a {@code MongoTemplate} whose {@code prepareCollection} returned the event collection under another name. Pass that collection's real name as {@code eventStoreCollectionName} and the event collection name you gave 0.34.0 as {@code dcbCollectionBaseName}, the same value as {@code dcbCollectionBaseName(..)} on the {@code EventStoreConfig} of your store.
+     */
+    public UpdateEventRepair(MongoDatabase database, String eventStoreCollectionName, String dcbCollectionBaseName, UpdateEventRepairOptions options, RetryStrategy retryStrategy) {
         requireNonNull(database, "database cannot be null");
         this.retryStrategy = requireNonNull(retryStrategy, "retryStrategy cannot be null");
         this.eventStoreCollectionName = requireNonNull(eventStoreCollectionName, "eventStoreCollectionName cannot be null");
+        requireNonNull(dcbCollectionBaseName, "dcbCollectionBaseName cannot be null");
         this.options = requireNonNull(options, "options cannot be null");
         this.eventCollection = database.getCollection(eventStoreCollectionName);
         this.checkpointCollection = database.getCollection(checkpointCollectionName(eventStoreCollectionName));
-        this.positionCounterCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventStoreCollectionName));
+        this.positionCounterCollection = database.getCollection(DcbMarkerModel.positionCollectionName(dcbCollectionBaseName));
     }
 
     /**
