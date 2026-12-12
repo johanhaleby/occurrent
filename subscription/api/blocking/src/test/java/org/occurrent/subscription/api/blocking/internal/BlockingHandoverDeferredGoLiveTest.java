@@ -631,6 +631,53 @@ class BlockingHandoverDeferredGoLiveTest {
                 () -> assertThat(view.applied).as("what H applied").containsExactly("k"));
     }
 
+    // Red on 4ae743a27a: the drain that takes B live again runs on the thread still inside A's fold, and hands C's
+    // asked catch-up to a thread of its own there, so C can go off live while A's fold can still deliver to it
+    @Test
+    void a_catch_up_asked_from_a_fold_is_handed_off_only_once_that_fold_returns_when_the_drain_of_another_handover_left_to_live_work_runs_inside_it() {
+        // Given
+        AtomicBoolean foldOfAOpen = new AtomicBoolean();
+        List<Boolean> foldOfAOpenAtEachStart = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> c = new BlockingHandover<>(new View(), payload -> payload, CatchupThenLiveOptions.defaults(), "C", null, runner -> {
+            foldOfAOpenAtEachStart.add(foldOfAOpen.get());
+            runner.start();
+        });
+        View viewOfB = new View();
+        Hold b1 = new Hold();
+        viewOfB.on("b1", b1::holdFirstAttempt);
+        BlockingHandover<String, String> b = BlockingHandover.create(viewOfB, payload -> payload, CatchupThenLiveOptions.defaults(), "B");
+        viewOfB.on("b0", attempt -> b.catchUp(new NothingToReplay()));
+        BlockingHandover<String, String> a = BlockingHandover.create(payload -> {
+            foldOfAOpen.set(true);
+            try {
+                c.catchUp(new AlreadyCaughtUp());
+                b.accept("b1");
+            } finally {
+                foldOfAOpen.set(false);
+            }
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), "A");
+        assertAll(
+                () -> assertThat(c.catchUp(new AlreadyCaughtUp())).as("C went live").isTrue(),
+                () -> assertThat(b.catchUp(new AlreadyCaughtUp())).as("B went live").isTrue(),
+                () -> assertThat(a.catchUp(new AlreadyCaughtUp())).as("A went live").isTrue());
+        Call<Void> feedingA = feed(a, "a");
+        awaitLatch(b1.started);
+        Call<Void> feedingB0 = feed(b, "b0");
+        awaitWaiting(feedingB0.thread(), "the catch-up b0's fold asked for to wait for b1's delivery");
+        b.stopIfNotCatchingUp();
+        assertThat(thrownWithin(feedingB0)).as("what feeding b0 threw, once the stop refused the catch-up it asked for").isNull();
+        assertThat(resultOf(feedWithoutWaiting(b, "b2"))).as("b2 buffered while b1 is still delivered").isTrue();
+
+        // When
+        b1.release.countDown();
+
+        // Then
+        assertThat(thrownWithin(feedingA)).as("what feeding a threw").isNull();
+        assertAll(
+                () -> assertThat(foldOfAOpenAtEachStart).as("whether A's fold still ran at each start of a thread for C's asked catch-up").containsExactly(false),
+                () -> assertThat(viewOfB.applied).as("what B applied").containsExactly("b0", "b1", "b2"));
+    }
+
     private record Deferred(BlockingHandover<String, String> h, Call<Void> feedingK1) {
     }
 

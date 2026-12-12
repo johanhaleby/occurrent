@@ -319,8 +319,9 @@ public final class BlockingHandover<T, K> {
     // applies a key settles its copies here at the moment it applies it, a live delivery and a drain as applied, see
     // deliverOutsideLock(..), and the replay as applied by the replay, see Held.replayed. So a copy is answered by the
     // act that applied its key, never by a cache a later key evicts that key from. Holds no copy the buffer and the
-    // round do not hold anyway. Guarded by lock
-    private final Map<K, List<Held<T, K>>> heldByKey = new HashMap<>();
+    // round do not hold anyway. A set in arrival order, and Held keeps the identity equality of Object, so answering one
+    // copy of a long backlog of one key takes it out in constant time. Guarded by lock
+    private final Map<K, Set<Held<T, K>>> heldByKey = new HashMap<>();
     // Two caches rather than one, because the two suppressions they cause are not the same event. A key in
     // deliveredIds was delivered live, so suppressing its repeat is a plain no-op. A key in replayedIds was delivered
     // by the replay, inside the history phase, so suppressing the live copy owes the source a call to
@@ -2064,10 +2065,13 @@ public final class BlockingHandover<T, K> {
     // the catch-up waits, reads its marker or its history, folds, calls its source again or returns, so a replay that
     // stalls on its store holds none of them up. Nothing is handed off while the call that asked, or any fold or
     // callback around it, is still running, since the code that asked can still deliver to that handover. The asks on
-    // the handover that runs the catch-up wait for it to return, see runCatchUpsAskedByOwnCode(..).
+    // the handover that runs the catch-up wait for it to return, see runCatchUpsAskedByOwnCode(..). A drain that runs
+    // inside a fold or callback of another handover hands off nothing, since that fold can still deliver to the
+    // handover it asked on. The thread ending the last live delivery runs such a drain. The outermost call into a
+    // handover runs or hands off the asks once it returns.
     private void handOffAsksOnOtherHandoversBetweenCalls() {
         Set<BlockingHandover<?, ?>> asked = askedFromHandoverCode.get();
-        if (asked == null) {
+        if (asked == null || !Objects.equals(callsIntoAnyHandover.get(), 1)) {
             return;
         }
         for (BlockingHandover<?, ?> handover : List.copyOf(asked)) {
@@ -2837,7 +2841,7 @@ public final class BlockingHandover<T, K> {
             // replayRunning ends in the lock section after replayCompleted(), and a replay that stops forgets its keys
             // first, so every key left is one a completed replay applied
             boolean replayCompleted = !replayRunning && source != null;
-            for (List<Held<T, K>> ofKey : List.copyOf(heldByKey.values())) {
+            for (Set<Held<T, K>> ofKey : List.copyOf(heldByKey.values())) {
                 for (Held<T, K> held : List.copyOf(ofKey)) {
                     if (!held.awaited || held.reportingOnDrain) {
                         continue;
@@ -3199,12 +3203,12 @@ public final class BlockingHandover<T, K> {
     private void holdUnderLock(Held<T, K> held) {
         held.replayed = replayedIds.contains(held.key);
         buffer.add(held);
-        heldByKey.computeIfAbsent(held.key, ignored -> new ArrayList<>(1)).add(held);
+        heldByKey.computeIfAbsent(held.key, ignored -> new LinkedHashSet<>(2)).add(held);
     }
 
     // Assumes lock is held.
     private void unindexUnderLock(Held<T, K> held) {
-        List<Held<T, K>> ofKey = heldByKey.get(held.key);
+        Set<Held<T, K>> ofKey = heldByKey.get(held.key);
         if (ofKey != null && ofKey.remove(held) && ofKey.isEmpty()) {
             heldByKey.remove(held.key);
         }
@@ -3214,21 +3218,22 @@ public final class BlockingHandover<T, K> {
     // that key in the buffer or in the round of the drain running now is answered as applied, and the ones in the
     // buffer are taken out, so no drain applies the key again however soon a later key evicts it from deliveredIds
     private void settleUnderLock(K key) {
-        List<Held<T, K>> ofKey = heldByKey.remove(key);
+        Set<Held<T, K>> ofKey = heldByKey.remove(key);
         if (ofKey == null) {
             return;
         }
         for (Held<T, K> held : ofKey) {
             held.answer(Answer.APPLIED, null);
-            buffer.remove(held);
         }
+        // One pass over the buffer, since a removal per copy walks the buffer once for each copy of a long backlog
+        buffer.removeIf(ofKey::contains);
     }
 
     // Assumes lock is held. Called where the replay applied key, in the lock section that records it. Every payload of
     // that key held now is marked, so the drain reports it to the source rather than applying it, however soon a later
     // key evicts it from replayedIds
     private void markReplayedUnderLock(K key) {
-        List<Held<T, K>> ofKey = heldByKey.get(key);
+        Set<Held<T, K>> ofKey = heldByKey.get(key);
         if (ofKey != null) {
             for (Held<T, K> held : ofKey) {
                 held.replayed = true;
@@ -3239,7 +3244,7 @@ public final class BlockingHandover<T, K> {
     // Assumes lock is held. The replay's keys are forgotten, and so is the mark on every payload held
     private void forgetReplayedUnderLock() {
         replayedIds.clear();
-        for (List<Held<T, K>> ofKey : heldByKey.values()) {
+        for (Set<Held<T, K>> ofKey : heldByKey.values()) {
             for (Held<T, K> held : ofKey) {
                 held.replayed = false;
             }

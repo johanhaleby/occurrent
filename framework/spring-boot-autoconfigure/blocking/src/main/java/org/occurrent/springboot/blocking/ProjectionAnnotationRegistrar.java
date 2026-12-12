@@ -148,7 +148,30 @@ class ProjectionAnnotationRegistrar {
     private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted, Runnable catchUp) {
     }
 
-    private record BackgroundCatchUp(Future<?> task, Runnable stop) {
+    private record BackgroundCatchUp(TrackedTask task, Runnable stop) {
+    }
+
+    // Knows the thread running it, so a close() that a fold of this task calls stops it without waiting for it
+    private static final class TrackedTask extends FutureTask<Void> {
+        private volatile @Nullable Thread runsOn;
+
+        private TrackedTask(Callable<Void> work) {
+            super(work);
+        }
+
+        @Override
+        public void run() {
+            runsOn = Thread.currentThread();
+            try {
+                super.run();
+            } finally {
+                runsOn = null;
+            }
+        }
+
+        private boolean runsOnThisThread() {
+            return runsOn == Thread.currentThread();
+        }
     }
 
     // The catch-ups one scan registered, polled only by that scan's catch-up. replaying is set while that catch-up runs
@@ -217,6 +240,11 @@ class ProjectionAnnotationRegistrar {
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
         for (BackgroundCatchUp background : draining) {
+            if (background.task().runsOnThisThread()) {
+                // A fold of that task closes the context, and the task returns only once this close() has, so waiting
+                // for it would spend the budget the other tasks are waited for with
+                continue;
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
                 break;
@@ -310,7 +338,7 @@ class ProjectionAnnotationRegistrar {
     // Answers whether the work ran, so a caller that has to report what it started can tell an abandoned catch-up
     // from a finished one.
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop) {
-        FutureTask<Void> task = new FutureTask<>(() -> {
+        TrackedTask task = new TrackedTask(() -> {
             work.run();
             return null;
         });
@@ -478,7 +506,7 @@ class ProjectionAnnotationRegistrar {
     // A domainFeed failure is logged here with the state it puts the feed in. A push model logs its own catch-up
     // failure with what recovers the subscription, so for one of those this logs only that the catch-up failed.
     private boolean runInBackground(String threadName, String id, Runnable work, Runnable stop, boolean domainFeed) {
-        FutureTask<Void> task = new FutureTask<>(() -> {
+        TrackedTask task = new TrackedTask(() -> {
             try {
                 // Read again here, and not only before the thread was started, because stopCatchUp() only takes effect
                 // on a replay that is already running. close() can stop this entry while the thread is still waiting to
