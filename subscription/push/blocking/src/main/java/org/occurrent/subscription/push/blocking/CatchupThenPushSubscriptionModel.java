@@ -43,6 +43,8 @@ import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -894,7 +896,14 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     @Override
     public synchronized void stop() {
         stopped = true;
+        wakeHandovers(handoversBySubscriptionId.values());
         liveFeed.stop();
+    }
+
+    // A replay or drain waiting on a handover for a live delivery asks keepReplaying() only when it wakes, so a stop that
+    // changes the answer wakes it
+    private static void wakeHandovers(Collection<BlockingHandover<CloudEvent, CloudEventKey>> handovers) {
+        handovers.forEach(BlockingHandover::stopIfNotCatchingUp);
     }
 
     /**
@@ -1031,7 +1040,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // A cancel is not a stop, so nothing is kept to launch again. This is also the recovery from a failed
             // catch-up, freeing the id and releasing the registration that was refusing (ADR 104).
             interruptibleReplays.remove(subscriptionId);
-            handoversBySubscriptionId.remove(subscriptionId);
+            BlockingHandover<CloudEvent, CloudEventKey> handover = handoversBySubscriptionId.remove(subscriptionId);
+            if (handover != null) {
+                wakeHandovers(List.of(handover));
+            }
             liveFeed.cancelSubscription(subscriptionId);
         });
     }
@@ -1047,6 +1059,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     @Override
     public void shutdown() {
         shuttingDown = true;
+        wakeHandovers(handoversBySubscriptionId.values());
         awaitReplays(SHUTDOWN_REPLAY_TIMEOUT);
         replayingSubscriptions.clear();
         catchupListeners.clear();

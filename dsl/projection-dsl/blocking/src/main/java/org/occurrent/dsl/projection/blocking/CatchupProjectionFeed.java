@@ -412,7 +412,11 @@ public final class CatchupProjectionFeed<E> {
      * applying to the view and for a catch-up already running, so don't call it while holding a lock that the view takes, as
      * {@link #goLive()} describes. When the thread is interrupted during that wait, or during the wait of a call that
      * finds its marker written, the call throws an {@link IllegalStateException}, replays nothing and leaves the thread
-     * interrupted. When {@link #stopCatchUp()} was called after the call was made, it returns instead.
+     * interrupted. When {@link #stopCatchUp()} was called after the call was made, it returns instead. A
+     * {@link #stopCatchUp()} made during that wait ends it too, while the event being applied is still being applied, and
+     * the call returns without a replay. A feed that was live then delivers what it held meanwhile and goes live again,
+     * unless it holds an event that the delivery still running is applying, and then it holds it for the next
+     * {@code catchUp()} or {@link #goLive()}.
      * <p>
      * A catch-up whose failure reaches this feed on an interrupted thread throws that failure but is not recorded as a
      * failed catch-up, since a store client can fail its reads once the thread is interrupted, the MongoDB driver
@@ -636,8 +640,8 @@ public final class CatchupProjectionFeed<E> {
      * nothing was replayed, so a later {@link #catchUp()} still replays the full history.
      * <p>
      * A call while {@link #catchUp()} is still replaying, or while this feed delivers the events it held or writes its
-     * marker, returns only once that catch-up has ended and this feed is live, unless another replay has started
-     * since. When a catch-up on
+     * marker, waits for that catch-up and for every one that starts meanwhile, and then delivers what this feed holds
+     * and returns with this feed live. When a catch-up on
      * this feed failed while it waited, it throws an {@link IllegalStateException} whose cause is a catch-up failure
      * recorded while it waited. An interrupt ends the wait early and stays on the thread. During a replay, a call the
      * view hands to another thread waits for that replay, which cannot end while the view waits for the call.
@@ -677,32 +681,10 @@ public final class CatchupProjectionFeed<E> {
         if (!stillWanted.getAsBoolean() || stops.get() != stopsWhenAsked) {
             return false;
         }
-        if (BlockingHandover.calledFromHandoverCode()) {
-            // Only asks, and a stop made after the ask keeps it from going live
-            handover.goLive();
-            return false;
-        }
-        return handover.catchUpReportingOutcome(new BlockingHandover.Source<>() {
-            @Override
-            public boolean isAlreadyCaughtUp() {
-                return true;
-            }
-
-            @Override
-            public Stream<Delivered<E>> replay() {
-                throw new AssertionError("A go-live reads no history.");
-            }
-
-            @Override
-            public boolean keepReplaying() {
-                return stops.get() == stopsWhenAsked;
-            }
-
-            @Override
-            public void markCaughtUp() {
-                throw new AssertionError("A go-live writes no marker.");
-            }
-        }) == BlockingHandover.CatchUpOutcome.CAUGHT_UP;
+        // From handover code it only asks, and the go-live it asks for passes this count to the drain it claims,
+        // so a stop made after the count was taken keeps it from going live
+        boolean onlyAsks = BlockingHandover.calledFromHandoverCode();
+        return handover.goLiveWhile(() -> stops.get() == stopsWhenAsked) && !onlyAsks;
     }
 
     /**

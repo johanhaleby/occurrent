@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -117,6 +118,78 @@ class BlockingHandoverGoLiveBehindAReplayTest {
                     .as("caught up on iteration %d, reported %s, drained %s", iteration, outcome, goLiveSource.drained.get())
                     .isEqualTo(goLiveSource.drained.get());
         }
+    }
+
+    // Red on 7080be4563: a go-live that finds R2 replaying reports caught up without draining, and R2 stopped on a
+    // handover that is not live leaves e buffered. R2 waits first, so it mostly takes the turn after the stopped R1
+    // before the go-live claims the drain. The loop meets both orders and asserts the first one was met.
+    @Test
+    void a_go_live_behind_a_replay_that_a_second_replay_replaces_waits_for_the_second_and_goes_live_when_a_stop_ends_it() {
+        int goLiveWaitedForR2 = 0;
+        for (int iteration = 0; iteration < 200; iteration++) {
+            // Given
+            View view = new View();
+            CountDownLatch foldingR1 = new CountDownLatch(1);
+            CountDownLatch releaseR1 = new CountDownLatch(1);
+            AtomicBoolean wantedR1 = new AtomicBoolean(true);
+            AtomicBoolean wantedR2 = new AtomicBoolean(true);
+            AtomicReference<Thread.State> goLiveWhileR2Replays = new AtomicReference<>();
+            List<String> returned = new CopyOnWriteArrayList<>();
+            BlockingHandover<String, String> h = BlockingHandover.create(view, payload -> payload, CatchupThenLiveOptions.defaults(), "T");
+            AtomicReference<Thread> goLiveThread = new AtomicReference<>();
+            view.on("r1", () -> {
+                foldingR1.countDown();
+                awaitInFold(releaseR1);
+            });
+            view.on("r2", () -> {
+                goLiveWhileR2Replays.set(waitingOrEnded(goLiveThread.get()));
+                h.acceptReportingDelivery("e");
+                wantedR2.set(false);
+            });
+            Call<Boolean> first = startDaemon(() -> h.catchUp(new Replays(wantedR1::get, "r1", "r1b")), "first-replay");
+            awaitLatch(foldingR1);
+            Call<Boolean> second = startDaemon(() -> {
+                try {
+                    return h.catchUp(new Replays(wantedR2::get, "r2", "r3"));
+                } finally {
+                    returned.add("second-replay");
+                }
+            }, "second-replay");
+            awaitWaiting(second.thread(), "the second replay to wait for the first");
+            Call<Boolean> g = startDaemon(() -> {
+                try {
+                    return h.goLive();
+                } finally {
+                    returned.add("go-live");
+                }
+            }, "goes-live");
+            goLiveThread.set(g.thread());
+            awaitWaiting(g.thread(), "the go-live to wait for the first replay");
+
+            // When
+            wantedR1.set(false);
+            releaseR1.countDown();
+
+            // Then
+            boolean wentLive = resultOf(g);
+            assertThat(resultOf(first)).as("what the stopped first replay returned").isFalse();
+            assertThat(resultOf(second)).as("what the stopped second replay returned").isFalse();
+            boolean waitedForR2 = goLiveWhileR2Replays.get() == Thread.State.WAITING;
+            if (waitedForR2) {
+                goLiveWaitedForR2++;
+            }
+            int finalIteration = iteration;
+            assertAll(
+                    () -> assertThat(wentLive).as("what the go-live returned on iteration %d", finalIteration).isTrue(),
+                    () -> assertThat(!waitedForR2 || returned.equals(List.of("second-replay", "go-live")))
+                            .as("the go-live waiting while R2 replayed returned after R2 on iteration %d, returns %s", finalIteration, returned)
+                            .isTrue(),
+                    () -> assertThat(h.isReadyForLiveDelivery()).as("H ready for live delivery on iteration %d", finalIteration).isTrue(),
+                    () -> assertThat(view.applied).as("what H applied on iteration %d", finalIteration).containsExactly("r1", "r2", "e"));
+            assertThat(resultOf(feedWithoutWaiting(h, "f"))).as("f delivered on iteration %d", iteration).isTrue();
+            assertThat(view.applied).as("what H applied live on iteration %d", iteration).containsExactly("r1", "r2", "e", "f");
+        }
+        assertThat(goLiveWaitedForR2).as("iterations where the go-live still waited while R2 replayed").isPositive();
     }
 
     /** Applies a payload once the behaviour set for it returns */
@@ -226,6 +299,16 @@ class BlockingHandoverGoLiveBehindAReplayTest {
             }
             Thread.onSpinWait();
         }
+    }
+
+    private static Thread.State waitingOrEnded(Thread thread) {
+        long deadline = System.nanoTime() + FIVE_SECONDS.toNanos();
+        Thread.State state = thread.getState();
+        while (state != Thread.State.WAITING && state != Thread.State.TERMINATED && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+            state = thread.getState();
+        }
+        return state;
     }
 
     private static void awaitLatch(CountDownLatch latch) {

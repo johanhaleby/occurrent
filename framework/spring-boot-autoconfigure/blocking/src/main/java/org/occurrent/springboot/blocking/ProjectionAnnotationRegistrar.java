@@ -569,13 +569,19 @@ class ProjectionAnnotationRegistrar {
     // Live only when this replay ended by taking the feed live, and the feed takes live events once it returns. The feed
     // can be live without that, since the application can take it live before the registration is withdrawn, and then a
     // stop or the withdrawal refuses this replay and it stays live. A stop ends a catch-up without an error before
-    // it goes live, and so does a call from handover code, which only asks for one
+    // it goes live, and so does a call from handover code, which only asks for one. A stopped replay on a feed that
+    // isn't live records NotStarted, since nothing replays it again until something starts it. A call that only asked
+    // leaves CatchingUp, since the catch-up it asked for still runs
     private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Object registration, Runnable replay) {
         return () -> {
+            boolean onlyAsks = BlockingHandover.calledFromHandoverCode();
             withPushCatchupStatus(status -> status.recordCatchingUp(id));
             boolean wentLive = CatchUpWanted.completing(registration, replay);
-            if (wentLive && feed.isReadyForLiveDelivery()) {
+            boolean live = feed.isReadyForLiveDelivery();
+            if (wentLive && live) {
                 withPushCatchupStatus(status -> status.recordLive(id));
+            } else if (!live && !onlyAsks) {
+                withPushCatchupStatus(status -> status.recordNotStarted(id));
             }
         };
     }

@@ -6054,19 +6054,23 @@ stopped replay deliver them and go live, even when the waiting call had been int
 
 ### Who is affected
 
-Code that calls `stopCatchUp()` on a feed while a `goLive()` or `catchUp()` waits behind its replay, and expects the
-feed live afterwards.
+Code that calls `stopCatchUp()` on a feed while a `goLive()` or `catchUp()` waits behind its replay or for a live
+delivery, and expects the feed live afterwards or reads `PushCatchupStatus` after the stop.
 
 ### What changes
 
-- Once the replay has ended, the waiting call delivers the held events itself and takes the feed live, unless the same
-  `stopCatchUp()` ends it too. A `goLive(id)` or `catchUp(id)` on a `DomainEventFeed` and a `catchUp()` on a
+- Once the replay has ended, and every replay that started on the feed while the call waited, the waiting call delivers
+  the held events itself and takes the feed live, unless the same `stopCatchUp()` ends it too. A `goLive(id)` or `catchUp(id)` on a `DomainEventFeed` and a `catchUp()` on a
   `CatchupProjectionFeed`, made before the stop, end there and leave the feed off live. A `goLive()` on
   a `CatchupProjectionFeed` delivers the held events and goes live.
 - When the waiting call was interrupted, nothing delivers the held events after the stop, and the feed stays off live.
 - A `catchUp()` or `goLive()` also waits for a live delivery that is still running for an event the feed holds a copy
   of, before it delivers that copy. When a `stopCatchUp()` or an interrupt ends that wait, the copy stays held and the
   feed stays off live.
+- A `catchUp()` that waits for a live delivery still running returns when `stopCatchUp()` is called, while that
+  delivery runs, and a feed that was live goes live again. In 0.34.0 it waited until the delivery ended.
+- `PushCatchupStatus` records `NotStarted` for a `@Projection` on a `DomainEventFeed` whose catch-up a stop ends before
+  the feed is live. 0.34.0 recorded `Live`.
 
 While the feed is off live, `acceptOrDefer(..)` answers `DEFERRED`.
 

@@ -89,19 +89,21 @@ fold has not returned holds up the asks behind it. Each of those whose fold has 
 deadline. A stop or a failure that refuses such an ask takes it off the queue at once, so it holds up nothing. That
 includes an ask that waits for a live delivery to end. A catch-up takes the feed off live before that wait, so a live
 feed buffers while it waits, and when a stop refuses the ask, the feed delivers what it buffered and goes live again.
-Every drain, whether after that refusal, in a `goLive()` or in a `catchUp()` with nothing to replay, first waits for
-each live delivery that started before the feed went off live and still delivers an event the feed holds a copy of, so
-the feed never delivers such a copy while the delivery that can still apply or throw for its key runs. When that
-delivery applies the event, every copy the feed holds of it counts as applied there and then, and when it throws, the
-drain delivers the copy. A replay marks each copy of an event it applied the same way, so no copy is applied twice,
-however soon later events push its key out of the de-dup cache. A stop or an interrupt ends that wait, and the feed then
-stays off live with the copies buffered for the next `catchUp()` or `goLive()`, which returns only once it delivered
-them. A `goLive()` or a `catchUp()` with nothing to replay that waits behind a replay sets nothing on it, so a stop that
-ends that replay doesn't make it deliver the buffer and go live. Once the replay ends, the call drains the buffer itself
-under its own stop. When it finds that another replay or drain started meanwhile, it delivers nothing and lets that one
-deliver the buffer, and the annotation registrar doesn't record the call as live. A `catchUp()` on another thread waits
-for the replay before it to end and then replays on its own, so it doesn't keep that replay waiting, and a stop made
-before it doesn't end its own replay. The
+A `catchUp()` called on its own thread that waits for a live delivery the same way returns on a `stopCatchUp()` too,
+while that delivery still runs, and the feed then delivers what it buffered and goes live again. Every drain, whether
+after that refusal, in a `goLive()` or in a `catchUp()` with nothing to replay, first waits for each live delivery
+that started before the feed went off live and still delivers an event the feed holds a copy of, so the feed never
+delivers such a copy while the delivery that can still apply or throw for its key runs. When that delivery applies the
+event, every copy the feed holds of it counts as applied there and then, and when it throws, the drain delivers the
+copy. A replay marks each copy of an event it applied the same way, so no copy is applied twice, however soon later
+events push its key out of the de-dup cache. A stop or an interrupt ends that wait, and the feed then stays off live
+with the copies buffered for the next `catchUp()` or `goLive()`, which returns only once it delivered them. A
+`goLive()` or a `catchUp()` with nothing to replay that waits behind a replay sets nothing on it, so a stop that
+ends that replay doesn't make it deliver the buffer and go live. The call waits for that replay and for every replay or
+drain that starts meanwhile, and then drains the buffer itself under its own stop. A `goLive()` asked for from a fold
+checks the feed's stops in the drain it runs, so a stop made after the ask keeps it from going live. A `catchUp()` on
+another thread waits for the replay before it to end and then replays on its own, so it doesn't keep that replay
+waiting, and a stop made before it doesn't end its own replay. The
 annotation registrar's `close()` withdraws every registration it made on a `DomainEventFeed` for a catching-up
 `@Projection` before it stops the catch-ups it started, and every catch-up of a feed asks whether the registration on
 it is withdrawn right after `catchUp()` has counted the stops. The registrar names each `register(..)` call with a new
@@ -205,8 +207,8 @@ build, as ADR 191 decides.
   without having made the call, that `acceptAndWait(..)` runs the replay and waits until the call is made. With
   `acceptOrDefer(..)` the replay waits on a virtual thread of its own.
 * A `goLive()` on a `CatchupProjectionFeed` whose catch-up waits for the fence waits too, as it waits for a replay.
-* A catch-up that a stop ends still records `Live` in `PushCatchupStatus` for a `@Projection` on a `DomainEventFeed`, as
-  in 0.34.0.
+* A catch-up that a stop ends before the feed is live records `NotStarted` in `PushCatchupStatus` for a `@Projection` on
+  a `DomainEventFeed`, where 0.34.0 recorded `Live`.
 * `DomainEventFeed.goLive` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history,
   so a source built after them still misses what was published before its bind. Their javadoc says so.
 * The reactor catch-up has the same build order and no fence. That, and a restart that adds a binding behind a written

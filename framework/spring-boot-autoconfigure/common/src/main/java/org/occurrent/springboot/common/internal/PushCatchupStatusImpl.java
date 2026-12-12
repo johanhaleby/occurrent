@@ -31,7 +31,8 @@ import java.util.function.BooleanSupplier;
  * projection and saga.
  * <p>
  * This type is {@code public} only so that the annotation registrars, which live in the two starter packages, can
- * construct it and call {@link #register}, {@link #recordCatchingUp}, {@link #recordLive} and {@link #recordFailure}.
+ * construct it and call {@link #register}, {@link #recordCatchingUp}, {@link #recordLive}, {@link #recordNotStarted}
+ * and {@link #recordFailure}.
  * It is not a user-facing API: an application injects {@link PushCatchupStatus}, whose read-only surface is the whole
  * point, the same split {@code SagaInstancesRegistryImpl} uses for {@code SagaInstancesRegistry}.
  */
@@ -100,6 +101,14 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
      */
     public void recordLive(String id) {
         record(id, new Live(id));
+    }
+
+    /**
+     * Record that the catch-up of {@code id} ended without taking its feed live, a stop say, and nothing replays it
+     * until something starts it again, for a feed that cannot be asked. Processor-facing, see {@link #register}.
+     */
+    public void recordNotStarted(String id) {
+        record(id, new NotStarted(id));
     }
 
     /**
