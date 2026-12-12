@@ -22,9 +22,17 @@ import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import io.cloudevents.CloudEvent;
 import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
+import org.bson.BsonReader;
+import org.bson.BsonWriter;
 import org.bson.Document;
+import org.bson.codecs.Codec;
+import org.bson.codecs.DecoderContext;
+import org.bson.codecs.DocumentCodec;
+import org.bson.codecs.EncoderContext;
+import org.bson.codecs.configuration.CodecRegistries;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -53,6 +61,7 @@ import org.testcontainers.mongodb.MongoDBContainer;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
@@ -63,7 +72,8 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedE
  * A template whose {@code prepareCollection} only sets a read concern and a write concern, with no change of
  * namespace, has it applied to every collection a DCB read or append takes, including the position reservation, the
  * writes of an append and the reads inside a transaction. The driver ignores the concerns of a collection inside a
- * transaction, so there the hook is seen through the collections it prepared.
+ * transaction, so there the hook is seen through the collections it prepared. The same holds for a codec registry the
+ * hook sets. The store takes its own collection and copies the settings of the hook's collection onto it.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -141,6 +151,48 @@ class SpringMongoEventStoreDcbPrepareCollectionSettingsTest {
                 .allSatisfy(reservation -> assertThat(journaled(reservation)).as("Command: %s", reservation).isTrue());
     }
 
+    @Test
+    void reads_through_the_codec_registry_the_template_sets_when_it_prepares_a_collection() {
+        CountingDocumentCodec codec = new CountingDocumentCodec();
+        SpringMongoEventStore storeOnCodecTemplate = storeWhoseTemplateSets(codec);
+        int callsBeforeTheAct = codec.calls();
+
+        List<String> ids = storeOnCodecTemplate.read(BOUNDARY).events().stream().map(CloudEvent::getId).toList();
+
+        assertThat(ids).containsExactly("seed");
+        assertThat(codec.calls()).as("Calls of the codec the template's hook set during the read").isGreaterThan(callsBeforeTheAct);
+    }
+
+    @Test
+    void appends_through_the_codec_registry_the_template_sets_when_it_prepares_a_collection() {
+        CountingDocumentCodec codec = new CountingDocumentCodec();
+        SpringMongoEventStore storeOnCodecTemplate = storeWhoseTemplateSets(codec);
+        int callsBeforeTheAct = codec.calls();
+
+        storeOnCodecTemplate.append(List.of(taggedEventWithId("next", DEPOSITED, ACCOUNT)));
+
+        assertThat(codec.calls()).as("Calls of the codec the template's hook set during the append").isGreaterThan(callsBeforeTheAct);
+        assertThat(store.read(BOUNDARY).events().stream().map(CloudEvent::getId).toList()).containsExactly("seed", "next");
+    }
+
+    private SpringMongoEventStore storeWhoseTemplateSets(CountingDocumentCodec codec) {
+        MongoDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(client, new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase());
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .eventStoreCollectionName(EVENTS)
+                .transactionConfig(new MongoTransactionManager(databaseFactory))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .build();
+        MongoTemplate codecTemplate = new MongoTemplate(databaseFactory) {
+            @Override
+            protected MongoCollection<Document> prepareCollection(MongoCollection<Document> collection) {
+                return super.prepareCollection(collection).withCodecRegistry(
+                        CodecRegistries.fromRegistries(CodecRegistries.fromCodecs(codec), MongoClientSettings.getDefaultCodecRegistry()));
+            }
+        };
+        return new SpringMongoEventStore(codecTemplate, config);
+    }
+
     private static boolean journaled(Command command) {
         BsonDocument writeConcern = command.document().getDocument("writeConcern", new BsonDocument());
         return writeConcern.getBoolean("j", BsonBoolean.FALSE).getValue();
@@ -157,6 +209,32 @@ class SpringMongoEventStoreDcbPrepareCollectionSettingsTest {
         protected MongoCollection<Document> prepareCollection(MongoCollection<Document> collection) {
             preparedCollections.add(collection.getNamespace().getCollectionName());
             return super.prepareCollection(collection).withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
+        }
+    }
+
+    private static final class CountingDocumentCodec implements Codec<Document> {
+        private final DocumentCodec delegate = new DocumentCodec();
+        private final AtomicInteger calls = new AtomicInteger();
+
+        int calls() {
+            return calls.get();
+        }
+
+        @Override
+        public Document decode(BsonReader reader, DecoderContext decoderContext) {
+            calls.incrementAndGet();
+            return delegate.decode(reader, decoderContext);
+        }
+
+        @Override
+        public void encode(BsonWriter writer, Document value, EncoderContext encoderContext) {
+            calls.incrementAndGet();
+            delegate.encode(writer, value, encoderContext);
+        }
+
+        @Override
+        public Class<Document> getEncoderClass() {
+            return Document.class;
         }
     }
 }

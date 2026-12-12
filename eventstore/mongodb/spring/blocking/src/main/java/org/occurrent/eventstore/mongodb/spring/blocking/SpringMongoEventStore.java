@@ -102,7 +102,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.util.ClassUtils;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -193,10 +192,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
     private final QueryMapper queryMapper;
-    // MongoTemplate's own prepareCollection derives the collection from the one it's given, so only an override can hand
-    // back a collection of another client. A Spring class proxy declares a forwarding prepareCollection of its own, so
-    // the class checked is the one the proxy extends
-    private final boolean prepareCollectionOverridden;
 
     /**
      * Create a new instance of {@code SpringBlockingMongoEventStore}
@@ -208,7 +203,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireNonNull(mongoTemplate, MongoTemplate.class.getSimpleName() + " cannot be null");
         requireNonNull(config, EventStoreConfig.class.getSimpleName() + " cannot be null");
         this.mongoTemplate = mongoTemplate;
-        this.prepareCollectionOverridden = overridesPrepareCollection(ClassUtils.getUserClass(mongoTemplate));
         this.queryMapper = new QueryMapper(mongoTemplate.getConverter());
         this.eventStoreCollectionName = config.eventStoreCollectionName;
         this.dcbPositionCollectionName = DcbMarkerModel.positionCollectionName(eventStoreCollectionName);
@@ -475,16 +469,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     // At the read preference a read through the template would use. Where no session can start, the read runs without
-    // one, as 0.34.0 did, and no append accepts its token since its client isn't known. A template that overrides
-    // prepareCollection gets a refusal instead, since only a session lets the driver check its collections' client.
+    // one on the store's database, as 0.34.0 did, and no append accepts its token since its client isn't known.
     private DcbEventStream readOnSessionOfItsOwn(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
         ClientSession started;
         try {
             started = sessionBindingNothing();
         } catch (RuntimeException e) {
-            if (prepareCollectionOverridden) {
-                throw NotTheStoresCollection.clientNotCheckable(mongoTemplate, e);
-            }
             OneDatabase withoutSession = new OneDatabase(database, null);
             return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(criteria, withoutSession), () -> positionOf(withoutSession), withoutSession, queryOptions, false);
         }
@@ -525,16 +515,15 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
     }
 
-    private static boolean overridesPrepareCollection(Class<?> templateClass) {
-        for (Class<?> type = templateClass; type != null && type != MongoTemplate.class; type = type.getSuperclass()) {
-            try {
-                type.getDeclaredMethod("prepareCollection", MongoCollection.class);
-                return true;
-            } catch (NoSuchMethodException e) {
-                // Not declared on this class
-            }
-        }
-        return false;
+    // The collection on its own client with the settings of the other. A registry is wrapped again on every copy, so the
+    // one the collection already has is kept.
+    private static MongoCollection<Document> withSettingsOf(MongoCollection<Document> settings, MongoCollection<Document> collection) {
+        MongoCollection<Document> withRegistry = settings.getCodecRegistry() == collection.getCodecRegistry() ? collection : collection.withCodecRegistry(settings.getCodecRegistry());
+        MongoCollection<Document> withSettings = withRegistry.withReadPreference(settings.getReadPreference())
+                .withReadConcern(settings.getReadConcern())
+                .withWriteConcern(settings.getWriteConcern());
+        Long timeoutMillis = settings.getTimeout(TimeUnit.MILLISECONDS);
+        return timeoutMillis == null ? withSettings : withSettings.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
     // Runs the commands in a session of the store's own that nothing binds
@@ -1439,7 +1428,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // template resolves the database again for each command, and a factory that routes can answer another one each time.
     // The driver refuses a command in a session from another client than the database's, so the session's client is
     // the one the commands ran through. The commands get the query's options and the template's exception translation.
-    // Every collection a command runs on comes from collection(name), prepared as the template prepares its collections.
+    // Every collection a command runs on comes from collection(name), a collection of this database with the settings
+    // the template gives its collections.
     private final class OneDatabase {
         private final MongoDatabase database;
         // Null only for a read that couldn't start a session, and for the collections of an append before it takes one
@@ -1462,19 +1452,21 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             return new OneDatabase(database, otherSession, prepared);
         }
 
-        // Prepared as the template's prepareCollection prepares it, which by default only sets the template's read
-        // preference. Inside a transaction the driver takes the read preference, read concern and write concern from the
-        // transaction instead. A token names this database and the configured event collection, so a hook that moves the
-        // collection to another namespace gets refused instead of running under a token that names the configured one.
-        // A command with a session passes it, so the driver refuses a collection of another client.
+        // This database's collection with the settings the template's prepareCollection gives it, which by default is
+        // only the template's read preference. Only the settings are taken, so a hook that returns a collection of
+        // another client changes no command's client. Inside a transaction the driver takes the read preference, read
+        // concern and write concern from the transaction instead. A token names this database and the configured event
+        // collection, so a hook that moves the collection to another namespace gets refused instead of running under a
+        // token that names the configured one.
         MongoCollection<Document> collection(String collectionName) {
             return prepared.computeIfAbsent(collectionName, name -> {
-                MongoCollection<Document> collection = preparedAsTheTemplate(database.getCollection(name));
+                MongoCollection<Document> own = database.getCollection(name);
+                MongoCollection<Document> hooked = preparedAsTheTemplate(own);
                 MongoNamespace expected = new MongoNamespace(database.getName(), name);
-                if (!expected.equals(collection.getNamespace())) {
-                    throw new NotTheStoresCollection(mongoTemplate, expected, collection.getNamespace());
+                if (!expected.equals(hooked.getNamespace())) {
+                    throw new NotTheStoresCollection(mongoTemplate, expected, hooked.getNamespace());
                 }
-                return collection;
+                return withSettingsOf(hooked, own);
             });
         }
 
@@ -2144,20 +2136,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private NotTheStoresCollection(MongoTemplate template, IllegalStateException driverRefusal) {
-            super(template.getClass().getName() + " gives a DCB command a collection of another MongoClient than the session it runs in, and a DCB command must run through the client its consistency token names. Route to another client with a MongoDatabaseFactory instead.", driverRefusal);
-        }
-
-        private NotTheStoresCollection(String message, RuntimeException cause) {
-            super(message, cause);
+            super(template.getMongoDatabaseFactory().getClass().getName() + " gives one DCB command a session of another MongoClient than its database, and every DCB command of one read, append or catch-up must run through one client. Have the MongoDatabaseFactory answer one client for the sessions and databases of one operation.", driverRefusal);
         }
 
         static @Nullable NotTheStoresCollection ofAnotherClient(MongoTemplate template, RuntimeException e) {
             return e instanceof IllegalStateException refusal && SESSION_OF_ANOTHER_CLIENT.equals(refusal.getMessage()) ? new NotTheStoresCollection(template, refusal) : null;
-        }
-
-        static NotTheStoresCollection clientNotCheckable(MongoTemplate template, RuntimeException sessionFailure) {
-            return new NotTheStoresCollection(template.getClass().getName() + " overrides prepareCollection and no session could start, so the client of the collections a DCB read would run on can't be checked against the store's MongoClient. "
-                                              + "The read is refused instead of returning events from a client its consistency token doesn't name.", sessionFailure);
         }
     }
 }

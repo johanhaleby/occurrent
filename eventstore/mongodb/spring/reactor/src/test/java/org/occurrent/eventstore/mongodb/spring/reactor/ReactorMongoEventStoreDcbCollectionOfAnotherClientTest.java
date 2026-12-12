@@ -29,6 +29,7 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import io.cloudevents.CloudEvent;
+import org.aopalliance.intercept.MethodInterceptor;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,6 +48,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.aop.support.NameMatchMethodPointcutAdvisor;
 import org.springframework.data.mongodb.ReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.SessionSynchronization;
@@ -63,6 +65,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -70,10 +73,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * The driver refuses a command whose session comes from another client than its collection. A template whose
- * {@code prepareCollection} answers with a collection of a second client, in the same database and under the same name,
- * passes the check of the namespace. The store refuses it where the driver does and sends nothing through the second client.
- * A read that can't start a session is refused too.
+ * The store takes its collections from its own database and copies on only the settings of what the template's
+ * {@code prepareCollection} answers. A template that answers with a collection of a second client, in the same database
+ * and under the same name, therefore moves no read, append or confirmation to the second client, which receives no command.
+ * That holds for a read that can't start a session too. A factory that gives one append a session of another client than
+ * its database is not followed either. The driver refuses the command and the store surfaces the refusal.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -120,35 +124,35 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
     }
 
     @Test
-    void refuses_an_append_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
+    void runs_an_append_on_the_stores_client_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
         OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
         ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(databaseFactory)));
         template.answerWithTheOtherClient(Set.of(EVENTS));
         commandsOfTheOtherClient.clear();
 
-        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("another MongoClient");
+        assertThatCode(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT)).as("Refusal of the append").doesNotThrowAnyException();
 
+        assertThat(idsReadThroughTheStoresClient()).as("Events read back through the store's client").containsExactly("x");
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
 
     @Test
-    void refuses_an_append_when_the_template_answers_the_marker_collection_with_one_of_another_client_and_sends_that_client_no_command() {
+    void runs_an_append_on_the_stores_client_when_the_template_answers_the_marker_collection_with_one_of_another_client_and_sends_that_client_no_command() {
         OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
         ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(databaseFactory)));
         template.answerWithTheOtherClient(Set.of(DcbMarkerModel.checkpointCollectionName(EVENTS)));
         commandsOfTheOtherClient.clear();
 
-        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("another MongoClient");
+        assertThatCode(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT)).as("Refusal of the append").doesNotThrowAnyException();
 
+        assertThat(idsReadThroughTheStoresClient()).as("Events read back through the store's client").containsExactly("x");
+        assertThat(Mono.from(client.getDatabase(database).getCollection(DcbMarkerModel.checkpointCollectionName(EVENTS)).countDocuments()).block(TIMEOUT))
+                .as("Markers the append wrote through the store's client").isPositive();
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
 
     @Test
-    void refuses_a_read_when_no_session_can_start_and_the_template_answers_the_collections_with_ones_of_another_client_and_sends_that_client_no_command() {
+    void reads_from_the_stores_client_when_no_session_can_start_and_the_template_answers_the_collections_with_ones_of_another_client_and_sends_that_client_no_command() {
         SessionFailingFactory failingFactory = new SessionFailingFactory(client, database);
         OtherClientTemplate template = new OtherClientTemplate(failingFactory, otherClient.getDatabase(database));
         ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(failingFactory)));
@@ -157,15 +161,16 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
         template.answerWithTheOtherClient(Set.of(EVENTS, DcbMarkerModel.checkpointCollectionName(EVENTS), DcbMarkerModel.positionCollectionName(EVENTS)));
         commandsOfTheOtherClient.clear();
 
-        assertThatThrownBy(() -> store.read(DcbCriteria.all()).block(TIMEOUT))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("no session could start");
+        assertThatCode(() -> store.read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList()).as("Refusal of the read").doesNotThrowAnyException();
+        List<String> ids = store.read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList();
 
+        assertThat(ids).containsExactly("x");
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
 
     @Test
-    void refuses_the_head_read_of_a_position_ordered_read_in_a_transaction_when_the_template_answers_the_position_counter_with_one_of_another_client_and_sends_that_client_no_command() {
+    void reads_the_head_of_a_position_ordered_read_in_a_transaction_from_the_stores_client_when_the_template_answers_the_position_counter_with_one_of_another_client_and_sends_that_client_no_command() {
+        newStore(databaseFactory).append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT);
         try (ClientSession session = databaseFactory.getSession(ClientSessionOptions.builder().build()).block(TIMEOUT)) {
             ReactiveMongoDatabaseFactory boundToSession = databaseFactory.withSession(session);
             OtherClientTemplate template = new OtherClientTemplate(boundToSession, otherClient.getDatabase(database));
@@ -176,10 +181,10 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
                 template.answerWithTheOtherClient(Set.of(DcbMarkerModel.positionCollectionName(EVENTS)));
                 commandsOfTheOtherClient.clear();
 
-                assertThatThrownBy(() -> storeOnBoundTemplate.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).collectList().block(TIMEOUT))
-                        .isInstanceOf(IllegalStateException.class)
-                        .hasMessageContaining("another MongoClient");
+                assertThatCode(() -> storeOnBoundTemplate.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).collectList().block(TIMEOUT)).as("Refusal of the read").doesNotThrowAnyException();
+                List<String> ids = storeOnBoundTemplate.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).map(CloudEvent::getId).collectList().block(TIMEOUT);
 
+                assertThat(ids).containsExactly("x");
                 assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
             } finally {
                 Mono.from(session.abortTransaction()).block(TIMEOUT);
@@ -188,7 +193,7 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
     }
 
     @Test
-    void does_not_confirm_an_append_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
+    void confirms_an_append_through_the_stores_client_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
         OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
         ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(databaseFactory)));
         DcbAppendResult appended = store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT);
@@ -198,7 +203,7 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
 
         Boolean confirmed = store.isConfirmed(appended).block(TIMEOUT);
 
-        assertThat(confirmed).as("The append can't be read through a collection of another client, so it counts as unconfirmed").isFalse();
+        assertThat(confirmed).as("The append is read through the store's own collection, so a hook that answers with the other client's changes nothing").isTrue();
         assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
     }
 
@@ -219,21 +224,92 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
     }
 
     @Test
-    void refuses_a_read_through_a_class_proxy_of_an_overriding_template_when_no_session_can_start() {
+    void reads_from_the_stores_client_through_a_class_proxy_of_an_overriding_template_when_no_session_can_start_and_sends_the_second_client_no_command() {
         SessionFailingFactory failingFactory = new SessionFailingFactory(client, database);
-        ReactiveMongoTemplate proxied = classProxyOf(new OtherClientTemplate(failingFactory, otherClient.getDatabase(database)));
+        OtherClientTemplate target = new OtherClientTemplate(failingFactory, otherClient.getDatabase(database));
+        ReactiveMongoTemplate proxied = classProxyOf(target);
         ReactorMongoEventStore store = new ReactorMongoEventStore(proxied, config(new ReactiveMongoTransactionManager(failingFactory)));
         store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT);
         failingFactory.failSessions();
+        target.answerWithTheOtherClient(Set.of(EVENTS, DcbMarkerModel.checkpointCollectionName(EVENTS), DcbMarkerModel.positionCollectionName(EVENTS)));
+        commandsOfTheOtherClient.clear();
 
-        assertThatThrownBy(() -> store.read(DcbCriteria.all()).block(TIMEOUT))
+        assertThatCode(() -> store.read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList()).as("Refusal of the read").doesNotThrowAnyException();
+        List<String> ids = store.read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList();
+
+        assertThat(ids).containsExactly("x");
+        assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
+    }
+
+    @Test
+    void reads_from_the_stores_client_through_a_class_proxy_of_a_plain_template_whose_advice_answers_the_collections_with_ones_of_another_client_when_no_session_can_start() {
+        SessionFailingFactory failingFactory = new SessionFailingFactory(client, database);
+        AtomicBoolean answeringWithTheOtherClient = new AtomicBoolean();
+        AtomicInteger answered = new AtomicInteger();
+        ReactiveMongoTemplate proxied = classProxyOf(new ReactiveMongoTemplate(failingFactory), prepareCollectionAnswering(answeringWithTheOtherClient, answered));
+        ReactorMongoEventStore store = new ReactorMongoEventStore(proxied, config(new ReactiveMongoTransactionManager(failingFactory)));
+        store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT);
+        failingFactory.failSessions();
+        answeringWithTheOtherClient.set(true);
+        commandsOfTheOtherClient.clear();
+
+        List<String> ids = store.read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList();
+
+        assertThat(ids).containsExactly("x");
+        assertThat(answered).as("The control: collections the advice answered with ones of the second client").hasPositiveValue();
+        assertThat(commandsOfTheOtherClient).as("Commands started by the second client").isEmpty();
+    }
+
+    @Test
+    void refuses_an_append_whose_transaction_gets_a_session_of_another_client_than_its_database_and_stores_nothing_through_the_second_client() {
+        SessionsSplitAcrossClientsFactory splitFactory = new SessionsSplitAcrossClientsFactory(client, otherClient, database);
+        OtherClientTemplate template = new OtherClientTemplate(splitFactory, otherClient.getDatabase(database));
+        ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(splitFactory)));
+        store.append(List.of(taggedEventWithId("seed", DEPOSITED, ACCOUNT))).block(TIMEOUT);
+        template.answerWithTheOtherClient(Set.of(EVENTS, DcbMarkerModel.checkpointCollectionName(EVENTS)));
+        splitFactory.giveTheTransactionASessionOfTheOtherClient();
+        commandsOfTheOtherClient.clear();
+
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("x", DEPOSITED, ACCOUNT))).block(TIMEOUT))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("no session could start");
+                .hasMessageContaining("gives one DCB command a session of another MongoClient than its database");
+
+        assertThat(commandsOfTheOtherClient).as("Writes started by the second client").doesNotContain("insert", "update", "findAndModify");
+        assertThat(idsReadThroughTheStoresClient()).as("Events stored").containsExactly("seed");
+    }
+
+    private List<String> idsReadThroughTheStoresClient() {
+        return newStore(databaseFactory).read(DcbCriteria.all()).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList();
+    }
+
+    private static ReactorMongoEventStore newStore(ReactiveMongoDatabaseFactory factory) {
+        return new ReactorMongoEventStore(new ReactiveMongoTemplate(factory), config(new ReactiveMongoTransactionManager(factory)));
+    }
+
+    private MethodInterceptor prepareCollectionAnswering(AtomicBoolean answeringWithTheOtherClient, AtomicInteger answered) {
+        return invocation -> {
+            Object prepared = invocation.proceed();
+            if (!answeringWithTheOtherClient.get()) {
+                return prepared;
+            }
+            answered.incrementAndGet();
+            String name = ((MongoCollection<?>) prepared).getNamespace().getCollectionName();
+            return otherClient.getDatabase(database).getCollection(name);
+        };
     }
 
     private static ReactiveMongoTemplate classProxyOf(ReactiveMongoTemplate target) {
         ProxyFactory factory = new ProxyFactory(target);
         factory.setProxyTargetClass(true);
+        return (ReactiveMongoTemplate) factory.getProxy();
+    }
+
+    private static ReactiveMongoTemplate classProxyOf(ReactiveMongoTemplate target, MethodInterceptor onPrepareCollection) {
+        ProxyFactory factory = new ProxyFactory(target);
+        factory.setProxyTargetClass(true);
+        NameMatchMethodPointcutAdvisor advisor = new NameMatchMethodPointcutAdvisor(onPrepareCollection);
+        advisor.setMappedName("prepareCollection");
+        factory.addAdvisor(advisor);
         return (ReactiveMongoTemplate) factory.getProxy();
     }
 
@@ -280,6 +356,28 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
         @Override
         public Mono<ClientSession> getSession(ClientSessionOptions options) {
             return Mono.defer(() -> failing.get() ? Mono.error(new IllegalStateException("No session can start")) : super.getSession(options));
+        }
+    }
+
+    private static final class SessionsSplitAcrossClientsFactory extends SimpleReactiveMongoDatabaseFactory {
+        private final MongoClient otherClient;
+        private final AtomicInteger sessionsRequested = new AtomicInteger();
+        private volatile boolean splitting;
+
+        SessionsSplitAcrossClientsFactory(MongoClient client, MongoClient otherClient, String database) {
+            super(client, database);
+            this.otherClient = otherClient;
+        }
+
+        void giveTheTransactionASessionOfTheOtherClient() {
+            sessionsRequested.set(0);
+            splitting = true;
+        }
+
+        @Override
+        public Mono<ClientSession> getSession(ClientSessionOptions options) {
+            // The first session an append requests is for its position reservation, the second is for its transaction
+            return Mono.defer(() -> splitting && sessionsRequested.incrementAndGet() > 1 ? Mono.from(otherClient.startSession(options)) : super.getSession(options));
         }
     }
 }

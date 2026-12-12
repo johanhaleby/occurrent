@@ -145,9 +145,10 @@ other sections compile fine and behave differently, so read them first.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
   Compiles unchanged.
 - [A `prepareCollection` that moves a DCB collection is refused](#a-preparecollection-that-moves-a-dcb-collection-is-refused).
-  On the Spring MongoDB stores a template whose `prepareCollection` returns a collection in another database, of
-  another `MongoClient` or with another name makes a DCB `read` and an `append` throw `IllegalStateException`. Choose
-  the client and database with the `MongoDatabaseFactory` instead. Compiles unchanged.
+  On the Spring MongoDB stores a template whose `prepareCollection` returns a collection in another database or with
+  another name makes a DCB `read` and an `append` throw `IllegalStateException`. A collection of another `MongoClient`
+  under the same name gives only its settings, and the DCB commands still run through the store's client. Choose the
+  client and database with the `MongoDatabaseFactory` instead. Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
@@ -2563,8 +2564,7 @@ The store throws `IllegalArgumentException` for these tokens:
   same database and collection names
 - a token from a read on `SpringMongoEventStore` or `ReactorMongoEventStore` that couldn't start a session. The read
   runs without one and returns its events, as in 0.34.0, but the client it read through isn't known, so read again
-  before a conditional append. On a template that overrides `prepareCollection` such a read throws
-  `IllegalStateException` instead
+  before a conditional append
 
 A second store over the same client accepts the token.
 
@@ -2576,9 +2576,10 @@ database in a session, and the token holds the database's name and the session's
 another database or another client for the append than for the read, the append throws `IllegalArgumentException`
 before it writes anything, the same as a token from a store on another database.
 
-Each of those commands takes its collection as the template's `prepareCollection` returns it. When that collection is
-in another database or has another name, the command throws `IllegalStateException` instead of running. When it
-belongs to another `MongoClient`, a command in a session throws `IllegalStateException` too, see
+Each of those commands runs on a collection of that database, with the settings the template's `prepareCollection`
+gives it. When the collection the hook returns is in another database or has another name, the command throws
+`IllegalStateException` instead of running. When it belongs to another `MongoClient`, the command still runs through
+the client of the session, see
 [A `prepareCollection` that moves a DCB collection is refused](#a-preparecollection-that-moves-a-dcb-collection-is-refused).
 
 A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
@@ -6000,14 +6001,16 @@ Pass each type and excluded type exactly as the events are stored under it. A cr
 
 ## A `prepareCollection` that moves a DCB collection is refused
 
-`SpringMongoEventStore` and `ReactorMongoEventStore` run every DCB read, append and catch-up read on the collections
-the template's `prepareCollection` returns, inside a transaction too. A subclass of `MongoTemplate` or
-`ReactiveMongoTemplate` that sets a read preference, a read concern, a write concern or a codec registry there keeps
-working. Inside a transaction the MongoDB driver takes the read preference, the read concern and the write concern
-from the transaction, so there those settings of the collection make no difference.
+`SpringMongoEventStore` and `ReactorMongoEventStore` run every DCB read, append and catch-up read on collections of the
+database the factory answered, with the settings the template's `prepareCollection` gives them, inside a transaction
+too. A subclass of `MongoTemplate` or `ReactiveMongoTemplate` that sets a read preference, a read concern, a write
+concern, a codec registry or a timeout there keeps working. Inside a transaction the MongoDB driver takes the read
+preference, the read concern and the write concern from the transaction, so there those settings of the collection
+make no difference.
 
-The store calls `prepareCollection` once for each collection a read, an append or a catch-up read scope uses, and every
-command of that read, append or scope runs on the collection it returned.
+The store calls `prepareCollection` once for each collection a read, an append or a catch-up read scope uses. It copies
+those settings from the collection the hook returns onto its own collection of the same name, and every command of that
+read, append or scope runs on that collection.
 
 A `prepareCollection` that returns a collection in another database, or with another name, makes a DCB `read`, an
 `append` and every read of a catch-up read scope throw `IllegalStateException` before the command runs. A consistency
@@ -6016,36 +6019,33 @@ ran on another collection could accept a token read somewhere else. In 0.34.0 ev
 template, so such an override moved them all.
 
 A read throws even when it would have matched no events. `isConfirmed` doesn't throw, and returns `false` instead.
-`exists`, `count`, `currentPosition` and `readInPositionOrder` on the store return no consistency token, and still run
-through the template on the collection the override returns, except that `readInPositionOrder` inside a transaction
-reads the counter in a session of its own and throws too.
+`exists`, `count`, `currentPosition`, `readInPositionOrder` and the events of a stream write return no consistency
+token, and still run through the template on the collection the override returns. `readInPositionOrder` inside a
+transaction reads the counter in a session of its own and throws too, and so does the position reservation of a
+stream write.
 
 A `prepareCollection` that returns the collection of another `MongoClient` under the same database and collection
-name is refused too. The MongoDB driver doesn't tell which client a collection belongs to, and refuses a command
-whose session comes from another client than the collection. A DCB command with a session runs in a session of the
-store's client, so it throws `IllegalStateException` when it runs on such a collection.
+name doesn't move a DCB command to that client. The store takes only the settings from it, so a DCB `read`, `append`,
+`isConfirmed` and catch-up read run through the client of the database the factory answered, and send nothing to the
+other client. That holds for a read that can't start a session too, which reads without one as in 0.34.0.
 
-An append refused on its event or marker collection has already reserved its positions, and they stay unused. That
-makes a gap in the positions, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md)
-permits.
-
-A DCB read that can't start a session throws `IllegalStateException` when the template overrides `prepareCollection`,
-instead of reading without one, since only a session lets the driver check the client of a collection. A template that
-doesn't override it reads without a session as in 0.34.0, since its collections always belong to the store's client.
+A factory that answers one append a session of another client than its database makes the append throw
+`IllegalStateException`, since the MongoDB driver refuses a command whose session comes from another client than its
+collection. Such an append has already reserved its positions, and they stay unused. That makes a gap in the
+positions, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md) permits.
 
 ### Who is affected
 
 You're affected if your template's `prepareCollection` returns `getCollection(..)` of another `MongoDatabase`, of
 another `MongoClient` or under another name for the event collection, its position collection or its marker
-collection. A
-`prepareCollection` that only changes settings on the collection it's given isn't affected.
+collection. A `prepareCollection` that only changes settings on the collection it's given isn't affected.
 
 ### What to do
 
 Pick the client and database with the `MongoDatabaseFactory` or `ReactiveMongoDatabaseFactory` you build the template with, for
 example `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and set the collection name with
 `eventStoreCollectionName(..)` on `EventStoreConfig`. Remove the redirect from `prepareCollection`. The events stay
-where they are, so point the factory at the database the override sent them to.
+where they are, so point the factory at the database and client the override sent them to.
 
 ## A second push registration on a feed a parent context holds fails at startup
 

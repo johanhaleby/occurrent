@@ -49,14 +49,20 @@ import java.util.Objects;
  * identity, so the append accepts the token. A Spring store asks its database factory for the database once when a DCB
  * read starts, once when a DCB append starts and once when a catch-up read scope opens. Every command of that read,
  * append or scope runs on that database in a session, and the token holds the database's name and the session's
- * client. Each command takes its collection as the template's {@code prepareCollection} returns it, and a returned
- * collection in another database or under another name throws {@code IllegalStateException} before the command runs.
- * A returned collection of another client throws it when a command in a session runs on it, and an append refused there
- * may have reserved positions that stay unused. When the factory answers another database or another client for the
- * append than for the read, the append refuses the token before it writes anything. A Spring read that can't start a
- * session reads without one, and no append accepts its token, since the client it read through isn't known. On a
- * template that overrides {@code prepareCollection} such a read throws {@code IllegalStateException} instead. A token
- * built by hand through this class holds whatever namespace and client it's given.
+ * client. Each command runs on a collection of that database, with the settings the template's
+ * {@code prepareCollection} gives it. A collection the hook returns in another database or under another name throws
+ * {@code IllegalStateException} before the command runs. A collection the hook returns of another client under the same
+ * name gives only its settings, so the command still runs through the database's client. When the factory answers one
+ * append a session of another client than its database, the driver refuses the command with
+ * {@code IllegalStateException}, and the append may have reserved positions that stay unused. When the factory answers
+ * another database or another client for the append than for the read, the append refuses the token before it writes
+ * anything. A Spring read that can't start a session reads the same database without one, and no append accepts its
+ * token, since the client it read through isn't known. On a Spring store {@code exists}, {@code count},
+ * {@code currentPosition}, {@code readInPositionOrder} and the events of a stream write return no token and still run
+ * through the template, on the collection its {@code prepareCollection} returns. The position counter that
+ * {@code readInPositionOrder} reads inside a transaction, and the positions a stream write reserves, are the exceptions
+ * and run on the store's own collection. A token built by hand through this class holds whatever namespace and client
+ * it's given.
  */
 @NullMarked
 public final class DcbTokenProvenance {
