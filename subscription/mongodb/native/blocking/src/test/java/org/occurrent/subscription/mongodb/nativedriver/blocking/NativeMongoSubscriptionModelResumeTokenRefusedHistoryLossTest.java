@@ -171,7 +171,7 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
         }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
-        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, TRANSIENT_ERROR);
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
@@ -188,7 +188,7 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
     }
 
     @Test
-    void a_history_loss_listener_is_asked_with_the_resume_token_the_subscription_opened_at_when_the_history_is_lost_after_a_pause_and_a_resume_at_a_checkpoint_that_is_a_string_holding_the_time_the_subscription_fell_back_to() {
+    void a_history_loss_listener_is_asked_with_the_checkpoint_a_resume_gave_when_the_history_is_lost_after_a_resume_at_a_string_holding_the_time_inside_a_refused_resume_token() {
         // Given a listener that takes a subscription over, and a started subscription at a token of another collection
         List<String> asked = new CopyOnWriteArrayList<>();
         subscriptionModel.addHistoryLossListener(takingOver(asked));
@@ -198,7 +198,7 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         assertThat(timeAsString).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
         assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
         }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
-        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, TRANSIENT_ERROR);
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
@@ -209,18 +209,18 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
         subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(timeAsString));
 
-        // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(asked).containsExactly(SUBSCRIPTION_ID + "@" + ofAnotherCollection.asString()));
+        // Then the listener is asked with the checkpoint the resume opened at, not the token, since a resume at a position of its own opens at that position
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(asked).containsExactly(SUBSCRIPTION_ID + "@" + timeAsString.asString()));
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.isPaused(SUBSCRIPTION_ID)).isTrue());
     }
 
     @Test
-    void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+    void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_reads_it_after_mongodb_refused_the_resume_token() {
         pauseWhileAResumeComparesAPositionThatWaitsOnALock(checkpoint -> StartAt.checkpoint(checkpoint));
     }
 
     @Test
-    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_reads_it_after_mongodb_refused_the_resume_token() {
         pauseWhileAResumeComparesAPositionThatWaitsOnALock(checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
     }
 
@@ -233,16 +233,16 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         assertThat(timeThatWaits).isNotInstanceOf(MongoOperationTimeCheckpoint.class);
         assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(ofAnotherCollection), __ -> {
         }).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
-        // An error that is neither 280 nor 286, so the reopens fail before they read anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so the reopens fail before they read anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, TRANSIENT_ERROR);
-        // The server cannot find the token, so the subscription falls back to the time inside it, and a pause keeps that fall back
+        // The server cannot find the token, so the model records it as refused, and a pause keeps that record
         eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
         subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
         FailPoint.off(mongoClient);
         timeThatWaits.waitOnTheLockFromNowOn();
         try {
-            // When the subscription is resumed at the position, and is paused again while the reopen compares it with the time it fell back to
+            // When the subscription is resumed at the position, and is paused again while the reopen reads it
             Subscription resumed = subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAt.apply(timeThatWaits));
             CompletableFuture<Boolean> reopened = CompletableFuture.supplyAsync(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)));
             // Until the checkpoint is asked for its string by the thread that holds the run lock, or the reopen is over without it
@@ -251,7 +251,7 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
 
             // Then the pause returns, and no thread that holds the run lock asked the checkpoint for its string
             assertAll(
-                    () -> assertThat(paused).as("the pause returns while the resume's reopen compares the checkpoint with the time the subscription fell back to").succeedsWithin(Duration.ofSeconds(5)),
+                    () -> assertThat(paused).as("the pause returns while the resume's reopen reads the checkpoint").succeedsWithin(Duration.ofSeconds(5)),
                     () -> assertThat(timeThatWaits.askedWhileTheRunLockWasHeld()).as("the checkpoint was asked for its string by a thread that holds the run lock").isFalse());
         } finally {
             theLockTheApplicationWaitsOn.countDown();

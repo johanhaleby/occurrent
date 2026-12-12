@@ -89,6 +89,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -96,6 +98,7 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -109,6 +112,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static java.time.ZoneOffset.UTC;
@@ -137,7 +141,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     private static final String SUBSCRIBER_APPLICATION_NAME = "driver-cursor-subscriber";
     private static final SubscriptionFilter NAME_DEFINED_ONLY = AgnosticSubscriptionFilter.filter(type(NameDefined.class.getName()));
     private static final String QUIET_POSITIONS_NOT_READ_WARNING = "can't read the resume token";
-    private static final String FALL_BACK_WARNING = "MongoDB refused to resume";
+    private static final String REFUSAL_WARNING = "MongoDB refused to resume";
 
     @Container
     private static final MongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion()
@@ -400,29 +404,31 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_first_answer_the_server_cannot_find_reopens_at_the_time_inside_it_without_asking_again_when_the_model_reads_through_the_change_stream_of_spring() {
-        // Given a model that has fallen back to the change stream of Spring, and a dynamic position whose first answer is a
+    void a_dynamic_position_that_answers_a_token_the_server_cannot_find_again_reopens_at_the_time_inside_it_when_the_model_reads_through_the_change_stream_of_spring() {
+        // Given a model that has fallen back to the change stream of Spring, and a dynamic position that always answers a
         // token of another collection, which the server accepts as the stream opens and can't find once it reads an event
         useTheChangeStreamOfSpring();
-        Checkpoint live = liveCheckpoint();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         AtomicInteger answers = new AtomicInteger();
         CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
-        StartAt startAt = StartAt.dynamic(ctx -> answers.incrementAndGet() == 1 ? StartAt.checkpoint(ofAnotherCollection) : StartAt.checkpoint(live));
+        StartAt startAt = StartAt.dynamic(ctx -> {
+            answers.incrementAndGet();
+            return StartAt.checkpoint(ofAnotherCollection);
+        });
 
         // When it subscribes and an event is written
         waitUntilStarted(subscriptionModel.subscribe("not-found", startAt, event -> Mono.fromRunnable(() -> delivered.add(event.getId()))));
         NameDefined written = nameDefined();
         write(written);
 
-        // Then the stream reopens at the time inside the token, so the event written after it is delivered without asking the position again
+        // Then the reopen asks the position again, and opens at the time inside the token it answers again, so the event written after it is delivered
         await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered after reopening at the time inside the token").containsExactly(written.eventId()));
-        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
+        assertThat(answers).as("times the dynamic position was asked, by the opening that was refused and by the reopen").hasValue(2);
         assertThat(subscriptionModel.isRunning("not-found")).isTrue();
     }
 
     @Test
-    void a_first_answer_the_server_cannot_find_reopens_at_the_time_inside_it_without_asking_again_after_a_pause_opened_the_change_stream_of_spring_at_it_again() {
+    void a_first_answer_the_server_cannot_find_after_a_pause_opened_the_change_stream_of_spring_at_it_again_has_the_reopen_ask_the_dynamic_position_again() {
         // Given a model that has fallen back to the change stream of Spring, and a dynamic position whose first answer is a
         // token of another collection, which the server accepts as the stream opens and can't find once it reads an event
         useTheChangeStreamOfSpring();
@@ -439,14 +445,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined written = nameDefined();
         write(written);
 
-        // Then the stream reopens at the time inside the token, so the event written after it is delivered without asking the position again
-        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered after reopening at the time inside the token").containsExactly(written.eventId()));
-        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
+        // Then the reopen once the server can't find the token asks the position again and opens at the live checkpoint it answers, so the event is delivered
+        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered after reopening where the position answered").containsExactly(written.eventId()));
+        assertThat(answers).as("times the dynamic position was asked, by the first opening and by the reopen").hasValue(2);
         assertThat(subscriptionModel.isRunning("not-found-after-a-pause")).isTrue();
     }
 
     @Test
-    void a_run_that_was_paused_while_its_dynamic_position_answered_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_answer_the_server_cannot_find() throws InterruptedException {
+    void a_run_that_was_paused_while_its_dynamic_position_answered_leaves_the_resumed_run_to_ask_it_again_once_the_server_cannot_find_its_answer() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring
         useTheChangeStreamOfSpring();
 
@@ -455,14 +461,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> {
         });
 
-        // Then the resumed run reopens at the time inside the token once the server can't find it, and the event is
-        // delivered with the position asked only by the paused run and the resumed run
-        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
-        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
+        // Then the resumed run's reopen once the server can't find the token asks the position again, and the event is
+        // delivered with the position asked by the paused run, the resumed run and its reopen
+        assertThat(paused.delivered()).as("events delivered after reopening where the position answered").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(3);
     }
 
     @Test
-    void a_run_a_pause_closed_before_its_change_stream_failed_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_token_the_server_cannot_find() throws InterruptedException {
+    void a_run_a_pause_closed_before_its_change_stream_failed_leaves_the_resumed_run_to_ask_its_dynamic_position_again_once_the_server_cannot_find_its_answer() throws InterruptedException {
         // Given a run a pause closes while its dynamic position answers, whose change stream then fails with code 280 as
         // it opens, before the subscribe that started the run has returned
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
@@ -473,14 +479,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(failing));
         assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
 
-        // Then the failure of the paused run doesn't move the resumed run's position, so the resumed run reopens at the
-        // time inside the token once the server can't find it, and the event is delivered without asking the position again
-        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
-        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
+        // Then the failure of the paused run doesn't move the resumed run's position, so the resumed run's reopen once the
+        // server can't find the token asks the position again, and the event is delivered
+        assertThat(paused.delivered()).as("events delivered after reopening where the position answered").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked, by the paused run, the resumed run and its reopen").hasValue(3);
     }
 
     @Test
-    void a_run_a_pause_closed_before_its_change_stream_read_a_document_leaves_the_resumed_run_to_reopen_at_the_time_inside_the_token_the_server_cannot_find() throws InterruptedException {
+    void a_run_a_pause_closed_before_its_change_stream_read_a_document_leaves_the_resumed_run_to_ask_its_dynamic_position_again_once_the_server_cannot_find_its_answer() throws InterruptedException {
         // Given a run a pause closes while its dynamic position answers, whose change stream then reads a document as it
         // opens, before the subscribe that started the run has returned
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
@@ -494,10 +500,10 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(Flux.concat(Flux.just(read), Flux.never())));
         assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
 
-        // Then the document the paused run read doesn't move the resumed run's position, so the resumed run reopens at the
-        // time inside the token once the server can't find it, and the event is delivered without asking the position again
-        assertThat(paused.delivered()).as("events delivered after reopening at the time inside the token").containsExactly(paused.written().eventId());
-        assertThat(paused.answers()).as("times the dynamic position was asked").hasValue(2);
+        // Then the document the paused run read doesn't move the resumed run's position, so the resumed run's reopen once
+        // the server can't find the token asks the position again, and the event is delivered
+        assertThat(paused.delivered()).as("events delivered after reopening where the position answered").containsExactly(paused.written().eventId());
+        assertThat(paused.answers()).as("times the dynamic position was asked, by the paused run, the resumed run and its reopen").hasValue(3);
     }
 
     @Test
@@ -548,12 +554,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void the_flux_reopens_at_the_time_inside_a_first_answer_the_server_cannot_find_without_asking_its_dynamic_position_again_after_a_failed_read_opened_it_again() {
-        // Given a dynamic position whose first answer is a token of another collection, which the server accepts as the stream opens and can't find once it reads an event, and a live checkpoint after, and a first read of the change stream that fails
-        Checkpoint live = liveCheckpoint();
+    void the_flux_reopens_at_the_time_inside_a_token_the_server_cannot_find_that_its_dynamic_position_answers_again_after_a_failed_read_opened_it_again() {
+        // Given a dynamic position that always answers a token of another collection, which the server accepts as the stream opens and can't find once it reads an event, and a first read of the change stream that fails
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         AtomicInteger answers = new AtomicInteger();
-        StartAt startAt = StartAt.dynamic(ctx -> answers.incrementAndGet() == 1 ? StartAt.checkpoint(ofAnotherCollection) : StartAt.checkpoint(live));
+        StartAt startAt = StartAt.dynamic(ctx -> {
+            answers.incrementAndGet();
+            return StartAt.checkpoint(ofAnotherCollection);
+        });
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "getMore", new Document("errorCode", 2));
         NameDefined written = nameDefined();
 
@@ -564,12 +572,12 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                     write(written);
                 })
 
-                // Then the flux reopens at the time inside the token once the server can't find it, and the event written after it is delivered
+                // Then the flux asks the position again once the server can't find the token, and opens at the time inside the token it answers again, so the event written after it is delivered
                 .expectNextMatches(cloudEvent -> cloudEvent.getId().equals(written.eventId()))
                 .thenCancel()
                 .verify(Duration.ofSeconds(15));
-        // And the position wasn't asked again
-        assertThat(answers).as("times the dynamic position was asked").hasValue(1);
+        // And the reopen after the failed read didn't ask the position, the one after the refusal did
+        assertThat(answers).as("times the dynamic position was asked").hasValue(2);
     }
 
     @Test
@@ -704,7 +712,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
         // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
-        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
@@ -722,7 +730,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_named_subscription_asks_its_history_loss_listener_with_its_resume_token_when_the_history_is_lost_after_a_pause_and_a_resume_at_a_checkpoint_that_is_a_string_holding_the_time_the_subscription_fell_back_to() {
+    void a_named_subscription_asks_its_history_loss_listener_with_the_checkpoint_a_resume_gave_when_the_history_is_lost_after_a_resume_at_a_string_holding_the_time_inside_a_refused_resume_token() {
         // Given a listener that takes a subscription over, and a started subscription at a token of another collection
         String subscriptionId = "history-lost-after-the-fall-back-and-a-resume-at-a-time-string";
         CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
@@ -738,7 +746,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         waitUntilStarted(subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(ofAnotherCollection), event -> Mono.empty()));
         // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
-        // An error that is neither 280 nor 286, so every reopen fails before it reads anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so every reopen fails before it reads anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
@@ -750,23 +758,23 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeAsString));
 
-        // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
+        // Then the listener is asked with the checkpoint the resume opened at, not the token, since a resume at a position of its own opens at that position
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + timeAsString.asString()));
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
     }
 
     @Test
-    void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+    void a_pause_returns_while_a_resume_at_a_checkpoint_that_waits_on_a_lock_reads_it_after_mongodb_refused_the_resume_token() {
         pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-compares-a-checkpoint-that-waits", checkpoint -> StartAt.checkpoint(checkpoint));
     }
 
     @Test
-    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+    void a_pause_returns_while_a_resume_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_reads_it_after_mongodb_refused_the_resume_token() {
         pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-compares-a-dynamic-position-that-waits", checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
     }
 
     @Test
-    void a_pause_returns_while_a_resume_of_a_subscription_that_reads_through_springs_change_stream_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_compares_it_with_the_time_the_subscription_fell_back_to() {
+    void a_pause_returns_while_a_resume_of_a_subscription_that_reads_through_springs_change_stream_at_a_dynamic_position_that_answers_a_checkpoint_that_waits_on_a_lock_reads_it_after_mongodb_refused_the_resume_token() {
         useTheChangeStreamOfSpring();
         pauseWhileAResumeComparesAPositionThatWaitsOnALock("paused-while-a-resume-through-springs-change-stream-compares-a-dynamic-position-that-waits", checkpoint -> StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)));
     }
@@ -785,9 +793,9 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         }));
         // Started says only that the change stream was subscribed to, so the fail point waits for the server to accept the token
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().stream().anyMatch(opened -> opened.reply() != null));
-        // An error that is neither 280 nor 286, so the reopens fail before they read anything and the position stays the time inside the token
+        // An error that is neither 280 nor 286, so the reopens fail before they read anything, and each opens at the time inside the token again
         FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 2));
-        // The server cannot find the token, so the subscription falls back to the time inside it, and a pause keeps that fall back
+        // The server cannot find the token, so the model records it as refused, and a pause keeps that record
         write(nameDefined());
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(commands.failed("aggregate")).as("reopens at the time inside the token the server failed").isNotEmpty()
                 .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
@@ -795,7 +803,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         FailPoint.off(mongoClient);
         timeThatWaits.waitOnTheLockFromNowOn();
         try {
-            // When the subscription is resumed at the position, and is paused again while the reopen compares it with the time it fell back to
+            // When the subscription is resumed at the position, and is paused again while the reopen reads it
             int receivedBeforeTheResume = received.get();
             // Asynchronous, so the test thread never blocks in a resume that asks the checkpoint for its string under the lock
             CompletableFuture<Subscription> resumed = CompletableFuture.supplyAsync(() -> subscriptionModel.resumeSubscription(subscriptionId, resumeAt.apply(timeThatWaits)));
@@ -806,7 +814,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
             // Then the pause returns, and no thread that holds the run lock asked the checkpoint for its string
             assertAll(
-                    () -> assertThat(paused).as("the pause returns while the resume's reopen compares the checkpoint with the time the subscription fell back to").succeedsWithin(Duration.ofSeconds(5)),
+                    () -> assertThat(paused).as("the pause returns while the resume's reopen reads the checkpoint").succeedsWithin(Duration.ofSeconds(5)),
                     () -> assertThat(timeThatWaits.askedWhileTheRunLockWasHeld()).as("the checkpoint was asked for its string by a thread that holds the run lock").isFalse());
         } finally {
             theLockTheApplicationWaitsOn.countDown();
@@ -848,38 +856,43 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_open_at_the_time_inside_it() throws InterruptedException {
+    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_ask_it_again_and_open_where_it_answers() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
         // another collection, and a dynamic position that answers that token first and a position after the event when asked again
         useTheChangeStreamOfSpring();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         NameDefined written = nameDefined();
         write(written);
+        // A write after the event, so the live checkpoint is later than the event's cluster time and not equal to it
+        tokenOfAnotherCollection();
         Checkpoint afterTheEvent = liveCheckpoint();
         AtomicInteger answers = new AtomicInteger();
         StartAt startAt = StartAt.dynamic(ctx -> answers.incrementAndGet() == 1 ? StartAt.checkpoint(ofAnotherCollection) : StartAt.checkpoint(afterTheEvent));
         CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
-        CountDownLatch fallBackLogged = new CountDownLatch(1);
-        CountDownLatch letTheFallBackGo = new CountDownLatch(1);
+        CountDownLatch refusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheRefusalGo = new CountDownLatch(1);
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
-        Appender<ILoggingEvent> holdingTheFallBack = holdingTheFirst(FALL_BACK_WARNING, fallBackLogged, letTheFallBackGo);
-        logger.addAppender(holdingTheFallBack);
+        Appender<ILoggingEvent> holdingTheRefusal = holdingTheFirst(REFUSAL_WARNING, refusalLogged, letTheRefusalGo);
+        logger.addAppender(holdingTheRefusal);
         try {
             subscriptionModel.subscribe("paused-at-the-fall-back", startAt, event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
-            assertThat(fallBackLogged.await(15, SECONDS)).as("the model logged that it falls back from the token the server cannot find").isTrue();
+            assertThat(refusalLogged.await(15, SECONDS)).as("the model logged that MongoDB refused the token").isTrue();
 
-            // When it is paused while the model logs the fall back, and resumed once the log has been let go
+            // When it is paused while the model logs the refusal, and resumed once the log has been let go
             subscriptionModel.pauseSubscription("paused-at-the-fall-back");
-            letTheFallBackGo.countDown();
+            letTheRefusalGo.countDown();
             waitUntilStarted(subscriptionModel.resumeSubscription("paused-at-the-fall-back"));
         } finally {
-            letTheFallBackGo.countDown();
-            logger.detachAppender(holdingTheFallBack);
+            letTheRefusalGo.countDown();
+            logger.detachAppender(holdingTheRefusal);
         }
+        NameDefined later = nameDefined();
+        write(later);
 
-        // Then the resumed run opens at the time inside the token without asking the position again, and the event is delivered
-        await().atMost(15, SECONDS).untilAsserted(() -> assertThat(delivered).as("events delivered by the resumed run, which opens at the time inside the token").containsExactly(written.eventId()));
-        assertThat(answers).as("times the dynamic position was asked, only by the run the pause closed").hasValue(1);
+        // Then the resumed run asks the position again and opens after the first event, so only the later one is delivered
+        await().atMost(15, SECONDS).until(() -> delivered.contains(later.eventId()));
+        assertThat(delivered).as("events delivered by the resumed run, which opens where the position answered when asked again").containsExactly(later.eventId());
+        assertThat(answers).as("times the dynamic position was asked, by the run the pause closed and by the resumed run").hasValue(2);
     }
 
     @Test
@@ -1022,7 +1035,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             // subscription once the model handles that refusal, while a token read of the model would wait on it
             write(nameDefined());
 
-            // Then the pause returns, the subscription fell back, and every token read that waited on the lock finished
+            // Then the pause returns, the model recorded the refused token, and every token read that waited on the lock finished
             checkpoint.assertTheCallAndTheReadsFinish(pausing, "the pause");
         } finally {
             checkpoint.letGoUnless(application);
@@ -1044,7 +1057,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             // subscription once the model handles that refusal, while a token read of the model would wait on it
             write(nameDefined());
 
-            // Then the cancel returns, the subscription fell back, and every token read that waited on the lock finished
+            // Then the cancel returns, the model recorded the refused token, and every token read that waited on the lock finished
             checkpoint.assertTheCallAndTheReadsFinish(cancelling, "the cancel");
         } finally {
             checkpoint.letGoUnless(application);
@@ -1068,7 +1081,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             // handles the refusal, while a token read of the model would wait on it
             subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
 
-            // Then the pause returns, the subscription fell back, and every token read that waited on the lock finished
+            // Then the pause returns, the model recorded the refused token, and every token read that waited on the lock finished
             checkpoint.assertTheCallAndTheReadsFinish(pausing, "the pause");
         } finally {
             checkpoint.letGoUnless(application);
@@ -1092,7 +1105,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             // handles the refusal, while a token read of the model would wait on it
             subscriptionModel.subscribe("under-an-application-lock", StartAt.checkpoint(checkpoint), event -> Mono.empty());
 
-            // Then the cancel returns, the subscription fell back, and every token read that waited on the lock finished
+            // Then the cancel returns, the model recorded the refused token, and every token read that waited on the lock finished
             checkpoint.assertTheCallAndTheReadsFinish(cancelling, "the cancel");
         } finally {
             checkpoint.letGoUnless(application);
@@ -1104,27 +1117,166 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         return Mono.delay(Duration.ofMillis(20)).thenMany(Flux.error(mongoCommandException(280, "cannot find the resume token")));
     }
 
+    @Test
+    void a_pause_from_the_thread_holding_the_lock_an_error_that_wraps_a_280_waits_on_returns_when_the_model_handles_that_error_on_springs_change_stream() throws Exception {
+        pauseOrCancelFromTheThreadHoldingTheLockAnErrorWaitsOn("the pause", "pause-while-an-error-waits", id -> subscriptionModel.pauseSubscription(id));
+    }
+
+    @Test
+    void a_cancel_from_the_thread_holding_the_lock_an_error_that_wraps_a_280_waits_on_returns_when_the_model_handles_that_error_on_springs_change_stream() throws Exception {
+        pauseOrCancelFromTheThreadHoldingTheLockAnErrorWaitsOn("the cancel", "cancel-while-an-error-waits", id -> subscriptionModel.cancelSubscription(id).block(Duration.ofSeconds(10)));
+    }
+
+    private void pauseOrCancelFromTheThreadHoldingTheLockAnErrorWaitsOn(String description, String subscriptionId, Consumer<String> lifecycleCall) throws Exception {
+        // Given a model that reads through the change stream of Spring, whose next change stream fails with an error of
+        // the application's that wraps a 280 and whose cause, message and string wait on a lock while the model holds a
+        // monitor of its own
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
+        useTheChangeStreamOfSpring(nextChangeStream);
+        ErrorReadUnderAnApplicationLock error = new ErrorReadUnderAnApplicationLock(mongoCommandException(280, "cannot find the resume token"));
+        nextChangeStream.set(Mono.delay(Duration.ofMillis(20)).thenMany(Flux.error(error)));
+        ExecutorService application = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> call = error.lockedWhile(application, () -> lifecycleCall.accept(subscriptionId));
+
+            // When it subscribes at a token, and the thread holding the lock pauses or cancels the subscription once the
+            // model handles the error or reads it under a monitor of its own
+            subscriptionModel.subscribe(subscriptionId, StartAt.checkpoint(tokenOfAnotherCollection()), event -> Mono.empty());
+
+            // Then the call returns, and the model never read the error under a monitor of its own
+            Throwable callFailure = catchThrowable(() -> call.get(5, SECONDS));
+            assertAll(
+                    () -> assertThat(callFailure).as(description + " from the thread holding the lock, which a model reading the error under the monitor the call needs never lets return").isNull(),
+                    () -> assertThat(error.readsUnderAMonitorOfTheModel).as("reads of the error while the model held a monitor of its own").hasValue(0));
+        } finally {
+            error.letGoUnless(application);
+        }
+    }
+
+    /**
+     * An error of the application's that wraps a MongoDB error. Reading its cause, message or string while the model
+     * holds a monitor of its own waits on an application lock, which another thread may hold while it pauses or cancels
+     * the subscription. Every other read returns at once. The thread holding the lock runs its pause or cancel once the
+     * model reads the error under a monitor of its own, or once it logs that MongoDB refused the resume token.
+     */
+    private static final class ErrorReadUnderAnApplicationLock extends RuntimeException {
+        private final RuntimeException wrapped;
+        private final transient Semaphore applicationLock = new Semaphore(1);
+        private final transient CountDownLatch handled = new CountDownLatch(1);
+        private final AtomicInteger readsUnderAMonitorOfTheModel = new AtomicInteger();
+        private final transient AtomicReference<Future<?>> call = new AtomicReference<>();
+        private final transient Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        private final transient AppenderBase<ILoggingEvent> fallbackWarning = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                // Only counts down, so the lifecycle call runs on the application thread and never on the logging one
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith(REFUSAL_WARNING)) {
+                    handled.countDown();
+                }
+            }
+        };
+
+        ErrorReadUnderAnApplicationLock(RuntimeException wrapped) {
+            super(null, null, false, false);
+            this.wrapped = wrapped;
+            fallbackWarning.start();
+            modelLogger.addAppender(fallbackWarning);
+        }
+
+        @Override
+        public Throwable getCause() {
+            waitUnlessOffTheMonitorsOfTheModel();
+            return wrapped;
+        }
+
+        @Override
+        public String getMessage() {
+            waitUnlessOffTheMonitorsOfTheModel();
+            return "an error of the application's";
+        }
+
+        @Override
+        public String toString() {
+            waitUnlessOffTheMonitorsOfTheModel();
+            return ErrorReadUnderAnApplicationLock.class.getSimpleName();
+        }
+
+        private void waitUnlessOffTheMonitorsOfTheModel() {
+            if (!heldByTheModel()) {
+                return;
+            }
+            readsUnderAMonitorOfTheModel.incrementAndGet();
+            handled.countDown();
+            try {
+                // Bounded, so a deadlocked run frees itself before the test times out
+                if (applicationLock.tryAcquire(30, SECONDS)) {
+                    applicationLock.release();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        // Whether this thread holds the monitor of the model or of an object nested in it, whichever method took it
+        private static boolean heldByTheModel() {
+            ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(new long[]{Thread.currentThread().threadId()}, true, false)[0];
+            return info != null && Arrays.stream(info.getLockedMonitors()).anyMatch(monitor -> monitor.getClassName().startsWith(ReactorMongoSubscriptionModel.class.getName()));
+        }
+
+        // The application thread takes the lock, runs lifecycleCall once the model handles the error, and lets the lock go after lifecycleCall returns
+        Future<?> lockedWhile(ExecutorService application, Runnable lifecycleCall) throws InterruptedException {
+            CountDownLatch taken = new CountDownLatch(1);
+            Future<?> submitted = application.submit(() -> {
+                applicationLock.acquireUninterruptibly();
+                taken.countDown();
+                try {
+                    if (!handled.await(15, SECONDS)) {
+                        throw new AssertionError("The model never handled the error");
+                    }
+                    lifecycleCall.run();
+                } finally {
+                    applicationLock.release();
+                }
+                return null;
+            });
+            call.set(submitted);
+            assertThat(taken.await(10, SECONDS)).as("the application thread took the lock").isTrue();
+            return submitted;
+        }
+
+        // Lets a read still waiting go, so a failing run does not leave a thread blocked
+        void letGoUnless(ExecutorService application) {
+            modelLogger.detachAppender(fallbackWarning);
+            fallbackWarning.stop();
+            Future<?> submitted = call.get();
+            if (submitted == null || !submitted.isDone()) {
+                applicationLock.release();
+            }
+            application.shutdownNow();
+        }
+    }
+
     /**
      * A checkpoint of the caller's, not one of the model's own, holding a resume token. Reading its token while the
      * model handles a 280 for it waits on an application lock, which another thread may hold while it pauses or
      * cancels the subscription. Every other read returns at once. The thread holding the lock runs its pause or
-     * cancel once the model handles the 280, which it shows by reading the token or by logging that it falls back.
+     * cancel once the model handles the 280, which it shows by reading the token or by logging that MongoDB refused it.
      */
     private static final class TokenReadUnderAnApplicationLock implements Checkpoint {
         private final String asString;
         private final Semaphore applicationLock = new Semaphore(1);
         private final CountDownLatch refusalHandled = new CountDownLatch(1);
-        private final CountDownLatch fellBack = new CountDownLatch(1);
+        private final CountDownLatch refusalLogged = new CountDownLatch(1);
         private final AtomicInteger readsThatWaited = new AtomicInteger();
         private final AtomicInteger readsThatFinished = new AtomicInteger();
         private final AtomicReference<Future<?>> call = new AtomicReference<>();
         private final Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
-        private final AppenderBase<ILoggingEvent> fallbackWarning = new AppenderBase<>() {
+        private final AppenderBase<ILoggingEvent> refusalWarning = new AppenderBase<>() {
             @Override
             protected void append(ILoggingEvent entry) {
                 // Only counts down, so the lifecycle call runs on the application thread and never on the logging one
-                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith(FALL_BACK_WARNING)) {
-                    fellBack.countDown();
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith(REFUSAL_WARNING)) {
+                    refusalLogged.countDown();
                     refusalHandled.countDown();
                 }
             }
@@ -1132,8 +1284,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
         TokenReadUnderAnApplicationLock(Checkpoint token) {
             this.asString = token.asString();
-            fallbackWarning.start();
-            modelLogger.addAppender(fallbackWarning);
+            refusalWarning.start();
+            modelLogger.addAppender(refusalWarning);
         }
 
         @Override
@@ -1154,13 +1306,11 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
             return asString;
         }
 
-        // The frames of every place that reads the token of a refused position, the one that decodes it for the fallback
-        // and the one that handles the refusal, so a read moved between them is still caught. The token read when the
-        // stream opens is outside both
+        // The frames that handle a refusal of the token, so a read of the token moved into either is caught. The token read when the stream opens is outside both
         private static boolean readWhileTheRefusalIsHandled() {
             return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                    frame.getClassName().equals(MongoCommons.class.getName()) && frame.getMethodName().equals("resumeTokenItOpenedAt")
-                            || frame.getClassName().equals(ReactorMongoSubscriptionModel.class.getName()) && frame.getMethodName().equals("fellBackFromRefusedResumeToken")));
+                    frame.getClassName().equals(MongoCommons.class.getName()) && frame.getMethodName().equals("refusedResumeToken")
+                            || frame.getClassName().equals(ReactorMongoSubscriptionModel.class.getName() + "$Opening") && frame.getMethodName().equals("refusedResumeTokenOrItself")));
         }
 
         // The application thread takes the lock, runs lifecycleCall once the model handles the 280, and lets the lock go after lifecycleCall returns
@@ -1186,19 +1336,19 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
         void assertTheCallAndTheReadsFinish(Future<?> lifecycleCall, String description) throws InterruptedException {
             Throwable callFailure = catchThrowable(() -> lifecycleCall.get(5, SECONDS));
-            boolean warned = fellBack.await(5, SECONDS);
+            boolean warned = refusalLogged.await(5, SECONDS);
             // A read off the lock finishes only once the application thread lets the lock go
             Throwable readsFailure = catchThrowable(() -> await().atMost(5, SECONDS).until(() -> readsThatFinished.get() == readsThatWaited.get()));
             assertAll(
                     () -> assertThat(callFailure).as(description + " from the thread holding the lock, which a model holding its own lock while it reads the token never lets return").isNull(),
-                    () -> assertThat(warned).as("the subscription fell back, as the warning that MongoDB refused to resume says").isTrue(),
+                    () -> assertThat(warned).as("the model recorded the refused token, as the warning that MongoDB refused to resume says").isTrue(),
                     () -> assertThat(readsFailure).as("token reads that finished, of " + readsThatWaited.get() + " that waited on the lock, " + readsThatFinished.get() + " did").isNull());
         }
 
         // Lets a token read still waiting go, so a failing run does not leave a thread blocked
         void letGoUnless(ExecutorService application) {
-            modelLogger.detachAppender(fallbackWarning);
-            fallbackWarning.stop();
+            modelLogger.detachAppender(refusalWarning);
+            refusalWarning.stop();
             Future<?> submitted = call.get();
             if (submitted == null || !submitted.isDone()) {
                 applicationLock.release();

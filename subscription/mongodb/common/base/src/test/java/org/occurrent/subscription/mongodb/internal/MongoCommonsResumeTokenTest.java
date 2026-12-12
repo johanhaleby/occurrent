@@ -16,6 +16,8 @@
 
 package org.occurrent.subscription.mongodb.internal;
 
+import com.mongodb.MongoCommandException;
+import com.mongodb.ServerAddress;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -24,10 +26,12 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StartAt.StartAtCheckpoint;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons.OpenedAt;
+import org.occurrent.subscription.mongodb.internal.MongoCommons.RefusedResumeTokens;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -115,66 +119,153 @@ class MongoCommonsResumeTokenTest {
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_null_when_nothing_is_known_about_the_opening() {
-        assertThat(MongoCommons.resumeTokenItOpenedAt(atToken("1"), null)).isNull();
+    void refusedResumeToken_is_the_token_an_opening_at_it_sent_when_mongodb_refuses_it_with_280_before_reading_anything() {
+        StartAt opened = atToken("1");
+
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), new OpenedAt(opened, opened), false)).isEqualTo(token(withTail("1")));
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_null_for_a_stream_that_opened_at_a_time_or_at_the_present() {
+    void refusedResumeToken_finds_a_280_that_spring_wraps_in_an_exception_of_its_own() {
+        StartAt opened = atToken("1");
+
+        assertThat(MongoCommons.refusedResumeToken(new IllegalStateException("translated", commandError(280)), new OpenedAt(opened, opened), false)).isEqualTo(token(withTail("1")));
+    }
+
+    @Test
+    void refusedResumeToken_is_null_for_any_error_but_280() {
+        StartAt opened = atToken("1");
+        OpenedAt openedAt = new OpenedAt(opened, opened);
+
+        assertThat(MongoCommons.refusedResumeToken(commandError(286), openedAt, false)).isNull();
+        assertThat(MongoCommons.refusedResumeToken(commandError(136), openedAt, false)).isNull();
+        assertThat(MongoCommons.refusedResumeToken(new IllegalStateException("not mongo"), openedAt, false)).isNull();
+    }
+
+    @Test
+    void refusedResumeToken_is_null_once_the_opening_has_read_since_it_opened() {
+        StartAt opened = atToken("1");
+
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), new OpenedAt(opened, opened), true)).isNull();
+    }
+
+    @Test
+    void refusedResumeToken_is_null_for_an_opening_mapped_to_the_time_inside_a_token_refused_before() {
+        StartAt opened = atToken("1");
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), READABLE_TIME);
+
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), OpenedAt.of(opened, opened, refused), false)).isNull();
+    }
+
+    @Test
+    void refusedResumeToken_is_null_for_an_opening_at_a_time_or_at_the_present() {
         StartAt time = StartAt.checkpoint(new MongoOperationTimeCheckpoint(READABLE_TIME));
 
-        assertThat(MongoCommons.resumeTokenItOpenedAt(time, new OpenedAt(time, time))).isNull();
-        assertThat(MongoCommons.resumeTokenItOpenedAt(StartAt.now(), new OpenedAt(StartAt.now(), StartAt.now()))).isNull();
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), new OpenedAt(time, time), false)).isNull();
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), new OpenedAt(StartAt.now(), StartAt.now()), false)).isNull();
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_the_token_while_the_subscription_still_tracks_the_position_it_opened_at() {
+    void refusedResumeToken_is_null_when_nothing_is_known_about_the_opening() {
+        assertThat(MongoCommons.refusedResumeToken(commandError(280), null, false)).isNull();
+    }
+
+    @Test
+    void an_opening_at_a_token_mongodb_has_not_refused_opens_at_that_token() {
         StartAt opened = atToken("1");
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("2")), READABLE_TIME);
 
-        assertThat(MongoCommons.resumeTokenItOpenedAt(opened, new OpenedAt(opened, opened))).isEqualTo(token(withTail("1")));
+        OpenedAt openedAt = OpenedAt.of(opened, opened, refused);
+
+        assertThat(openedAt.changeStreamPosition()).isSameAs(opened);
+        assertThat(openedAt.refusedTokenTime()).isNull();
+        assertThat(openedAt.resumeToken()).isEqualTo(token(withTail("1")));
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_the_token_when_the_current_position_is_an_equal_position_and_not_the_same_instance() {
+    void an_opening_at_a_token_mongodb_refused_opens_at_the_time_inside_it_and_keeps_the_token_as_its_position() {
         StartAt opened = atToken("1");
+        BsonTimestamp refusedAt = new BsonTimestamp(0x65f1a2b3, 9);
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), refusedAt);
 
-        assertThat(MongoCommons.resumeTokenItOpenedAt(atToken("1"), new OpenedAt(opened, atToken("2")))).isEqualTo(token(withTail("1")));
+        OpenedAt openedAt = OpenedAt.of(opened, opened, refused);
+
+        assertThat(openedAt.changeStreamPosition()).isInstanceOfSatisfying(StartAtCheckpoint.class, position -> assertThat(position.checkpoint).isEqualTo(new MongoOperationTimeCheckpoint(refusedAt)));
+        assertThat(openedAt.refusedTokenTime()).isEqualTo(refusedAt);
+        assertThat(openedAt.openingPosition()).isSameAs(opened);
+        assertThat(openedAt.resumeToken()).isEqualTo(token(withTail("1")));
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_null_once_the_subscription_has_moved_on_to_a_token_it_read() {
+    void an_opening_at_a_time_or_at_the_present_opens_there_whatever_was_refused() {
+        StartAt time = StartAt.checkpoint(new MongoOperationTimeCheckpoint(READABLE_TIME));
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), READABLE_TIME);
+
+        assertThat(OpenedAt.of(time, time, refused).changeStreamPosition()).isSameAs(time);
+        assertThat(OpenedAt.of(StartAt.now(), StartAt.now(), refused).changeStreamPosition()).isInstanceOf(StartAt.Now.class);
+    }
+
+    @Test
+    void a_refused_token_is_added_once_and_keeps_the_time_it_was_first_added_with() {
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        BsonTimestamp later = new BsonTimestamp(0x65f1a2b3, 8);
+
+        assertThat(refused.add(token(withTail("1")), READABLE_TIME)).isTrue();
+        assertThat(refused.add(token(withTail("1")), later)).isFalse();
+        assertThat(refused.timeOf(token(withTail("1")))).isEqualTo(READABLE_TIME);
+    }
+
+    @Test
+    void a_refused_token_is_found_under_the_value_it_had_when_added_after_the_caller_changes_it() {
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        BsonDocument added = token(withTail("1"));
+        refused.add(added, READABLE_TIME);
+
+        added.put("_data", new BsonString(withTail("2")));
+
+        assertThat(refused.timeOf(token(withTail("1")))).isEqualTo(READABLE_TIME);
+        assertThat(refused.timeOf(token(withTail("2")))).isNull();
+    }
+
+    @Test
+    void a_token_never_refused_and_no_token_have_no_refused_time() {
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), READABLE_TIME);
+
+        assertThat(refused.timeOf(token(withTail("2")))).isNull();
+        assertThat(refused.timeOf(null)).isNull();
+    }
+
+    @Test
+    void a_loss_of_history_on_an_opening_mapped_to_the_time_of_a_refused_token_names_the_token() {
         StartAt opened = atToken("1");
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), READABLE_TIME);
 
-        assertThat(MongoCommons.resumeTokenItOpenedAt(atToken("2"), new OpenedAt(opened, opened))).isNull();
+        assertThat(MongoCommons.lostFrom(opened, OpenedAt.of(opened, opened, refused))).isEqualTo(new MongoResumeTokenCheckpoint(token(withTail("1"))));
     }
 
     @Test
-    void resumeTokenItOpenedAt_is_null_once_the_subscription_has_moved_on_to_a_time() {
-        StartAt opened = atToken("1");
-        StartAt moved = StartAt.checkpoint(new MongoOperationTimeCheckpoint(READABLE_TIME));
-
-        assertThat(MongoCommons.resumeTokenItOpenedAt(moved, new OpenedAt(opened, opened))).isNull();
-    }
-
-    @Test
-    void resumeTokenItOpenedAt_does_not_evaluate_a_dynamic_current_position() {
+    void a_loss_of_history_on_a_dynamic_opening_mapped_to_the_time_of_a_refused_token_names_the_token_without_asking_the_function_again() {
         StartAt opened = atToken("1");
         int[] evaluations = {0};
         StartAt dynamic = StartAt.dynamic(() -> {
             evaluations[0]++;
             return opened;
         });
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        refused.add(token(withTail("1")), READABLE_TIME);
 
-        assertThat(MongoCommons.resumeTokenItOpenedAt(dynamic, new OpenedAt(opened, atToken("2")))).isNull();
+        assertThat(MongoCommons.lostFrom(dynamic, OpenedAt.of(opened, dynamic, refused))).isEqualTo(new MongoResumeTokenCheckpoint(token(withTail("1"))));
         assertThat(evaluations[0]).isZero();
     }
 
-    @Test
-    void resumeTokenItOpenedAt_is_the_token_for_the_dynamic_position_that_opened_the_stream() {
-        StartAt opened = atToken("1");
-        StartAt dynamic = StartAt.dynamic(() -> opened);
-
-        assertThat(MongoCommons.resumeTokenItOpenedAt(dynamic, new OpenedAt(opened, dynamic))).isEqualTo(token(withTail("1")));
+    private static MongoCommandException commandError(int code) {
+        return new MongoCommandException(new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(code)).append("errmsg", new BsonString("error " + code)), new ServerAddress());
     }
 
     private static String withTail(String tail) {
