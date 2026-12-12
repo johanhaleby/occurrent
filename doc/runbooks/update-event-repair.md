@@ -35,6 +35,11 @@ None of it raises an error. The event is just not there.
 Steps marked **[you]** are manual. Steps marked **[tool]** are calls into the
 `occurrent-eventstore-mongodb-update-event-repair` module.
 
+One rule holds through the whole sequence. From the moment the position counter is missing, below a stored position,
+or not yet shown to be at least every position a consumer recorded, every writer stays stopped until the `$max` update
+in step 5 raises the counter to an `<n>` that covers all of those. Step 4 starts with a check of the counter, and the
+repair runs beside running writers only when that check passes.
+
 ### 1. [you] Find out whether you are affected
 
 ```javascript
@@ -104,6 +109,20 @@ is ordinary caution rather than a specific known risk, and the tool has no undo.
 
 ### 4. [tool] Run the repair
 
+Check the counter first. Read it, the highest numeric position and the highest position stored as a string:
+
+```javascript
+db.events_position.findOne({ _id: "dcb" })
+db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ position: -1 }).limit(1)
+db.events.aggregate([{ $match: { position: { $type: "string" } } }, { $group: { _id: null, position: { $max: { $convert: { input: "$position", to: "long", onError: null, onNull: null } } } } }])
+```
+
+The check passes when the counter document exists, its `position` is an int32 or an int64, and it's at least the
+position the `find` returns, the position the `aggregate` returns and every position a consumer recorded from a DCB
+read's `lastSequencePosition`, as step 5 describes. The `aggregate` reads every event whose position is a string. If
+the check doesn't pass, or you can't tell what the consumers recorded, stop every writer now, raise the counter as
+step 5 says, and run the repair with the writers still stopped.
+
 ```java
 UpdateEventRepairOptions options = UpdateEventRepairOptions.defaults()
         .withBatchSize(1000)
@@ -118,7 +137,8 @@ java -jar occurrent-eventstore-mongodb-update-event-repair-<version>-cli.jar \
   "mongodb://localhost:27017" my-database events repair
 ```
 
-It can run against a live store, but every instance writing to that collection has to be on 0.34.0 first. The repair
+With a counter that passes that check, the repair can run against a live store, but every instance writing to that
+collection has to be on 0.34.0 first. The repair
 walks `_id` order once and never goes back, so an instance still on 0.33.0 or earlier that calls `updateEvent` on an
 event the walk has already passed damages it again, and the run finishes reporting a collection it has left broken.
 Finish the deploy, or stop the writers, before you start.
@@ -216,15 +236,18 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
 `requireRepairedEvents` off rather than guess.
 
-**A missing or unreadable position counter, or one below the highest numeric position, keeps the store refusing.**
-`SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a numeric position, and
+**A missing or unreadable position counter, or one below the highest position, keeps the store refusing.**
+`SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a numeric position, or a
+position stored as a string that reads as a whole number above 0, and
 every store refuses it under `requireRepairedEvents`. Every store reads a missing counter document as zero, so DCB reads
 and reads in position order return nothing and the next append reserves a position an event already holds. An event collection renamed without its `_position` collection is in that state.
 Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
 the store refusing too.
 
-The default check reads the counter and the highest numeric position once, when the store starts. It doesn't compare
-the counter with a position stored as a string, and it doesn't see a counter that is lowered after the store started.
+The default check runs when the store starts. It reads the highest numeric position, the highest position stored as a
+string that reads as a whole number, and the counter, on the primary at local read concern and then at majority. It
+doesn't see a counter that is lowered after the store started, or a position a consumer recorded that no stored event
+holds.
 
 No command in this runbook puts the counter below any value the stores have read from it. A DCB read returns the
 counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
@@ -232,7 +255,7 @@ because the append that reserved them failed. Were the counter lowered below suc
 take positions that consumer has already read past, and it would never see their events.
 
 Stop every application that writes to the store before you run these updates, and start them again only once the
-counter is raised. A running writer reserves its positions with an increment that creates a missing counter, so it can
+counter is raised to an `<n>` that covers every position a consumer recorded. A running writer reserves its positions with an increment that creates a missing counter, so it can
 commit an event into the gap below a missing or low counter before you raise it, and a consumer that recorded a higher
 position never sees that event.
 
@@ -268,8 +291,9 @@ still stopped.
 
 `PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` runs the same `$max` with
 `upsert`, so run it with the writers stopped too. It raises the counter to the number of events plus its
-`counterSeedSlack`, 10,000 by default, and fails on a counter document whose `position` is not a number. That is
-enough only when the highest stored position is no higher than that sum.
+`counterSeedSlack`, 10,000 by default, and fails on a counter document whose `position` is not a number. That sum
+counts as the `<n>` above only when it's at least every value `<n>` has to cover, every position a consumer recorded
+included. `seedCounter()` compares it with none of them, only with the counter it finds.
 A store reserves positions before the append's transaction starts, so an append that then fails or is refused never
 uses the positions it reserved, and no store reuses the position of a deleted event. On a store where that happened
 often enough, the highest position is above the number of events plus the slack, so run the `find` above and

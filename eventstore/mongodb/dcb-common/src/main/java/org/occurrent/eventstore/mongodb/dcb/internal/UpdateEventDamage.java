@@ -16,6 +16,8 @@
 
 package org.occurrent.eventstore.mongodb.dcb.internal;
 
+import com.mongodb.client.model.Accumulators;
+import com.mongodb.client.model.Aggregates;
 import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.conversions.Bson;
@@ -53,9 +55,9 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * no position field at all is in neither, since {@code requireBackfilledPosition} is the check for that one.
  * <p>
  * The Spring stores ask {@link #wrongCounter(Document, Document)} by default too, through
- * {@link #counterRefusal(String, String, Document, Document)}, whenever they write position, and they ask
+ * {@link #counterRefusal(String, String, Document, Document, Document)}, whenever they write position, and they ask
  * {@link #wrongPositionOrTagIndex()} only under {@code requireRepairedEvents}. So by default the counter is compared
- * with the highest numeric position, and a position stored as a string is not compared with it.
+ * with the highest numeric position and with the highest position stored as a string that parses as a {@code long}.
  */
 @NullMarked
 public final class UpdateEventDamage {
@@ -220,6 +222,25 @@ public final class UpdateEventDamage {
     }
 
     /**
+     * An aggregation over the events whose {@code position} is a string, returning one document whose
+     * {@code position} is the highest of those strings as a {@code long}, or {@code null} when none of them converts.
+     * It returns no document when no position is a string. A read takes such a string for a position, since it parses
+     * it with {@link Long#parseLong(String)}, so the counter has to cover it too. The conversion is MongoDB's
+     * {@code $convert} to {@code long}, and it isn't verified that it accepts every string {@code Long.parseLong}
+     * accepts, such as one with a leading {@code +}.
+     * <p>
+     * Hinted on the {@code position} index, the {@code $match} reads only the string keys of that index, so it reads
+     * none on a collection without a string position. With string positions it reads every one of those events, and
+     * no test measures that on a large collection.
+     *
+     * @return the pipeline
+     */
+    public static List<Bson> highestPositionStoredAsString() {
+        Document asLong = new Document("$convert", new Document("input", "$" + POSITION).append("to", "long").append("onError", null).append("onNull", null));
+        return List.of(Aggregates.match(positionStoredAsString()), Aggregates.group(null, Accumulators.max(POSITION, asLong)));
+    }
+
+    /**
      * Whether the store's position counter is one the stores cannot use. Every store reads a missing counter document
      * as zero, so DCB reads and reads in position order, which stop at the counter, return nothing and the next append
      * reserves a position an event already holds. A counter value {@link #counterValue(Object)} rejects is read wrongly,
@@ -228,13 +249,14 @@ public final class UpdateEventDamage {
      * no finite number, such as an array that sorts first or an infinity, since no number can then be compared with the
      * counter. A collection with no positioned event and no counter document is how every store starts, and passes.
      * <p>
-     * Read {@code highestPositioned} first and {@code counter} second, so that the counter read sees a state at least
-     * as recent as the event read. Every Occurrent writer raises the counter before the position it reserved becomes
-     * visible, and nothing in Occurrent lowers it, so for state that Occurrent wrote, a counter read from such a state
-     * is at least that position, even with appends in flight. This compares the two values that were read. It can't
-     * tell that a write from outside Occurrent has lowered the counter on the primary before that write reached a
-     * majority, or will lower it after the read. Two reads that go to different members of a replica set don't give
-     * that order, since the second can come from a member that lags the first.
+     * Read {@code highestPositioned} first and {@code counter} second, from the same member and with the same read
+     * concern, so that the counter read sees a state at least as recent as the event read. Every Occurrent writer
+     * raises the counter before the position it reserved becomes visible, and nothing in Occurrent lowers it. So for
+     * state that Occurrent wrote, a counter read that way is at least that position, even with appends in flight. That
+     * ordering is inferred from the writers, and no test runs an append between the two reads. This compares the two
+     * values that were read and can't tell that a write from outside Occurrent will lower the counter after the read.
+     * Two reads that go to different members of a replica set don't give that order, since the second can come from a
+     * member that lags the first.
      *
      * @param highestPositioned the event with the highest {@code position}, or {@code null} if there is none
      * @param counter           the position counter document, or {@code null} if there is none
@@ -258,44 +280,45 @@ public final class UpdateEventDamage {
     }
 
     /**
-     * Why a store must not start over this highest position and counter, or {@code null} when it may. That's
-     * {@link #counterMissing(String, String)} for positioned events without a counter document, and
-     * {@link #counterBelowPositions(String, String, Document, Document)} for anything else
-     * {@link #wrongCounter(Document, Document)} refuses. Read both as {@link #wrongCounter(Document, Document)} says.
+     * Why a store must not start over this highest position, highest string position and counter, or {@code null}
+     * when it may. That's {@link #counterMissing(String, String)} for positioned events without a counter document,
+     * and an exception naming the counter and the position above it for anything else
+     * {@link #wrongCounter(Document, Document)} refuses, asked first of {@code highestPositioned} and then of
+     * {@code highestStoredAsString}. Read all three as {@link #wrongCounter(Document, Document)} says, with the counter
+     * last.
      *
      * @param eventStoreCollectionName the name of the event collection
      * @param positionCollectionName   the name of the collection that holds the counter
-     * @param highestPositioned        the event with the highest {@code position}, or {@code null} if there is none
+     * @param highestPositioned        the event with the highest numeric {@code position}, or {@code null} if there is none
+     * @param highestStoredAsString    what {@link #highestPositionStoredAsString()} returns, or {@code null} if it returns nothing
      * @param counter                  the position counter document, or {@code null} if there is none
      * @return the exception to throw, or {@code null} if the store may start
      */
     public static @Nullable IllegalStateException counterRefusal(String eventStoreCollectionName, String positionCollectionName,
-                                                                 @Nullable Document highestPositioned, @Nullable Document counter) {
-        if (!wrongCounter(highestPositioned, counter)) {
+                                                                 @Nullable Document highestPositioned, @Nullable Document highestStoredAsString,
+                                                                 @Nullable Document counter) {
+        String highest;
+        if (wrongCounter(highestPositioned, counter)) {
+            highest = highestPositioned == null
+                    ? "no event in '" + eventStoreCollectionName + "' has a position"
+                    : "the highest position in '" + eventStoreCollectionName + "' is " + described(highestPositioned.get(POSITION));
+        } else if (highestStoredAsString != null && highestStoredAsString.get(POSITION) != null && wrongCounter(highestStoredAsString, counter)) {
+            highest = "the highest position stored as a string in '" + eventStoreCollectionName + "' reads as " + highestStoredAsString.get(POSITION);
+        } else {
             return null;
         }
         return counter == null
                 ? counterMissing(eventStoreCollectionName, positionCollectionName)
-                : counterBelowPositions(eventStoreCollectionName, positionCollectionName, highestPositioned, counter);
+                : counterBelow(positionCollectionName, highest, counter);
     }
 
     /**
      * The exception a store throws at startup when its position counter is one {@link #counterValue(Object)} rejects,
      * is below the highest position, or sits under an event whose position sorts first and is no finite number. DCB
      * reads and reads in position order stop at the counter, so they skip every event above it, and the next append
-     * reserves a position an event already holds.
-     *
-     * @param eventStoreCollectionName the name of the event collection
-     * @param positionCollectionName   the name of the collection that holds the counter
-     * @param highestPositioned        the event with the highest {@code position}, or {@code null} if there is none
-     * @param counter                  the position counter document
-     * @return the exception to throw
+     * reserves a position an event already holds, or one a read takes a string position for.
      */
-    public static IllegalStateException counterBelowPositions(String eventStoreCollectionName, String positionCollectionName,
-                                                              @Nullable Document highestPositioned, Document counter) {
-        String highest = highestPositioned == null
-                ? "no event in '" + eventStoreCollectionName + "' has a position"
-                : "the highest position in '" + eventStoreCollectionName + "' is " + described(highestPositioned.get(POSITION));
+    private static IllegalStateException counterBelow(String positionCollectionName, String highest, Document counter) {
         return new IllegalStateException("The position counter in '" + positionCollectionName + "' is "
                 + described(counter.get(DcbMarkerModel.COUNTER_POSITION)) + ", and " + highest + "."
                 + " Every store stores the counter as an int32 or an int64 of 0 or more and raises it before an event"
@@ -311,7 +334,8 @@ public final class UpdateEventDamage {
 
     /**
      * The exception a store throws at startup when its event collection holds an event with a numeric
-     * {@code position} and its counter collection has no counter document. Every store reads a missing counter as zero,
+     * {@code position}, or a string one that reads as a position above zero, and its counter collection has no
+     * counter document. Every store reads a missing counter as zero,
      * so DCB reads and catch-up return none of the stored events and the next append reserves a position an event
      * already holds.
      * <p>
@@ -321,9 +345,10 @@ public final class UpdateEventDamage {
      * the check means to refuse is a counter document someone deleted, events restored or copied without their
      * counter, and a 0.34.0 {@code prepareCollection} that moved the event collection away from its counter.
      * <p>
-     * A store also reads the event first and the counter second, both on the primary with majority read concern, so
-     * that with a first append in flight on an empty store it finds the counter already raised. That holds while one
-     * primary answers both reads, since its majority-committed state only grows. It is not verified across a failover
+     * A store also reads the event first and the counter second, both on the primary and with one read concern, so
+     * that with a first append in flight on an empty store it finds the counter already raised. That is inferred to
+     * hold while one primary answers both reads and no write rolls back between them, and no test runs an append
+     * between the two reads. It is not verified across a failover
      * between the two reads, where a new primary may answer the second from an older state for a moment. A store
      * constructed in that moment can refuse a layout Occurrent wrote, and the refusal is a failed constructor, which
      * writes nothing. On a store that writes position the lookup is hinted on the position index, so it never scans

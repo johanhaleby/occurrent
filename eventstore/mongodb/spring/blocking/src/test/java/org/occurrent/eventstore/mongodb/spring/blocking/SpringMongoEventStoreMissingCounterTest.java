@@ -251,6 +251,53 @@ class SpringMongoEventStoreMissingCounterTest {
     }
 
     @Test
+    void a_dcb_store_refuses_to_start_when_a_position_stored_as_a_string_reads_one_above_the_counter() {
+        leaveThreeDcbEventsWithPositions();
+        storePositionOfEventAsString("e3", "4");
+
+        assertThatThrownBy(this::newDcbStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 3 (")
+                .hasMessageContaining("the highest position stored as a string in '" + EVENTS + "' reads as 4");
+    }
+
+    @Test
+    void a_stream_store_with_the_default_position_refuses_to_start_when_a_position_stored_as_a_string_reads_above_the_counter() {
+        newStreamStore().write("stream", List.of(plainEvent("e1"), plainEvent("e2")));
+        storePositionOfEventAsString("e2", "5");
+
+        assertThatThrownBy(this::newStreamStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 2 (")
+                .hasMessageContaining("the highest position stored as a string in '" + EVENTS + "' reads as 5");
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_when_every_position_is_a_string_and_the_counter_is_deleted() {
+        leaveThreeDcbEventsWithPositions();
+        storeEveryPositionAsString();
+        deleteTheCounterIn(EVENTS_POSITION);
+
+        assertThatThrownBy(this::newDcbStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("'" + EVENTS + "'")
+                .hasMessageContaining("'" + EVENTS_POSITION + "' in the same database has no position counter");
+    }
+
+    @Test
+    void a_dcb_store_starts_when_a_position_stored_as_a_string_reads_as_the_counter() {
+        leaveThreeDcbEventsWithPositions();
+        storePositionOfEventAsString("e3", "3");
+
+        assertThatCode(this::newDcbStore).doesNotThrowAnyException();
+    }
+
+    @Test
+    void a_dcb_store_starts_when_a_position_stored_as_a_string_reads_as_no_number() {
+        leaveThreeDcbEventsWithPositions();
+        storePositionOfEventAsString("e3", "not-a-position");
+
+        assertThatCode(this::newDcbStore).doesNotThrowAnyException();
+    }
+
+    @Test
     void a_dcb_store_over_events_with_a_counter_at_the_highest_position_starts() {
         leaveThreeDcbEventsWithPositions();
         assertThat(((Number) counterValue()).longValue()).as("Counter the DCB store left").isEqualTo(3L);
@@ -275,10 +322,18 @@ class SpringMongoEventStoreMissingCounterTest {
     }
 
     @Test
-    void every_startup_read_of_the_events_and_the_counter_is_sent_at_majority_read_concern_whatever_the_client_sets() {
+    void every_startup_read_of_the_events_and_the_counter_is_sent_at_local_or_majority_read_concern_whatever_the_client_sets() {
         List<Command> finds = startupFindsOverAClientThatReadsFromSecondariesAtLocalReadConcern();
 
-        assertThat(finds).as("Read concern of every find the constructor sent: %s", finds).extracting(Command::readConcernLevel).containsOnly("majority");
+        assertThat(finds).as("Read concern of every find the constructor sent: %s", finds).extracting(Command::readConcernLevel).containsOnly("local", "majority").contains("majority");
+    }
+
+    @Test
+    void the_counter_is_read_once_at_local_read_concern_and_then_once_at_majority_read_concern() {
+        List<Command> finds = startupFindsOverAClientThatReadsFromSecondariesAtLocalReadConcern();
+
+        assertThat(finds).as("Finds of the counter the constructor sent: %s", finds).filteredOn(find -> EVENTS_POSITION.equals(find.collection()))
+                .extracting(Command::readConcernLevel).containsExactly("local", "majority");
     }
 
     @Test
@@ -323,6 +378,16 @@ class SpringMongoEventStoreMissingCounterTest {
 
     private Object counterValue() {
         return counterIn(EVENTS_POSITION).get(DcbMarkerModel.COUNTER_POSITION);
+    }
+
+    private void storePositionOfEventAsString(String id, String position) {
+        assertThat(database.getCollection(EVENTS).updateOne(new Document("id", id), new Document("$set", new Document("position", position))).getModifiedCount())
+                .as("Events given the string position %s", position).isEqualTo(1L);
+    }
+
+    private void storeEveryPositionAsString() {
+        database.getCollection(EVENTS).updateMany(new Document(), List.of(new Document("$set", new Document("position", new Document("$toString", "$position")))));
+        assertThat(database.getCollection(EVENTS).countDocuments(new Document("position", new Document("$type", "string")))).as("Events with a string position").isEqualTo(3L);
     }
 
     private void insertRawEventWithPosition(String id, long streamVersion, Object position) {

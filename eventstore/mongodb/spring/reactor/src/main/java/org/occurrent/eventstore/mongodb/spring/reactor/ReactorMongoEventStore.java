@@ -1915,8 +1915,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
     // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
     // without DCB reads through the template, as its stream commands do. Every startup read then goes to the primary with
-    // majority read concern, whatever the hook or the template sets. While one primary answers them, a read sees a
-    // state at least as recent as the reads before it. failOnWrongCounter reads the event first for that reason.
+    // majority read concern, whatever the hook or the template sets, and failOnWrongCounter reads everything once at local
+    // read concern before its pass at majority. Each pass reads the events first and the counter last, which is
+    // inferred to give a counter read at least as recent as the event reads while one primary answers both at one read
+    // concern. No test runs an append between them.
     private Function<String, Mono<MongoCollection<Document>>> startupCollections(ReactiveMongoTemplate mongoTemplate, boolean dcbEnabled) {
         Function<String, Mono<MongoCollection<Document>>> collections;
         if (dcbEnabled) {
@@ -1955,35 +1957,54 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     // Errors when the position counter is missing, holds a value no writer stores, or is below the highest numeric
-    // position, as UpdateEventDamage.counterRefusal decides. It reads the highest numeric position and then the
-    // counter, once each, on the primary with majority read concern, see startupCollections. It proves only what those
-    // two reads show, which is a counter that exists, is an int32 or an int64 of 0 or more, and is at least the
-    // highest numeric position. It can't see a counter lowered by a write that hasn't reached a majority yet, a
-    // position stored as a string, a position a consumer recorded from a reservation whose append failed, or anything
-    // written after startup. Occurrent's own writers raise the counter before a position becomes visible and nothing
-    // in Occurrent lowers it, so a counter that ends up below a position needs a write from outside Occurrent, such
-    // as a restore or a copy.
+    // position or the highest position stored as a string, as UpdateEventDamage.counterRefusal decides. It reads the
+    // highest numeric position, the highest string position and then the counter on the primary, see
+    // startupCollections. It reads them twice, with local read concern and then with majority read concern, and
+    // errors when either set fails. So it refuses a counter lowered on the primary by a write that hasn't reached a
+    // majority yet, and one that only the primary has raised, which a rollback can take back. It proves only what those
+    // reads show, which is a counter that exists, is an int32 or an int64 of 0 or more, and is at least the highest
+    // numeric position and the highest string that converts to a long. It can't see a counter lowered after startup,
+    // or a position a consumer recorded from a reservation whose append failed. Occurrent's own writers raise the
+    // counter before a position becomes visible and nothing in Occurrent lowers it, so a counter that ends up below a
+    // position needs a write from outside Occurrent, such as a restore or a copy.
     // With no positioned event no counter is needed, so only requireRepairedEvents reads the counter then, to refuse a
-    // value no writer stores. UpdateEventDamage.counterMissing says why the event is read first. A store that writes
-    // position hints the event read on the position index, so it walks that index from its highest key instead of
-    // scanning the collection.
+    // value no writer stores. UpdateEventDamage.counterMissing says why the events are read first. A store that writes
+    // position hints both event reads on the position index, so it walks that index from its highest number and reads
+    // only its string keys, instead of scanning the collection. With string positions the string read fetches every
+    // event that has one, and no test measures that on a large collection. A store that writes no position reads no string
+    // position here, since this check runs on it only under requireRepairedEvents, which refuses a string position
+    // before this check.
     private Mono<Void> failOnWrongCounter(boolean writesPosition) {
-        return startup.apply(eventStoreCollectionName)
+        return failOnWrongCounterAt(writesPosition, ReadConcern.LOCAL).then(Mono.defer(() -> failOnWrongCounterAt(writesPosition, ReadConcern.MAJORITY)));
+    }
+
+    private Mono<Void> failOnWrongCounterAt(boolean writesPosition, ReadConcern readConcern) {
+        Function<String, Mono<MongoCollection<Document>>> collections = name -> startup.apply(name).map(collection -> collection.withReadConcern(readConcern));
+        Bson positionIndex = Indexes.ascending(OccurrentCloudEventExtension.POSITION);
+        return collections.apply(eventStoreCollectionName)
                 .flatMap(collection -> {
                     FindPublisher<Document> highest = collection.find(UpdateEventDamage.positionIsANumber())
                             .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                             .limit(1)
                             .projection(Projections.include(OccurrentCloudEventExtension.POSITION));
-                    return Mono.from((writesPosition ? highest.hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION)) : highest).first());
+                    Mono<Optional<Document>> highestPositioned = Mono.from((writesPosition ? highest.hint(positionIndex) : highest).first())
+                            .map(Optional::of)
+                            .defaultIfEmpty(Optional.empty());
+                    Mono<Optional<Document>> highestStoredAsString = (writesPosition
+                            ? Mono.from(collection.aggregate(UpdateEventDamage.highestPositionStoredAsString()).hint(positionIndex).first())
+                            : Mono.<Document>empty())
+                            .map(Optional::of)
+                            .defaultIfEmpty(Optional.empty());
+                    // One after the other, so the string read comes after the numeric one and the counter after both
+                    return highestPositioned.flatMap(numeric -> highestStoredAsString.map(string -> List.of(numeric, string)));
                 })
-                .map(Optional::of)
-                .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> (highestPositioned.isEmpty() && !requireRepairedEvents
+                .flatMap(highest -> (highest.get(0).isEmpty() && highest.get(1).isEmpty() && !requireRepairedEvents
                         ? Mono.<Document>empty()
-                        : startup.apply(dcbPositionCollectionName).flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())))
+                        : collections.apply(dcbPositionCollectionName).flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())))
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .mapNotNull(counter -> UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName, highestPositioned.orElse(null), counter.orElse(null))))
+                        .mapNotNull(counter -> UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName,
+                                highest.get(0).orElse(null), highest.get(1).orElse(null), counter.orElse(null))))
                 .onErrorMap(RuntimeException.class, this::translated)
                 .flatMap(Mono::<Void>error);
     }

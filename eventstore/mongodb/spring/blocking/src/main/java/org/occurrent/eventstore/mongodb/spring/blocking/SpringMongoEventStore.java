@@ -2092,37 +2092,56 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     /**
      * Refuses to start when the position counter is missing, holds a value no writer stores, or is below the highest
-     * numeric position, as {@link UpdateEventDamage#counterRefusal(String, String, Document, Document)} decides.
+     * numeric position or the highest position stored as a string, as
+     * {@link UpdateEventDamage#counterRefusal(String, String, Document, Document, Document)} decides.
      * <p>
-     * The check reads the highest numeric position and then the counter, once each, on the primary with majority read
-     * concern, see {@link #startupCollections(MongoTemplate, boolean)}. It proves only what those two reads show,
-     * which is a counter that exists, is an int32 or an int64 of 0 or more, and is at least the highest numeric
-     * position. It can't see a counter lowered by a write that hasn't reached a majority yet, a position stored as a
-     * string, a position a consumer recorded from a reservation whose append failed, or anything written after startup.
-     * Occurrent's own writers raise the counter before a position becomes visible and nothing in Occurrent lowers it,
-     * so a counter that ends up below a position needs a write from outside Occurrent, such as a restore or a copy.
+     * The check reads the highest numeric position, the highest string position and then the counter on the primary,
+     * see {@link #startupCollections(MongoTemplate, boolean)}. It reads them twice, with local read concern and then
+     * with majority read concern, and refuses when either set fails. So it refuses a counter lowered on the primary by
+     * a write that hasn't reached a majority yet, and one that only the primary has raised, which a rollback can take
+     * back. It proves only what those reads show, which is a counter that exists, is an int32 or an int64 of 0 or
+     * more, and is at least the highest numeric position and the highest string that converts to a {@code long}. It
+     * can't see a counter lowered after startup, or a position a consumer recorded from a reservation whose append
+     * failed. Occurrent's own writers raise the counter before a position becomes visible and nothing in Occurrent
+     * lowers it, so a counter that ends up below a position needs a write from outside Occurrent, such as a restore or
+     * a copy.
      * <p>
      * With no positioned event no counter is needed, so only {@code requireRepairedEvents} reads the counter then, to
-     * refuse a value no writer stores. {@link UpdateEventDamage#counterMissing(String, String)} says why the event is
-     * read first. A store that writes position hints the event read on the position index, so it walks that index
-     * from its highest key instead of scanning the collection.
+     * refuse a value no writer stores. {@link UpdateEventDamage#counterMissing(String, String)} says why the events are
+     * read first. A store that writes position hints both event reads on the position index, so it walks that index
+     * from its highest number and reads only its string keys, instead of scanning the collection. With string positions
+     * the string read fetches every event that has one, and no test measures that on a large collection. A store that writes
+     * no position reads no string position here, since this check runs on it only under {@code requireRepairedEvents},
+     * which refuses a string position before this check.
      */
     private void failOnWrongCounter(Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
+        for (ReadConcern readConcern : List.of(ReadConcern.LOCAL, ReadConcern.MAJORITY)) {
+            failOnWrongCounterAt(startup.andThen(collection -> collection.withReadConcern(readConcern)), requireRepairedEvents);
+        }
+    }
+
+    private void failOnWrongCounterAt(Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
         Document highestPositioned;
+        Document highestStoredAsString = null;
         Document counter = null;
         try {
-            FindIterable<Document> highest = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
+            MongoCollection<Document> events = startup.apply(eventStoreCollectionName);
+            Bson positionIndex = Indexes.ascending(OccurrentCloudEventExtension.POSITION);
+            FindIterable<Document> highest = events.find(UpdateEventDamage.positionIsANumber())
                     .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                     .limit(1)
                     .projection(Projections.include(OccurrentCloudEventExtension.POSITION));
-            highestPositioned = (writesPosition() ? highest.hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION)) : highest).first();
-            if (highestPositioned != null || requireRepairedEvents) {
+            highestPositioned = (writesPosition() ? highest.hint(positionIndex) : highest).first();
+            if (writesPosition()) {
+                highestStoredAsString = events.aggregate(UpdateEventDamage.highestPositionStoredAsString()).hint(positionIndex).first();
+            }
+            if (highestPositioned != null || highestStoredAsString != null || requireRepairedEvents) {
                 counter = startup.apply(dcbPositionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
             }
         } catch (RuntimeException e) {
             throw translated(e);
         }
-        IllegalStateException refusal = UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName, highestPositioned, counter);
+        IllegalStateException refusal = UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName, highestPositioned, highestStoredAsString, counter);
         if (refusal != null) {
             throw refusal;
         }
@@ -2131,8 +2150,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
     // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
     // without DCB reads through the template, as its stream commands do. Every startup read then goes to the primary with
-    // majority read concern, whatever the hook or the template sets. While one primary answers them, a read sees a
-    // state at least as recent as the reads before it. failOnWrongCounter reads the event first for that reason.
+    // majority read concern, whatever the hook or the template sets, and failOnWrongCounter reads everything once at local
+    // read concern before its pass at majority. Each pass reads the events first and the counter last, which is
+    // inferred to give a counter read at least as recent as the event reads while one primary answers both at one read
+    // concern. No test runs an append between them.
     private Function<String, MongoCollection<Document>> startupCollections(MongoTemplate mongoTemplate, boolean dcbEnabled) {
         Function<String, MongoCollection<Document>> collections;
         if (dcbEnabled) {
