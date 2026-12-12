@@ -118,7 +118,10 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     broker answered. When the recovery ends without that call for the consumer the source holds or has retired, the
     replayed `basicConsume` may have timed out after the broker registered it. The source keeps the tag, logs an error
     and stops on its next poll instead of registering a second consumer, and closing its channel ends the replayed
-    one if the broker has it. From the end of that recovery until the stop, the poll neither cancels a retired consumer
+    one if the broker has it. The client records a new consumer before `basicConsume` returns, so a recovery that
+    starts during the source's `basicConsume` can register that consumer again too. Once the call returns, the source
+    checks that consumer the same way, against what the client reported and recorded by the end of the recovery. From
+    the end of that recovery until the stop, the poll neither cancels a retired consumer
     nor registers a new one, also when the recovery ends while a poll runs. The client's `basicCancel` deletes its
     record of a consumer before it writes the cancel, and topology recovery registers only the consumers the client
     has a record of. So a consumer whose cancel was still running when the recovery started doesn't count, and after the
@@ -151,7 +154,9 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
   on its next poll, as it does for any channel closed for good.
 - A source that stops for points 9 to 11 stays stopped until the application builds it again, also when the broker
   recovers right after. Point 11 also stops it after a recovery whose replay of the consumer failed outright, and after
-  every recovery when a `topologyRecoveryFilter` leaves the source's consumer out.
+  every recovery when a `topologyRecoveryFilter` leaves the source's consumer out. It stops it too when the client
+  recorded the consumer of the source's `basicConsume` after topology recovery had read its records but before the
+  recovery ended, although nothing registered that consumer again.
 - When closing the channel fails and the channel isn't shut down, for example because a `TrafficListener` throws on
   the `channel.close`, the source logs at `error`. The broker may then never have been told to close the channel.
   Every delivery the source hadn't acknowledged stays unacknowledged until the connection closes or the broker's
@@ -238,8 +243,11 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
     returned, and then registers another. `RabbitMqCloudEventSourceUnconfirmedReplayTest` and its domain twin check point 11, that the source
     stops and closes its channel with one `basicConsume`, and that it keeps consuming when the client reported the
     consumer registered again. They also check that the poll cancels nothing and registers no second consumer when the
-    recovery ends during that poll. `RabbitMqConsumerRecoveryTest` checks that a retired consumer the client no
-    longer has a record of doesn't stop the source after a recovery.
+    recovery ends during that poll, and that a recovery that starts and ends during `basicConsume` without reporting
+    its consumer stops the source the same way. `RabbitMqConsumerRecoveryTest` checks that a retired consumer the
+    client no longer has a record of doesn't stop the source after a recovery. It also checks that a recovery that
+    starts during `basicConsume` and doesn't report the consumer leaves it unconfirmed, also when the recovery ends
+    after the call returned, and that a consumer it reported is cancelled under the tag the client reported.
   - `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag cutoff of `submit(long, Runnable)` on a real
     `AutorecoveringChannel`.
   - `RabbitMqCloudEventSourceUnansweredConsumeTest` and its domain twin hold the broker's `basic.consume-ok` on the

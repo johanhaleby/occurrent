@@ -30,6 +30,7 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -90,6 +91,14 @@ public final class RabbitMqConsumerRecovery {
     // Whether consume() waits for basicConsume, and the broker cancels that came in meanwhile. Under lock.
     private boolean consuming;
     private final Set<String> cancelledWhileConsuming = new LinkedHashSet<>();
+    // The consumers of the source the client has yet to report registered again in the running recovery. Under lock.
+    private final Set<String> awaitingReplay = new LinkedHashSet<>();
+    // While consume() waits, the old and new tag of every consumer the running recovery registered again that the
+    // source has no tag for. Under lock.
+    private final Map<String, String> replayedWhileConsuming = new HashMap<>();
+    // While consume() waits, the consumers the client recorded when a recovery that ran topology recovery ended. Under
+    // lock.
+    private @Nullable Set<String> recordedWhenRecoveredWhileConsuming;
 
     static final long UNFINISHED_RECOVERY_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
 
@@ -177,9 +186,16 @@ public final class RabbitMqConsumerRecovery {
      * returns. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
      * the call. With topology recovery on, the client may then replay the new consumer's tag on the same channel. The
      * broker answers with a 530 connection close and a second recovery registers a consumer again. Unacknowledged
-     * deliveries go back on their queues and are delivered again, and no event is lost. The source does not hold the
-     * tag in that case. It retires it, and the next {@link #cancelRetired(Channel)} cancels it. Holding the lock
-     * across the call would avoid the close, see issue 1354.
+     * deliveries go back on their queues and are delivered again, and no event is lost. Holding the lock across the
+     * call would avoid the close, see issue 1354.
+     * <p>
+     * The source never holds the tag of a call that a recovery overlapped. The client records the consumer before
+     * {@code basicConsume} returns, so the recovery may register it again, and the source checks it like a consumer
+     * it held. When the client reported it registered again, the tag is retired, and the next
+     * {@link #cancelRetired(Channel)} cancels it. When a recovery that started topology recovery ends without that
+     * report while the client still records the consumer, the replay is unconfirmed, see {@link #unconfirmedReplay()},
+     * and the source registers nothing more. That also stops the source when the client recorded the consumer after
+     * topology recovery read its records and before the recovery ended, although nothing registered it again.
      * <p>
      * A {@link ChannelContinuationTimeoutException} from {@code basicConsume} is thrown with no tag held, and the
      * broker may have registered the consumer anyway. The source closes its channel before it calls this again.
@@ -193,7 +209,7 @@ public final class RabbitMqConsumerRecovery {
             }
             before = recoveryCount;
             consuming = true;
-            cancelledWhileConsuming.clear();
+            forgetWhatHappenedWhileConsuming();
         }
         String tag;
         try {
@@ -201,31 +217,64 @@ public final class RabbitMqConsumerRecovery {
         } catch (Throwable e) {
             synchronized (lock) {
                 consuming = false;
-                cancelledWhileConsuming.clear();
+                forgetWhatHappenedWhileConsuming();
             }
             throw e;
         }
-        // One lock section from clearing consuming to holding or retiring the tag, so a broker cancel never falls
-        // between them
+        // One lock section from clearing consuming to holding or retiring the tag, so no broker cancel or recovery
+        // callback runs between them
+        String unconfirmed = null;
         synchronized (lock) {
             consuming = false;
-            boolean cancelled = cancelledWhileConsuming.remove(tag);
-            cancelledWhileConsuming.clear();
-            if (cancelled) {
-                // The broker cancelled the consumer before this call returned
-                retired.add(tag);
-                return;
-            }
+            boolean cancelled = cancelledWhileConsuming.contains(tag);
+            String replayedAs = replayedWhileConsuming.get(tag);
+            Set<String> recordedWhenRecovered = recordedWhenRecoveredWhileConsuming;
+            forgetWhatHappenedWhileConsuming();
             if (recoveryCount == before) {
-                consumerTag.set(tag);
+                if (cancelled) {
+                    // The broker cancelled the consumer before this call returned
+                    retired.add(tag);
+                } else {
+                    consumerTag.set(tag);
+                }
                 return;
             }
             // A recovery that started mid-call can replay this tag on the same channel, which makes the broker close
-            // the connection (issue 1354). Cancelling the tag cancels the consumer that ends up holding it
-            retired.add(tag);
+            // the connection (issue 1354). Cancelling the tag cancels the consumer that ends up holding it.
+            // The client records the consumer before this call returns, so the recovery may have registered it again.
+            // A replay the client didn't confirm stops the source, as for a consumer the source held
+            if (replayedAs != null) {
+                retired.add(replayedAs);
+            } else if (isRecovering()) {
+                // handleRecovery checks it when the running recovery ends
+                retired.add(tag);
+                awaitingReplay.add(tag);
+            } else if (recordedWhenRecovered != null && recordedWhenRecovered.contains(tag)) {
+                retired.add(tag);
+                if (unconfirmedReplay == null) {
+                    unconfirmedReplay = tag;
+                    unconfirmed = tag;
+                }
+            } else {
+                retired.add(tag);
+            }
+        }
+        if (unconfirmed != null) {
+            log.error("A connection recovery under queue \"{}\" started while consumer \"{}\" was being registered, and "
+                    + "topology recovery didn't report it registered again. Its basicConsume may have timed out after the "
+                    + "broker registered it. This source stops on its next poll and closes its channel, which puts every "
+                    + "unacknowledged delivery back on the queue.", queue, unconfirmed);
+            return;
         }
         log.debug("A connection recovery under queue \"{}\" started while consumer \"{}\" was being registered. This "
                 + "source cancels that consumer and registers a new one on its next polls.", queue, tag);
+    }
+
+    // Under lock
+    private void forgetWhatHappenedWhileConsuming() {
+        cancelledWhileConsuming.clear();
+        replayedWhileConsuming.clear();
+        recordedWhenRecoveredWhileConsuming = null;
     }
 
     /**
@@ -448,7 +497,8 @@ public final class RabbitMqConsumerRecovery {
      * A consumer of the source that topology recovery replayed and did not confirm, or {@code null}. Set when the
      * client started topology recovery and finished the recovery without reporting the consumer registered again,
      * which is what a {@code basicConsume} that timed out during the replay leaves. The broker may then hold a consumer
-     * the client has no record of. The source stops on its next poll and closes its channel, which removes it.
+     * the client has no record of. That includes the consumer of a {@link #consume(Consume)} call that a recovery
+     * started during. The source stops on its next poll and closes its channel, which removes it.
      */
     public @Nullable String unconfirmedReplay() {
         synchronized (lock) {
@@ -460,10 +510,8 @@ public final class RabbitMqConsumerRecovery {
         // The tag the source held when the recovery started, and whether the client re-registered it since. Under lock.
         private @Nullable String tagAtStart;
         private boolean reRegistered;
-        // Whether the client started topology recovery, and the consumers of the source it has yet to report registered
-        // again. Under lock.
+        // Whether the client started topology recovery. Under lock.
         private boolean topologyRecoveryStarted;
-        private final Set<String> awaitingReplay = new LinkedHashSet<>();
         private final AutorecoveringConnection connection;
 
         private Registration(AutorecoveringConnection connection) {
@@ -494,6 +542,9 @@ public final class RabbitMqConsumerRecovery {
                     awaitingReplay.add(tagAtStart);
                 }
                 awaitingReplay.addAll(retired);
+                // The connection of an earlier recovery is gone, and every consumer on it
+                replayedWhileConsuming.clear();
+                recordedWhenRecoveredWhileConsuming = null;
             }
         }
 
@@ -515,6 +566,9 @@ public final class RabbitMqConsumerRecovery {
                 } else if (retired.remove(oldConsumerTag)) {
                     // Retired while this recovery ran, and registered again by it
                     retired.add(newConsumerTag);
+                } else if (consuming) {
+                    // Can be the consumer of the basicConsume that hasn't returned yet, since the client records it first
+                    replayedWhileConsuming.put(oldConsumerTag, newConsumerTag);
                 }
             }
         }
@@ -545,6 +599,10 @@ public final class RabbitMqConsumerRecovery {
                     // The client keeps its record of the consumer, and the callbacks with it, until a cancel removes it
                     retired.add(tag);
                     cleared = tag;
+                }
+                if (consuming && topologyRecoveryStarted) {
+                    // consume() checks the consumer of the basicConsume that hasn't returned yet against these
+                    recordedWhenRecoveredWhileConsuming = recorded;
                 }
             }
             if (unconfirmed != null) {

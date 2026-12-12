@@ -47,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -81,6 +82,12 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
             consumer.handleConsumeOk(CONSUMER_TAG);
             return CONSUMER_TAG;
         });
+        startSource();
+        poll();
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    private void startSource() throws Exception {
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
         model.subscribe("sub", cloudEvent -> { });
         RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
@@ -93,8 +100,6 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
         ArgumentCaptor<ConsumerRecoveryListener> consumerRecoveryListenerCaptor = ArgumentCaptor.forClass(ConsumerRecoveryListener.class);
         verify(connection).addConsumerRecoveryListener(consumerRecoveryListenerCaptor.capture());
         consumerRecoveryListener = consumerRecoveryListenerCaptor.getValue();
-        poll();
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @AfterEach
@@ -172,6 +177,34 @@ class RabbitMqCloudEventSourceUnconfirmedReplayTest {
                 () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class)),
                 () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
                 () -> verify(channel).close()
+        );
+    }
+
+    @Test
+    void a_recovery_that_started_and_ended_while_basicConsume_ran_stops_the_source_without_registering_another() throws Exception {
+        // Given
+        source.close();
+        clearInvocations(channel, connection);
+        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
+        doAnswer(invocation -> {
+            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            consumer.handleConsumeOk(CONSUMER_TAG);
+            recoveryListener.handleRecoveryStarted(connection);
+            recoveryListener.handleTopologyRecoveryStarted(connection);
+            recoveryListener.handleRecovery(connection);
+            return CONSUMER_TAG;
+        }).when(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        startSource();
+
+        // When
+        poll();
+        poll();
+
+        // Then
+        assertAll(
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> verify(channel).close(),
+                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))
         );
     }
 
