@@ -126,7 +126,8 @@ final class CatchupLifecycleSpec {
                 State started = state;
                 if (state.stopped()) {
                     if (failure == StartFailure.BEFORE_EFFECT) {
-                        yield new Step(INJECTED, state);
+                        // A live model that runs after the failed start keeps the model started, as in 0.34.0
+                        yield new Step(INJECTED, state.running() ? state.running(true) : state);
                     }
                     started = state.running(true);
                     if (failure == StartFailure.AFTER_EFFECT) {

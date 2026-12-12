@@ -28,6 +28,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.PreparedResumeSubscriptions.PreparedResume;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -37,6 +38,7 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -50,15 +52,14 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Gate
 
 /**
  * A {@code resumeSubscription(x)} reads what the live delegate resumes x from before its turn under the model lock. A
- * write of x's position by the live delegate after that read, made while the resume waits for its turn, moves what
- * was read, so the resume reads again and resumes x from the written position, and doesn't throw.
+ * write of x's position by the live delegate after that read, made before the live delegate resumes x from what was
+ * read, moves it, so the resume reads again and resumes x from the written position, and doesn't throw.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
 class CatchupLifecycleResumeOvertakenByAWriteOfThePositionTest {
 
     private static final String X = "x";
-    private static final String W = "w";
     private static final String RESUME_OF_X = "resume-of-x";
     private static final Checkpoint WRITTEN = new StringBasedCheckpoint("written-while-the-resume-waited");
     private static final Duration BOUND = Duration.ofSeconds(10);
@@ -66,44 +67,31 @@ class CatchupLifecycleResumeOvertakenByAWriteOfThePositionTest {
     private final ControllableLiveModel controllable = new ControllableLiveModel();
     private final RecordingLiveModel live = new RecordingLiveModel(controllable);
     private final ReadSignallingStorage storage = new ReadSignallingStorage();
-    private final DurableSubscriptionModel durable = new DurableSubscriptionModel(live, storage);
+    private final GatedDurableSubscriptionModel durable = new GatedDurableSubscriptionModel(live, storage);
     private final CatchupSubscriptionModel model = new CatchupSubscriptionModel(durable, new GatedHistory(cloudEvent("1")), new CatchupSubscriptionModelConfig(100));
-    private final AtomicBoolean holdTheNextPauseOfW = new AtomicBoolean();
-    private final CountDownLatch pauseOfWHoldsTheLock = new CountDownLatch(1);
-    private final CountDownLatch pauseOfWMayGoOn = new CountDownLatch(1);
 
     @AfterEach
     void release_everything_and_shut_down() throws Exception {
-        pauseOfWMayGoOn.countDown();
+        durable.firstPreparedResumeOfXMayGoOn.countDown();
         CompletableFuture.runAsync(model::shutdown, daemonExecutor("shutdown-of-the-model")).get(30, TimeUnit.SECONDS);
     }
 
     @Test
     void a_resume_whose_read_is_overtaken_by_a_write_of_the_position_reads_again_and_resumes_from_the_written_position() throws Exception {
-        // Given x paused, w running, and a pause of w whose live pause holds the model lock until the test lets it go on
+        // Given x paused
         subscribeAndPause(X);
-        model.subscribe(W, null, StartAt.now(), event -> {
-        });
-        controllable.beforePause = id -> {
-            if (W.equals(id) && holdTheNextPauseOfW.compareAndSet(true, false)) {
-                pauseOfWHoldsTheLock.countDown();
-                awaitLatch(pauseOfWMayGoOn);
-            }
-        };
-        holdTheNextPauseOfW.set(true);
-        CompletableFuture<Void> pauseOfW = CompletableFuture.runAsync(() -> model.pauseSubscription(W), daemonExecutor("pause-of-w"));
-        assertThat(pauseOfWHoldsTheLock.await(10, TimeUnit.SECONDS)).as("whether the live pause of w holds the model lock").isTrue();
 
-        // When a resume of x has read its position and waits for its turn, and the live delegate then writes the position of x
+        // When a resume of x has read its position and is held before the live delegate resumes x from it, and the live delegate then writes the position of x
         CompletableFuture<Subscription> resumeOfX = CompletableFuture.supplyAsync(() -> model.resumeSubscription(X), daemonExecutor(RESUME_OF_X));
         assertThat(storage.readOfXByTheResume.await(10, TimeUnit.SECONDS)).as("whether the resume of x read the position stored for x").isTrue();
+        assertThat(durable.firstPreparedResumeOfXReached.await(10, TimeUnit.SECONDS)).as("whether the resume of x reached the live delegate with what it read").isTrue();
         durable.resumeSubscription(X, StartAt.checkpoint(WRITTEN));
         durable.pauseSubscription(X);
         assertThat(storage.read(X)).as("the position stored for x once the live delegate wrote it").isEqualTo(WRITTEN);
-        pauseOfWMayGoOn.countDown();
+        assertThat(resumeOfX).as("the resume of x held with what it read while the position was written").isNotDone();
+        durable.firstPreparedResumeOfXMayGoOn.countDown();
 
         // Then the resume of x reads again and resumes x from the written position
-        assertThat(pauseOfW).as("the pause of w").succeedsWithin(BOUND);
         assertThat(resumeOfX).as("the resume of x whose read was overtaken by the write of its position").succeedsWithin(BOUND);
         assertThat(model.isRunning(X)).as("whether x runs once the resume returned").isTrue();
         assertThat(live.repositionedOn(RESUME_OF_X)).as("what the live delegate was resumed from by the resume of x").containsExactly(WRITTEN);
@@ -146,6 +134,26 @@ class CatchupLifecycleResumeOvertakenByAWriteOfThePositionTest {
                 readOfXByTheResume.countDown();
             }
             return checkpoint;
+        }
+    }
+
+    // Holds the first resume of x from what was prepared on the thread of the resume of x, before the live delegate decides it, until the test lets it go on
+    private static final class GatedDurableSubscriptionModel extends DurableSubscriptionModel {
+        final CountDownLatch firstPreparedResumeOfXReached = new CountDownLatch(1);
+        final CountDownLatch firstPreparedResumeOfXMayGoOn = new CountDownLatch(1);
+        private final AtomicBoolean held = new AtomicBoolean();
+
+        private GatedDurableSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, InMemoryCheckpointStorage storage) {
+            super(subscriptionModel, storage);
+        }
+
+        @Override
+        public Optional<Subscription> resumeAsPrepared(String subscriptionId, PreparedResume prepared) {
+            if (subscriptionId.equals(X) && Thread.currentThread().getName().equals(RESUME_OF_X) && held.compareAndSet(false, true)) {
+                firstPreparedResumeOfXReached.countDown();
+                awaitLatch(firstPreparedResumeOfXMayGoOn);
+            }
+            return super.resumeAsPrepared(subscriptionId, prepared);
         }
     }
 

@@ -1238,8 +1238,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // The turn of a start(..). For a resume it marks the model started only when no shutdown() has begun since
-    // shutdownsBegunBefore, answers whether it did, and keeps the model started when its start(false) started the live
-    // delegate before it threw, see startTheLiveDelegateWithoutResuming
+    // shutdownsBegunBefore, answers whether it did, and keeps the model started when the live delegate runs after its
+    // start(false) threw, see startTheLiveDelegateWithoutResuming
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, StartResumes startResumes, long shutdownsBegunBefore, boolean forAResume) {
         // Refused before anything changes, so a refused start leaves the model as it was
         requireStartWithoutResuming(getWrappedSubscriptionModel(), getClass());
@@ -1313,33 +1313,40 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Calls the live delegate's {@code start(false)} for a start of {@code model}, as {@link #startTheLiveDelegate}
      * describes. When it throws, each of {@code attempts} is put back as {@link #restoreAfterAFailedStart} describes,
      * before what it threw is thrown. For a resume that starts the model, {@code forAResume}, the attempts are kept when
-     * the live delegate was stopped before its {@code start(false)} and runs after it threw, since that start took
-     * effect. The model then runs as the live delegate does, and a subscribe made afterwards isn't held paused. Only the
-     * resume's own subscription stays as it was.
+     * the live delegate runs after its {@code start(false)} threw, as in 0.34.0. The model then runs as the live delegate
+     * does, and a subscribe made afterwards isn't held paused. Only the resume's own subscription stays as it was. The
+     * live delegate's {@code isRunning()} is asked inside the start {@link #startTheLiveDelegate} counts, so a
+     * {@code shutdown()} that comes before it has returned shuts the live delegate down without waiting for the lock.
      */
     void startTheLiveDelegateWithoutResuming(Object model, Map<AbstractCatchupSubscriptionModel, StartAttempt> attempts, long shutdownsBegunBefore, boolean forAResume) {
-        @Nullable Boolean ranBefore = forAResume ? liveDelegateRuns(null) : null;
+        AtomicBoolean runsAfterTheFailedStart = new AtomicBoolean();
         try {
-            startTheLiveDelegate(model, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(false));
+            startTheLiveDelegate(model, shutdownsBegunBefore, () -> {
+                try {
+                    getWrappedSubscriptionModel().start(false);
+                } catch (Throwable e) {
+                    // Throwable, since a live model written in Kotlin can throw a checked exception
+                    runsAfterTheFailedStart.set(forAResume && liveDelegateRunsAfter(e));
+                    throw e;
+                }
+            });
         } catch (Throwable e) {
             // Throwable, since a live model written in Kotlin can throw a checked exception
-            if (!Boolean.FALSE.equals(ranBefore) || !Boolean.TRUE.equals(liveDelegateRuns(e))) {
+            if (!runsAfterTheFailedStart.get()) {
                 attempts.forEach((started, attempt) -> started.restoreAfterAFailedStart(attempt, e));
             }
             throw e;
         }
     }
 
-    // Null when the live delegate can't answer, and what it threw is added to startFailure when there is one
-    private @Nullable Boolean liveDelegateRuns(@Nullable Throwable startFailure) {
+    // A live delegate that can't answer counts as not running, and what it threw is added to startFailure, as in 0.34.0
+    private boolean liveDelegateRunsAfter(Throwable startFailure) {
         try {
             return getWrappedSubscriptionModel().isRunning();
         } catch (Throwable e) {
             // Throwable, since a live model written in Kotlin can throw a checked exception
-            if (startFailure != null) {
-                addSuppressed(startFailure, e);
-            }
-            return null;
+            addSuppressed(startFailure, e);
+            return false;
         }
     }
 
@@ -1892,9 +1899,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * subscription starts the live delegate, so a subscription made afterwards replays at once. It starts the model
      * the same way when a replay of the subscription that a {@link #stop()} missed or gave up on still runs, so that
      * replay goes on instead of parking. When the live delegate's {@code start(false)} throws, this throws what it threw
-     * and the subscription stays as it was. The model runs when the live delegate was stopped before that start and runs
-     * after it, so a subscription made afterwards isn't held paused behind the failed resume, and stays stopped
-     * otherwise.
+     * and the subscription stays as it was. The model runs when the live delegate runs after that start threw, as in
+     * 0.34.0, so a subscription made afterwards isn't held paused behind the failed resume, and stays stopped otherwise.
      * <p>
      * When the position stored for the subscription is one a catch-up replays from, such as the position another
      * node's catch-up stored while it replayed, this replays from there before the live delegate resumes it, as

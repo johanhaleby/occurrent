@@ -477,8 +477,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     }
 
     // The turn of a start(..). For a resume it marks the children started only when no shutdown() has begun since
-    // shutdownsBegunBefore, answers whether it did, and keeps them started when its start(false) started the delegate
-    // before it threw, see AbstractCatchupSubscriptionModel.startTheLiveDelegateWithoutResuming
+    // shutdownsBegunBefore, answers whether it did, and keeps them started when the live delegate runs after its
+    // start(false) threw, see AbstractCatchupSubscriptionModel.startTheLiveDelegateWithoutResuming
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes, long shutdownsBegunBefore,
                                 boolean forAResume) {
         // Refused before anything changes, so a refused start leaves every child as it was
@@ -570,8 +570,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * made afterwards replays at once, whichever mode it uses. It starts the model the same way when a replay of the
      * subscription that a {@link #stop()} missed or gave up on still runs on a stopped catch-up, so that replay goes on
      * instead of parking. When the live delegate's {@code start(false)} throws, this throws what it threw and the
-     * subscription stays as it was. The model runs when the live delegate was stopped before that start and runs after
-     * it, so a subscription made afterwards isn't held paused behind the failed resume, and stays stopped otherwise.
+     * subscription stays as it was. The model runs when the live delegate runs after that start threw, as in 0.34.0, so
+     * a subscription made afterwards isn't held paused behind the failed resume, and stays stopped otherwise.
      * <p>
      * When the position stored for the subscription is one a catch-up replays from, such as the position another
      * node's catch-up stored while it replayed, the catch-up the subscription was made through replays from there
