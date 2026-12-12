@@ -19,10 +19,9 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -98,10 +97,12 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
         RabbitMqDomainEventSource<Object> source = sourceOn(channel);
 
         channelShutDown(channel, new ShutdownSignalException(true, false, null, mock(Connection.class)));
+        // A recovery underneath reopened it
+        when(channel.isOpen()).thenReturn(true);
         poll(source);
 
         verify(channel, never()).close();
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     @Test
@@ -166,7 +167,7 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
     private static RabbitMqDomainEventSource<Object> built(Channel channel) throws Exception {
         Connection connection = mock(Connection.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         return RabbitMqDomainEventSource.builder(connection, feed(), QUEUE)
                 .declareTopology(false)
                 .pollInterval(Duration.ofMinutes(1))

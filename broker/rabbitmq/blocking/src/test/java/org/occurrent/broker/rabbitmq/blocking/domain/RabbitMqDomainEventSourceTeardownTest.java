@@ -18,8 +18,8 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.Delivery;
@@ -35,7 +35,7 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
@@ -76,8 +76,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Closing the consume channel is what puts a delivery this source is holding back on the queue. Releasing it first
- * only makes that happen sooner. So every way this source stops or closes has to reach the channel close, whatever
+ * Closing the consume channel is what puts a delivery this source is holding unacknowledged back on the queue, so
+ * every way this source stops or closes has to reach the channel close, whatever
  * the steps in front of it throw, and these throw from each of those steps against a mocked {@link Channel}.
  * <p>
  * Each test catches what the source throws before asserting, since the {@code Error} still propagates once the
@@ -85,57 +85,7 @@ import static org.mockito.Mockito.when;
  */
 class RabbitMqDomainEventSourceTeardownTest {
 
-    private static final long HELD_DELIVERY_TAG = 42L;
     private static final long HANDLED_DELIVERY_TAG = 7L;
-
-    /**
-     * {@code DEFERRED} holds the tag in the deque a pacing release drains, {@code NOT_DELIVERABLE} under
-     * {@code REDELIVER} in the one a failure release drains, so this covers both releases.
-     */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_releasing_a_held_delivery_on_a_permanent_stop_still_closes_the_channel(RoutingOutcome held) throws Exception {
-        Channel channel = mock(Channel.class);
-        doThrow(new StackOverflowError("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
-
-        verify(channel).close();
-        assertThat(thrown).isInstanceOf(StackOverflowError.class);
-    }
-
-    /**
-     * The control for the test above. A {@code RuntimeException} out of the same release was always caught, so this
-     * passes with or without the {@code finally} and shows the harness reaches the close.
-     */
-    @Test
-    void a_runtime_exception_releasing_a_held_delivery_on_a_permanent_stop_closes_the_channel() throws Exception {
-        Channel channel = mock(Channel.class);
-        doThrow(new IOException("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
-
-        verify(channel).close();
-        assertThat(thrown).isNull();
-    }
-
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_releasing_a_held_delivery_on_close_still_closes_the_channel(RoutingOutcome held) throws Exception {
-        Channel channel = mock(Channel.class);
-        doThrow(new StackOverflowError("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        Throwable thrown = catchThrowable(source::close);
-
-        verify(channel).close();
-        assertThat(thrown).isInstanceOf(StackOverflowError.class);
-    }
 
     /**
      * The failure action is a mock, since closing it is what closes the parking publisher under {@code PARK}.
@@ -191,7 +141,8 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
@@ -200,7 +151,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .pollInterval(Duration.ofMillis(20))
                 .closeTimeout(closeTimeout)
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -219,7 +170,8 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
@@ -228,7 +180,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .declareTopology(false)
                 .pollInterval(Duration.ofMillis(20))
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -249,8 +201,10 @@ class RabbitMqDomainEventSourceTeardownTest {
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenAnswer(invocation -> {
-            deliverCallback.set(invocation.getArgument(2));
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            Consumer registered = invocation.getArgument(2);
+            deliverCallback.set((tag, delivery) -> registered.handleDelivery(tag, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody()));
             return "consumer-tag-1";
         });
         CountDownLatch projectionEntered = new CountDownLatch(1);
@@ -276,7 +230,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .build();
         AtomicReference<Throwable> closeFailure = new AtomicReference<>();
         try {
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
             deliverCallback.get().handle("consumer-tag-1", delivery(HANDLED_DELIVERY_TAG));
             assertThat(projectionEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
@@ -307,7 +261,8 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
@@ -316,7 +271,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .declareTopology(false)
                 .pollInterval(Duration.ofMillis(20))
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -325,27 +280,23 @@ class RabbitMqDomainEventSourceTeardownTest {
     }
 
     /**
-     * The release is what fails first, then the channel close fails with something that is not a
+     * The consumer cancel is what fails first, then the channel close fails with something that is not a
      * {@link com.rabbitmq.client.ShutdownSignalException}, which close() does not swallow.
      */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_exception_closing_the_channel_does_not_replace_the_failure_already_leaving_close(RoutingOutcome held) throws Exception {
+    @Test
+    void an_exception_closing_the_channel_does_not_replace_the_failure_already_leaving_close() throws Exception {
         Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("release");
+        StackOverflowError primary = new StackOverflowError("cancel");
         IllegalStateException closeFailure = new IllegalStateException("close");
-        doThrow(primary).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
         doThrow(closeFailure).when(channel).close();
-        RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, failureAction);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        RabbitMqDomainEventSource<Object> source = consumingSourceOver(channel);
 
         Throwable thrown = catchThrowable(source::close);
 
         assertThat(thrown).isSameAs(primary);
         assertThat(thrown.getSuppressed()).containsExactly(closeFailure);
         verify(channel).close();
-        verify(failureAction).close();
     }
 
     @Test
@@ -370,45 +321,15 @@ class RabbitMqDomainEventSourceTeardownTest {
     void the_channel_close_throwing_the_very_failure_already_leaving_close_does_not_suppress_it_on_itself() throws Exception {
         Channel channel = mock(Channel.class);
         StackOverflowError primary = new StackOverflowError("shared");
-        doThrow(primary).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
         doThrow(primary).when(channel).close();
-        RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, failureAction);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        RabbitMqDomainEventSource<Object> source = consumingSourceOver(channel);
 
         Throwable thrown = catchThrowable(source::close);
 
         assertThat(thrown).isSameAs(primary);
         assertThat(thrown.getSuppressed()).isEmpty();
-        verify(failureAction).close();
-    }
-
-    /**
-     * The channel close failing with an {@code Error} of its own is what used to replace the one from the release.
-     * Everything the stop does after the close still has to happen, and the lock has to be free for the next thread,
-     * which a following {@code close()} on another thread shows by completing. The nack was sent before the release
-     * failed, so that close does not nack the tag a second time.
-     */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_closing_the_channel_on_a_permanent_stop_does_not_replace_the_error_from_the_release_and_the_stop_completes(RoutingOutcome held) throws Exception {
-        Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("release");
-        LinkageError closeFailure = new LinkageError("close");
-        doThrow(primary).doNothing().when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        doThrow(closeFailure).doNothing().when(channel).close();
-        RabbitMqDomainEventSource<Object> source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
-
-        assertThat(thrown).isSameAs(primary);
-        assertThat(thrown.getSuppressed()).containsExactly(closeFailure);
-        assertThat(schedulerOf(source).isShutdown()).as("the poll is stopped").isTrue();
-        assertThat(workerAcceptsWork(source)).as("the worker accepts work").isFalse();
-        Throwable closeOnAnotherThread = CompletableFuture.supplyAsync(() -> catchThrowable(source::close)).get(5, TimeUnit.SECONDS);
-        assertThat(closeOnAnotherThread).isNull();
-        verify(channel, times(1)).basicNack(eq(HELD_DELIVERY_TAG), anyBoolean(), anyBoolean());
+        verify(channel).close();
     }
 
     /**
@@ -500,7 +421,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     private static boolean workerAcceptsWork(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
         Field field = RabbitMqDomainEventSource.class.getDeclaredField("worker");
         field.setAccessible(true);
-        RabbitMqDeliveryWorker worker = (RabbitMqDeliveryWorker) field.get(source);
+        RabbitMqSourceWorker worker = (RabbitMqSourceWorker) field.get(source);
         CountDownLatch release = new CountDownLatch(1);
         try {
             worker.submit(HANDLED_DELIVERY_TAG, () -> {
@@ -516,9 +437,20 @@ class RabbitMqDomainEventSourceTeardownTest {
         }
     }
 
-    private static RabbitMqDeliveryFailureAction redeliveringAction(Channel channel) {
-        return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
-                LoggerFactory.getLogger(RabbitMqDomainEventSourceTeardownTest.class));
+    private static RabbitMqDomainEventSource<Object> consumingSourceOver(Channel channel) throws Exception {
+        Connection connection = mock(Connection.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
+        DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
+        when(feed.hasProjection()).thenReturn(true);
+        when(feed.isReadyForLiveDelivery()).thenReturn(true);
+        RabbitMqDomainEventSource<Object> source = RabbitMqDomainEventSource.builder(connection, feed, "queue")
+                .declareTopology(false)
+                .pollInterval(Duration.ofMillis(20))
+                .build();
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+        return source;
     }
 
     private static Delivery delivery(long deliveryTag) {

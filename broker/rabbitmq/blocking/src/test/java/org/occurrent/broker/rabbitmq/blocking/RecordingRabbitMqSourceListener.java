@@ -54,7 +54,7 @@ public final class RecordingRabbitMqSourceListener implements RabbitMqSourceList
     }
 
     @Override
-    public void redelivered(String queue) {
-        calls.add(new Call("redelivered", queue, null));
+    public void retained(String queue) {
+        calls.add(new Call("retained", queue, null));
     }
 }

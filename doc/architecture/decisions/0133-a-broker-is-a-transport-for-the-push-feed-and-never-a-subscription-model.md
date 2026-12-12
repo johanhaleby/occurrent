@@ -38,6 +38,10 @@ Amended by [ADR 170](0170-a-rabbitmq-source-and-sink-take-a-mapper-for-the-wire-
 default mappers only. A sink built with a custom `RabbitMqOutboundMapper`, or a source built with a custom
 `RabbitMqInboundMapper`, uses the wire format of that mapper, which decides whether the extensions are headers at all.
 
+Superseded in part by [ADR 195](0195-a-rabbitmq-source-drops-what-a-channel-sent-once-that-channel-shuts-down.md). A
+RabbitMQ source's worker drops what a channel sent once that channel shuts down, on every channel type, instead of once
+a recovery of the client's own `AutorecoveringChannel` starts as the 2026-09-15 amendment below says.
+
 ## Context
 
 A production deployment often forwards Occurrent cloud events to RabbitMQ or Kafka and consumes them there instead of
@@ -1441,9 +1445,9 @@ check that anyone followed it, so isolation would rest on a setting nobody finds
 connection whose shared executor has one thread, block the handler in one source, and assert that the other source's
 event arrives before the block is released. Both fail against the old callback, where the healthy source never
 receives its event. `RabbitMqCloudEventSourceConnectionRecoveryTest` blocks a handler across two forced recoveries and
-asserts the message is handled twice rather than three times, and `RabbitMqDomainEventSourceRecoveryDiscardTest` calls
-the domain source's recovery listener by hand to check the same thing, including a callback from the dead channel that
-arrives after the recovery started. `RabbitMqCloudEventSourceWorkerThreadTest` also checks that under `PARK` a
+asserts the message is handled twice rather than three times, and `RabbitMqDomainEventSourceChannelShutdownTest` shuts
+the domain source's channel down by hand to check the same thing, including a callback from the dead channel that
+arrives after the shutdown. `RabbitMqCloudEventSourceWorkerThreadTest` also checks that under `PARK` a
 delivery whose handler `close()` interrupted is neither parked nor acknowledged.
 `RabbitMqCloudEventSourceConnectionRecoveryTest` and `RabbitMqDomainEventSourceConnectionRecoveryTest` each give a
 connection a recovery interval of five seconds, let a handler finish after the connection drops and before the

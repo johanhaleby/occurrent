@@ -18,7 +18,6 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqTeardown;
 
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;

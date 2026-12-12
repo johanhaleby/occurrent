@@ -29,7 +29,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqMessage;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqOutboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTestSupport;
 import org.occurrent.broker.rabbitmq.blocking.RecordingRabbitMqSourceListener;
@@ -139,7 +139,7 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
     }
 
     @Test
-    void a_failure_under_REDELIVER_tells_the_listener_failed_then_redelivered_and_the_redelivery_is_delivered() throws Exception {
+    void a_failure_under_REDELIVER_tells_the_listener_failed_then_retained_and_the_retry_is_delivered() throws Exception {
         String queue = declareAndBindQueue();
         RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
         AtomicInteger attempts = new AtomicInteger();
@@ -157,7 +157,7 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
 
         assertThat(listener.calls()).containsExactly(
                 new RecordingRabbitMqSourceListener.Call("failed", queue, failure),
-                new RecordingRabbitMqSourceListener.Call("redelivered", queue, null),
+                new RecordingRabbitMqSourceListener.Call("retained", queue, null),
                 new RecordingRabbitMqSourceListener.Call("delivered", queue, null));
     }
 
@@ -201,9 +201,9 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
     }
 
     @Test
-    void a_listener_that_throws_an_Error_from_redelivered_does_not_stop_the_source_under_REDELIVER() throws Exception {
+    void a_listener_that_throws_an_Error_from_retained_does_not_stop_the_source_under_REDELIVER() throws Exception {
         String queue = declareAndBindQueue();
-        ThrowingRabbitMqSourceListener listener = new ThrowingRabbitMqSourceListener(() -> new NoSuchMethodError("broken metrics binding"), "redelivered");
+        ThrowingRabbitMqSourceListener listener = new ThrowingRabbitMqSourceListener(() -> new NoSuchMethodError("broken metrics binding"), "retained");
         AtomicInteger attempts = new AtomicInteger();
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
 
@@ -219,11 +219,11 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
         }
 
-        assertThat(listener.callbacks()).containsSubsequence("failed", "redelivered", "delivered");
+        assertThat(listener.callbacks()).containsSubsequence("failed", "retained", "delivered");
     }
 
     @Test
-    void a_listener_that_throws_an_Error_from_every_callback_does_not_stop_a_redelivered_failure() throws Exception {
+    void a_listener_that_throws_an_Error_from_every_callback_does_not_stop_a_retained_failure() throws Exception {
         String queue = declareAndBindQueue();
         ThrowingRabbitMqSourceListener listener = ThrowingRabbitMqSourceListener.fromEveryCallback(() -> new AssertionError("broken metrics binding"));
         AtomicInteger attempts = new AtomicInteger();
@@ -240,7 +240,7 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).hasSize(1));
         }
 
-        assertThat(listener.callbacks()).containsExactly("failed", "redelivered", "delivered");
+        assertThat(listener.callbacks()).containsExactly("failed", "retained", "delivered");
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isZero());
     }
 
@@ -278,7 +278,7 @@ class RabbitMqDomainEventSourceListenerTest extends RabbitMqTestSupport {
         Channel channel = mock(Channel.class);
         RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
         RabbitMqSourceListenerCalls calls = new RabbitMqSourceListenerCalls(listener, "queue", LoggerFactory.getLogger(getClass()));
-        RabbitMqDeliveryFailureAction failureAction = ParkingFailureActionWithMockedPublisher.over(channel, calls);
+        RabbitMqDeliveryFailureAction failureAction = ParkingFailureActionWithMockedPublisher.over(channel);
         RabbitMqDomainEventSource<Object> source = new RabbitMqDomainEventSource<>(null, channel, "queue", 1, Duration.ofSeconds(1), failureAction,
                 Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), calls);
 

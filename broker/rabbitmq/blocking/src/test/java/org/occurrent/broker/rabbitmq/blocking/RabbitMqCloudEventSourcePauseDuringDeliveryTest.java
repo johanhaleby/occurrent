@@ -42,18 +42,13 @@ import static org.awaitility.Awaitility.await;
  * {@code NOT_DELIVERABLE} outcome, or a {@code RuntimeException} or {@code AssertionError} thrown out of
  * {@code acceptOrDefer(..)}, goes through the failure policy.
  * <p>
- * {@code UNAVAILABLE} is paced exactly like {@code DEFERRED}, held without being acknowledged rather than acted on
- * immediately, so with {@code prefetchCount == 1} the broker sends nothing further on this consumer until the next
- * poll releases it. An earlier revision of this source cancelled its own consumer and redelivered such a message
- * immediately instead, to avoid that message sitting invisible for a whole {@code pollInterval}. A Copilot review
- * ruled that immediate cancel-and-redeliver racy against {@link RabbitMqCloudEventSource#stopPermanently()} for the
- * same delivery tag, so this test now proves the paced behavior instead: the paused message stays invisible (held
- * unacked, not on the original queue and not parked) until {@code pollInterval} releases it, at which point it, and
- * every message queued behind it that the source was never even sent, are visible on the original queue again.
+ * {@code UNAVAILABLE} is held like {@code DEFERRED}. The source keeps the message unacknowledged at the head of its
+ * worker and tries it again every {@code pollInterval}, sending nothing back to the broker, so with
+ * {@code prefetchCount == 1} the broker sends nothing further on this consumer until the subscription is resumed.
  * <p>
- * Publishes four messages, pauses the subscription from the first message's own handler, and asserts none of the
- * remaining three ever reach the parking queue, staying held or on the original queue instead, becoming visible on
- * the original queue once the next poll runs.
+ * Publishes four messages, pauses the subscription from the first message's own handler, and asserts that none of the
+ * remaining three ever reach the parking queue or the handler while paused, and that the held one stays unacknowledged
+ * across several polls. Once the subscription is resumed all four have been handled in publish order.
  */
 class RabbitMqCloudEventSourcePauseDuringDeliveryTest extends RabbitMqTestSupport {
 
@@ -105,13 +100,22 @@ class RabbitMqCloudEventSourcePauseDuringDeliveryTest extends RabbitMqTestSuppor
                             + "even sends id-3 or id-4: only id-3 and id-4 are visible as ready, id-2 is invisible")
                     .isEqualTo(2);
 
+            await().during(pollInterval.multipliedBy(4)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(queueMessageCount(queue))
+                        .as("polls came and went, and the held id-2 is still unacknowledged at the head, so nothing was "
+                                + "requeued and id-3 and id-4 were never sent")
+                        .isEqualTo(2);
+                assertThat(queueMessageCount(parkingQueue)).as("still never parked, after the polls too").isZero();
+                assertThat(handled).as("nothing behind the pause reaches the handler").containsExactly("id-1");
+            });
+
+            model.resumeSubscription("sub");
+
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                    assertThat(queueMessageCount(queue))
-                            .as("once a poll releases the held id-2, every message behind the pause is visible on "
-                                    + "the original queue again rather than having been silently acknowledged into "
-                                    + "the parking queue")
-                            .isEqualTo(3));
-            assertThat(queueMessageCount(parkingQueue)).as("still never parked, after release too").isZero();
+                    assertThat(handled).as("once resumed, the held message and the ones behind it are handled in order")
+                            .containsExactly("id-1", "id-2", "id-3", "id-4"));
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isZero());
+            assertThat(queueMessageCount(parkingQueue)).as("never parked, after the resume too").isZero();
         }
     }
 
