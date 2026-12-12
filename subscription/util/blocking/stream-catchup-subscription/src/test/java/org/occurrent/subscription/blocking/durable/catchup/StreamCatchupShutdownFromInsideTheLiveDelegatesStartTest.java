@@ -40,8 +40,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A {@code shutdown()} made on the thread of a {@code start(..)}, with no action or claim held, either from a
- * {@code StartAt.dynamic} function the start asks before the wrapped model's start, or from inside the wrapped model's
- * own {@code start(..)}. A shutdown that returned, or whose start returned, must leave the wrapped model shut down. So
+ * {@code StartAt.dynamic} function the resume after the wrapped model's start(false) asks, or from inside the wrapped
+ * model's own start. A shutdown that returned, or whose start returned, must leave the wrapped model shut down. So
  * the wrapped start must not be called after a shutdown that came before it, the wrapped start that goes on after a
  * shutdown made inside it must not leave the model running, and a later shutdown must still shut it down. The wrapped
  * model here is observed by the order of the calls it got, since the in-memory model it wraps reports itself running
@@ -113,7 +113,7 @@ class StreamCatchupShutdownFromInsideTheLiveDelegatesStartTest {
 
     @Test
     @Timeout(40)
-    void a_shutdown_called_from_a_start_at_function_the_start_asks_before_the_wrapped_start_keeps_the_wrapped_start_from_being_called() throws Exception {
+    void a_shutdown_called_from_a_start_at_function_the_resume_after_the_start_asks_leaves_the_wrapped_models_last_call_a_shutdown() throws Exception {
         // Given
         AtomicBoolean armed = new AtomicBoolean();
         AtomicBoolean calledShutdown = new AtomicBoolean();
@@ -143,7 +143,6 @@ class StreamCatchupShutdownFromInsideTheLiveDelegatesStartTest {
         // Then
         assertThat(calledShutdown).as("whether the start asked the function, which called the catch-up model's shutdown").isTrue();
         assertThat(shutdownThrew.get()).as("what the shutdown called from the function threw").isNull();
-        assertThat(calls).as("the calls the wrapped model got, none of which may be a start once the function's shutdown came").doesNotContain("start-proceeded");
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned").isFalse();
+        assertThat(calls).as("the calls the wrapped model got, the last of which must be the function's shutdown after the live start").containsExactly("start-proceeded", "shutdown");
     }
 }

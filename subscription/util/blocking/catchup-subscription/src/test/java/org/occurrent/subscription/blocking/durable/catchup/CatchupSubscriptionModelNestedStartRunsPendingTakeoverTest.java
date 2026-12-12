@@ -55,12 +55,13 @@ import static org.awaitility.Awaitility.await;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
- * A {@code start(true)} nested inside another start of the dispatcher, from the live delegate's own {@code start(..)} or from a
- * {@code StartAt.dynamic} function the outer start asks, resumes on a thread that still holds the outer start's model
- * lock. When the catch-up has a takeover pending for a subscription, after the live delegate lost the history from its
- * live start, that resume has to store the takeover's position, which it must not do under the lock. The takeover then
- * runs once the lock is free, so the outer start must return normally, and the subscription must replay what the live
- * delegate lost exactly once. A pause made while the live delegate answers that the catch-up takes the subscription
+ * A {@code start(true)} nested inside the live delegate's own {@code start(..)} resumes on a thread that still holds the
+ * outer start's model lock. When the catch-up has a takeover pending for a subscription, after the live delegate lost
+ * the history from its live start, that resume has to store the takeover's position, which it must not do under the
+ * lock. The takeover then runs once the lock is free, so the outer start must return normally, and the subscription
+ * must replay what the live delegate lost exactly once. A {@code StartAt.dynamic} function the outer start asks runs in
+ * the subscription's resume, under its claim, so a {@code stop()} made there throws and changes nothing, and a
+ * {@code start(true)} made there returns at once and runs on a thread of its own. A pause made while the live delegate answers that the catch-up takes the subscription
  * over, or one the live delegate refuses after it paused the subscription for the takeover, keeps it paused too.
  * <p>
  * Each test asserts with a bounded wait on a start run off the test thread, so a start that never returns, or one that
@@ -131,9 +132,20 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
     void a_start_nested_in_a_start_at_function_the_outer_start_asks_returns_and_runs_the_pending_takeover_once() throws Exception {
         // Given a subscription whose start at function stops the model and starts it, a takeover that is asked for and pending, and a model that is stopped
         AtomicBoolean armed = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> stopThrew = new AtomicReference<>();
+        AtomicReference<@Nullable String> nestedStartRanOn = new AtomicReference<>();
+        CountDownLatch nestedStartReachedTheLiveStart = new CountDownLatch(1);
         catchup.subscribe(ID, null, StartAt.dynamic(() -> {
             if (armed.get() && nestedStartMade.compareAndSet(false, true)) {
-                catchup.stop();
+                try {
+                    catchup.stop();
+                } catch (Throwable e) {
+                    stopThrew.set(e);
+                }
+                liveModel.beforeTheNextStart(() -> {
+                    nestedStartRanOn.set(Thread.currentThread().getName());
+                    nestedStartReachedTheLiveStart.countDown();
+                });
                 nestedStart();
             }
             return StartAt.checkpoint(GlobalCheckpoint.of(0));
@@ -146,47 +158,56 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         // When the model is started
         startOffTheTestThread(true);
 
-        // Then
+        // Then the resume asks the function under the subscription's claim, so its stop throws and changes nothing, and
+        // its start returns at once and runs on a thread of its own
         assertThatBothStartsReturnedWithoutThrowing();
+        assertThat(stopThrew.get()).as("what the stop from the function threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("in the middle of a call for one of its subscriptions");
+        assertThat(nestedStartReachedTheLiveStart.await(15, TimeUnit.SECONDS)).as("whether the nested start from the function reached the live delegate's start").isTrue();
+        assertThat(nestedStartRanOn.get()).as("the thread the nested start from the function ran on").isEqualTo("occurrent-catchup-start-from-a-subscription-call");
+        assertThat(catchup.isRunning()).as("whether the model runs once the starts returned, which the function's stop must not have changed").isTrue();
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
     /**
-     * The takeover that the nested start runs once the model lock is free goes live before the outer start's resume after
-     * its turn reads the stored checkpoint. That resume finds the live delegate already running the subscription, and the
-     * outer start returns normally.
+     * The takeover that the nested start runs once the model lock is free doesn't go live while the outer start's resume
+     * opens the subscription in the live delegate, since that resume holds the subscription's claim. The outer start
+     * returns normally, and the takeover runs once.
      */
     @Test
     @Timeout(60)
     void a_start_nested_in_a_start_at_function_whose_takeover_goes_live_before_the_outer_start_resumes_returns_and_runs_the_takeover_once() throws Exception {
-        // Given a subscription whose start at function stops the model and starts it, a takeover that is asked for and pending, a model that is stopped, and a resume after the outer start's turn that is held until the takeover went live
+        // Given a subscription whose start at function tries to stop the model and starts it, a takeover that is asked for and pending, a model that is stopped, and a resume whose open in the live model is held
         AtomicBoolean armed = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> stopThrew = new AtomicReference<>();
         catchup.subscribe(ID, null, StartAt.dynamic(() -> {
             if (armed.get() && nestedStartMade.compareAndSet(false, true)) {
-                catchup.stop();
+                try {
+                    catchup.stop();
+                } catch (Throwable e) {
+                    stopThrew.set(e);
+                }
                 nestedStart();
             }
             return StartAt.checkpoint(GlobalCheckpoint.of(0));
         }), action());
         awaitTheTakeoverAsked();
         catchup.stop();
-        CompletableFuture<Boolean> resumeHeldUntilTheTakeoverWentLive = new CompletableFuture<>();
-        storage.beforeEachRead = () -> {
-            if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume") && !resumeHeldUntilTheTakeoverWentLive.isDone()) {
-                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isLive(ID)));
-            }
-        };
+        CompletableFuture<Boolean> takeoverWentLiveWhileTheResumeOpened = new CompletableFuture<>();
+        liveModel.beforeTheNextResumedOpen(() -> takeoverWentLiveWhileTheResumeOpened.complete(waitUpTo(2000, () -> liveModel.isLive(ID))));
         armed.set(true);
         String writtenWhilePending = write();
 
         // When the model is started
         startOffTheTestThread(true);
 
-        // Then
-        assertThat(resumeHeldUntilTheTakeoverWentLive).as("whether the takeover went live while the resume after the outer start's turn was held")
-                .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(true);
+        // Then the takeover the nested start runs doesn't go live while the outer start's resume opens the subscription, which
+        // holds the subscription's claim, so the two never both open it
+        assertThat(takeoverWentLiveWhileTheResumeOpened).as("whether the takeover went live while the outer start's resume opened the subscription")
+                .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(false);
         assertThatBothStartsReturnedWithoutThrowing();
-        assertThat(liveModel.resumesRefusedAsRunning).as("whether the outer start's resume was refused while the live delegate ran the subscription").containsExactly(true);
+        assertThat(stopThrew.get()).as("what the stop from the function threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("in the middle of a call for one of its subscriptions");
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 

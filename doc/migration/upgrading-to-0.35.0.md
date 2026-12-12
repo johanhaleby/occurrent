@@ -214,6 +214,10 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned](#a-blocking-catch-ups-start-stop-and-resume-from-inside-an-action-take-effect-once-the-action-has-returned).
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
+- [A blocking catch-up needs a live model that can start without resuming](#a-blocking-catch-up-needs-a-live-model-that-can-start-without-resuming).
+  A catch-up over a live model without `StartWithoutResumingSubscriptions`, such as a `CompetingConsumerSubscriptionModel`,
+  throws `UnsupportedOperationException` from `start(..)`. Over a `DurableSubscriptionModel` a subscription that
+  `start(true)` resumes can get an event again. A stopped catch-up whose `start(..)` throws stays stopped. Compiles unchanged.
 - [A dynamic `StartAt.now()` over `ReactorDurableSubscriptionModel` fails when the wrapped model answers nothing](#a-dynamic-startatnow-over-reactordurablesubscriptionmodel-fails-when-the-wrapped-model-answers-nothing).
   `waitUntilStarted()` fails where 0.34.0 started the subscription from wherever the feed had reached. Over
   `ReactorMongoSubscriptionModel` it fails only when MongoDB's reply to `hello` has no `localTime`, where 0.34.0 didn't
@@ -4906,7 +4910,7 @@ the catch-up is not affected.
   seconds for, such as one whose checkpoint storage doesn't answer, is withdrawn and changes nothing, unless it has
   entered its turn under the model's lock or taken the subscription's claim by then. Either way the calls handed over
   after it go on, and that is logged at `ERROR` too. One that isn't withdrawn takes effect once it finishes, after
-  those calls. A resume that a handed `start(true)` left until after its turn is never withdrawn, and a `stop()`, or a pause or a cancel of that subscription that returns, or a new subscribe of it, made after the start's turn keeps it from changing anything. A `resumeSubscription(id)` of that subscription made while that resume is still to run throws `SubscriptionAlreadyRunningException` and changes nothing, unless a `stop()` came after the start's turn. Made before the action hands a call over, these calls run at once as in 0.34.0.
+  those calls. A resume that a handed `start(true)` left until after its turn is never withdrawn, and a `stop()`, or a pause or a cancel of that subscription that returns, or a new subscribe of it, made after the start's turn keeps it from changing anything. A `resumeSubscription(id)` of that subscription made while that resume is still to run isn't refused, and the start's resume changes nothing once it finds the subscription opened. Made before the action hands a call over, these calls run at once as in 0.34.0.
 * After a `stop()` from a replay's action, that replay delivers no further event once the action has returned, also
   when the lifecycle thread hasn't run the `stop()` yet. Other replays can go on to their next event until the
   lifecycle thread runs it. After a `stop()` from a live call's action, the wrapped model can go on delivering live
@@ -4988,6 +4992,11 @@ the catch-up is not affected.
   replays and marked the model as shutting down. The wrapped model goes on running until that code returns, and is
   then shut down with no further call. A `start(..)`, `stop()` or `resumeSubscription(id)` made before that shutdown
   has returned changes nothing. That covers a `shutdown()` the Spring context makes while it closes.
+* The calls into the wrapped model that a `start(..)`, `stop()`, `shutdown()` or `resumeSubscription(id)` makes under
+  the model's lock count as code the caller supplied too. Those are its `start(..)`, `stop()`, `shutdown()` and `isPaused(id)`, and the `isRunning()` a
+  `resumeSubscription(id)` asks after the wrapped model's `start(..)` threw. So a call on another thread that waits
+  behind one that doesn't return throws `IllegalStateException` after 10 seconds, as above. A `shutdown()` made while
+  the wrapped model's `start(..)` or that `isRunning()` runs has shut the wrapped model down before it waits.
 
 ### What to do
 
@@ -5006,6 +5015,74 @@ throws there has stopped the model all the same. No lifecycle call waits for the
 `andPersistCheckpointDuringCatchupPhaseWhen(..)`, so a call that predicate waits for goes ahead. When a `shutdown()` throws that way, the wrapped model is shut down once the function or the
 listener has returned, so there's no need to call it again. A `shutdown()` you do call again doesn't shut the wrapped
 model down a second time.
+
+## A blocking catch-up needs a live model that can start without resuming
+
+`start(..)` on `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and `CatchupSubscriptionModel` now
+starts the live model it wraps with `start(false)`, whichever start it was asked for, and only when that model
+implements the new `StartWithoutResumingSubscriptions`, which says that its `start(false)` resumes nothing. With
+`start(true)` the catch-up then resumes each of its own subscriptions, one thread each, as `resumeSubscription(id)`
+resumes it. So a subscription whose replay is about to hand over is opened by that replay, and the live model no
+longer opens it a second time.
+
+`NativeMongoSubscriptionModel`, `SpringMongoSubscriptionModel` and `InMemorySubscriptionModel` implement it, and so
+does a `DurableSubscriptionModel` that wraps one of them. Over any other live model, `start(..)` throws
+`UnsupportedOperationException` and changes nothing. So does a `resumeSubscription(id)` on a stopped catch-up, since
+it would start the model. A `CompetingConsumerSubscriptionModel` under a catch-up is refused this way, because its own
+start can resume a consumer paused for its lease and start a consumer that waited for one. The MongoDB Spring Boot
+starter wraps the catch-up in the competing consumer, which keeps working.
+
+`start(true)` behaves differently in four more ways:
+
+- A subscription made directly on the live model, or through another model that wraps it, isn't resumed by the
+  catch-up's `start(true)`. In 0.34.0 the live model's own `start(true)` resumed it. Resume it through the model that
+  made it.
+- Over a `DurableSubscriptionModel`, a subscription that was live before is resumed through the durable model's
+  resume, which goes on from the checkpoint it stored. The handler can get an event after that checkpoint again, where
+  in 0.34.0 the durable model's `start(true)` went on from the position it had read to.
+- When the live model's start throws, the catch-up throws what it threw and is left as the start found it. A catch-up
+  that was stopped stays stopped, even when the live model runs after its start threw. Its replays stay parked and
+  no subscription is resumed. A replay that handed over to the live model while its start ran isn't taken back, so
+  that subscription keeps getting events though the catch-up is stopped. Call `start(..)` again. In 0.34.0 a live
+  model that ran after its start threw kept the catch-up started, though the parked replays stayed parked
+  ([#1520](https://github.com/johanhaleby/occurrent/issues/1520)). A `resumeSubscription(id)` that starts a stopped
+  catch-up keeps it started when the live model runs after its start threw, as in 0.34.0, also when the live model
+  already ran before that start. The subscription it was asked to resume stays as it was.
+- A `StartAt.dynamic(..)` function that a resume asks, and a `CatchupListener` of a replay that a resume runs again,
+  run on that resume's thread. A `stop()` made from either throws `IllegalStateException` and changes nothing. A
+  `start(..)` made from either returns at once and runs on a thread of its own, so it hasn't taken effect when it
+  returns. A `start(true)` made from the live model's own `start(..)` returns without waiting for its resumes, which
+  run once the outer start has let go of the model.
+
+### Who is affected
+
+- A catch-up over a live model of your own, or over a `CompetingConsumerSubscriptionModel`.
+- An application that subscribes on the live model directly and relies on the catch-up's `start(true)` to resume those
+  subscriptions.
+- A handler behind a `DurableSubscriptionModel` that can't take an event twice.
+- A `StartAt.dynamic(..)` function or a `CatchupListener` that starts or stops the model.
+- An application that counts on a catch-up being started after its `start(..)` threw.
+
+### What to do
+
+For a live model of your own, implement `StartWithoutResumingSubscriptions`. Its `start(false)` must start the model
+without opening, resuming or calling back any subscription, and `isRunning()` must answer whether it is started. A
+wrapper implements it only when its `start(false)` passes the call straight to a model beneath it that implements it,
+and answers `capability(StartWithoutResumingSubscriptions.class)` with nothing when that model doesn't. A model that
+resumes anything of its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
+competing consumer. When the model's own `start(true)` waits for the subscriptions it resumes, as the MongoDB models'
+does, implement `waitAsStartDoes(id, resumed)` too, so the catch-up's `start(true)` waits for them and throws what
+that wait throws.
+
+Call `resumeSubscription(id)` on the live model for each subscription you made on it directly, after the catch-up's
+`start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `stop()` out of a
+`StartAt.dynamic(..)` function or a `CatchupListener`, and don't count on a `start(..)` made from one having taken
+effect when it returns.
+
+Call `start(..)` on the catch-up again after a `start(..)` that threw.
+
+The code compiles unchanged, and there is no OpenRewrite recipe. See
+[ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
 ## A dynamic `StartAt.now()` over `ReactorDurableSubscriptionModel` fails when the wrapped model answers nothing
 

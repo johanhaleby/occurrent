@@ -73,7 +73,9 @@ import static org.occurrent.time.internal.RFC3339.RFC_3339_DATE_TIME_FORMATTER;
  * <p>
  * The subscription model this wraps must not call any method of this model from inside its own {@code subscribe},
  * {@code subscribePaused}, {@code cancelSubscription}, {@code pauseSubscription}, {@code resumeSubscription},
- * {@code start} or {@code stop}. Its {@code isPaused}, {@code isRunning} and {@code canResumeFrom}, and the
+ * {@code start} or {@code stop}, except that its {@code start(false)} may call this model's {@code start(..)},
+ * {@code stop()} or {@code shutdown()}, as {@link org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions}
+ * and this model's {@code start(..)} describe. Its {@code isPaused}, {@code isRunning} and {@code canResumeFrom}, and the
  * {@code subscriptionIds} of its {@link org.occurrent.subscription.api.blocking.IntrospectableSubscriptions} when it
  * has one, must answer truthfully at every moment. Its {@code cancelSubscription} must not wait for a call to the
  * subscriber's action that is under way. That call can be waiting for a replay a cancel or a stop ended to return from

@@ -31,6 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -115,9 +116,14 @@ class CatchupSubscriptionModelNestedStartResumesPausedSubscriptionsTest {
     @Timeout(60)
     void a_start_nested_in_a_start_at_function_the_outer_start_asks_returns_and_resumes_each_subscription_the_live_delegate_holds_paused() throws Exception {
         // Given two paused subscriptions in a stopped model, the first of which has a function that stops the model and starts it
+        AtomicReference<@Nullable Throwable> stopThrew = new AtomicReference<>();
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
             if (acted.compareAndSet(false, true)) {
-                model.stop();
+                try {
+                    model.stop();
+                } catch (Throwable e) {
+                    stopThrew.set(e);
+                }
                 nestedStart();
             }
         });
@@ -125,8 +131,13 @@ class CatchupSubscriptionModelNestedStartResumesPausedSubscriptionsTest {
         // When the model is started
         startOffTheTestThread();
 
-        // Then both starts return, and each subscription runs and gets what is written afterwards
+        // Then the resume of the first subscription asks the function under its claim, so the function's stop throws and
+        // changes nothing, its start returns at once and runs on a thread of its own, and both starts return with each
+        // subscription running and getting what is written afterwards
         assertThatBothStartsReturnedAndEachSubscriptionResumed();
+        assertThat(stopThrew.get()).as("what the stop from the function threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("in the middle of a call for one of its subscriptions");
+        assertThat(model.isRunning()).as("whether the model runs once the starts returned, which the function's stop must not have changed").isTrue();
     }
 
     private void givenTwoPausedSubscriptionsInAStoppedModel(Runnable onAskedByTheStart) {
@@ -201,7 +212,7 @@ class CatchupSubscriptionModelNestedStartResumesPausedSubscriptionsTest {
     }
 
     // Runs a hook of the test before its own start(..), and otherwise passes on to the in-memory model
-    private static final class HookedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class HookedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         volatile Runnable beforeStart = () -> {
         };

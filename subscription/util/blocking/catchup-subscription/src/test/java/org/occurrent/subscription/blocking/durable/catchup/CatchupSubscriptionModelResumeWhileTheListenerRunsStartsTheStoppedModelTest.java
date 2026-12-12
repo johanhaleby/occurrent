@@ -34,6 +34,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -205,7 +206,7 @@ class CatchupSubscriptionModelResumeWhileTheListenerRunsStartsTheStoppedModelTes
     }
 
     // Wraps the in-memory model, which a catch-up model needs to ask for a global checkpoint
-    private static final class DelegatingSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class DelegatingSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
 
         private DelegatingSubscriptionModel(InMemorySubscriptionModel delegate) {

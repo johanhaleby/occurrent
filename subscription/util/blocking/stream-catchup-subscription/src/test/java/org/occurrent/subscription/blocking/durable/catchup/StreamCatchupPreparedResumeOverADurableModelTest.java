@@ -34,6 +34,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -254,7 +255,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
     // A wrapped model that can be paused and resumed at a position, restarts at any checkpoint, delivers when the test says,
     // and returns from a pause at once, as a model does that stops waiting for a handler that is still running
-    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
         final List<Checkpoint> resumedAt = new CopyOnWriteArrayList<>();

@@ -53,6 +53,7 @@ import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -1549,7 +1550,7 @@ class StreamCatchupHistoryLossOwnershipTest {
     }
 
     // A live model that keeps the start refusal listeners it is given, and delegates everything else
-    private static final class RefusalReportingLiveModel implements CheckpointAwareSubscriptionModel, StartRefusalReportingSubscriptions {
+    private static final class RefusalReportingLiveModel implements CheckpointAwareSubscriptionModel, StartRefusalReportingSubscriptions, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final List<StartRefusalListener> listeners = new CopyOnWriteArrayList<>();
 

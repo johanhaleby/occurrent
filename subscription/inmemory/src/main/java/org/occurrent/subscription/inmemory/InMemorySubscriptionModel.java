@@ -34,6 +34,7 @@ import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.internal.ExecutorShutdown;
@@ -53,7 +54,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * An in-memory subscription model
  */
 @NullMarked
-public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, Consumer<List<CloudEvent>> {
+public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, StartWithoutResumingSubscriptions, Consumer<List<CloudEvent>> {
 
     private final ConcurrentMap<String, InMemorySubscription> subscriptions;
     private final ConcurrentMap<String, Boolean> pausedSubscriptions;
@@ -143,7 +144,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     }
 
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, false);
     }
 
@@ -152,7 +153,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * this model once {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)} resumes it.
      */
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, true);
     }
 
@@ -177,10 +178,18 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         final Predicate<CloudEvent> matcher = SubscriptionFilterMatcher.matcherFor(filter, dataFieldReader);
 
         InMemorySubscription subscription = new InMemorySubscription(subscriptionId, queueSupplier.get(), action, matcher, retryStrategy);
-        subscriptions.put(subscriptionId, subscription);
-
-        if (!running || holdPaused) {
-            pausedSubscriptions.put(subscriptionId, true);
+        // The caller's StartAt, filter and queue supplier run above without the monitor, since one of them can wait for a
+        // thread that waits for stop or start
+        synchronized (this) {
+            if (shutdown) {
+                throw new IllegalStateException("Cannot subscribe when shutdown");
+            } else if (isKnown(subscriptionId)) {
+                throw new DuplicateSubscriptionIdException(subscriptionId);
+            }
+            subscriptions.put(subscriptionId, subscription);
+            if (!running || holdPaused) {
+                pausedSubscriptions.put(subscriptionId, true);
+            }
         }
         cloudEventDispatcher.execute(subscription);
         return subscription;
@@ -302,14 +311,16 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return Set.copyOf(subscriptions.keySet());
     }
 
+    // Synchronized like the publish in subscribe, and so is start, so a subscribe made while the model
+    // stops or starts is paused by the stop or resumed by a start(true), and never misses both
     @Override
-    public void stop() {
+    public synchronized void stop() {
         running = false;
         subscriptions.values().forEach(subscription -> pausedSubscriptions.put(subscription.id(), true));
     }
 
     @Override
-    public void start(boolean resumeSubscriptionsAutomatically) {
+    public synchronized void start(boolean resumeSubscriptionsAutomatically) {
         running = true;
         if (resumeSubscriptionsAutomatically) {
             pausedSubscriptions.clear();

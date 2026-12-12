@@ -30,6 +30,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -132,7 +133,7 @@ class StreamCatchupShutdownDuringResumeEachTest {
     }
 
     // It reports FIRST and SECOND as paused, in that order, and holds the cancel of CANCELLED until it is released
-    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions {
+    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final CountDownLatch cancelEntered = new CountDownLatch(1);
         final List<String> resumed = new CopyOnWriteArrayList<>();

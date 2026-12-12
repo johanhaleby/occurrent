@@ -27,6 +27,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -48,7 +50,7 @@ import java.util.function.Consumer;
  * A loss a listener takes over leaves the subscription paused where it lost the history, and a resume then opens it
  * there again, where it loses the history again if the position has since been aged out.
  */
-final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions {
+final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
 
     private record Open(@Nullable SubscriptionFilter filter, Consumer<CloudEvent> action, StartAt startAt) {
     }
@@ -72,10 +74,10 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     private volatile @Nullable RuntimeException nextRepositioningResumeThrows;
     private volatile Runnable betweenTheNextTakeOverPauseAndWhatFollows = () -> {
     };
-    private volatile Runnable beforeTheNextResumeAt = () -> {
-    };
-    private volatile Runnable beforeTheNextResume = () -> {
-    };
+    private final AtomicReference<Runnable> beforeTheNextResumeAt = new AtomicReference<>(() -> {
+    });
+    private final AtomicReference<Runnable> beforeTheNextResume = new AtomicReference<>(() -> {
+    });
     private volatile Runnable beforeTheNextSubscribe = () -> {
     };
     private volatile boolean defersTheNextAfterPause;
@@ -118,7 +120,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     // Runs once, at the start of the next resume at a given position and before the subscription is resumed
     HistoryLosingLiveModel beforeTheNextResumeAt(Runnable beforeTheNextResumeAt) {
-        this.beforeTheNextResumeAt = beforeTheNextResumeAt;
+        this.beforeTheNextResumeAt.set(beforeTheNextResumeAt);
         return this;
     }
 
@@ -130,7 +132,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     // Runs once, at the start of the next plain resume and before the subscription is resumed
     HistoryLosingLiveModel beforeTheNextResume(Runnable beforeTheNextResume) {
-        this.beforeTheNextResume = beforeTheNextResume;
+        this.beforeTheNextResume.set(beforeTheNextResume);
         return this;
     }
 
@@ -235,9 +237,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
-        Runnable beforeThisResume = beforeTheNextResume;
-        beforeTheNextResume = () -> {
-        };
+        Runnable beforeThisResume = beforeTheNextResume.getAndSet(() -> {
+        });
         beforeThisResume.run();
         Open held = paused.remove(subscriptionId);
         if (held == null) {
@@ -253,9 +254,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
-        Runnable beforeThisResume = beforeTheNextResumeAt;
-        beforeTheNextResumeAt = () -> {
-        };
+        Runnable beforeThisResume = beforeTheNextResumeAt.getAndSet(() -> {
+        });
         beforeThisResume.run();
         RuntimeException failure = nextRepositioningResumeThrows;
         if (failure != null) {

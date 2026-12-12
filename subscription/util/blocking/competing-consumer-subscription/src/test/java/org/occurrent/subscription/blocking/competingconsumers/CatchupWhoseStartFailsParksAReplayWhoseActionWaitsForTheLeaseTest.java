@@ -36,6 +36,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
@@ -210,7 +211,7 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
 
     // A live model whose first start reports that it runs while it waits for the release, and then throws, after which
     // it reports that it does not run, and whose later starts return
-    private static final class FailingStartLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions {
+    private static final class FailingStartLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions, StartWithoutResumingSubscriptions {
         final CountDownLatch startEntered = new CountDownLatch(1);
         final CountDownLatch releaseTheStart = new CountDownLatch(1);
         final IllegalStateException startFailure = new IllegalStateException("the live delegate failed to start");

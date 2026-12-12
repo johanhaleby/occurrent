@@ -269,7 +269,7 @@ import static org.occurrent.subscription.util.predicate.EveryN.everyEvent;
  */
 @NullMarked
 public class DurableSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, PreparedResumeSubscriptions, CommitOrderedSubscriptions,
-        RedeliveringSubscriptions, StartRefusalReportingSubscriptions {
+        RedeliveringSubscriptions, StartRefusalReportingSubscriptions, StartWithoutResumingSubscriptions {
 
     private static final Logger log = LoggerFactory.getLogger(DurableSubscriptionModel.class);
 
@@ -1445,6 +1445,15 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically);
     }
 
+    /**
+     * Waits as the wrapped model's own {@code start(true)} waits, since a resume through this model returns the wrapped
+     * model's handle. Waits for nothing when the wrapped model has no {@link StartWithoutResumingSubscriptions}.
+     */
+    @Override
+    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        StartWithoutResumingSubscriptions.findIn(subscriptionModel).ifPresent(wrapped -> wrapped.waitAsStartDoes(subscriptionId, resumed));
+    }
+
     @Override
     public boolean isRunning() {
         return getWrappedSubscriptionModel().isRunning();
@@ -1563,11 +1572,39 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      */
     @Override
     public PreparedResume prepareResume(String subscriptionId) {
+        return prepare(subscriptionId, null);
+    }
+
+    /**
+     * Marks the last write or delete of {@code subscriptionId}'s checkpoint by this model that has returned, and the
+     * subscription it was for, so {@link #prepareResume(String, CheckpointRead)} can tell whether a read made after
+     * this is still the read it would make.
+     */
+    @Override
+    public ReadMark markRead(String subscriptionId) {
+        return new DurableReadMark(this, subscriptionId, lastStorageWriteOf.get(subscriptionId), registrations.get(subscriptionId));
+    }
+
+    /**
+     * Prepares as {@link #prepareResume(String)} does, from the checkpoint in {@code read} rather than one read again,
+     * when it was read from this model's checkpoint storage after a {@link #markRead(String)} of this model for the
+     * id, and no write or delete of the checkpoint by this model has returned since, and the id has the same
+     * registration. Otherwise it reads again. So a resume through a catch-up model that shares this storage reads it once.
+     * {@link #resumeAsPrepared(String, PreparedResume)} finds a write still under way after the read, as it does for
+     * one under way during {@link #prepareResume(String)}'s own read.
+     */
+    @Override
+    public PreparedResume prepareResume(String subscriptionId, CheckpointRead read) {
+        return prepare(subscriptionId, read);
+    }
+
+    private PreparedResume prepare(String subscriptionId, @Nullable CheckpointRead readAfterAMark) {
         waitForAsksOnOtherThreads(subscriptionId);
         return underLockFor(subscriptionId, () -> {
             // Before anything is read, so a write that returns after the read began moves what is prepared
             Long lastWrite = lastStorageWriteOf.get(subscriptionId);
             CheckpointRegistration registration = registrations.get(subscriptionId);
+            ReadBefore readBefore = readBefore(subscriptionId, readAfterAMark, lastWrite, registration);
             boolean notCheckpointed = notCheckpointedSubscriptions.contains(subscriptionId);
             List<CheckpointRegistration> writing = registrationsWritingFor(subscriptionId);
             if (getWrappedSubscriptionModel().isRunning(subscriptionId)) {
@@ -1580,7 +1617,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             // Asked before anything is read, as resumeFromStoredCheckpoint asks it
             StoredBefore before = registration == null ? null : registration.storedBeforeOwnStartUnlessItStoredOne();
             AtomicReference<@Nullable ReadToResume> readToResume = new AtomicReference<>();
-            underLocks(deliveryThenSaveLocksOf(writing), () -> readToResume.set(readAndStampToResumeAt(subscriptionId, registration, before)));
+            underLocks(deliveryThenSaveLocksOf(writing), () -> readToResume.set(readAndStampToResumeAt(subscriptionId, registration, before, readBefore)));
             ReadToResume read = Objects.requireNonNull(readToResume.get());
             // The version this call stored is its own write, so it moves nothing prepared when it followed the write read
             // above. A write of the id numbered between the two makes what is prepared stale
@@ -1658,6 +1695,26 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                || !registrationsWritingFor(subscriptionId).equals(read.writing) || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed;
     }
 
+    // The checkpoint in readAfterAMark when it is the read prepare would make, see prepareResume(String, CheckpointRead),
+    // and null otherwise, so prepare reads again. Under the id lock, with lastWrite and registration read there
+    private @Nullable ReadBefore readBefore(String subscriptionId, @Nullable CheckpointRead readAfterAMark, @Nullable Long lastWrite,
+                                            @Nullable CheckpointRegistration registration) {
+        if (readAfterAMark == null || readAfterAMark.storage() != storage || !(readAfterAMark.mark() instanceof DurableReadMark mark)) {
+            return null;
+        }
+        boolean stillTheRead = mark.model() == this && mark.subscriptionId().equals(subscriptionId) && Objects.equals(mark.lastWrite(), lastWrite)
+                               && mark.registration() == registration;
+        return stillTheRead ? new ReadBefore(readAfterAMark.checkpoint()) : null;
+    }
+
+    private record DurableReadMark(DurableSubscriptionModel model, String subscriptionId, @Nullable Long lastWrite,
+                                   @Nullable CheckpointRegistration registration) implements ReadMark {
+    }
+
+    // A checkpoint read after a mark, which readAndStampToResumeAt uses rather than read again, null when none was stored
+    private record ReadBefore(@Nullable Checkpoint checkpoint) {
+    }
+
     // Stale when the subscription was running at the preparation, or a write of the id was numbered between the read of
     // lastWrite and the version the preparation stored
     private record DurablePreparedResume(DurableSubscriptionModel model, String subscriptionId, @Nullable Long lastWrite, @Nullable CheckpointRegistration registration,
@@ -1690,7 +1747,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 AtomicReference<@Nullable Checkpoint> resumeAt = new AtomicReference<>();
                 AtomicReference<long @Nullable []> noted = new AtomicReference<>();
                 underLocks(deliveryThenSaveLocksOf(writing), () -> {
-                    Checkpoint checkpoint = readAndStampToResumeAt(subscriptionId, registration, before).checkpoint();
+                    Checkpoint checkpoint = readAndStampToResumeAt(subscriptionId, registration, before, null).checkpoint();
                     if (checkpoint != null) {
                         noted.set(resumedAtStored(writing, checkpoint));
                         resumeAt.set(checkpoint);
@@ -1710,10 +1767,11 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
 
     // The stored checkpoint a resume moves the wrapped model to, null to resume it where it is, once this node's version
     // is stored with it, and the number that version write took. Callers hold the id lock and the locks of
-    // deliveryThenSaveLocksOf for the id, and ask for before first
-    private ReadToResume readAndStampToResumeAt(String subscriptionId, @Nullable CheckpointRegistration registration, @Nullable StoredBefore before) {
+    // deliveryThenSaveLocksOf for the id, and ask for before first. With readBefore, its checkpoint is the one read
+    private ReadToResume readAndStampToResumeAt(String subscriptionId, @Nullable CheckpointRegistration registration, @Nullable StoredBefore before,
+                                                @Nullable ReadBefore readBefore) {
         OptionalLong writeVersion = before == null || !before.known() ? OptionalLong.empty() : storage.writeVersion(subscriptionId);
-        Checkpoint read = storage.read(subscriptionId);
+        Checkpoint read = readBefore != null ? readBefore.checkpoint() : storage.read(subscriptionId);
         if (read == null) {
             return new ReadToResume(null, null);
         }
@@ -2265,12 +2323,13 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      * again only when the wrapped model delivers it again. Doesn't answer {@link PreparedResumeSubscriptions} when a
      * subclass overrides {@link #resumeSubscription(String)} in a class below the one that declares the
      * {@link #resumeAsPrepared(String, PreparedResume)} it inherits, so a model that wraps this model, such as a catch-up
-     * subscription model, calls that {@code resumeSubscription(String)} override as it did in 0.34.0. Answers every
-     * other capability as any model does.
+     * subscription model, calls that {@code resumeSubscription(String)} override as it did in 0.34.0. Answers
+     * {@link StartWithoutResumingSubscriptions} only when the model it wraps implements it, since {@code start(false)} goes there. Answers
+     * every other capability as any model does.
      */
     @Override
     public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
-        if ((type == RepositionableSubscriptions.class || type == RedeliveringSubscriptions.class) && !subscriptionModel.hasCapability(type)) {
+        if ((type == RepositionableSubscriptions.class || type == RedeliveringSubscriptions.class || type == StartWithoutResumingSubscriptions.class) && !subscriptionModel.hasCapability(type)) {
             return Optional.empty();
         }
         if (type == PreparedResumeSubscriptions.class && !splitsItsResume) {

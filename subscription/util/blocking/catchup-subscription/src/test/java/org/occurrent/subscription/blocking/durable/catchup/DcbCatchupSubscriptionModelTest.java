@@ -46,6 +46,7 @@ import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -1944,7 +1945,7 @@ class DcbCatchupSubscriptionModelTest {
      * model only supports {@code now}/{@code default}, so any position start is translated to {@code now}. The stub
      * global position is enough for the catch-up to take its normal handover path.
      */
-    private static class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static class CheckpointAwareInMemorySubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
 
         private CheckpointAwareInMemorySubscriptionModel(InMemorySubscriptionModel delegate) {

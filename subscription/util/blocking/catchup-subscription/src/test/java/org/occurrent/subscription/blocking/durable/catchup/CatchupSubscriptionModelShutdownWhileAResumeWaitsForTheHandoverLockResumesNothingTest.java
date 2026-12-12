@@ -32,6 +32,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -194,7 +195,7 @@ class CatchupSubscriptionModelShutdownWhileAResumeWaitsForTheHandoverLockResumes
 
     // Wraps the in-memory model, which a catch-up model needs to ask for a global checkpoint, and records the resumes,
     // starts and shutdowns asked of it
-    private static final class RecordingSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class RecordingSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final List<String> resumed = new CopyOnWriteArrayList<>();
         private final AtomicInteger starts = new AtomicInteger();

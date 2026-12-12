@@ -15,6 +15,7 @@ import org.jspecify.annotations.Nullable;
 import java.net.URI;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -22,7 +23,8 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 
 /**
- * A fixed history whose reads can wait on a latch and take a set time, so a replay stays in flight as long as a schedule needs.
+ * A history whose reads can wait on a latch and take a set time, so a replay stays in flight as long as a schedule needs.
+ * A test can append to it, as a write to the event store does before the live model publishes the event.
  */
 final class GatedHistory implements EventStoreQueries, CatchupReads {
     private final List<CloudEvent> events;
@@ -32,7 +34,11 @@ final class GatedHistory implements EventStoreQueries, CatchupReads {
     final AtomicInteger readsInFlight = new AtomicInteger();
 
     GatedHistory(CloudEvent... events) {
-        this.events = List.of(events);
+        this.events = new CopyOnWriteArrayList<>(events);
+    }
+
+    void append(CloudEvent event) {
+        events.add(event);
     }
 
     static CloudEvent cloudEvent(String id) {

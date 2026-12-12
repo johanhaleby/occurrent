@@ -24,6 +24,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -47,7 +48,7 @@ import java.util.function.Consumer;
  * and {@code shutdown()} wait for the calling thread's own call of a kept action too, which a call made from inside the
  * action can never see end, and either can be told to throw.
  */
-final class GatedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel {
+final class GatedLiveSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
     static final String START_RETURNED = "start-returned";
     static final String STOP_RETURNED = "stop-returned";
     static final String SHUTDOWN = "shutdown";

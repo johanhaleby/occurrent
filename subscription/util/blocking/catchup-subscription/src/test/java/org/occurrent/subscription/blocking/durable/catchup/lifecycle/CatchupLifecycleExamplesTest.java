@@ -100,14 +100,15 @@ class CatchupLifecycleExamplesTest {
     }
 
     @Example
-    void a_start_that_throws_after_it_took_effect_does_not_park_a_later_subscribe() {
+    void a_start_that_throws_after_it_took_effect_leaves_the_model_stopped_so_a_later_subscribe_is_parked() {
         Run run = plainRun();
         try {
             assertThat(InterleavingRunner.execute(run, call(Kind.STOP, "a"))).isEqualTo("ok");
             assertThat(InterleavingRunner.execute(run, new LifecycleCall(Kind.START_TRUE, null, StartFailure.AFTER_EFFECT))).isEqualTo("InjectedStartFailure");
             assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "a"))).isEqualTo("ok");
             InterleavingRunner.quiesce(run);
-            assertThat(run.model.isRunning("a")).isTrue();
+            assertThat(run.model.isRunning("a")).isFalse();
+            assertThat(run.model.isPaused("a")).isTrue();
         } finally {
             run.model.shutdown();
         }
@@ -130,23 +131,28 @@ class CatchupLifecycleExamplesTest {
         }
     }
 
-    @Disabled("#1516: the model can end stopped after resume(b) returned ok")
     @Example
-    void a_resume_that_follows_a_stop_leaves_the_model_started_when_the_subscribe_it_resumes_overlaps_the_stop() {
-        int unexplained = 0;
-        for (int i = 0; i < 500; i++) {
-            Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(call(Kind.SUBSCRIBE, "b")), List.of(call(Kind.STOP, null), call(Kind.RESUME, "b"))));
-            Run run = InterleavingRunner.run(scenario, false);
-            if (!CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)) {
-                unexplained++;
-            }
+    void a_resume_that_follows_a_stop_leaves_the_model_started_when_the_subscribe_it_resumes_overlaps_the_stop() throws Exception {
+        Run run = plainRun();
+        try {
+            run.history.gate = new CountDownLatch(1);
+            assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "b"))).isEqualTo("ok");
+            assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).as("whether the replay of b reads the history").isTrue();
+            assertThat(InterleavingRunner.execute(run, call(Kind.STOP, null))).isEqualTo("ok");
+            assertThat(InterleavingRunner.execute(run, call(Kind.RESUME, "b"))).isEqualTo("ok");
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isRunning()).as("whether the model runs after resume(b) returned").isTrue();
+            assertThat(run.model.isRunning("b")).as("whether b runs after resume(b) returned").isTrue();
+            assertThat(run.monitor.currentGeneration("b").received).containsExactly("1", "2");
+        } finally {
+            run.history.gate.countDown();
+            run.model.shutdown();
         }
-        assertThat(unexplained).isZero();
     }
 
-    @Disabled("#1520: a start(true) that throws after the live model started leaves the parked replay parked, where a start(true) that returns runs it again")
     @Example
-    void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
+    void a_start_true_that_throws_after_it_took_effect_leaves_the_model_stopped_and_the_replay_parked() throws Exception {
         Run run = plainRun();
         try {
             run.history.gate = new CountDownLatch(1);
@@ -158,8 +164,8 @@ class CatchupLifecycleExamplesTest {
             assertThat(run.model.isRunning("a")).isFalse();
             assertThat(InterleavingRunner.execute(run, new LifecycleCall(Kind.START_TRUE, null, StartFailure.AFTER_EFFECT))).isEqualTo("InjectedStartFailure");
             InterleavingRunner.quiesce(run);
-            assertThat(run.model.isRunning()).isTrue();
-            assertThat(run.model.isRunning("a")).as("the parked replay of a runs again").isTrue();
+            assertThat(run.model.isRunning("a")).as("whether the parked replay of a runs again").isFalse();
+            assertThat(run.model.isPaused("a")).as("whether a stays paused").isTrue();
         } finally {
             run.history.gate.countDown();
             run.model.shutdown();

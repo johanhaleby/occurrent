@@ -29,6 +29,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -156,7 +157,7 @@ class StreamCatchupShutdownDuringAWrappedResumeTest {
      * down, and then throws, as a resume does that finds the model closed. Not repositionable, so a durable model
      * wrapping it resumes it with {@code resumeSubscription(id)}.
      */
-    private static final class ResumeThatBlocksUntilShutdown implements CheckpointAwareSubscriptionModel {
+    private static final class ResumeThatBlocksUntilShutdown implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private volatile boolean blocksResumes;
         final CountDownLatch insideTheResume = new CountDownLatch(1);

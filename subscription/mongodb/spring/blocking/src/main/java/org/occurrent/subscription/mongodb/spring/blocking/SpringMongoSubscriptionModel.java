@@ -40,6 +40,7 @@ import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
@@ -77,7 +78,7 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * from where it's left off on application restart/crash etc.
  */
 @NullMarked
-public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
+public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, StartWithoutResumingSubscriptions, SmartLifecycle {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, a restart after the
@@ -534,6 +535,17 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         subscriptions.start(resumeSubscriptionsAutomatically);
+    }
+
+    /**
+     * Waits for a handle this model returned as {@link #start(boolean) start(true)} waits for each subscription it
+     * resumes, and throws what that wait throws. Waits for nothing for a handle this model didn't return.
+     */
+    @Override
+    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        if (resumed instanceof SpringMongoSubscription handle) {
+            subscriptions.waitAsStartDoes(subscriptionId, handle, handle.startedLatch());
+        }
     }
 
     // Takes the monitor itself while it pauses, and waits for the running actions without it

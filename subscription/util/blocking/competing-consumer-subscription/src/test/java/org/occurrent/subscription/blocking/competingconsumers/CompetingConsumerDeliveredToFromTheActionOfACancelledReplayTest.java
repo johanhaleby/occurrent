@@ -35,6 +35,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -364,7 +365,7 @@ class CompetingConsumerDeliveredToFromTheActionOfACancelledReplayTest {
     // A live model that delivers nothing itself, so only the replay delivers, and that calls the consumer of the first
     // subscription of an id on the thread that calls deliver. The consumer of a later subscription of that id, such as the
     // catch-up model's own, is not kept.
-    private static class NonRedeliveringLiveModel implements CheckpointAwareSubscriptionModel {
+    private static class NonRedeliveringLiveModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final Map<String, Consumer<CloudEvent>> consumers = new ConcurrentHashMap<>();
 
         void deliver(String subscriptionId, CloudEvent event) {

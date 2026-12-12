@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
@@ -38,36 +39,39 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel.LIFECYCLE_WAIT;
 
 /**
- * A lifecycle call that waits for the model lock while a {@link CatchupListener} holds it gives up only once the
- * listener has held it up for the whole of {@code LIFECYCLE_WAIT} and not before. It waits that whole time,
- * and then throws {@link IllegalStateException}.
+ * A lifecycle call that waits for the handover lock of a subscription while a {@link CatchupListener} holds it, as the
+ * listener of a replay that runs again from its origin does, gives up only once the listener has held it up for the
+ * whole of {@code LIFECYCLE_WAIT} and not before. It waits that whole time, and then throws
+ * {@link IllegalStateException}.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
 class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
 
-    private static final String Z = "z";
+    private static final String X = "x";
     private static final Duration BOUND = LIFECYCLE_WAIT.multipliedBy(3);
 
-    private final CountDownLatch listenerHoldsTheLock = new CountDownLatch(1);
+    private final CountDownLatch listenerHoldsTheHandoverLock = new CountDownLatch(1);
     private final CountDownLatch listenerMayReturn = new CountDownLatch(1);
-    private final AtomicBoolean listenerAsked = new AtomicBoolean();
+    private final AtomicInteger catchupStarts = new AtomicInteger();
     private InMemorySubscriptionModel inMemory;
     private InMemoryEventStore eventStore;
     private StreamCatchupSubscriptionModel model;
 
     @BeforeEach
-    void create_a_started_model_over_an_in_memory_model() {
+    void create_a_started_model_over_a_live_model_that_loses_the_live_start_of_a_replay() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new StreamCatchupSubscriptionModel(new HookedSubscriptionModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        HistoryLosingLiveModel live = new HistoryLosingLiveModel().withoutHistoryBack(new StringBasedCheckpoint("live-start-1"));
+        model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
     }
 
     @AfterEach
@@ -80,14 +84,16 @@ class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
     }
 
     @Test
-    void a_stop_from_another_thread_waits_for_a_catchup_listener_that_holds_the_lock_for_the_whole_wait_and_throws_once_it_has_passed() throws Exception {
-        // Given z held paused with history, and a listener for z that holds the model lock until the test lets it return
-        eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
-        model.listenForCatchup(Z, new CatchupListener() {
+    void a_stop_from_another_thread_waits_for_a_catchup_listener_that_holds_the_handover_lock_for_the_whole_wait_and_throws_once_it_has_passed() throws Exception {
+        // Given a history for x, and a listener for x that holds the handover lock of x until the test lets it return, once the replay of x runs again from its origin
+        for (int i = 0; i < 3; i++) {
+            eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
+        }
+        model.listenForCatchup(X, new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
-                if (listenerAsked.compareAndSet(false, true)) {
-                    listenerHoldsTheLock.countDown();
+                if (catchupStarts.incrementAndGet() == 2) {
+                    listenerHoldsTheHandoverLock.countDown();
                     awaitLatch(listenerMayReturn);
                 }
             }
@@ -96,10 +102,9 @@ class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
             public void historyRead(Object episode) {
             }
         });
-        model.subscribePaused(Z, null, StartAtTime.beginningOfTime(), event -> {
+        model.subscribe(X, StartAtTime.beginningOfTime(), event -> {
         });
-        CompletableFuture<?> resume = CompletableFuture.runAsync(() -> model.resumeSubscription(Z), daemonExecutor("resume-of-z"));
-        assertThat(listenerHoldsTheLock.await(20, TimeUnit.SECONDS)).as("whether the listener of z holds the model lock").isTrue();
+        assertThat(listenerHoldsTheHandoverLock.await(20, TimeUnit.SECONDS)).as("whether the listener of x holds the handover lock of x").isTrue();
 
         // When a stop is made from another thread
         AtomicLong endedAt = new AtomicLong();
@@ -115,12 +120,13 @@ class StreamCatchupCallerCodeHoldsUpACallForTheWholeWaitTest {
         // Then it waits for the whole wait, and throws once it has passed
         assertThat(stop).as("the stop held up by the listener").failsWithin(BOUND)
                 .withThrowableOfType(ExecutionException.class)
-                .havingCause().isInstanceOf(IllegalStateException.class);
+                .havingCause().isInstanceOf(IllegalStateException.class)
+                .withMessageStartingWith("Cannot change subscription " + X + ", because code the caller supplied, such as a CatchupListener, ran under its handover lock");
         assertThat(Duration.ofNanos(endedAt.get() - madeAt)).as("how long after it was made the stop ended, which is before the listener held it up for the whole wait if under " + LIFECYCLE_WAIT.toMillis() + " ms")
                 .isGreaterThanOrEqualTo(LIFECYCLE_WAIT);
-        assertThat(model.isRunning()).as("whether the model still runs after the stop that gave up").isTrue();
+        assertThat(model.stopped).as("whether the model counts as stopped after the stop that gave up").isTrue();
         listenerMayReturn.countDown();
-        assertThat(resume).as("the resume of z once the listener returned").succeedsWithin(BOUND);
+        await().atMost(BOUND).untilAsserted(() -> assertThat(model.hasParkedReplay(X)).as("whether the replay of x parked itself once the listener returned").isTrue());
     }
 
     private static void awaitLatch(CountDownLatch latch) {
