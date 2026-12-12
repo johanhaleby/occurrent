@@ -217,8 +217,8 @@ If you cannot tell what the tags were, the tool has nothing to rebuild the tag a
 `requireRepairedEvents` off rather than guess.
 
 **A missing or unreadable position counter, or one below the highest numeric position, keeps the store refusing.**
-`SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a position, and every
-store refuses it under `requireRepairedEvents`. Every store reads a missing counter document as zero, so DCB reads
+`SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a numeric position, and
+every store refuses it under `requireRepairedEvents`. Every store reads a missing counter document as zero, so DCB reads
 and reads in position order return nothing and the next append reserves a position an event already holds. An event collection renamed without its `_position` collection is in that state.
 Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
 the store refusing too.
@@ -230,6 +230,11 @@ No command in this runbook puts the counter below any value the stores have read
 counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
 because the append that reserved them failed. Were the counter lowered below such a value, the next appends would
 take positions that consumer has already read past, and it would never see their events.
+
+Stop every application that writes to the store before you run these updates, and start them again only once the
+counter is raised. A running writer reserves its positions with an increment that creates a missing counter, so it can
+commit an event into the gap below a missing or low counter before you raise it, and a consumer that recorded a higher
+position never sees that event.
 
 Turn a double or `Decimal128` counter into an int64, find the highest position an event holds, and raise the counter
 to at least `<n>`:
@@ -252,18 +257,19 @@ enough when there is none of these. The first update fails only on a counter the
 cannot take appends again and cannot be repaired in place.
 
 A value above what is needed only skips some positions, which every store already allows. `upsert` creates the
-counter document when there is none, and `$max` never lowers the counter. Each update changes one document
-atomically, so both are safe while the application runs. Keep the quotes in `NumberLong("<n>")`. mongosh stores a
+counter document when there is none, and `$max` never lowers the counter, so running the update again changes
+nothing. Neither makes a run safe beside a writer, which is why the writers stay stopped. Keep the quotes in `NumberLong("<n>")`. mongosh stores a
 bare number outside the int32 range as a double, which the stores refuse, and JavaScript rounds an unquoted number
 above 2^53 before `NumberLong` sees it.
 
-If the counter is still not a whole number the store accepts after that, which its next startup still refuses, stop
-every application that writes to the store and replace it with `$set: { position: NumberLong("<n>") }` in place of
-`$max`, with the same `<n>`.
+If the counter is still not a whole number the store accepts after that, which its next startup still refuses,
+replace it with `$set: { position: NumberLong("<n>") }` in place of `$max`, with the same `<n>`, while the writers are
+still stopped.
 
 `PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` runs the same `$max` with
-`upsert`, to the number of events plus its `counterSeedSlack`, 10,000 by default, and fails on a counter document
-whose `position` is not a number. That is enough only when the highest stored position is no higher than that sum.
+`upsert`, so run it with the writers stopped too. It raises the counter to the number of events plus its
+`counterSeedSlack`, 10,000 by default, and fails on a counter document whose `position` is not a number. That is
+enough only when the highest stored position is no higher than that sum.
 A store reserves positions before the append's transaction starts, so an append that then fails or is refused never
 uses the positions it reserved, and no store reuses the position of a deleted event. On a store where that happened
 often enough, the highest position is above the number of events plus the slack, so run the `find` above and
@@ -435,8 +441,9 @@ taken back afterward. Replaying a consumer redelivers every event from its resta
 repaired one.
 
 Replaying is safe for a consumer that only overwrites or upserts its own state on each delivery, since writing the
-same value twice produces the same document as writing it once. Rewind its checkpoint to below that lowest number, or
-restart it from the beginning if that is simpler, and let it catch up.
+same value twice produces the same document as writing it once. Stop the consumer, since a running one goes on writing
+its own position over the checkpoint. Rewind its checkpoint to below that lowest number, or restart it from the
+beginning if that is simpler, and let it catch up.
 
 Replaying is not safe for a consumer that causes a side effect outside its own state which cannot run twice, sending
 an email, charging a card, calling another system, since rewinding it reruns that side effect for every event since

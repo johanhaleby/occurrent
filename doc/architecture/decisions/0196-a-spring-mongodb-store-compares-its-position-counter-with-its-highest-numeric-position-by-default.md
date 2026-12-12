@@ -61,8 +61,10 @@ array position.
 
 ## Consequences
 
-- A store whose counter is missing, of another type or below the highest numeric position of its events doesn't
-  start. Step 5 of the update-event repair runbook says how to raise the counter.
+- A store with a numeric position whose counter is missing, of another type or below the highest numeric position
+  doesn't start. Step 5 of the update-event repair runbook says how to raise the counter, with the writers stopped.
+  A running writer reserves with an increment that creates a missing counter, so it can append into the gap below a
+  low one. The 0.34.0 runbook called those updates safe while the application runs, and 0.35.0 corrects it.
 - A position stored as a string, which a 0.33.0 `updateEvent` could leave behind, makes the store log a warning
   and is not compared with the counter. Run the repair, or set `requireRepairedEvents`, to have it refused.
 - A counter that is above every stored event but below a position a consumer already recorded passes. The runbook
