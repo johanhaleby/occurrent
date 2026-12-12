@@ -88,7 +88,11 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    handed over later, as a shutdown does in point 1. When the cancel returns, the broker's cancel came from a replaced
    channel and the source's cancel ended the consumer a recovery registered again, so the worker goes on with its
    deliveries. On any other channel `Unknown consumerTag` drops every delivery of the consumer the source registered
-   last.
+   last. The cancel stops the worker, and the poll starts it again, under the same lock in `RabbitMqConsumerRecovery`,
+   so a poll that already looked for retired consumers can't start the worker again after the cancel came in. Until
+   the poll's cancel of the tag has returned or failed, the source also sends no acknowledgement. A handler that
+   finishes in that time waits for it, and when the cancel fails with `Unknown consumerTag` the source sends no
+   acknowledgement for that delivery.
 8. **A stopped worker holds no delivery.** Once the worker thread has exited, the worker drops the delivery held at
    the head and every one waiting behind it. A stopped source that stays in a Spring context keeps none of their
    bodies. A delivery still queued for the worker thread when it stops never starts, and the worker counts it as
@@ -103,9 +107,11 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    put back every delivery it hadn't acknowledged. It does the same on the same poll for any other failure of the call
    that doesn't come from a shutdown of the channel, such as an `IOException` from a `TrafficListener` on the
    connection that throws on the write. The client then still treats that call as the one waiting for a reply, so the
-   next call on the channel would wait for a reply that never comes. A broker cancel that arrives while a poll holds
-   the source's lock doesn't wait for it on the client's consumer thread, which every channel on the connection
-   shares. The source pauses its worker and the poll applies the cancel.
+   next call on the channel would wait for a reply that never comes. A broker cancel never waits for the source's
+   lock, which the poll holds across its `basicConsume` and `basicCancel`, since it runs on the client's consumer
+   thread that every channel on the connection shares. It retires the tag and stops the worker under the lock of
+   `RabbitMqConsumerRecovery`, which no call to the broker holds. A broker cancel that comes in before `basicConsume`
+   returns retires the tag that call returns.
 10. **A delivery to a consumer the client has no record of stops the source.** A `basicConsume` whose reply came after
     the timeout, or a consumer that topology recovery registered again without telling the client, makes the broker
     deliver to a consumer tag the client doesn't know. The client then shuts down the whole connection with
@@ -119,12 +125,16 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
     broker answered. When the recovery ends without that call for the consumer the source holds or has retired, the
     replayed `basicConsume` may have timed out after the broker registered it. The source keeps the tag, logs an error
     and stops on its next poll instead of registering a second consumer, and closing its channel ends the replayed
-    one if the broker has it.
+    one if the broker has it. From the end of that recovery until the stop, the poll neither cancels a retired consumer
+    nor registers a new one, also when the recovery ends while a poll runs. The client's `basicCancel` deletes its
+    record of a consumer before it writes the cancel, and topology recovery registers only the consumers the client
+    has a record of. So a consumer whose cancel was still running when the recovery started doesn't count, and after the
+    recovery the poll lets go of its tag and registers a new consumer.
 
 A handler already running when its channel shuts down still finishes. The client sends nothing for its acknowledgement
 on the recovered channel, and RabbitMQ delivers the message again, as before this decision. A handler already running
-when the broker cancels its consumer finishes too. I haven't checked what a RabbitMQ 4.3 broker does with its
-acknowledgement.
+when the broker cancels its consumer finishes too, and its acknowledgement waits for the poll's cancel of the tag, as
+point 7 says.
 
 `RabbitMqConsumerRecovery`, `RabbitMqTeardown` and `RabbitMqSourceListenerCalls` move to
 `org.occurrent.broker.rabbitmq.blocking.internal`. None of them shipped in 0.34.0. The worker that points 1 to 9
@@ -232,7 +242,14 @@ in 0.34.0, adds `discardOnShutdown(Channel)`, and runs them on a `RabbitMqSource
     throws a `RuntimeException`, by checking that the source stops and closes its channel with the held delivery not
     dropped. `RabbitMqCloudEventSourceUnconfirmedReplayTest` and its domain twin check point 11, that the source
     stops and closes its channel with one `basicConsume`, and that it keeps consuming when the client reported the
-    consumer registered again.
+    consumer registered again. They also check that the poll cancels nothing and registers no second consumer when the
+    recovery ends during that poll. `RabbitMqConsumerRecoveryTest` checks that a retired consumer the client no
+    longer has a record of doesn't stop the source after a recovery.
+    `RabbitMqCloudEventSourceUnresolvedBrokerCancelTest` and its domain twin check point 7 with a broker cancel that
+    comes in while the poll cancels the retired consumers. The worker starts no delivery after it, and the source
+    acknowledges nothing before the poll has cancelled the tag. They also check that a handler that ran across a
+    broker cancel on the open channel isn't acknowledged, and that one that ran across a stale cancel is acknowledged
+    once.
   - `RabbitMqDeliveryWorkerTagCutoffTest` checks the tag cutoff of `submit(long, Runnable)` on a real
     `AutorecoveringChannel`.
   - `RabbitMqCloudEventSourceUnansweredConsumeTest` and its domain twin hold the broker's `basic.consume-ok` on the

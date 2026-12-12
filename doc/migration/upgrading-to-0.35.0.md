@@ -6042,8 +6042,9 @@ delivery too, and the source tries the park again on the next poll.
 - **RabbitMQ 4.3 cancels the consumer instead, on a quorum queue.** The channel stays open, and the broker puts the
   consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The source drops the
   delivery it holds and every one waiting behind it without handing them to your handler, and registers a new consumer
-  on a later poll. A handler that is already running when the cancel arrives still finishes. RabbitMQ 4.3 doesn't
-  apply `consumer_timeout` to classic queues.
+  on a later poll. A handler that is already running when the cancel arrives still finishes, and the source doesn't
+  acknowledge its delivery, since the broker has put that message back on the queue too. RabbitMQ 4.3 doesn't apply
+  `consumer_timeout` to classic queues.
 - **A consumer registration or cancel that fails or that the broker doesn't answer in time stops the source.** The
   client waits for the broker's reply as long as the channel's RPC timeout, ten minutes unless
   `ConnectionFactory#setChannelRpcTimeout` says otherwise. In 0.34.0 the source logged a `warn` line and called

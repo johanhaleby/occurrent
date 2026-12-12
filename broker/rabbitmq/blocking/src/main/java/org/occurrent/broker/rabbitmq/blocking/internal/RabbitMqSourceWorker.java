@@ -743,6 +743,16 @@ public final class RabbitMqSourceWorker {
     private record Pending(Delivery delivery, Attempt attempt, AtomicBoolean channelShutDown, Intake intake) {
     }
 
+    /**
+     * Whether the delivery being attempted came from a consumer the broker cancelled, see
+     * {@link #consumerCancelled(Channel, boolean)}. The broker has put it back on the queue, so the attempt must not
+     * acknowledge it. Call it from the attempt, on the worker thread.
+     */
+    public boolean attemptCancelledByBroker() {
+        Pending head = inOrder.peekFirst();
+        return head != null && (head.intake.droppingAll || head.delivery.getEnvelope().getDeliveryTag() <= cancelledUpTo.get());
+    }
+
     private boolean isDropped(Pending pending) {
         return pending.channelShutDown.get() || pending.intake.droppingAll
                 || pending.delivery.getEnvelope().getDeliveryTag() <= cancelledUpTo.get();

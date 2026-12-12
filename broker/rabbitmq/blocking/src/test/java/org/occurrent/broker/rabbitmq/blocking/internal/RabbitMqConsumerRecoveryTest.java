@@ -27,6 +27,7 @@ import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,8 +36,11 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -326,6 +330,7 @@ class RabbitMqConsumerRecoveryTest {
     @Test
     void a_held_tag_topology_recovery_did_not_report_registered_again_stays_held_and_is_not_cancelled() throws Exception {
         consumerTag.set("tag-1");
+        recordedConsumers("tag-1");
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
 
@@ -343,6 +348,7 @@ class RabbitMqConsumerRecoveryTest {
     @Test
     void a_held_tag_topology_recovery_did_not_report_registered_again_is_the_unconfirmed_replay() {
         consumerTag.set("tag-1");
+        recordedConsumers("tag-1");
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
         ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
@@ -358,6 +364,7 @@ class RabbitMqConsumerRecoveryTest {
     @Test
     void a_retired_tag_topology_recovery_did_not_report_registered_again_is_the_unconfirmed_replay() {
         consumerTag.set("tag-1");
+        recordedConsumers("tag-1");
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
         recovery.retire("tag-1");
@@ -367,6 +374,77 @@ class RabbitMqConsumerRecoveryTest {
         recoveryListener.handleRecovery(connection);
 
         assertThat(recovery.unconfirmedReplay()).isEqualTo("tag-1");
+    }
+
+    /**
+     * {@code AutorecoveringChannel.basicCancel} deletes its record of the consumer before the cancel is written, so a
+     * recovery that starts while the cancel runs has no record to replay and registers nothing under the tag.
+     */
+    @Test
+    void a_retired_tag_the_client_no_longer_records_is_not_the_unconfirmed_replay_and_is_cancelled_before_one_consumer_is_registered() throws Exception {
+        consumerTag.set("tag-1");
+        recordedConsumers();
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        recovery.retire("tag-1");
+        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel("tag-1");
+
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+        boolean noneRetired = recovery.cancelRetired(channel);
+        recovery.consume(() -> "tag-2");
+
+        assertAll(
+                () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isNull(),
+                () -> assertThat(noneRetired).as("no retired consumer left").isTrue(),
+                () -> assertThat(consumerTag.get()).as("held tag").isEqualTo("tag-2"),
+                () -> verify(channel).basicCancel("tag-1"));
+    }
+
+    /**
+     * A replay the client did not confirm may have left a consumer at the broker that the client has no record of, so
+     * a cancel failing with {@code Unknown consumerTag} would not prove it gone.
+     */
+    @Test
+    void a_retired_consumer_is_not_cancelled_once_a_replay_is_unconfirmed() throws Exception {
+        consumerTag.set("tag-1");
+        recordedConsumers("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        recovery.retire("tag-1");
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+
+        boolean noneRetired = recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> assertThat(recovery.unconfirmedReplay()).as("unconfirmed replay").isEqualTo("tag-1"),
+                () -> assertThat(noneRetired).as("no retired consumer left").isFalse(),
+                () -> verify(channel, never()).basicCancel(anyString()));
+    }
+
+    @Test
+    void consume_registers_nothing_once_a_replay_is_unconfirmed() throws Exception {
+        consumerTag.set("tag-1");
+        recordedConsumers("tag-1");
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        recovery.retire("tag-1");
+        recoveryListener.handleRecoveryStarted(connection);
+        recoveryListener.handleTopologyRecoveryStarted(connection);
+        recoveryListener.handleRecovery(connection);
+        AtomicBoolean registered = new AtomicBoolean();
+
+        recovery.consume(() -> {
+            registered.set(true);
+            return "tag-2";
+        });
+
+        assertAll(
+                () -> assertThat(registered).as("basicConsume called").isFalse(),
+                () -> assertThat(consumerTag.get()).as("held tag").isNull());
     }
 
     @Test
@@ -943,6 +1021,14 @@ class RabbitMqConsumerRecoveryTest {
                 () -> assertThat(thrown).isSameAs(failure),
                 () -> verify(connection, never()).removeRecoveryListener(any()),
                 () -> verify(connection, never()).removeConsumerRecoveryListener(any()));
+    }
+
+    private void recordedConsumers(String... tags) {
+        Map<String, RecordedConsumer> recorded = new HashMap<>();
+        for (String tag : tags) {
+            recorded.put(tag, mock(RecordedConsumer.class));
+        }
+        when(connection.getRecordedConsumers()).thenReturn(recorded);
     }
 
     private RecoveryListener capturedRecoveryListener() {

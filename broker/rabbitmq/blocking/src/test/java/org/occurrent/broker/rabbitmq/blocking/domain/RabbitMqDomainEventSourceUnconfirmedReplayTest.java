@@ -20,6 +20,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -33,15 +34,22 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -63,6 +71,7 @@ class RabbitMqDomainEventSourceUnconfirmedReplayTest {
     private RabbitMqDomainEventSource<Object> source;
     private RecoveryListener recoveryListener;
     private ConsumerRecoveryListener consumerRecoveryListener;
+    private final AtomicReference<com.rabbitmq.client.Consumer> registered = new AtomicReference<>();
 
     @SuppressWarnings("unchecked")
     @BeforeEach
@@ -70,6 +79,7 @@ class RabbitMqDomainEventSourceUnconfirmedReplayTest {
         when(channel.isOpen()).thenReturn(true);
         when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenAnswer(invocation -> {
             com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            registered.set(consumer);
             consumer.handleConsumeOk(CONSUMER_TAG);
             return CONSUMER_TAG;
         });
@@ -98,6 +108,7 @@ class RabbitMqDomainEventSourceUnconfirmedReplayTest {
     @Test
     void a_recovery_whose_topology_recovery_did_not_report_the_consumer_registered_again_stops_the_source_without_registering_another() throws Exception {
         // Given
+        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
         recoveryListener.handleRecoveryStarted(connection);
         recoveryListener.handleTopologyRecoveryStarted(connection);
         recoveryListener.handleRecovery(connection);
@@ -129,6 +140,41 @@ class RabbitMqDomainEventSourceUnconfirmedReplayTest {
         assertAll(
                 () -> assertThat(source.status()).isNotEqualTo(RabbitMqSourceStatus.STOPPED),
                 () -> verify(channel, never()).close()
+        );
+    }
+
+    /**
+     * The recovery completes after the poll's check for an unconfirmed replay found none and before its cancel of a
+     * consumer the broker cancelled. That cancel would fail with {@code Unknown consumerTag} whether or not the replay
+     * left the consumer at the broker, so the poll neither cancels nor registers, and the next poll stops the source.
+     */
+    @Test
+    void a_recovery_that_completes_during_the_poll_neither_cancels_the_consumer_it_did_not_confirm_nor_registers_another_and_the_next_poll_stops_the_source() throws Exception {
+        // Given
+        when(connection.getRecordedConsumers()).thenReturn(new HashMap<>(Map.of(CONSUMER_TAG, mock(RecordedConsumer.class))));
+        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
+        registered.get().handleCancel(CONSUMER_TAG);
+        AtomicBoolean recoveryDuringThePoll = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (recoveryDuringThePoll.compareAndSet(true, false)) {
+                recoveryListener.handleRecoveryStarted(connection);
+                recoveryListener.handleTopologyRecoveryStarted(connection);
+                recoveryListener.handleRecovery(connection);
+            }
+            return true;
+        }).when(channel).isOpen();
+
+        // When
+        poll();
+        poll();
+
+        // Then
+        assertAll(
+                () -> assertThat(recoveryDuringThePoll).as("recovery ran during the poll").isFalse(),
+                () -> verify(channel, never()).basicCancel(anyString()),
+                () -> verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class)),
+                () -> assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> verify(channel).close()
         );
     }
 
