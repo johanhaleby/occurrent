@@ -17,11 +17,9 @@ package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
-import com.mongodb.MongoNamespace;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
-import com.mongodb.client.model.RenameCollectionOptions;
 import io.cloudevents.CloudEvent;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
@@ -32,6 +30,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.DuplicateCloudEventException;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbAppendConditionNotFulfilledException;
+import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -42,21 +42,33 @@ import org.springframework.data.mongodb.MongoDatabaseFactory;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
  * The collections as a 0.34.0 {@code prepareCollection} that redirected only the event collection left them, and the
- * recipe of "What to do" in doc/migration/upgrading-to-0.35.0.md that repairs it. The event collection {@code orders}
- * is renamed to {@code orders_v2} while {@code orders_position} and {@code orders_dcb_checkpoints} stay under the old
- * name.
+ * script of "What to do" in doc/migration/upgrading-to-0.35.0.md that repairs it. The events sit under
+ * {@code orders_v2} while {@code orders_position} and {@code orders_dcb_checkpoints} stay under the old name, in the
+ * document shape 0.34.0 wrote: a counter {@code {_id: "dcb", position}} and markers {@code {_id: "marker:<key>",
+ * version, lastPosition}} without an epoch, and events without the marker versions a 0.35.0 append adds. The script is
+ * read from the guide and run with mongosh in the Mongo container.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -66,6 +78,7 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
     private static final String NEW_NAME = "orders_v2";
     private static final String DEPOSITED = "Deposited";
     private static final String ACCOUNT = "account:a1";
+    private static final String GUIDE = "doc/migration/upgrading-to-0.35.0.md";
 
     @Container
     private static final MongoDBContainer mongoDBContainer =
@@ -79,7 +92,7 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
     private MongoDatabase database;
 
     @BeforeEach
-    void create_a_client_and_leave_three_positioned_events_in_the_redirected_collection_with_the_counter_under_the_old_name() {
+    void create_a_client_and_leave_three_positioned_events_under_the_new_name_with_the_counter_and_markers_of_a_0_34_0_store_under_the_old_name() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
         client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).build());
         database = client.getDatabase(connectionString.getDatabase());
@@ -90,10 +103,14 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
             database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollection)).drop();
         }
 
-        newStore(OLD_NAME, false).append(List.of(
+        newStore(NEW_NAME, false).append(List.of(
                 taggedEventWithId("e1", DEPOSITED, ACCOUNT), taggedEventWithId("e2", DEPOSITED, ACCOUNT), taggedEventWithId("e3", DEPOSITED, ACCOUNT)));
-        database.getCollection(OLD_NAME).renameCollection(new MongoNamespace(database.getName(), NEW_NAME));
-        assertThat(counterOf(OLD_NAME)).as("Counter under the old name before any store started under the new one").isEqualTo(3L);
+        database.getCollection(NEW_NAME).updateMany(new Document(), new Document("$unset", new Document(DcbMarkerModel.EVENT_MARKER_VERSIONS, "")));
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).drop();
+        database.getCollection(DcbMarkerModel.checkpointCollectionName(NEW_NAME)).drop();
+        database.getCollection(DcbMarkerModel.positionCollectionName(OLD_NAME)).insertOne(counter(3L));
+        database.getCollection(DcbMarkerModel.checkpointCollectionName(OLD_NAME)).insertMany(List.of(
+                marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L)));
     }
 
     @AfterEach
@@ -122,19 +139,160 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
     }
 
     @Test
-    void the_recipe_of_the_upgrade_guide_gives_a_store_over_the_redirected_collection_its_history_its_position_and_the_next_free_position() {
+    void the_script_of_the_upgrade_guide_gives_a_store_over_the_redirected_collection_its_history_its_markers_its_position_and_the_next_free_position() {
         newStore(NEW_NAME, false);
 
-        database.getCollection(DcbMarkerModel.positionCollectionName(OLD_NAME))
-                .renameCollection(new MongoNamespace(database.getName(), DcbMarkerModel.positionCollectionName(NEW_NAME)), new RenameCollectionOptions().dropTarget(true));
-        database.getCollection(DcbMarkerModel.checkpointCollectionName(OLD_NAME))
-                .renameCollection(new MongoNamespace(database.getName(), DcbMarkerModel.checkpointCollectionName(NEW_NAME)), new RenameCollectionOptions().dropTarget(true));
+        ExecResult result = runScript(scriptOfTheGuide());
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
         SpringMongoEventStore store = newStore(NEW_NAME, true);
 
-        assertThat(store.read(DcbCriteria.all()).events()).as("Events a DCB read returns after the recipe").extracting(CloudEvent::getId).containsExactly("e1", "e2", "e3");
-        assertThat(store.currentPosition()).as("Current position after the recipe").isEqualTo(3L);
+        assertThat(store.read(DcbCriteria.all()).events()).as("Events a DCB read returns after the script").extracting(CloudEvent::getId).containsExactly("e1", "e2", "e3");
+        assertThat(store.currentPosition()).as("Current position after the script").isEqualTo(3L);
+        DcbConsistencyToken token = store.read(DcbCriteria.type(DEPOSITED).tags(tag(ACCOUNT))).consistencyToken();
+        store.append(List.of(taggedEventWithId("e4", DEPOSITED, ACCOUNT)), failIfEventsMatch(token));
+        assertThat(positionOf(NEW_NAME, "e4")).as("Position of the event appended after the script").isEqualTo(4L);
+        assertThatThrownBy(() -> store.append(List.of(taggedEventWithId("e5", DEPOSITED, ACCOUNT)), failIfEventsMatch(token)))
+                .as("Second append on the token read before the first append, which bumped the moved markers")
+                .isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+    }
+
+    @Test
+    void the_script_moves_the_markers_with_their_versions_and_last_positions_to_the_new_namespace_and_leaves_none_under_the_old_one() {
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(OLD_NAME))).as("Marker documents left under the old name").isEmpty();
+    }
+
+    @Test
+    void the_script_moves_the_counter_to_the_new_namespace_and_leaves_none_under_the_old_one() {
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(NEW_NAME))).as("Counter documents under the new name").containsExactly(counter(3L));
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(OLD_NAME))).as("Counter documents left under the old name").isEmpty();
+    }
+
+    @Test
+    void the_script_throws_and_changes_nothing_when_markers_exist_under_both_names() {
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).insertOne(counter(1L));
+        database.getCollection(DcbMarkerModel.checkpointCollectionName(NEW_NAME)).insertOne(marker("tag:account:a2", 1L, 1L));
+        Map<String, List<Document>> before = snapshot();
+
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(snapshot()).as("Counter and marker collections of both names after the script met markers at both").isEqualTo(before);
+        assertThat(result.getExitCode()).as("Exit code of the script that met markers at both names").isNotZero();
+        assertThat(result.getStdout() + result.getStderr()).as("Output of the script that met markers at both names").contains("Nothing was changed.");
+    }
+
+    @Test
+    void the_script_raises_a_lower_counter_under_the_new_name_to_the_old_position_keeps_the_old_counter_and_moves_the_markers() {
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).insertOne(counter(1L));
+
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(NEW_NAME))).as("Counter documents under the new name").containsExactly(counter(3L));
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(OLD_NAME))).as("Counter documents under the old name").containsExactly(counter(3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(OLD_NAME))).as("Marker documents left under the old name").isEmpty();
+        SpringMongoEventStore store = newStore(NEW_NAME, true);
         store.append(List.of(taggedEventWithId("e4", DEPOSITED, ACCOUNT)));
-        assertThat(positionOf(NEW_NAME, "e4")).as("Position of the event appended after the recipe").isEqualTo(4L);
+        assertThat(positionOf(NEW_NAME, "e4")).as("Position of the event appended after the script raised the counter").isEqualTo(4L);
+    }
+
+    @Test
+    void the_script_never_lowers_a_higher_counter_under_the_new_name_and_keeps_the_old_counter() {
+        database.getCollection(DcbMarkerModel.positionCollectionName(NEW_NAME)).insertOne(counter(7L));
+
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the script, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(NEW_NAME))).as("Counter documents under the new name").containsExactly(counter(7L));
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(OLD_NAME))).as("Counter documents under the old name").containsExactly(counter(3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L));
+    }
+
+    @Test
+    void the_script_moves_the_markers_on_a_rerun_when_an_interruption_left_the_counter_moved_and_the_markers_not() {
+        database.getCollection(DcbMarkerModel.positionCollectionName(OLD_NAME))
+                .renameCollection(new com.mongodb.MongoNamespace(database.getName(), DcbMarkerModel.positionCollectionName(NEW_NAME)));
+
+        ExecResult result = runScript(scriptOfTheGuide());
+
+        assertThat(result.getExitCode()).as("Exit code of the rerun, output: %s %s", result.getStdout(), result.getStderr()).isZero();
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents under the new name after the rerun")
+                .containsExactly(marker("tag:" + ACCOUNT, 2L, 3L), marker("type:" + DEPOSITED, 3L, 3L));
+        assertThat(documentsOf(DcbMarkerModel.checkpointCollectionName(OLD_NAME))).as("Marker documents left under the old name").isEmpty();
+        assertThat(documentsOf(DcbMarkerModel.positionCollectionName(NEW_NAME))).as("Counter documents under the new name after the rerun").containsExactly(counter(3L));
+    }
+
+    @Test
+    void running_the_script_twice_leaves_the_same_state_as_running_it_once() {
+        String script = scriptOfTheGuide();
+        ExecResult first = runScript(script);
+        Map<String, List<Document>> afterOne = snapshot();
+
+        ExecResult second = runScript(script);
+
+        assertThat(first.getExitCode()).as("Exit code of the first run, output: %s %s", first.getStdout(), first.getStderr()).isZero();
+        assertThat(second.getExitCode()).as("Exit code of the second run, output: %s %s", second.getStdout(), second.getStderr()).isZero();
+        assertThat(afterOne.get(DcbMarkerModel.checkpointCollectionName(NEW_NAME))).as("Marker documents after the first run").hasSize(2);
+        assertThat(snapshot()).as("Counter and marker collections after the second run").isEqualTo(afterOne);
+    }
+
+    private String scriptOfTheGuide() {
+        return mongoshScriptIn(guide());
+    }
+
+    private ExecResult runScript(String script) {
+        try {
+            return mongoDBContainer.execInContainer("mongosh", "--quiet", "mongodb://localhost:27017/" + database.getName(), "--eval", script);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Path guide() {
+        Path directory = Path.of("").toAbsolutePath();
+        while (directory != null && !Files.isRegularFile(directory.resolve(GUIDE))) {
+            directory = directory.getParent();
+        }
+        assertThat(directory).as("Repository root above the working directory that holds %s", GUIDE).isNotNull();
+        return directory.resolve(GUIDE);
+    }
+
+    private static String mongoshScriptIn(Path guide) {
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(guide);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        List<String> scripts = new ArrayList<>();
+        List<String> block = null;
+        for (String line : lines) {
+            if (block == null && line.strip().startsWith("```")) {
+                block = new ArrayList<>();
+            } else if (block != null && line.strip().equals("```")) {
+                if (block.stream().anyMatch(l -> l.contains("const sizeOf"))) {
+                    scripts.add(String.join("\n", block));
+                }
+                block = null;
+            } else if (block != null) {
+                block.add(line.replaceFirst("^ {0,3}", ""));
+            }
+        }
+        assertThat(scripts).as("Fenced blocks of the guide that define sizeOf").hasSize(1);
+        return scripts.get(0);
     }
 
     private SpringMongoEventStore newStore(String eventCollection, boolean requireRepairedEvents) {
@@ -147,9 +305,26 @@ class SpringMongoEventStoreRedirectedEventCollectionRecipeTest {
                 .build());
     }
 
-    private long counterOf(String eventCollection) {
-        Document counter = database.getCollection(DcbMarkerModel.positionCollectionName(eventCollection)).find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        return counter == null ? 0 : ((Number) counter.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+    private static Document counter(long position) {
+        return new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID).append(DcbMarkerModel.COUNTER_POSITION, position);
+    }
+
+    private static Document marker(String key, long version, long lastPosition) {
+        return new Document("_id", DcbMarkerModel.markerId(key)).append(DcbMarkerModel.CHECKPOINT_VERSION, version).append(DcbMarkerModel.CHECKPOINT_LAST_POSITION, lastPosition);
+    }
+
+    private List<Document> documentsOf(String collection) {
+        return database.getCollection(collection).find().sort(new Document("_id", 1)).into(new ArrayList<>());
+    }
+
+    private Map<String, List<Document>> snapshot() {
+        Map<String, List<Document>> snapshot = new LinkedHashMap<>();
+        for (String eventCollection : List.of(OLD_NAME, NEW_NAME)) {
+            for (String name : List.of(DcbMarkerModel.positionCollectionName(eventCollection), DcbMarkerModel.checkpointCollectionName(eventCollection))) {
+                snapshot.put(name, documentsOf(name));
+            }
+        }
+        return snapshot;
     }
 
     private long positionOf(String eventCollection, String id) {

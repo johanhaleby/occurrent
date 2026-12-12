@@ -397,13 +397,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return session != null && DcbTokenProvenance.readsAtOnePointInTime(session.getTransactionOptions(), deployment);
     }
 
-    // Runs every command in session, whatever session synchronization the store's template is set to
-    private MongoTemplate boundTo(ClientSession session) {
-        MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
-        sessionTemplate.setSessionSynchronization(NEVER);
-        return sessionTemplate;
-    }
-
     // Bound to the session of the transaction in force on this store's database, the one the token check reads. A
     // transaction on another resource gets a session bound the way the template binds one on
     // SessionSynchronization.ALWAYS, whatever the template is set to.
@@ -527,19 +520,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                 .withWriteConcern(settings.getWriteConcern());
         Long timeoutMillis = settings.getTimeout(TimeUnit.MILLISECONDS);
         return timeoutMillis == null ? withSettings : withSettings.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
-    }
-
-    // Runs the commands in a session of the store's own that nothing binds
-    private <T> T bindingNothing(Function<MongoTemplate, T> commands) {
-        try (ClientSession session = sessionBindingNothing()) {
-            MongoTemplate sessionTemplate = mongoTemplate.withSession(session);
-            sessionTemplate.setSessionSynchronization(NEVER);
-            // withSession doesn't copy the read preference set on the template
-            if (mongoTemplate.hasReadPreference()) {
-                sessionTemplate.setReadPreference(mongoTemplate.getReadPreference());
-            }
-            return commands.apply(sessionTemplate);
-        }
     }
 
     @Override
@@ -777,7 +757,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> template.exists(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template, inCallerTransaction))), eventStoreCollectionName));
+        return inCallerTransactionOrBindingNothing((database, inTransaction) -> database.exists(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, database, inTransaction))), eventStoreCollectionName));
     }
 
     @Override
@@ -785,32 +765,41 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         requireDcbOperation();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> template.count(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, template, inCallerTransaction))), eventStoreCollectionName));
+        return inCallerTransactionOrBindingNothing((database, inTransaction) -> database.count(queryOptions.apply(toDcbMongoQuery(criteria, lowerBound(options), upperBound(options, database, inTransaction))), eventStoreCollectionName));
     }
 
-    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
-    private <T> T inCallerTransactionOrBindingNothing(BiFunction<MongoTemplate, Boolean, T> commands) {
+    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does.
+    // Every command runs on the store's own database, as a read's do, and the second argument says whether the session is in a transaction.
+    private <T> T inCallerTransactionOrBindingNothing(BiFunction<OneDatabase, Boolean, T> commands) {
+        MongoDatabase database = mongoTemplate.getMongoDatabaseFactory().getMongoDatabase();
         ClientSession caller = identifiedCallerTransactionSession();
         if (caller != null) {
             readableTransaction(caller);
-            return commands.apply(boundTo(caller), true);
+            return commands.apply(new OneDatabase(database, caller), true);
         }
-        return templateWouldBindASession() ? bindingNothing(template -> commands.apply(template, false)) : commands.apply(mongoTemplate, false);
+        if (templateWouldBindASession()) {
+            try (ClientSession session = sessionBindingNothing()) {
+                return commands.apply(new OneDatabase(database, session), false);
+            }
+        }
+        ClientSession bound = TransactionSynchronizationManager.isSynchronizationActive() ? sessionTheTemplateBinds() : null;
+        return commands.apply(new OneDatabase(database, bound), bound != null && bound.hasActiveTransaction());
     }
 
     private long lowerBound(DcbReadOptions options) {
         return options.afterPosition().orElse(0);
     }
 
-    private long upperBound(DcbReadOptions options, MongoTemplate template, boolean inCallerTransaction) {
+    private long upperBound(DcbReadOptions options, OneDatabase database, boolean inTransaction) {
         requirePosition();
-        long readUpTo = inCallerTransaction ? Long.MAX_VALUE : readUpTo(positionOf(template), template);
+        long readUpTo = inTransaction ? Long.MAX_VALUE : positionOf(database);
         return Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
     }
 
     // A read through this store's template inside a MongoDB transaction on its database factory sees that transaction's
     // snapshot and its own appends, but only with synchronization active, without which a template on a plain factory
-    // runs no session.
+    // runs no session. A DCB count or existence check reads the same way on the store's own database, in the session of
+    // that transaction.
     // A reservation commits before its events are inserted, so every event in the snapshot is at or below the
     // snapshot's counter, and anything above it is this transaction's own. The reported head stays the snapshot's
     // counter. On a sharded cluster below read concern snapshot the shards aren't guaranteed to be read from one
@@ -1536,6 +1525,17 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             CountOptions options = new CountOptions().limit(1).collation(find.collation());
             try {
                 return (session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options)) > 0;
+            } catch (RuntimeException e) {
+                throw translated(e);
+            }
+        }
+
+        long count(Query query, String collectionName) {
+            DriverFind find = DriverFind.of(query, queryMapper, null);
+            MongoCollection<Document> collection = collection(collectionName, find);
+            CountOptions options = new CountOptions().collation(find.collation());
+            try {
+                return session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options);
             } catch (RuntimeException e) {
                 throw translated(e);
             }

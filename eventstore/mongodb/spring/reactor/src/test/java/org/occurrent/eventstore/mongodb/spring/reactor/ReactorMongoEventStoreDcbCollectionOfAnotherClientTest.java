@@ -124,6 +124,18 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
     }
 
     @Test
+    void opens_a_catchup_scope_as_a_mono_that_errors_on_subscribe_when_the_session_source_throws_while_the_mono_is_assembled() {
+        SessionThrowingFactory throwingFactory = new SessionThrowingFactory(client, database);
+        ReactorMongoEventStore store = new ReactorMongoEventStore(new ReactiveMongoTemplate(throwingFactory), config(new ReactiveMongoTransactionManager(throwingFactory)));
+        throwingFactory.throwFromGetSession();
+        Mono<?>[] opened = new Mono<?>[1];
+
+        assertThatCode(() -> opened[0] = store.openCatchupReadScope(null)).as("Assembling the Mono of the scope").doesNotThrowAnyException();
+
+        assertThatThrownBy(() -> opened[0].block(TIMEOUT)).as("Subscribing to the Mono of the scope").isInstanceOf(IllegalStateException.class).hasMessage("No session can start");
+    }
+
+    @Test
     void runs_an_append_on_the_stores_client_when_the_template_answers_the_event_collection_with_one_of_another_client_and_sends_that_client_no_command() {
         OtherClientTemplate template = new OtherClientTemplate(databaseFactory, otherClient.getDatabase(database));
         ReactorMongoEventStore store = new ReactorMongoEventStore(template, config(new ReactiveMongoTransactionManager(databaseFactory)));
@@ -356,6 +368,26 @@ class ReactorMongoEventStoreDcbCollectionOfAnotherClientTest {
         @Override
         public Mono<ClientSession> getSession(ClientSessionOptions options) {
             return Mono.defer(() -> failing.get() ? Mono.error(new IllegalStateException("No session can start")) : super.getSession(options));
+        }
+    }
+
+    private static final class SessionThrowingFactory extends SimpleReactiveMongoDatabaseFactory {
+        private final AtomicBoolean throwing = new AtomicBoolean();
+
+        SessionThrowingFactory(MongoClient client, String database) {
+            super(client, database);
+        }
+
+        void throwFromGetSession() {
+            throwing.set(true);
+        }
+
+        @Override
+        public Mono<ClientSession> getSession(ClientSessionOptions options) {
+            if (throwing.get()) {
+                throw new IllegalStateException("No session can start");
+            }
+            return super.getSession(options);
         }
     }
 

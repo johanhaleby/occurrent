@@ -47,7 +47,8 @@ import java.util.Objects;
  * The client object stands in for the deployment, and it can't tell two deployments apart on its own. A client
  * repointed at another deployment between the read and the append, such as on a failover to a restored copy, keeps its
  * identity, so the append accepts the token. A Spring store asks its database factory for the database once when a DCB
- * read starts, once when a DCB append starts and once when a catch-up read scope opens. Every command of that read,
+ * read, {@code exists} or {@code count} starts, once when a DCB append starts and once when a catch-up read scope
+ * opens. Every command of that read,
  * append or scope runs on that database in a session, and the token holds the database's name and the session's
  * client. Each command runs on a collection of that database, with the settings the template's
  * {@code prepareCollection} gives it. A collection the hook returns in another database or under another name throws
@@ -57,9 +58,9 @@ import java.util.Objects;
  * {@code IllegalStateException}, and the append may have reserved positions that stay unused. When the factory answers
  * another database or another client for the append than for the read, the append refuses the token before it writes
  * anything. A Spring read that can't start a session reads the same database without one, and no append accepts its
- * token, since the client it read through isn't known. On a Spring store {@code exists}, {@code count},
- * {@code currentPosition}, {@code readInPositionOrder} and the events of a stream write return no token and still run
- * through the template, on the collection its {@code prepareCollection} returns. The position counter that
+ * token, since the client it read through isn't known. On a Spring store the stream {@code exists} and {@code count}
+ * methods, {@code currentPosition}, {@code readInPositionOrder} and the events of a stream write return no token and
+ * still run through the template, on the collection its {@code prepareCollection} returns. The position counter that
  * {@code readInPositionOrder} reads inside a transaction, and the positions a stream write reserves, are the exceptions
  * and run on the store's own collection. The startup checks for unpositioned events, damaged events and a counter below
  * the highest position of a Spring store with the DCB capability run on the database's own collections with the hook's

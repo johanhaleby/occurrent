@@ -417,15 +417,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return callerTransactionSession().map(session -> DcbTokenProvenance.readsAtOnePointInTime(session.getTransactionOptions(), deployment)).defaultIfEmpty(false);
     }
 
-    // Runs every command in session, whatever session synchronization the store's template is set to
-    private ReactiveMongoTemplate boundTo(ClientSession session) {
-        if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
-            throw new IllegalStateException("The session-bound template is not a ReactiveMongoTemplate, so a DCB operation can't keep its commands in the session it checked.");
-        }
-        sessionTemplate.setSessionSynchronization(NEVER);
-        return sessionTemplate;
-    }
-
     // Bound to the session of the transaction in force on this store's database in the subscriber's context, the one the
     // token check reads. A transaction on another resource gets a session bound the way the template binds one on
     // SessionSynchronization.ALWAYS, whatever the template is set to. Runs on subscription, so a publisher built earlier
@@ -617,7 +608,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private Mono<DcbEventStream> readInOwnTransaction(DcbCriteria criteria, DcbReadOptions options, MongoDatabase database) {
         Mono<DcbEventStream> ownTransaction = Mono.usingWhen(
-                mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())
+                Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()))
                         .onErrorMap(RuntimeException.class, e -> new MarkerVersionsReadFailure("start session", e)),
                 clientSession -> Mono.defer(() -> {
                     clientSession.startTransaction(markerVersionsTransactionOptions);
@@ -753,42 +744,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         clientSession -> Mono.fromRunnable(clientSession::close)));
     }
 
-    // With no transaction in the subscriber's context and no session bound for this store's database, while synchronization
-    // is active, a command through the template binds a session transaction at the default options that stays bound
-    // until the caller's scope ends
-    private <T> Mono<T> withTemplateBindingNothing(Function<ReactiveMongoOperations, Mono<T>> commands) {
-        return callerTransactionActive().zipWith(synchronization()).flatMap(state -> !state.getT1() && state.getT2() == Synchronization.NO_SESSION
-                ? onSessionOfItsOwn(Synchronization.NO_SESSION, commands)
-                : commands.apply(mongoTemplate));
-    }
-
-    // Called with synchronization INACTIVE or NO_SESSION, and binds nothing
-    private <T> Mono<T> onSessionOfItsOwn(Synchronization synchronization, Function<ReactiveMongoOperations, Mono<T>> commands) {
-        // Causally consistent so the events read waits on a commit still prepared on their shard that the markers read already shows
-        return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()),
-                clientSession -> Mono.defer(() -> {
-                    ReactiveMongoOperations template = mongoTemplate.withSession(clientSession);
-                    if (template instanceof ReactiveMongoTemplate sessionTemplate) {
-                        // Under ALWAYS an active synchronization would bind another session to the read
-                        sessionTemplate.setSessionSynchronization(NEVER);
-                        if (synchronization == Synchronization.INACTIVE) {
-                            // withSession doesn't copy the read preference set on the template, and with synchronization inactive asking the template for it binds no session
-                            return mongoTemplate.execute(eventStoreCollectionName, collection -> Mono.just(collection.getReadPreference())).single().flatMap(readPreference -> {
-                                sessionTemplate.setReadPreference(readPreference);
-                                return commands.apply(sessionTemplate);
-                            });
-                        }
-                    } else if (synchronization != Synchronization.INACTIVE) {
-                        // NEVER can't be set on what a subclass's withSession returned, and without it the active synchronization would bind another session
-                        return Mono.<T>error(new IllegalStateException("Cannot read in a session of the event store's own, because the session-bound template is a " + template.getClass().getName() + " and not a ReactiveMongoTemplate, so it can't be kept out of the session the active transaction synchronization binds."));
-                    }
-                    return commands.apply(template);
-                }),
-                clientSession -> Mono.fromRunnable(clientSession::close),
-                (clientSession, error) -> Mono.fromRunnable(clientSession::close),
-                clientSession -> Mono.fromRunnable(clientSession::close));
-    }
-
     private Mono<DcbEventStream> readWithoutMarkerVersionsInSession(DcbCriteria criteria, DcbReadOptions options, OneDatabase database, boolean inCallerTransaction) {
         return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, database), positionOf(database), database, queryOptions, inCallerTransaction);
     }
@@ -894,6 +849,16 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         return Mono.from(session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options));
                     })
                     .map(count -> count > 0)
+                    .onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated);
+        }
+
+        Mono<Long> count(Query query, String collectionName) {
+            return Mono.defer(() -> {
+                        DriverFind find = DriverFind.of(query, queryMapper, null);
+                        MongoCollection<Document> collection = collection(collectionName, find);
+                        CountOptions options = new CountOptions().collation(find.collation());
+                        return Mono.from(session == null ? collection.countDocuments(find.filter(), options) : collection.countDocuments(session, find.filter(), options));
+                    })
                     .onErrorMap(RuntimeException.class, ReactorMongoEventStore.this::translated);
         }
 
@@ -1028,22 +993,50 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> readUpTo(currentPosition(template), template, inCallerTransaction).flatMap(highWatermark -> {
-            long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
-            return template.exists(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName);
-        }));
+        return inCallerTransactionOrBindingNothing((database, inTransaction) -> upperBound(options, database, inTransaction).flatMap(upperBound ->
+                database.exists(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName)));
     }
 
-    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does
-    private <T> Mono<T> inCallerTransactionOrBindingNothing(BiFunction<ReactiveMongoOperations, Boolean, Mono<T>> commands) {
-        return callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty())
+    // A count or an existence check in a caller's transaction reads in its session, so it takes the same transaction a read does.
+    // Every command runs on the store's own database, as a read's do, and the second argument says whether the session is in a transaction.
+    private <T> Mono<T> inCallerTransactionOrBindingNothing(BiFunction<OneDatabase, Boolean, Mono<T>> commands) {
+        return Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getMongoDatabase()).flatMap(database -> callerTransactionSession().map(Optional::of).defaultIfEmpty(Optional.empty())
                 .doOnNext(caller -> DcbTokenProvenance.requireIdentifiedTransaction(caller.isPresent(), mongoTemplate.getMongoDatabaseFactory().isTransactionActive()))
                 .flatMap(caller -> {
-            if (caller.isEmpty()) {
-                return withTemplateBindingNothing(template -> commands.apply(template, false));
+                    if (caller.isEmpty()) {
+                        return outsideACallersTransaction(database, commands);
+                    }
+                    readableTransaction(caller.get());
+                    return commands.apply(new OneDatabase(database, caller.get()), true);
+                }));
+    }
+
+    // With synchronization active and no session bound, the template would bind a session transaction at the default
+    // options that stays bound until the caller's scope ends, so the command takes a session of its own instead. Without
+    // synchronization the template binds nothing and the command runs without a session.
+    private <T> Mono<T> outsideACallersTransaction(MongoDatabase database, BiFunction<OneDatabase, Boolean, Mono<T>> commands) {
+        return callerTransactionActive().zipWith(synchronization()).flatMap(state -> {
+            if (!state.getT1() && state.getT2() == Synchronization.INACTIVE) {
+                return commands.apply(new OneDatabase(database, null), false);
             }
-            readableTransaction(caller.get());
-            return commands.apply(boundTo(caller.get()), true);
+            if (!state.getT1() && state.getT2() == Synchronization.NO_SESSION) {
+                // Causally consistent so the events read waits on a commit still prepared on their shard that the counter read already shows
+                return Mono.usingWhen(Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build())),
+                        clientSession -> commands.apply(new OneDatabase(database, clientSession), false),
+                        clientSession -> Mono.fromRunnable(clientSession::close),
+                        (clientSession, error) -> Mono.fromRunnable(clientSession::close),
+                        clientSession -> Mono.fromRunnable(clientSession::close));
+            }
+            return sessionTheTemplateBinds().flatMap(bound -> commands.apply(new OneDatabase(database, bound.orElse(null)), bound.map(ClientSession::hasActiveTransaction).orElse(false)));
+        });
+    }
+
+    // Inside a transaction the read is not bounded by the counter, since the transaction's snapshot holds its own appends above it.
+    // The counter is still read, in the same session.
+    private Mono<Long> upperBound(DcbReadOptions options, OneDatabase database, boolean inTransaction) {
+        return (writesPosition() ? positionOf(database) : Mono.<Long>error(positionError())).map(head -> {
+            long readUpTo = inTransaction ? Long.MAX_VALUE : head;
+            return Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
         });
     }
 
@@ -1055,10 +1048,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return inCallerTransactionOrBindingNothing((template, inCallerTransaction) -> readUpTo(currentPosition(template), template, inCallerTransaction).flatMap(highWatermark -> {
-            long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
-            return template.count(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName);
-        }));
+        return inCallerTransactionOrBindingNothing((database, inTransaction) -> upperBound(options, database, inTransaction).flatMap(upperBound ->
+                database.count(queryOptions.apply(toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound)), eventStoreCollectionName)));
     }
 
     @Override
@@ -1149,7 +1140,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // else refuses (ADR 175).
     private Mono<Boolean> conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Query matchingEvent, OneDatabase database) {
         return Mono.usingWhen(
-                        mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
+                        Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())),
                         snapshotSession -> Mono.defer(() -> {
                             snapshotSession.startTransaction(markerVersionsTransactionOptions);
                             OneDatabase inSnapshotSession = database.inSession(snapshotSession);
@@ -1281,7 +1272,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // In a session of the store's own. Through mongoTemplate the update would join a transaction in the subscriber
         // context, and through the factory of a template from withSession it would join the caller's session. It waits
         // for majority, see DcbMarkerModel.reservationWriteConcern.
-        return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
+        return Mono.usingWhen(Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())),
                         session -> {
                             OneDatabase reservation = database.inSession(session);
                             return requireUsableToken(condition, reservation).then(Mono.defer(() -> Mono.from(reservationCollection(reservation.collection(dcbPositionCollectionName)).findOneAndUpdate(session,
@@ -1303,7 +1294,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     // Runs the commands on the factory's database in a session the store opens and closes, which nothing binds
     private <T> Mono<T> onDatabaseInSessionOfItsOwn(Function<OneDatabase, Mono<T>> commands) {
-        return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build()),
+        return Mono.usingWhen(Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())),
                 clientSession -> mongoTemplate.getMongoDatabaseFactory().withSession(clientSession).getMongoDatabase().flatMap(database -> commands.apply(new OneDatabase(database, clientSession))),
                 clientSession -> Mono.fromRunnable(clientSession::close),
                 (clientSession, error) -> Mono.fromRunnable(clientSession::close),
@@ -1361,10 +1352,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return highWatermark.zipWith(readsUnbounded(template), (head, unbounded) -> unbounded ? Long.MAX_VALUE : head);
     }
 
-    private Mono<Long> readUpTo(Mono<Long> highWatermark, ReactiveMongoOperations template, boolean inCallerTransaction) {
-        return inCallerTransaction ? highWatermark.map(__ -> Long.MAX_VALUE) : readUpTo(highWatermark, template);
-    }
-
     // Any transaction in the subscriber context, whichever database factory it was opened on, like the blocking store's
     // TransactionSynchronizationManager.isActualTransactionActive(). ReactiveMongoDatabaseUtils.isTransactionActive looks
     // only on this template's factory, so it misses a transaction opened on another until a write through this template
@@ -1384,10 +1371,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             return Mono.error(positionError());
         }
         return positionOf(mongoTemplate);
-    }
-
-    private Mono<Long> currentPosition(ReactiveMongoOperations template) {
-        return writesPosition() ? positionOf(template) : Mono.error(positionError());
     }
 
     private List<Document> convertDcbCloudEventsToDocuments(String streamId, List<CloudEvent> cloudEvents, long currentStreamVersion, long firstPosition, AppendId appendId) {
@@ -1523,7 +1506,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // it, so a factory that routes can't send the replay to another database. Every read runs in
     // the scope's session, never the session of a transaction the caller has open, since that transaction may abort.
     private Mono<ReactorCatchupReadScope> openScope(@Nullable String notBefore) {
-        return mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build())
+        return Mono.defer(() -> mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
                 .flatMap(session -> mongoTemplate.getMongoDatabaseFactory().getMongoDatabase()
                         .flatMap(database -> {
                             OneDatabase inScope = new OneDatabase(database, session);
