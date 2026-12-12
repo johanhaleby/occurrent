@@ -42,6 +42,7 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -120,7 +121,7 @@ class MongoEventStoreDcbTokenCheckTest {
         DcbConsistencyToken read = eventStore.read(BOUNDARY_A).consistencyToken();
         Map<String, MarkerObservation> markers = new HashMap<>(read.markers());
         markers.put("tag:account:other", MarkerObservation.absent());
-        DcbConsistencyToken withExtraKey = DcbConsistencyToken.of(BOUNDARY_A, read.version(), markers);
+        DcbConsistencyToken withExtraKey = DcbConsistencyToken.of(BOUNDARY_A, read.version(), markers).withProvenance(readByThisStore());
         CloudEvent event = taggedEvent("Deposited", ACCOUNT_A);
 
         assertThatThrownBy(() -> eventStore.append(List.of(event), failIfEventsMatch(withExtraKey)))
@@ -136,7 +137,7 @@ class MongoEventStoreDcbTokenCheckTest {
 
     @Test
     void refuses_a_token_made_with_a_version_only_for_criteria_with_marker_keys_although_no_marker_exists_and_appends_nothing() {
-        DcbConsistencyToken versionOnly = DcbConsistencyToken.of(BOUNDARY_A, 0);
+        DcbConsistencyToken versionOnly = DcbConsistencyToken.of(BOUNDARY_A, 0).withProvenance(readByThisStore());
         CloudEvent event = taggedEvent("Deposited", ACCOUNT_A);
 
         assertThatThrownBy(() -> eventStore.append(List.of(event), failIfEventsMatch(versionOnly)))
@@ -243,6 +244,42 @@ class MongoEventStoreDcbTokenCheckTest {
                         + "and another element at version 100 for k2. The key, the epoch and the version have to be one element "
                         + "of mv, or the 100 of k2 would count as a version of k1 above the token's")
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    void refuses_a_token_that_a_read_through_another_client_over_the_same_database_and_collection_returned_and_reserves_no_position_and_writes_nothing() {
+        try (MongoClient otherClient = MongoClients.create(connectionString())) {
+            MongoEventStore storeOnOtherClient = new MongoEventStore(otherClient, connectionString().getDatabase(), "events", dcbConfig().build());
+            DcbConsistencyToken tokenOfOtherClient = storeOnOtherClient.read(BOUNDARY_A).consistencyToken();
+            long counterBefore = eventStore.read(DcbCriteria.all()).lastSequencePosition();
+
+            assertThatThrownBy(() -> eventStore.append(List.of(taggedEvent("Deposited", ACCOUNT_A)), failIfEventsMatch(tokenOfOtherClient)))
+                    .as("A client object stands in for the deployment, so a token read through another one isn't the store's")
+                    .isExactlyInstanceOf(IllegalArgumentException.class).hasMessageContaining("wasn't returned by a read on this event store");
+
+            assertThat(eventStore.read(DcbCriteria.all()).events()).as("A refused append writes nothing").isEmpty();
+            assertThat(eventStore.read(DcbCriteria.all()).lastSequencePosition()).as("A refused append reserves no position").isEqualTo(counterBefore);
+        }
+    }
+
+    @Test
+    void accepts_a_token_that_a_read_on_another_store_instance_through_the_same_client_returned() {
+        try (MongoClient client = MongoClients.create(connectionString())) {
+            MongoEventStore reader = new MongoEventStore(client, connectionString().getDatabase(), "events", dcbConfig().build());
+            MongoEventStore appender = new MongoEventStore(client, connectionString().getDatabase(), "events", dcbConfig().build());
+            DcbConsistencyToken tokenOfReader = reader.read(BOUNDARY_A).consistencyToken();
+
+            assertThatCode(() -> appender.append(List.of(taggedEvent("Deposited", ACCOUNT_A)), failIfEventsMatch(tokenOfReader)))
+                    .as("The same client and the same collection is the same deployment")
+                    .doesNotThrowAnyException();
+
+            assertThat(appender.read(DcbCriteria.all()).events()).hasSize(1);
+        }
+    }
+
+    // Where a read on this store says it ran, so a token is refused for its markers and not for the store it came from
+    private DcbTokenProvenance.Owned readByThisStore() {
+        return (DcbTokenProvenance.Owned) eventStore.read(DcbCriteria.all()).consistencyToken().provenance();
     }
 
     private static ConnectionString connectionString() {

@@ -51,6 +51,7 @@ import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerVersionsDocuments;
 import org.occurrent.eventstore.mongodb.dcb.internal.MarkerVersionsReadFailures;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTagsIndexCheck;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.eventstore.mongodb.dcb.internal.PositionDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage;
 import org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.WriteContext;
@@ -68,6 +69,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -109,7 +111,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * primary that joins no session.
  */
 @NullMarked
-public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
     private static final Logger log = LoggerFactory.getLogger(MongoEventStore.class);
     private static final String ID = "_id";
     private static final String NATURAL = "$natural";
@@ -121,6 +123,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final MongoClient mongoClient;
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
+    private final TransactionOptions boundSessionTransactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
@@ -132,6 +135,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TransactionOptions markerVersionsTransactionOptions;
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
+    // Recorded on a token read outside a caller's transaction, and what an append compares such a token with
+    private final DcbTokenProvenance.Owned readOutsideATransaction;
 
     /**
      * Create a new instance of {@code MongoEventStore}
@@ -164,9 +169,16 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         this.database = database;
         this.eventCollection = eventCollection;
         String eventCollectionName = eventCollection.getNamespace().getCollectionName();
+        this.readOutsideATransaction = new DcbTokenProvenance.Owned(DcbTokenProvenance.namespace(eventCollection.getNamespace().getDatabaseName(), eventCollectionName), mongoClient);
         this.dcbPositionCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventCollectionName));
         this.dcbCheckpointCollection = database.getCollection(DcbMarkerModel.checkpointCollectionName(eventCollectionName));
         transactionOptions = config.transactionOptions;
+        // A transaction reads only on the primary, and a bound session's own defaults can name another read preference.
+        // 0.34.0 wrote in such a session without a transaction, so the store's configuration decides, and the primary
+        // when it sets no read preference.
+        boundSessionTransactionOptions = transactionOptions.getReadPreference() == null
+                ? TransactionOptions.merge(transactionOptions, TransactionOptions.builder().readPreference(ReadPreference.primary()).build())
+                : transactionOptions;
         this.timeRepresentation = config.timeRepresentation;
         this.queryOptions = config.queryOptions;
         this.eventStoreCapabilities = config.eventStoreCapabilities;
@@ -339,7 +351,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
         ClientSession ambientSession = ClientSessionHolder.get();
-        if (ambientSession != null) {
+        if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
             // starting a transaction, or retrying here.
@@ -347,10 +359,18 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
+        // A bound session with no transaction gets one for this write alone, committed before the write returns, so a
+        // batch whose later insert fails stores none of its events
+        BiFunction<ClientSession, TransactionOptions, WriteResult> writeInTransaction = (clientSession, options) -> {
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), options);
+            return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
+        };
         Supplier<WriteResult> writeEvents = () -> {
+            if (ambientSession != null) {
+                return writeInTransaction.apply(ambientSession, boundSessionTransactionOptions);
+            }
             try (ClientSession clientSession = mongoClient.startSession()) {
-                StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
-                return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
+                return writeInTransaction.apply(clientSession, transactionOptions);
             }
         };
 
@@ -404,27 +424,77 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound == null) {
+            return DcbTokenProvenance.stamped(options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options), readOutsideATransaction);
+        }
+        // The markers, the counter and the events are read in the bound session's transaction, so the token holds what that
+        // transaction saw and can only be used in it
+        DcbTokenProvenance.Generation generation = readableTransaction(bound);
+        DcbEventStream stream = options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
+        if (!generation.equals(readableTransaction(bound))) {
+            throw new IllegalStateException("The transaction of the bound session ended or changed during the DCB read, so the read didn't come from one transaction");
+        }
+        return DcbTokenProvenance.stamped(stream, new DcbTokenProvenance.InTransaction(readOutsideATransaction.namespace(), generation));
     }
 
+    // The bound session's transaction, which a DCB read in it reads everything in. A session with no transaction in force
+    // would read each command at its own point in time, so it fails the read instead.
+    private DcbTokenProvenance.Generation readableTransaction(ClientSession bound) {
+        if (!bound.hasActiveTransaction()) {
+            throw new IllegalStateException("A DCB read with a ClientSession bound to the thread needs the session to have an active transaction, so the markers, the counter and the events come from one snapshot");
+        }
+        DcbTokenProvenance.requireReadableTransaction(bound.getTransactionOptions(), deployment);
+        return DcbTokenProvenance.Generation.of(bound);
+    }
+
+    @Override
+    public DcbTokenProvenance.@Nullable Generation transactionInForce() {
+        ClientSession bound = ClientSessionHolder.get();
+        return bound == null || !bound.hasActiveTransaction() ? null : DcbTokenProvenance.Generation.of(bound);
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
+        requireDcbCapability();
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null && !bound.hasActiveTransaction()) {
+            // A bound session without a transaction fails every DCB read, whoever bound it
+            readableTransaction(bound);
+        }
+        DcbTokenProvenance.requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor, bound == null ? null : DcbTokenProvenance.Generation.of(bound), bound == null ? null : bound.getTransactionOptions(), deployment);
+    }
+
+    // Also the full read a read with versions falls back to, so it reads in the bound session's transaction when there is one
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options) {
-        if (deployment == MongoDeployment.MONGOS && ClientSessionHolder.get() == null) {
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null) {
+            return readWithoutMarkerVersionsInTransaction(bound, criteria, options);
+        }
+        if (deployment == MongoDeployment.MONGOS) {
             // Causally consistent so the events read waits on a commit still prepared on their shard that the markers read already shows
             try (ClientSession session = mongoClient.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())) {
-                return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), () -> currentPosition(session), query -> eventCollection.find(session, query));
+                return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), () -> currentPosition(session), query -> eventCollection.find(session, query), true);
             }
         }
-        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(null, criteria), this::currentPosition, this::findEvents);
+        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(null, criteria), this::currentPosition, eventCollection::find, true);
+    }
+
+    // The counter is read in the transaction, so an event this transaction appended has a position above it. The explicit
+    // bounds alone select, so the transaction reads back its own events.
+    private DcbEventStream readWithoutMarkerVersionsInTransaction(ClientSession bound, DcbCriteria criteria, DcbReadOptions options) {
+        return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(bound, criteria), () -> currentPosition(bound), query -> eventCollection.find(bound, query), false);
     }
 
     // The token, the head and the find are passed in so a catch-up read scope, or a read in a session the store opened, can read all three through that session
-    private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find) {
+    private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find, boolean boundedByHead) {
         // Snapshot the consistency token BEFORE reading the events. If an append commits between these two reads, the
         // events may include it while the token does not, which only makes a later conditional append over-cautious (a
         // false conflict that retries) rather than miss the conflict.
         DcbConsistencyToken readToken = consistencyToken.get();
         long highWatermark = currentPosition.getAsLong();
-        long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
+        long readUpTo = boundedByHead ? highWatermark : Long.MAX_VALUE;
+        long upperBound = Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
         Bson mongoQuery = toDcbBsonQuery(criteria, options.afterPosition().orElse(0), upperBound);
 
         boolean fetchDescending = options.direction() == DcbReadOptions.Direction.BACKWARD;
@@ -573,7 +643,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             Bson filter = and(eq(OccurrentCloudEventExtension.APPEND_ID, appendId.get().toString()),
                     gte(OccurrentCloudEventExtension.POSITION, appendResult.firstSequencePosition()),
                     lte(OccurrentCloudEventExtension.POSITION, appendResult.lastSequencePosition()));
-            return eventCollection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+            return boundedWhenUnlimited(eventCollection).withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
                     .find(filter).projection(Projections.include(ID)).limit(1).first() != null;
         } catch (RuntimeException e) {
             log.debug("Could not confirm DCB append {}, so it counts as unconfirmed", appendId.get(), e);
@@ -646,9 +716,14 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return options.afterPosition().orElse(0);
     }
 
+    // In the bound session's transaction the explicit bounds alone select, so the transaction counts its own events too
     private long upperBound(DcbReadOptions options) {
-        long highWatermark = currentPosition();
-        return Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null) {
+            readableTransaction(bound);
+        }
+        long readUpTo = bound == null ? currentPosition() : Long.MAX_VALUE;
+        return Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
     }
 
     private DcbAppendResult appendDcb(List<CloudEvent> events, @Nullable DcbAppendCondition condition) {
@@ -660,6 +735,9 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Set<Tag> placementTags = conditionTags.isEmpty() ? DcbMarkerModel.tagsOf(eventsToAppend) : conditionTags;
         String streamId = requireNonNull(dcbStreamIdGenerator.generateStreamId(placementTags), "DcbStreamIdGenerator returned a null stream id");
 
+        // Before the reservation, so a session or a token this append can't use costs no positions
+        requireTransactionInBoundSession("DCB append");
+        requireUsableToken(condition, ClientSessionHolder.get());
         // Reserve the position block once, outside the transaction. The counter findAndModify is a single atomic
         // document update that MongoDB serializes without raising a transaction conflict. The reserved block is reused
         // across transient-transaction-error retries, a doomed or condition-failed append abandons it, so position
@@ -685,7 +763,25 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         });
     }
 
+    // Like a DCB read, an append in the bound session needs a transaction in force. It joins the one the executor owns,
+    // so without one each insert and marker increment would commit alone, and a refused append could leave part of itself stored.
+    private static void requireTransactionInBoundSession(String operation) {
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null && !bound.hasActiveTransaction()) {
+            throw new IllegalStateException("A " + operation + " with a ClientSession bound to the thread needs the session to have an active transaction, so the events and the markers are written in one transaction");
+        }
+    }
+
+    // A token read in a caller's transaction can only be used in that transaction, which the append checks before it reserves
+    // positions and again in the session it writes in, before it writes
+    private void requireUsableToken(@Nullable DcbAppendCondition condition, @Nullable ClientSession joined) {
+        if (condition != null) {
+            condition.consistencyToken().ifPresent(token -> DcbTokenProvenance.requireUsable(token, readOutsideATransaction, joined != null && joined.hasActiveTransaction() ? DcbTokenProvenance.Generation.of(joined) : null));
+        }
+    }
+
     private DcbAppendResult appendInSession(ClientSession clientSession, String streamId, List<CloudEvent> eventsToAppend, @Nullable DcbAppendCondition condition, long firstPosition, long lastPosition, AppendId appendId) {
+        requireUsableToken(condition, clientSession == ClientSessionHolder.get() ? clientSession : null);
         long currentStreamVersion = currentStreamVersion(streamId, clientSession);
         // The same stripe for every event and every attempt of this append, since the append id is created once
         int stripe = DcbMarkerModel.stripeOf(appendId, spreadTypeMarkerWrites);
@@ -722,10 +818,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return documents;
     }
 
-    // Through a mongos the append's transaction reads each shard from when it first touched it, so it can miss an event
-    // that the markers it read reflect. The events are queried in a read-only snapshot transaction of the store's own
-    // instead, and the answer counts only when that snapshot holds the markers the append read. Anything else refuses
-    // (ADR 175).
+    // Through a mongos an append's transaction at other options than read concern snapshot, the primary and write concern
+    // majority reads each shard from when it first touched it, so it can miss an event that the markers it read reflect.
+    // Its events are queried in a read-only snapshot transaction of the store's own instead, and the answer counts only
+    // when that snapshot holds the markers the append read. Anything else refuses (ADR 175).
     private boolean conflictsInASnapshotOfItsOwn(DcbCriteria criteria, Map<String, DcbConsistencyToken.MarkerObservation> current, Bson matchingEvent) {
         try (ClientSession snapshotSession = mongoClient.startSession()) {
             snapshotSession.startTransaction(markerVersionsTransactionOptions);
@@ -770,7 +866,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                     Bson matchingEvent = or(query.items().stream()
                             .map(item -> and(toBsonFilter(item.item()), DcbMarkerVersionsDocuments.selectionFilter(DcbMarkerVersionsDocuments.selections(item, markers))))
                             .toList());
-                    yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : findsAnEvent(clientSession, matchingEvent);
+                    if (scope == Scope.SNAPSHOT_THROUGH_MONGOS && !DcbTokenProvenance.readsAtOnePointInTime(clientSession.getTransactionOptions(), deployment)) {
+                        yield conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent);
+                    }
+                    yield findsAnEvent(clientSession, matchingEvent);
                 }
             };
         } else {
@@ -781,7 +880,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             conflict = eventCollection.find(clientSession, toDcbBsonQuery(condition.criteria(), 0, Long.MAX_VALUE)).limit(1).first() != null;
         }
         if (conflict) {
-            throw new DcbAppendConditionNotFulfilledException(condition, currentPosition());
+            // The append's own last reserved position, so the refusal reads nothing and checks out no connection
+            throw new DcbAppendConditionNotFulfilledException(condition, lastPosition);
         }
         // Increment a marker per key for the union of the query's keys and the appended events' keys. The increment
         // forces a write-write conflict that serializes concurrent appends sharing a marker, so the loser re-runs
@@ -867,7 +967,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private MongoCollection<Document> reservationCollection() {
-        MongoCollection<Document> collection = dcbPositionCollection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(dcbPositionCollection.getWriteConcern(), markerVersionsCommitTimeout));
+        return boundedWhenUnlimited(dcbPositionCollection.withWriteConcern(DcbMarkerModel.reservationWriteConcern(dcbPositionCollection.getWriteConcern(), markerVersionsCommitTimeout)));
+    }
+
+    // A client with a timeoutMS of 0 waits without limit for a pooled connection, and a call outside a transaction's session
+    // can be waiting for the connection that transaction holds. Such a call gets markerVersionsCommitTimeout instead.
+    private MongoCollection<Document> boundedWhenUnlimited(MongoCollection<Document> collection) {
         Long timeoutMillis = DcbMarkerModel.reservationTimeoutMillis(collection.getTimeout(TimeUnit.MILLISECONDS), markerVersionsCommitTimeout);
         return timeoutMillis == null ? collection : collection.withTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
@@ -882,7 +987,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public long currentPosition() {
         requirePosition();
-        Document document = dcbPositionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        Document document = boundedWhenUnlimited(dcbPositionCollection).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
         return document == null ? 0 : ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
     }
 
@@ -1129,7 +1234,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), this::currentPosition, this::findEvents);
+            return DcbTokenProvenance.stamped(readWithoutMarkerVersions(criteria, options, () -> consistencyToken(session, criteria), this::currentPosition, this::findEvents, true), readOutsideATransaction);
         }
 
         private FindIterable<Document> findEvents(Bson query) {

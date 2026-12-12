@@ -185,16 +185,11 @@ public record DcbReadOptions(PositionRange positionRange, Direction direction, i
     /**
      * Returns a copy of these options that asks for marker versions, as {@link #withVersions()} does, and tells the store
      * that you save no snapshot at the versions this read reports, and save at an append's versions only after
-     * {@link DcbAppendConfirmation} confirms that append. A Spring MongoDB store then binds a session transaction to
-     * Spring's transaction synchronization when one is active, no transaction is, and no session is bound for its database
-     * yet, and an append in the same synchronization commits or rolls back with it. On a replica set the read is that
-     * transaction's first operation. Anywhere else the store reads on a session of its own before it binds the
-     * transaction. Without this, the store reads on a session of its own there.
-     * <p>
-     * On a replica set the versions of such a read come from a transaction that hasn't committed when the read returns, so a write they
-     * count can still roll back. The session such a read binds stays bound until the synchronization ends, and the store
-     * doesn't retry a conflict on an append in it. The DCB application services set it on a read that asks for versions
-     * when they dispatch synchronously and their transaction executor started the synchronization the read runs in.
+     * {@link DcbAppendConfirmation} confirms that append. A Spring MongoDB store then reports no versions for a read in a
+     * session already bound to Spring's transaction synchronization. With no session bound, it reads in a snapshot
+     * transaction of its own and binds nothing, as it does without this. The DCB application services set it on a read
+     * that asks for versions when they dispatch synchronously and their transaction executor started the synchronization
+     * the read runs in.
      */
     public DcbReadOptions confirmingAppendBeforeSaving() {
         return new DcbReadOptions(positionRange, direction, skip, limit, true, afterVersions, true, firstOperationOfTransaction);

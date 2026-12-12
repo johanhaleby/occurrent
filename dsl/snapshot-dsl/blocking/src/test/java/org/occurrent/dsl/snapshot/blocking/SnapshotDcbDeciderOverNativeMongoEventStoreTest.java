@@ -16,6 +16,9 @@
 
 package org.occurrent.dsl.snapshot.blocking;
 
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import org.junit.jupiter.api.DisplayName;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
@@ -44,7 +47,7 @@ class SnapshotDcbDeciderOverNativeMongoEventStoreTest extends MongoBackedSnapsho
     @Override
     void inCallerTransactionRolledBack(Runnable body) {
         try (ClientSession session = mongoClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
             ClientSessionHolder.set(session);
             try {
                 body.run();

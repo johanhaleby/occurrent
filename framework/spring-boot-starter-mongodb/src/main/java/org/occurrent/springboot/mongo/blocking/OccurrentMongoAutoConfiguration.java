@@ -163,7 +163,7 @@ public class OccurrentMongoAutoConfiguration<E> {
     @ConditionalOnMissingBean(MongoTransactionManager.class)
     @ConditionalOnProperty(name = "occurrent.event-store.enabled", havingValue = "true", matchIfMissing = true)
     public MongoTransactionManager mongoTransactionManager(MongoDatabaseFactory dbFactory) {
-        return new CommitRetryingMongoTransactionManager(dbFactory, TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(WriteConcern.MAJORITY).build());
+        return new CommitRetryingMongoTransactionManager(dbFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
     }
 
     @Bean
@@ -397,7 +397,8 @@ public class OccurrentMongoAutoConfiguration<E> {
      * There is no free lunch: this only pays off while synchronous subscriptions are registered. It is auto-configured
      * whenever the event store is enabled (so it is available should a synchronous subscription be registered), and
      * can be replaced by defining your own {@link TransactionExecutor} bean, for example
-     * {@link TransactionExecutor#noTransaction()} to make synchronous subscriptions best-effort instead of atomic.
+     * {@link TransactionExecutor#noTransaction()} to make synchronous subscriptions best-effort instead of atomic. The
+     * DCB application service refuses to dispatch synchronously with that, since it can't roll a DCB append back.
      */
     @Bean
     @ConditionalOnMissingBean(TransactionExecutor.class)

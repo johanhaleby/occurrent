@@ -31,6 +31,7 @@ import org.occurrent.application.service.blocking.dcb.GenericDcbApplicationServi
 import org.occurrent.application.service.blocking.generic.GenericApplicationService;
 import org.occurrent.eventstore.api.blocking.EventStore;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
@@ -366,7 +367,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
     // Delegates to an in-memory store except that every write throws
     private static Object failingStore() {
         InMemoryEventStore delegate = new InMemoryEventStore();
-        return Proxy.newProxyInstance(SynchronousSubscriptionModelWriteWindowTest.class.getClassLoader(), new Class<?>[]{EventStore.class, DcbEventStore.class}, (proxy, method, args) -> {
+        return Proxy.newProxyInstance(SynchronousSubscriptionModelWriteWindowTest.class.getClassLoader(), new Class<?>[]{EventStore.class, DcbEventStore.class, DcbSynchronousDispatchTransaction.class}, (proxy, method, args) -> {
             if (method.getName().equals("write") || method.getName().equals("append")) {
                 throw new IllegalStateException("store failed");
             }

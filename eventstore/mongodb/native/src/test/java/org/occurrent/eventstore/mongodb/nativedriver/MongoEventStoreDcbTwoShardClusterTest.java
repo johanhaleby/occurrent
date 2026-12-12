@@ -18,6 +18,7 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
@@ -95,6 +96,7 @@ class MongoEventStoreDcbTwoShardClusterTest {
     private static final int MAX_COMMIT_TIME_MS = 7_000;
     private static final long MARKER_VERSIONS_COMMIT_TIMEOUT_MS = 6_543;
     private static final WriteConcern CONFIGURED_WRITE_CONCERN = WriteConcern.W1.withWTimeout(WTIMEOUT_MS, MILLISECONDS).withJournal(true);
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     private static TwoShardMongoCluster cluster;
     private static MongoClient client;
@@ -174,7 +176,8 @@ class MongoEventStoreDcbTwoShardClusterTest {
         DcbConsistencyToken after = eventStore.read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
         Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
         tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
-        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers);
+        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
+                .withProvenance(after.provenance());
 
         Throwable thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(torn)));
 
@@ -313,9 +316,9 @@ class MongoEventStoreDcbTwoShardClusterTest {
         DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
         eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)));
 
-        Throwable thrown = appendInACallersTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build(), false, taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1), token);
+        Throwable thrown = appendInACallersTransaction(SNAPSHOT_AND_MAJORITY, false, taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1), token);
 
-        assertThat(thrown).as("The marker of the tag moved, and the store's own snapshot transaction finds no matching event above it").isNull();
+        assertThat(thrown).as("The marker of the tag moved, and the caller's own transaction finds no matching event above it, since it reads every shard at one point in time").isNull();
         assertThat(eventStore.read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
     }
 
@@ -430,7 +433,7 @@ class MongoEventStoreDcbTwoShardClusterTest {
     void returns_its_own_uncommitted_event_to_a_plain_read_in_a_callers_transaction() {
         List<String> readInTheTransaction;
         try (ClientSession session = client.startSession()) {
-            session.startTransaction();
+            session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
             ClientSessionHolder.set(session);
             try {
                 eventStore.append(List.of(taggedEventWithId("uncommitted", TICKET_SOLD, CONCERT_K1)));
@@ -510,6 +513,274 @@ class MongoEventStoreDcbTwoShardClusterTest {
                     .as("the commitTransaction of an append without a condition, which isn't raised to majority")
                     .isEqualTo(BsonDocument.parse("{\"w\": 1, \"wtimeout\": " + WTIMEOUT_MS + ", \"j\": true}"));
         });
+    }
+
+    @Test
+    void accepts_an_append_after_an_event_of_another_type_with_the_tag_appended_in_the_same_callers_transaction_after_a_read_in_it() {
+        Throwable thrown = inACallersTransaction(SNAPSHOT_AND_MAJORITY, () -> {
+            DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
+            eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)));
+            eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
+        });
+
+        assertThat(thrown)
+                .as("The transaction's own uncommitted append moved the marker of the tag, and the events the append asks for are read in that same transaction, which finds no matching event above it")
+                .isNull();
+        assertThat(eventStore.read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void accepts_an_append_after_an_event_of_another_type_with_the_tag_appended_in_the_same_callers_transaction_with_a_token_read_before_it_started() {
+        DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown = inACallersTransaction(SNAPSHOT_AND_MAJORITY, () -> {
+            eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)));
+            eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
+        });
+
+        assertThat(thrown)
+                .as("The transaction's own uncommitted append moved the marker of the tag, and the events the append asks for are read in that same transaction, which finds no matching event above it")
+                .isNull();
+        assertThat(eventStore.read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void accepts_the_second_of_two_conditional_appends_in_a_callers_transaction_when_the_first_one_appended_an_event_of_another_type_with_the_tag() {
+        DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown = inACallersTransaction(SNAPSHOT_AND_MAJORITY, () -> {
+            eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)), failIfEventsMatch(token));
+            eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
+        });
+
+        assertThat(thrown)
+                .as("The first append moved the marker of the tag without a matching event, and the second append asks the events in the same transaction, which finds none above the marker")
+                .isNull();
+        assertThat(eventStore.read(DcbCriteria.all()).events()).as("both events of the committed transaction").extracting(CloudEvent::getId).containsExactly("renamed", "sold");
+    }
+
+    @Test
+    void refuses_an_append_after_a_matching_event_appended_in_the_same_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() {
+        Throwable thrown = inACallersTransaction(SNAPSHOT_AND_MAJORITY, () -> {
+            DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
+            eventStore.append(List.of(taggedEventWithId("matching", TICKET_SOLD, CONCERT_K1)));
+            eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
+        });
+
+        assertThat(thrown)
+                .as("The marker of the tag moved, and the transaction finds the matching event it appended itself above the marker")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(eventStore.read(DcbCriteria.all()).events()).as("nothing of the caller's transaction was stored").isEmpty();
+    }
+
+    @Test
+    void refuses_an_append_after_a_matching_event_that_committed_after_the_callers_transaction_read_the_events_at_read_concern_snapshot_and_write_concern_majority() {
+        DcbConsistencyToken token = eventStore.read(TICKETS_OF_K1).consistencyToken();
+
+        Throwable thrown;
+        try (ClientSession session = client.startSession()) {
+            session.startTransaction(SNAPSHOT_AND_MAJORITY);
+            readTheEventsCollectionIn(session);
+            eventStore.append(List.of(taggedEventWithId("matching", TICKET_SOLD, CONCERT_K1)));
+            ClientSessionHolder.set(session);
+            try {
+                thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token)));
+            } finally {
+                ClientSessionHolder.remove();
+                if (session.hasActiveTransaction()) {
+                    session.abortTransaction();
+                }
+            }
+        }
+
+        assertThat(thrown)
+                .as("The caller's transaction reads at the point in time of its first read, before the matching event committed, so it either finds the marker it increments changed after "
+                        + "that point in time and fails with a write conflict, or finds the matching event. It never accepts the append")
+                .satisfiesAnyOf(
+                        throwable -> assertThat(throwable).as("a refusal by the append condition").isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class),
+                        throwable -> assertThat(isAWriteConflict(throwable)).as("a write conflict, which is a TransientTransactionError or error code 112 in the cause chain of " + throwable).isTrue());
+        assertThat(eventStore.read(DcbCriteria.all()).events()).as("only the event that committed outside the caller's transaction was stored").extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void refuses_an_append_with_a_token_that_holds_one_tag_marker_from_after_a_matching_event_and_the_other_from_before_it_in_a_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() {
+        DcbConsistencyToken before = eventStore.read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
+        eventStore.append(List.of(taggedEventWithId("matching", ENROLLED, COURSE_C1, STUDENT_S1)));
+        DcbConsistencyToken after = eventStore.read(ENROLLMENTS_OF_S1_IN_C1).consistencyToken();
+        Map<String, MarkerObservation> tornMarkers = new HashMap<>(before.markers());
+        tornMarkers.put(COURSE_C1_KEY, after.markers().get(COURSE_C1_KEY));
+        DcbConsistencyToken torn = DcbConsistencyToken.of(ENROLLMENTS_OF_S1_IN_C1, before.version(), tornMarkers)
+                .withProvenance(after.provenance());
+
+        Throwable thrown = appendInACallersTransaction(SNAPSHOT_AND_MAJORITY, false, taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1), torn);
+
+        assertThat(thrown)
+                .as("The marker of course c1 in the token is from after the matching event, so it didn't move. The marker of student s1 moved, "
+                        + "and the caller's own transaction asks the events above it, where the matching event is")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(eventStore.read(ENROLLMENTS_OF_S1_IN_C1).events()).extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void refuses_an_append_with_a_token_whose_marker_on_the_events_shard_was_read_before_a_matching_event_the_read_returned_in_a_callers_transaction_at_read_concern_snapshot_and_write_concern_majority() throws Exception {
+        DcbEventStream read = readWhileTheCommitOfAMatchingEventIsHeldOnTheEventsShard();
+        assertThat(read.events()).as("The read returns the matching event").extracting(CloudEvent::getId).containsExactly("matching");
+        assertThat(read.consistencyToken().markers().get(COURSE_C1_KEY).version()).as("The token holds the marker of the course the matching event created").isEqualTo(1);
+        assertThat(read.consistencyToken().markers().get(STUDENT_S1_KEY).version()).as("The token holds the marker of the student from before the matching event").isZero();
+
+        Throwable thrown = appendInACallersTransaction(SNAPSHOT_AND_MAJORITY, false, taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1), read.consistencyToken());
+
+        assertThat(thrown)
+                .as("The marker of the student in the token moved, and the caller's own transaction asks the events above it, where the matching event is")
+                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(eventStore.read(ENROLLMENTS_OF_S1_IN_C1).events()).extracting(CloudEvent::getId).containsExactly("matching");
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_the_callers_transaction_and_in_no_other_session_at_read_concern_snapshot_and_write_concern_majority() {
+        CallersAppend append = commandsOfAnAppendInACallersTransaction(SNAPSHOT_AND_MAJORITY);
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(append.commandsOfTransactionsOnOtherSessions()).as("the commands of a transaction on another session than the caller's, since the events are asked in the caller's own transaction").isEmpty();
+            softly.assertThat(append.commandsOfTransactionsOnOtherSessions()).filteredOn(command -> command.containsKey("startTransaction")).as("the transactions started on another session than the caller's").isEmpty();
+            softly.assertThat(append.commandsOnTheCallersSession()).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in the caller's transaction").hasSize(1);
+            softly.assertThat(append.commands()).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events queries of the moved marker on any session").hasSize(1);
+        });
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_a_snapshot_transaction_on_another_session_when_the_callers_transaction_has_read_concern_majority() {
+        CallersAppend append = commandsOfAnAppendInACallersTransaction(TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(WriteConcern.MAJORITY).build());
+
+        assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(append);
+    }
+
+    @Test
+    void asks_the_events_of_a_moved_marker_in_a_snapshot_transaction_on_another_session_when_the_callers_transaction_has_write_concern_one() {
+        CallersAppend append = commandsOfAnAppendInACallersTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.W1).build());
+
+        assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(append);
+    }
+
+    // The caller's transaction on the ambient session, which everything the body appends or reads joins. Commits when the body returns, aborts when it throws
+    private Throwable inACallersTransaction(TransactionOptions options, Runnable body) {
+        try (ClientSession session = client.startSession()) {
+            session.startTransaction(options);
+            ClientSessionHolder.set(session);
+            try {
+                Throwable thrown = catchThrowable(body::run);
+                if (thrown == null) {
+                    session.commitTransaction();
+                }
+                return thrown;
+            } finally {
+                ClientSessionHolder.remove();
+                if (session.hasActiveTransaction()) {
+                    session.abortTransaction();
+                }
+            }
+        }
+    }
+
+    // The commit of a matching event is held on the events shard, and the read begins after its marker on the first shard is there. Returns once the held commit is released and the read is done
+    private DcbEventStream readWhileTheCommitOfAMatchingEventIsHeldOnTheEventsShard() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> matching = null;
+            try (Hold hold = cluster.holdCommitsOnSecondShard()) {
+                matching = executor.submit(() -> eventStore.append(List.of(taggedEventWithId("matching", ENROLLED, COURSE_C1, STUDENT_S1))));
+                awaitMarkerOnTheFirstShard(COURSE_C1_KEY);
+                Future<DcbEventStream> reading = executor.submit(() -> eventStore.read(ENROLLMENTS_OF_S1_IN_C1));
+                // Gives the read a fair chance to return or to block on the held commit
+                try {
+                    reading.get(2, TimeUnit.SECONDS);
+                } catch (TimeoutException blockedOnTheHeldCommit) {
+                    // Released below
+                }
+                assertThat(reading).as("The read waits for the held commit of the matching event on the events shard").isNotDone();
+                hold.close();
+                // A read that never returns would hang the test, so it gets a bound
+                return reading.get(10, TimeUnit.SECONDS);
+            } finally {
+                awaitSettled(matching);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static boolean isAWriteConflict(Throwable thrown) {
+        for (Throwable current = thrown; current != null; current = current.getCause()) {
+            if (current instanceof MongoException mongoException && (mongoException.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL) || mongoException.getCode() == 112)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The store asks the events of the moved marker in a read-only transaction of its own, which starts on another session than the caller's
+    private static void assertOnlyTheSnapshotTransactionOfTheStoreAsksTheEvents(CallersAppend append) {
+        List<BsonDocument> other = append.commandsOfTransactionsOnOtherSessions();
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(other).filteredOn(command -> command.containsKey("startTransaction")).as("the transactions started on another session than the caller's").hasSize(1);
+            softly.assertThat(other).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker on that other session").hasSize(1);
+            softly.assertThat(other).filteredOn(command -> command.containsKey("startTransaction")).extracting(command -> command.getDocument("readConcern").getString("level").getValue())
+                    .as("the read concern that other transaction starts with").containsExactly("snapshot");
+            softly.assertThat(append.commandsOnTheCallersSession()).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in the caller's transaction").isEmpty();
+        });
+    }
+
+    private record CallersAppend(BsonDocument callersSession, List<BsonDocument> commands) {
+        List<BsonDocument> commandsOnTheCallersSession() {
+            return commands.stream().filter(command -> callersSession.equals(command.get("lsid"))).toList();
+        }
+
+        List<BsonDocument> commandsOfTransactionsOnOtherSessions() {
+            return commands.stream().filter(command -> command.containsKey("autocommit") && !callersSession.equals(command.get("lsid"))).toList();
+        }
+    }
+
+    // The commands of a conditional append in a caller's transaction on a store of its own, after a first event moved the marker the append's token holds
+    private static CallersAppend commandsOfAnAppendInACallersTransaction(TransactionOptions callersOptions) {
+        List<BsonDocument> recorded = new CopyOnWriteArrayList<>();
+        CommandListener recorder = new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+                recorded.add(event.getCommand().clone());
+            }
+        };
+        MongoClientSettings settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(cluster.getConnectionString())).addCommandListener(recorder).build();
+        try (MongoClient recordingClient = MongoClients.create(settings)) {
+            String recordingDatabase = cluster.createDatabase(TwoShardMongoCluster.SECOND_SHARD);
+            MongoEventStore store = new MongoEventStore(recordingClient, recordingDatabase, "events", new EventStoreConfig.Builder()
+                    .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                    .markerVersionsCommitTimeout(Duration.ofMillis(MARKER_VERSIONS_COMMIT_TIMEOUT_MS))
+                    .eventStoreCapabilities(STREAM, DCB)
+                    .build());
+            cluster.shardCheckpointCollection(recordingDatabase, "events_dcb_checkpoints");
+            DcbConsistencyToken token = store.read(TICKETS_OF_K1).consistencyToken();
+            store.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)));
+            recorded.clear();
+
+            BsonDocument callersSession;
+            try (ClientSession session = recordingClient.startSession()) {
+                callersSession = session.getServerSession().getIdentifier();
+                session.startTransaction(callersOptions);
+                ClientSessionHolder.set(session);
+                try {
+                    store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
+                    session.commitTransaction();
+                } finally {
+                    ClientSessionHolder.remove();
+                    if (session.hasActiveTransaction()) {
+                        session.abortTransaction();
+                    }
+                }
+            }
+
+            assertThat(store.read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
+            return new CallersAppend(callersSession, new ArrayList<>(recorded));
+        }
     }
 
     // The caller's transaction on the ambient session, which the append joins. Commits when the append returns, aborts when it throws

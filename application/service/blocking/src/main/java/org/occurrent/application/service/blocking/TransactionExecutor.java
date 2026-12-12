@@ -34,7 +34,9 @@ import java.util.function.Supplier;
  * The default, {@link #noTransaction()}, simply runs the action with no transaction. With it, synchronous
  * subscriptions are best-effort: they run synchronously before the command returns, but the event write has
  * already committed by the time a handler runs, so a throwing handler does not roll the write back. Wire a
- * real implementation (for example a Spring-backed one) to make the write and the handlers commit atomically.
+ * real implementation (for example a Spring-backed one) to make the write and the handlers commit atomically. A DCB
+ * application service over a MongoDB event store refuses to dispatch synchronously with this default, or with any
+ * executor that doesn't open the transaction itself.
  * <p>
  * A failure after the write, in the re-read of the written events or in a handler, can make the application service's
  * retry strategy run the command again only when {@link #inTransactionTellingIfOpened(Function)} says this attempt opened

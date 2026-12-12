@@ -45,6 +45,7 @@ import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -64,6 +65,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -886,7 +888,7 @@ class ReactiveGenericDcbApplicationServiceFailureAfterWriteTest {
     // Fails the first read after the next append succeeded, which is the re-read of the just-appended block.
     // It can also throw from that read instead of returning a failing Mono.
     // It can also append another event just before the next conditional append, which makes that append lose its condition.
-    private static final class InterferingEventStore implements DcbEventStore {
+    private static final class InterferingEventStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
         private final DcbEventStore delegate;
         private final AtomicReference<@Nullable RuntimeException> failAfterNextAppend = new AtomicReference<>();
         private final AtomicReference<@Nullable RuntimeException> failNextRead = new AtomicReference<>();
@@ -944,6 +946,17 @@ class ReactiveGenericDcbApplicationServiceFailureAfterWriteTest {
                 Mono<Void> before = concurrent == null ? Mono.empty() : delegate.append(concurrent).then();
                 return before.then(delegate.append(events, condition)).doOnNext(__ -> armReReadFailures());
             });
+        }
+
+        // Checks nothing where the MongoDB store asks for a transaction the executor opened, so the executors here that open none reach the handlers
+        @Override
+        public Mono<Optional<Object>> transactionInForce() {
+            return Mono.just(Optional.empty());
+        }
+
+        @Override
+        public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+            return Mono.empty();
         }
     }
 }

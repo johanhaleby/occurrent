@@ -20,6 +20,7 @@ import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import org.bson.Document;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -70,6 +71,9 @@ final class DcbTagsIndexRestrictedMongo {
                 .append("privileges", List.of(
                         new Document("resource", new Document("db", DATABASE).append("collection", collection))
                                 .append("actions", List.of("find", "createIndex")),
+                        // A DCB store reads its position counter on every read and append.
+                        new Document("resource", new Document("db", DATABASE).append("collection", DcbMarkerModel.positionCollectionName(collection)))
+                                .append("actions", List.of("find")),
                         // The store asks whether its collections exist before it creates indexes.
                         new Document("resource", new Document("db", DATABASE).append("collection", ""))
                                 .append("actions", List.of("listCollections"))))

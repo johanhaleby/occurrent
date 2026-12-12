@@ -53,7 +53,7 @@ import static java.util.Objects.requireNonNull;
 @NullMarked
 public final class BlockingEventStoreOverReactive
         implements EventStore, EventStoreQueries, EventStoreOperations, ReadEventStreamWithFilter, PositionOrderedReader, DcbEventStore,
-                   DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+                   DcbAppendConfirmation, CatchupReads, DcbCatchupReads, DcbSynchronousDispatchTransaction {
 
     private final org.occurrent.eventstore.api.reactor.EventStore eventStore;
     private final org.occurrent.eventstore.api.reactor.EventStoreQueries queries;
@@ -295,6 +295,28 @@ public final class BlockingEventStoreOverReactive
             return false;
         }
         return Boolean.TRUE.equals(block(confirmation.isConfirmed(appendResult)));
+    }
+
+    // DcbSynchronousDispatchTransaction
+
+    // Forwarded to the reactive store and blocked on, with no transaction in the subscriber context. A reactive store that
+    // doesn't implement it has nothing to forward to, so synchronous dispatch over the bridge is refused.
+
+    @Override
+    public @Nullable Object transactionInForce() {
+        if (!(dcbEventStore instanceof org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction transaction)) {
+            return null;
+        }
+        return blockRequiringAValue(transaction.transactionInForce(), "transactionInForce()").orElse(null);
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
+        if (!(dcbEventStore instanceof org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction transaction)) {
+            throw new IllegalStateException("The reactive DCB event store " + dcbEventStore.getClass().getName() + " does not implement "
+                    + org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction.class.getName());
+        }
+        block(transaction.requireTransactionForSynchronousDispatch(openedByExecutor, Optional.ofNullable(inForceBeforeExecutor)));
     }
 
     /**

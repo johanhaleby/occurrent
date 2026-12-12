@@ -18,7 +18,9 @@ package org.occurrent.application.service.spring;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
-import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -54,6 +56,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
+import org.springframework.data.mongodb.SessionSynchronization;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import org.springframework.transaction.TransactionDefinition;
@@ -63,18 +66,15 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,10 +87,14 @@ import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
  * The executor against a real {@link SpringMongoEventStore}. A transaction it owns is undone when a synchronous handler
  * fails, so the command runs again and leaves one event and one side effect. Under {@code PROPAGATION_NOT_SUPPORTED} it
  * opens no transaction and reports none, yet the store's session synchronization is active and still rolls a write to a
- * stream, or a DCB boundary's write of a command that asks for no marker versions, back when the handler fails, and the command doesn't run again. A transaction the caller opened changes nothing for an executor that opens its own, on
- * {@code PROPAGATION_REQUIRES_NEW} or on another transaction manager. In a transaction the caller opened on the same
- * manager, a failing handler stops the handlers behind it and keeps the caller from committing, unless the manager is set
- * not to mark a transaction rollback-only after a failure in a part of it.
+ * stream back when the handler fails, and the command doesn't run again. A DCB service with synchronous subscriptions is
+ * refused before it decides wherever the executor doesn't open the transaction, such as under
+ * {@code PROPAGATION_NOT_SUPPORTED} or on {@code PROPAGATION_SUPPORTS} in a caller's scope without a transaction. In that
+ * caller's scope, an executor that opens the transaction decides again after a concurrent append. A transaction the caller
+ * opened changes nothing for an executor that opens its own, on {@code PROPAGATION_REQUIRES_NEW} or on another transaction
+ * manager. In a transaction the caller opened on the same manager, a failing handler stops the handlers behind it and
+ * keeps the caller from committing, unless the manager is set not to mark a transaction rollback-only after a failure in
+ * a part of it.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -99,12 +103,15 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     private static final String SIDE_EFFECT_COLLECTION = "handler_side_effects";
     private static final Tag TAG = Tag.parse("name:1");
     private static final DcbCriteria CRITERIA = tags(TAG);
+    private static final String REFUSAL_OF_A_TRANSACTION_THE_EXECUTOR_DID_NOT_OPEN = "needs its transaction executor to open the transaction the append runs in";
 
     @Container
     private static final MongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion().withReuse(true);
 
     @RegisterExtension
     OccurrentMongoFlush flush = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
+
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     private MongoClient mongoClient;
     private MongoTemplate mongoTemplate;
@@ -120,7 +127,7 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".springexecutorovermongo");
         mongoClient = MongoClients.create(connectionString);
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase()));
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        transactionManager = new MongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         mongoTemplate = new MongoTemplate(databaseFactory);
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
@@ -190,7 +197,7 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     }
 
     @Test
-    void under_propagation_not_supported_the_store_rolls_back_the_append_of_a_failing_handler_although_the_executor_reports_no_transaction_so_the_command_is_not_run_again_on_a_dcb_boundary() {
+    void under_propagation_not_supported_a_command_with_synchronous_subscriptions_is_refused_before_it_decides_on_a_dcb_boundary() {
         DcbAppendConditionNotFulfilledException conflict = new DcbAppendConditionNotFulfilledException(DcbAppendCondition.failIfEventsMatch(CRITERIA), 1);
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
@@ -200,8 +207,9 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
 
         Throwable thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
 
-        assertThat(thrown).as("[exception reaching the caller]").isSameAs(conflict);
-        assertThat(decisions.get()).as("[domain function runs]").isEqualTo(1);
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining(REFUSAL_OF_A_TRANSACTION_THE_EXECUTOR_DID_NOT_OPEN);
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(sideEffects()).as("[side effects]").isZero();
         assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
     }
 
@@ -268,7 +276,7 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     }
 
     @Test
-    void a_decider_with_versions_in_a_callers_scope_without_a_transaction_runs_again_after_an_append_that_conflicts_with_one_committed_since_its_read() {
+    void a_decider_with_versions_on_an_executor_that_joins_a_callers_scope_without_a_transaction_is_refused_before_it_decides() {
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
                 .synchronousSubscriptions(new Reacts(() -> {
@@ -278,20 +286,47 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
         String concurrentEventId = UUID.randomUUID().toString();
         AtomicBoolean appendedConcurrently = new AtomicBoolean();
 
-        templateWith(TransactionDefinition.PROPAGATION_SUPPORTS).executeWithoutResult(status ->
+        Throwable thrown = catchThrowable(() -> templateWith(TransactionDefinition.PROPAGATION_SUPPORTS).executeWithoutResult(status ->
                 applicationService.execute(CRITERIA, DcbExecuteOptions.<DomainEvent>options().withVersions(), events -> {
                     if (appendedConcurrently.compareAndSet(false, true)) {
                         appendOnAnotherThread(concurrentEventId);
                     }
                     return decide(events);
-                }));
+                })));
 
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining(REFUSAL_OF_A_TRANSACTION_THE_EXECUTOR_DID_NOT_OPEN);
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(appendedConcurrently).as("[concurrent append ran]").isFalse();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    // The read no longer binds a session the append joins (ADR 167), so only the retries decide the outcome
+    @Test
+    void a_decider_with_versions_in_a_callers_scope_without_a_transaction_runs_again_after_an_append_that_conflicts_with_one_committed_since_its_read_when_the_executor_opens_the_transaction() {
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+        String concurrentEventId = UUID.randomUUID().toString();
+        AtomicBoolean appendedConcurrently = new AtomicBoolean();
+
+        Throwable thrown = catchThrowable(() -> templateWith(TransactionDefinition.PROPAGATION_SUPPORTS).executeWithoutResult(status ->
+                applicationService.execute(CRITERIA, DcbExecuteOptions.<DomainEvent>options().withVersions(), events -> {
+                    if (appendedConcurrently.compareAndSet(false, true)) {
+                        appendOnAnotherThread(concurrentEventId);
+                    }
+                    return decide(events);
+                })));
+
+        assertThat(thrown).as("[exception reaching the caller]").isNull();
         assertThat(decisions.get()).as("[domain function runs]").isEqualTo(2);
         assertThat(eventsInBoundary()).as("[events in the boundary]").containsExactly(concurrentEventId, decidedEventIds.getLast());
     }
 
     @Test
-    void a_command_without_versions_in_a_callers_scope_without_a_transaction_fails_at_once_on_an_append_that_conflicts_with_one_committed_since_its_read() {
+    void a_command_without_versions_on_an_executor_that_joins_a_callers_scope_without_a_transaction_is_refused_before_it_decides() {
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
                 .synchronousSubscriptions(new Reacts(() -> {
@@ -300,7 +335,6 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
                 .build();
         String concurrentEventId = UUID.randomUUID().toString();
         AtomicBoolean appendedConcurrently = new AtomicBoolean();
-        long startedAt = System.nanoTime();
 
         Throwable thrown = catchThrowable(() -> templateWith(TransactionDefinition.PROPAGATION_SUPPORTS).executeWithoutResult(status ->
                 applicationService.execute(CRITERIA, events -> {
@@ -310,11 +344,35 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
                     return decide(events);
                 })));
 
-        assertThat(thrown).as("the append in the session bound to the caller's scope conflicts with the concurrent one").isNotNull();
-        assertThat(Stream.iterate(thrown, Objects::nonNull, Throwable::getCause)).as("a transient conflict in the cause chain")
-                .anySatisfy(cause -> assertThat(cause).isInstanceOfSatisfying(MongoException.class, e -> assertThat(e.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)).isTrue()));
-        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).as("a retry in the bound session runs until the store's deadline").isLessThan(Duration.ofSeconds(30));
-        assertThat(eventsInBoundary()).as("[events in the boundary]").containsExactly(concurrentEventId);
+        assertThat(thrown).as("[exception reaching the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining(REFUSAL_OF_A_TRANSACTION_THE_EXECUTOR_DID_NOT_OPEN);
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(appendedConcurrently).as("[concurrent append ran]").isFalse();
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    // The read no longer binds a session the append joins (ADR 167), so the command no longer fails at once on a transient conflict
+    @Test
+    void a_command_without_versions_in_a_callers_scope_without_a_transaction_runs_again_after_an_append_that_conflicts_with_one_committed_since_its_read_when_the_executor_opens_the_transaction() {
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+        String concurrentEventId = UUID.randomUUID().toString();
+        AtomicBoolean appendedConcurrently = new AtomicBoolean();
+
+        Throwable thrown = catchThrowable(() -> templateWith(TransactionDefinition.PROPAGATION_SUPPORTS).executeWithoutResult(status ->
+                applicationService.execute(CRITERIA, events -> {
+                    if (appendedConcurrently.compareAndSet(false, true)) {
+                        appendOnAnotherThread(concurrentEventId);
+                    }
+                    return decide(events);
+                })));
+
+        assertThat(thrown).as("[exception reaching the caller]").isNull();
+        assertThat(decisions.get()).as("[domain function runs]").isEqualTo(2);
+        assertThat(eventsInBoundary()).as("[events in the boundary]").containsExactly(concurrentEventId, decidedEventIds.getLast());
     }
 
     @Test
@@ -401,6 +459,79 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
         assertThat(executor.<Boolean>inTransactionTellingIfOpened(ExecutorScope::openedTransaction)).isFalse();
     }
 
+    @Test
+    void a_failing_synchronous_handler_is_refused_before_it_decides_when_the_executor_opens_a_transaction_on_another_manager_over_the_stores_database_in_a_callers_transaction_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManagerOverASecondFactoryOfTheStoresDatabase()))
+                .build();
+        AtomicReference<Throwable> caught = new AtomicReference<>();
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                caught.set(catchThrowable(() -> applicationService.execute(CRITERIA, this::decide))));
+
+        assertThat(caught.get()).as("[exception caught by the caller]").isInstanceOf(IllegalStateException.class).hasMessageContaining("still in the transaction that was in force before the executor ran");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(handlerRuns.get()).as("[handler runs]").isZero();
+        assertThat(eventsInBoundary()).as("[events in the boundary after the caller committed]").isEmpty();
+    }
+
+    @Test
+    void a_failing_synchronous_handler_rolls_the_append_back_when_the_stores_template_is_set_to_session_synchronization_never_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+        mongoTemplate.setSessionSynchronization(SessionSynchronization.NEVER);
+
+        Throwable thrown;
+        try {
+            thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
+        } finally {
+            mongoTemplate.setSessionSynchronization(SessionSynchronization.ALWAYS);
+        }
+
+        assertThat(thrown).as("[exception reaching the caller]").hasStackTraceContaining("handler failed");
+        assertThat(handlerRuns.get()).as("[handler runs]").isEqualTo(1);
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+    }
+
+    @Test
+    void a_failing_synchronous_handler_rolls_back_both_the_append_and_the_projection_it_wrote_through_the_shared_template_on_a_dcb_boundary() {
+        AtomicInteger handlerRuns = new AtomicInteger();
+        var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
+                .tagGenerator(event -> Set.of(TAG))
+                .synchronousSubscriptions(new Reacts(() -> {
+                    handlerRuns.incrementAndGet();
+                    mongoTemplate.getCollection(SIDE_EFFECT_COLLECTION).insertOne(new Document("projected", true));
+                    throw new IllegalArgumentException("handler failed");
+                }))
+                .transactionExecutor(new SpringTransactionExecutor(transactionManager))
+                .build();
+
+        Throwable thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
+
+        assertThat(thrown).as("[exception reaching the caller]").hasStackTraceContaining("handler failed");
+        assertThat(handlerRuns.get()).as("[handler runs]").isEqualTo(1);
+        assertThat(eventsInBoundary()).as("[events in the boundary]").isEmpty();
+        assertThat(sideEffects()).as("[projection documents]").isZero();
+    }
+
+    // A distinct factory instance over the same client and database as the store's
+    private MongoTransactionManager transactionManagerOverASecondFactoryOfTheStoresDatabase() {
+        return new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "springexecutorovermongo"), SNAPSHOT_AND_MAJORITY);
+    }
+
     // Subscription a throws and b records the ids it receives
     private GenericApplicationService<DomainEvent> serviceWithHandlers(RuntimeException failureOfA, List<String> receivedByB) {
         SynchronousSubscriptionModel subscriptions = new SynchronousSubscriptionModel();
@@ -421,7 +552,7 @@ class SpringTransactionExecutorOverMongoEventStoreTest {
     }
 
     private TransactionTemplate anotherTransactionTemplate() {
-        return new TransactionTemplate(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "another")));
+        return new TransactionTemplate(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, "another"), SNAPSHOT_AND_MAJORITY));
     }
 
     private TransactionTemplate templateWith(int propagationBehavior) {

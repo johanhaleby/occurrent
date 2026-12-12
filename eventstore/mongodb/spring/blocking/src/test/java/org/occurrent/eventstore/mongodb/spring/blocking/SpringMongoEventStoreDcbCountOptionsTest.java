@@ -1,0 +1,119 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.occurrent.eventstore.mongodb.spring.blocking;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
+import org.bson.BsonDocument;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.testing.mongodb.OccurrentMongoFlush;
+import org.occurrent.testsupport.mongodb.MongoTestDatabase;
+import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.data.mongodb.MongoDatabaseFactory;
+import org.springframework.data.mongodb.MongoTransactionManager;
+import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
+
+/**
+ * A DCB count sends the options of the store's query options function that a count of a Spring template sends, and
+ * not only the collation. The count runs as an aggregate with a {@code $group} stage, which is what the driver sends
+ * for {@code countDocuments}.
+ */
+@Testcontainers
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class SpringMongoEventStoreDcbCountOptionsTest {
+
+    private static final String EVENTS = "events";
+    private static final String COMMENT = "count-options-test";
+
+    @Container
+    private static final MongoDBContainer mongoDBContainer =
+            ReplicaSetReadyMongoDBContainer.withDefaultVersion().withReuse(true);
+
+    @RegisterExtension
+    OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
+
+    private final Queue<BsonDocument> countsOnTheEventCollection = new ConcurrentLinkedQueue<>();
+    private MongoClient client;
+    private MongoDatabaseFactory databaseFactory;
+
+    @BeforeEach
+    void create_a_client_that_records_the_aggregates_with_a_group_stage_on_the_event_collection() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
+        CommandListener recorder = new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+                BsonDocument command = event.getCommand();
+                if ("aggregate".equals(event.getCommandName()) && command.get("aggregate").isString() && EVENTS.equals(command.getString("aggregate").getValue())
+                        && command.toJson().contains("$group")) {
+                    countsOnTheEventCollection.add(command);
+                }
+            }
+        };
+        client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(recorder).build());
+        databaseFactory = new SimpleMongoClientDatabaseFactory(client, connectionString.getDatabase());
+    }
+
+    @AfterEach
+    void close_the_client() {
+        client.close();
+    }
+
+    @Test
+    void a_dcb_count_sends_the_maximum_time_the_index_hint_and_the_comment_of_the_query_options() {
+        SpringMongoEventStore store = new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
+                .eventStoreCollectionName(EVENTS)
+                .transactionConfig(new MongoTransactionManager(databaseFactory))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .queryOptions(query -> query.maxTime(Duration.ofSeconds(30)).withHint("_id_").comment(COMMENT))
+                .build());
+        store.append(List.of(taggedEventWithId("e1", "Deposited", "account:a1"), taggedEventWithId("e2", "Deposited", "account:a1")));
+        countsOnTheEventCollection.clear();
+
+        long count = store.count(DcbCriteria.all());
+
+        assertThat(count).as("Events the count returns").isEqualTo(2L);
+        assertThat(countsOnTheEventCollection).as("Count aggregates sent on the event collection").hasSize(1);
+        BsonDocument sent = countsOnTheEventCollection.peek();
+        assertThat(sent.containsKey("maxTimeMS") ? sent.getNumber("maxTimeMS").longValue() : null).as("maxTimeMS of the count command %s", sent).isEqualTo(30_000L);
+        assertThat(sent.containsKey("hint") ? sent.get("hint").toString() : null).as("hint of the count command %s", sent).contains("_id_");
+        assertThat(sent.containsKey("comment") ? sent.get("comment").toString() : null).as("comment of the count command %s", sent).contains(COMMENT);
+    }
+}

@@ -19,6 +19,9 @@ package org.occurrent.dsl.snapshot.blocking;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -70,7 +73,6 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
-import java.io.IOException;
 import java.net.URI;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -92,9 +94,9 @@ import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 /**
- * A snapshot decider with a synchronous subscription, run inside a transaction the caller owns. The store refuses to read
- * after the saved marker versions there, so the decider reads the whole boundary instead. It also runs in a caller's
- * scope that has transaction synchronization but no transaction.
+ * A snapshot decider with a synchronous subscription, run in a transaction the caller owns and in a caller's scope that
+ * has transaction synchronization but no transaction. Over a MongoDB event store the service refuses such a command
+ * before it reads unless its executor opens the transaction the append runs in.
  */
 @Testcontainers
 @DisplayName("SnapshotDcbDeciderApplicationService in a caller's transaction over SpringMongoEventStore")
@@ -104,6 +106,8 @@ class SnapshotDcbDeciderInCallerTransactionTest {
     private static final String ACCOUNT = "acct";
 
     private static final String SIDE_EFFECTS = "side_effects";
+
+    private static final String EXECUTOR_MUST_OPEN = "needs its transaction executor to open the transaction the append runs in";
 
     // enableTestCommands lets the server accept configureFailPoint. withCommand replaces the whole command line, so the
     // replica set name ReplicaSetReadyMongoDBContainer configures is repeated.
@@ -131,7 +135,7 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".snapshotdecidertx");
         mongoClient = MongoClients.create(connectionString);
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase()));
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        transactionManager = new MongoTransactionManager(databaseFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
@@ -157,33 +161,39 @@ class SnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @Test
-    void the_callers_transaction_commits_when_the_store_refuses_to_resume_from_the_snapshot() {
+    void the_callers_transaction_commits_when_it_catches_the_refusal_of_a_snapshot_decider_whose_executor_joined_it() {
         saveASnapshotThatDisagreesWithTheStore();
+        Snapshot<List<String>> before = snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria())).orElseThrow();
         AtomicReference<List<String>> state = new AtomicReference<>();
+        AtomicReference<Throwable> caught = new AtomicReference<>();
 
-        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status ->
-                state.set(service.executeAndReturnState(new Add("second"), decider))));
+        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            caught.set(catchThrowable(() -> state.set(service.executeAndReturnState(new Add("second"), decider))));
+            appendSeed();
+        }));
 
         assertAll(
+                () -> assertThat(caught.get()).as("what the caller caught, since the executor joined a transaction it didn't open").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
                 () -> assertThat(thrown).as("what the caller's commit threw").isNull(),
-                () -> assertThat(state.get()).as("the state, read in full since the store refused the snapshot").containsExactlyInAnyOrder("seed", "second"),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored after the commit").hasSize(2),
-                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1)
+                () -> assertThat(state.get()).as("the state returned").isNull(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored after the commit, the seed and the caller's own write").hasSize(2),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty(),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot after the refusal").contains(before)
         );
     }
 
     @Test
-    void a_caller_that_rolls_back_stores_nothing_when_the_store_refuses_to_resume_from_the_snapshot() {
+    void a_snapshot_deciders_command_in_a_callers_transaction_the_executor_joins_is_refused_before_it_reads() {
         saveASnapshotThatDisagreesWithTheStore();
+        Snapshot<List<String>> before = snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria())).orElseThrow();
 
-        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
-            service.execute(new Add("second"), decider);
-            status.setRollbackOnly();
-        }));
+        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> service.execute(new Add("second"), decider)));
 
         assertAll(
-                () -> assertThat(thrown).as("what the caller's rollback threw").isNull(),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored after the rollback").hasSize(1)
+                () -> assertThat(thrown).as("what the caller got, since the executor joined a transaction it didn't open").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty(),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot after the refusal").contains(before)
         );
     }
 
@@ -207,22 +217,38 @@ class SnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @Test
-    void a_callers_own_transaction_still_saves_no_snapshot_since_the_store_reports_no_marker_versions_inside_it() {
+    void a_callers_own_transaction_saves_no_snapshot_since_the_command_is_refused_before_it_reads() {
         appendSeed();
 
-        new TransactionTemplate(transactionManager).executeWithoutResult(status -> service.execute(new Add("first"), decider));
+        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> service.execute(new Add("first"), decider)));
 
         assertAll(
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(2),
-                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1),
+                () -> assertThat(thrown).as("what the caller got, since the executor joined a transaction it didn't open").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty(),
                 () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot saved").isEmpty()
         );
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_whatever_the_executor_does_with_that_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
+    void a_command_in_the_callers_transaction_is_refused_before_it_reads_when_the_executor_joins_or_suspends_that_transaction(int propagationBehavior) {
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
+        List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
+
+        Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> service.execute(criteria(), appendingAndRecordingWhatItSees("first", eventsSeen))));
+
+        assertAll(
+                () -> assertThat(thrown).as("what the caller got, since the executor opened no transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventsSeen).as("events each decision saw, none since no decision ran").isEmpty(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").isEmpty(),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty()
+        );
+    }
+
+    @Test
+    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_when_the_executor_opens_a_transaction_of_its_own() {
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -236,10 +262,9 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         );
     }
 
-    @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_leaves_that_transaction(int propagationBehavior) {
-        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
+    @Test
+    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_opens_a_transaction_of_its_own() {
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -255,10 +280,9 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         );
     }
 
-    @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_leaves_the_callers_transaction(int propagationBehavior) {
-        SnapshotDcbDeciderApplicationService<DomainEvent> service = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagationBehavior));
+    @Test
+    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_opens_a_transaction_of_its_own() {
+        SnapshotDcbDeciderApplicationService<DomainEvent> service = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_REQUIRES_NEW));
         AtomicReference<List<String>> state = new AtomicReference<>();
 
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
@@ -269,12 +293,12 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         assertThat(state.get()).as("the state after the second command").containsExactly("first", "second");
     }
 
-    @ParameterizedTest(name = "caller {0}, executor {1}")
-    @MethodSource("callerScopesWithoutATransactionAndExecutorPropagations")
-    void a_snapshot_deciders_command_in_a_callers_scope_without_a_transaction_stores_its_event_whatever_the_executor_does_with_that_scope(String callerScope, String executorPropagation) {
+    @ParameterizedTest(name = "caller {0}")
+    @ValueSource(strings = {"PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS"})
+    void a_snapshot_deciders_command_in_a_callers_scope_without_a_transaction_stores_its_event_when_the_executor_opens_a_transaction(String callerScope) {
         appendSeed();
         TransactionTemplate caller = new TransactionTemplate(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
-        SnapshotDcbDeciderApplicationService<DomainEvent> service = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagation(executorPropagation)));
+        SnapshotDcbDeciderApplicationService<DomainEvent> service = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_REQUIRES_NEW));
 
         Throwable thrown = catchThrowable(() -> caller.executeWithoutResult(status -> service.execute(new Add("first"), decider)));
 
@@ -286,11 +310,28 @@ class SnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "caller {0}, executor {1}")
-    @MethodSource("callerScopesWithoutATransactionAndExecutorPropagations")
-    void an_execute_with_no_snapshot_in_a_callers_scope_without_a_transaction_stores_its_event_whatever_the_executor_does_with_that_scope(String callerScope, String executorPropagation) {
+    @MethodSource("callerScopesWithoutATransactionAndExecutorPropagationsThatOpenNone")
+    void a_snapshot_deciders_command_in_a_callers_scope_without_a_transaction_is_refused_before_it_reads_on_an_executor_that_opens_no_transaction(String callerScope, String executorPropagation) {
         appendSeed();
         TransactionTemplate caller = new TransactionTemplate(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
-        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagation(executorPropagation));
+        SnapshotDcbDeciderApplicationService<DomainEvent> service = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagation(executorPropagation)));
+
+        Throwable thrown = catchThrowable(() -> caller.executeWithoutResult(status -> service.execute(new Add("first"), decider)));
+
+        assertAll(
+                () -> assertThat(thrown).as("what execute threw, since the executor opened no transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty(),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot saved").isEmpty()
+        );
+    }
+
+    @ParameterizedTest(name = "caller {0}")
+    @ValueSource(strings = {"PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS"})
+    void an_execute_with_no_snapshot_in_a_callers_scope_without_a_transaction_stores_its_event_when_the_executor_opens_a_transaction(String callerScope) {
+        appendSeed();
+        TransactionTemplate caller = new TransactionTemplate(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 
         Throwable thrown = catchThrowable(() -> caller.executeWithoutResult(status -> service.execute(criteria(), events -> List.of(nameWasChanged("first")))));
 
@@ -301,41 +342,59 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         );
     }
 
-    @Test
-    void a_snapshot_decider_resumes_from_its_snapshot_in_a_callers_scope_without_a_transaction_when_an_earlier_execute_in_that_scope_saved_it() {
+    @ParameterizedTest(name = "caller {0}, executor {1}")
+    @MethodSource("callerScopesWithoutATransactionAndExecutorPropagationsThatOpenNone")
+    void an_execute_with_no_snapshot_in_a_callers_scope_without_a_transaction_is_refused_before_it_reads_on_an_executor_that_opens_no_transaction(String callerScope, String executorPropagation) {
         appendSeed();
-        SnapshotDcbDeciderApplicationService<DomainEvent> supporting = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_SUPPORTS));
-        AtomicReference<List<String>> state = new AtomicReference<>();
+        TransactionTemplate caller = new TransactionTemplate(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagation(executorPropagation));
+        List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
-        callerScopeWithoutATransaction().executeWithoutResult(status -> {
-            supporting.execute(new Add("first"), decider);
-            Snapshot<List<String>> saved = snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria())).orElseThrow();
-            snapshots.save(DcbSnapshotKeys.canonicalKey(criteria()), Snapshot.atMarkerVersions(List.of("snapshot-only"), saved.markerVersions().orElseThrow(), saved.highestFoldedPosition(), 1));
-            state.set(supporting.executeAndReturnState(new Add("second"), decider));
-        });
+        Throwable thrown = catchThrowable(() -> caller.executeWithoutResult(status -> service.execute(criteria(), appendingAndRecordingWhatItSees("first", eventsSeen))));
 
         assertAll(
-                () -> assertThat(state.get()).as("the state, resumed from the snapshot so only the tail was read").containsExactly("snapshot-only", "second"),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(3)
+                () -> assertThat(thrown).as("what execute threw, since the executor opened no transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventsSeen).as("events the decision saw, none since it never ran").isEmpty(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty()
         );
     }
 
     @Test
-    void a_snapshot_decider_folds_the_event_a_plain_command_appended_earlier_in_a_callers_scope_without_a_transaction() {
+    void a_snapshot_decider_with_a_saved_snapshot_is_refused_before_it_reads_in_a_callers_scope_without_a_transaction_on_an_executor_that_opens_no_transaction() {
+        saveASnapshotThatDisagreesWithTheStore();
+        Snapshot<List<String>> before = snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria())).orElseThrow();
+        SnapshotDcbDeciderApplicationService<DomainEvent> supporting = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_SUPPORTS));
+        AtomicReference<List<String>> state = new AtomicReference<>();
+
+        Throwable thrown = catchThrowable(() -> callerScopeWithoutATransaction().executeWithoutResult(status -> state.set(supporting.executeAndReturnState(new Add("second"), decider))));
+
+        assertAll(
+                () -> assertThat(thrown).as("what the scope threw, since the executor opened no transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(state.get()).as("the state returned").isNull(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot after the refusal").contains(before)
+        );
+    }
+
+    @Test
+    void a_plain_command_in_a_callers_scope_without_a_transaction_is_refused_before_a_snapshot_decider_can_fold_its_event() {
         appendSeed();
         GenericDcbApplicationService<DomainEvent> plain = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_SUPPORTS);
         SnapshotDcbDeciderApplicationService<DomainEvent> supporting = new SnapshotDcbDeciderApplicationService<>(plain);
+        List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
         AtomicReference<List<String>> state = new AtomicReference<>();
 
         Throwable thrown = catchThrowable(() -> callerScopeWithoutATransaction().executeWithoutResult(status -> {
-            plain.execute(criteria(), events -> List.of(nameWasChanged("plain")));
+            plain.execute(criteria(), appendingAndRecordingWhatItSees("plain", eventsSeen));
             state.set(supporting.executeAndReturnState(new Add("second"), decider));
         }));
 
         assertAll(
-                () -> assertThat(thrown).as("what the scope threw, no append condition should fail").isNull(),
-                () -> assertThat(state.get()).as("the state, which folds the plain command's event").containsExactly("seed", "plain", "second"),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(3)
+                () -> assertThat(thrown).as("what the scope threw, since the executor opened no transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventsSeen).as("events the plain decision saw, none since it never ran").isEmpty(),
+                () -> assertThat(state.get()).as("the snapshot decider's state, never reached").isNull(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1)
         );
     }
 
@@ -343,9 +402,9 @@ class SnapshotDcbDeciderInCallerTransactionTest {
         return new TransactionTemplate(transactionManager, new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_SUPPORTS));
     }
 
-    private static Stream<Arguments> callerScopesWithoutATransactionAndExecutorPropagations() {
+    private static Stream<Arguments> callerScopesWithoutATransactionAndExecutorPropagationsThatOpenNone() {
         return Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS").flatMap(callerScope ->
-                Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS", "PROPAGATION_NEVER", "PROPAGATION_REQUIRES_NEW").map(executorPropagation -> Arguments.of(callerScope, executorPropagation)));
+                Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS", "PROPAGATION_NEVER").map(executorPropagation -> Arguments.of(callerScope, executorPropagation)));
     }
 
     private static int propagation(String name) {
@@ -353,7 +412,6 @@ class SnapshotDcbDeciderInCallerTransactionTest {
             case "PROPAGATION_NOT_SUPPORTED" -> TransactionDefinition.PROPAGATION_NOT_SUPPORTED;
             case "PROPAGATION_SUPPORTS" -> TransactionDefinition.PROPAGATION_SUPPORTS;
             case "PROPAGATION_NEVER" -> TransactionDefinition.PROPAGATION_NEVER;
-            case "PROPAGATION_REQUIRES_NEW" -> TransactionDefinition.PROPAGATION_REQUIRES_NEW;
             default -> throw new IllegalArgumentException(name);
         };
     }
@@ -412,51 +470,42 @@ class SnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @Test
-    void a_synchronous_handler_that_fails_after_the_append_undoes_it_on_an_executor_that_opens_no_transaction() {
+    void a_command_with_a_synchronous_handler_is_refused_before_it_reads_on_an_executor_that_opens_no_transaction() {
         appendSeed();
-        IllegalStateException failure = new IllegalStateException("from the handler");
+        List<CloudEvent> seenByAnotherHandler = new CopyOnWriteArrayList<>();
         subscriptions.subscribe("failing", event -> {
-            throw failure;
+            seenByAnotherHandler.add(event);
+            throw new IllegalStateException("from the handler");
         });
         SnapshotDcbDeciderApplicationService<DomainEvent> notSupportingTransactions = new SnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
 
         Throwable thrown = catchThrowable(() -> notSupportingTransactions.execute(new Add("first"), decider));
 
         assertAll(
-                () -> assertThat(thrown).as("what execute threw").isSameAs(failure),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1)
+                () -> assertThat(thrown).as("what execute threw, since a handler that throws couldn't roll back an append outside a transaction").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty(),
+                () -> assertThat(seenByAnotherHandler).as("events the failing handler saw").isEmpty()
         );
     }
 
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("failuresFromTheDomainFunction")
-    void the_callers_transaction_commits_when_it_catches_a_failure_from_the_domain_function(Throwable failure) {
+    @Test
+    void the_callers_transaction_commits_when_it_catches_the_refusal_of_an_executor_that_joined_it() {
         AtomicReference<Throwable> caught = new AtomicReference<>();
+        List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
         Throwable thrown = catchThrowable(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
-            caught.set(catchThrowable(() -> applicationService.execute(criteria(), events -> rethrow(failure))));
+            caught.set(catchThrowable(() -> applicationService.execute(criteria(), appendingAndRecordingWhatItSees("first", eventsSeen))));
             appendSeed();
         }));
 
         assertAll(
-                () -> assertThat(caught.get()).as("what the caller caught").isSameAs(failure),
+                () -> assertThat(caught.get()).as("what the caller caught, since the executor joined a transaction it didn't open").isInstanceOf(IllegalStateException.class).hasMessageContaining(EXECUTOR_MUST_OPEN),
                 () -> assertThat(thrown).as("what the caller's commit threw").isNull(),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored after the commit").hasSize(1)
+                () -> assertThat(eventsSeen).as("events the decision saw, none since it never ran").isEmpty(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored after the commit, only the caller's own write").hasSize(1),
+                () -> assertThat(seenBySubscription).as("events the subscription saw").isEmpty()
         );
-    }
-
-    private static Stream<Throwable> failuresFromTheDomainFunction() {
-        // A domain function in Kotlin can throw a checked exception
-        return Stream.of(new IllegalStateException("from the domain function"), new AssertionError("from the domain function"), new IOException("from the domain function"));
-    }
-
-    private static List<DomainEvent> rethrow(Throwable failure) {
-        throw SnapshotDcbDeciderInCallerTransactionTest.<RuntimeException>sneakyThrow(failure);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T extends Throwable> T sneakyThrow(Throwable failure) throws T {
-        throw (T) failure;
     }
 
     private Function<List<DomainEvent>, List<DomainEvent>> appendingAndRecordingWhatItSees(String name, List<Integer> eventsSeen) {

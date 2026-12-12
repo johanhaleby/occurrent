@@ -352,8 +352,11 @@ public class EventStoreConfig {
          * produced such events in 0.33.0 or earlier, by storing a position as a string or by dropping a DCB event's
          * {@code dcbTags} index, its position, or both, and a position set by hand can produce one too. A non DCB event
          * with no position field at all is what {@code requireBackfilledPosition} checks instead. Off by default, and
-         * then a store that writes position logs a warning about a string position and says nothing about the rest.
-         * Turn it on to keep the application down while such an event is left.
+         * then a store that writes position logs a warning about a string position and says nothing about the other
+         * events. Whether or not this is on, a store that writes position refuses to start once an event has a
+         * position and the counter is missing, is not an int32 or int64 at or above zero, or is below the highest
+         * numeric position or the highest position stored as a string that reads as a whole number. A string that
+         * reads as no whole number is compared with nothing, and this setting refuses it. Turn it on to keep the application down while such an event is left.
          *
          * <p>An event the repair described in {@code doc/runbooks/update-event-repair.md} cannot fix, such as a DCB
          * event whose position is gone, can keep the store from starting until you fix it by hand, as step 5 of that

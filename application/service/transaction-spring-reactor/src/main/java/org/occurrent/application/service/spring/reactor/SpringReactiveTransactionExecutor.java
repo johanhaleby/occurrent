@@ -26,7 +26,6 @@ import org.springframework.transaction.ReactiveTransaction;
 import org.springframework.transaction.ReactiveTransactionManager;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.reactive.GenericReactiveTransaction;
-import org.springframework.transaction.reactive.TransactionContextManager;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import org.springframework.util.ClassUtils;
@@ -40,6 +39,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -69,7 +69,8 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
 
     /**
      * Retries a conflict between concurrent appends, such as two contending on the same partition stream or on the
-     * same conflict marker, but only when the subscriber context holds no transaction context of a caller's. The event store joins this
+     * same conflict marker, but only when no transaction was open on entry and the attempt joined no transaction and
+     * ran outside a transaction synchronization the caller started. The event store joins this
      * transaction rather than opening its own, so it cannot retry a conflict itself: an aborted transaction can only
      * be started again by whoever owns it. Attempt count and backoff match the event store's own transient-conflict
      * retry, which this stands in for. The waiting matches the blocking {@code SpringTransactionExecutor} (ADR 0053),
@@ -141,7 +142,7 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
      * once for one command.
      *
      * @param transactionManager The reactive transaction manager to use.
-     * @param conflictRetry      The retry spec to apply when the caller has no transaction scope active.
+     * @param conflictRetry      The retry spec to apply where this executor retries, see {@link #inTransactionTellingIfOpened(Function)}.
      */
     public SpringReactiveTransactionExecutor(ReactiveTransactionManager transactionManager, Retry conflictRetry) {
         this(TransactionalOperator.create(Objects.requireNonNull(transactionManager, "transactionManager cannot be null")), conflictRetry);
@@ -153,7 +154,7 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
      * covers.
      *
      * @param transactionalOperator The transactional operator to run work through.
-     * @param conflictRetry         The retry spec to apply when the caller has no transaction scope active.
+     * @param conflictRetry         The retry spec to apply where this executor retries, see {@link #inTransactionTellingIfOpened(Function)}.
      */
     public SpringReactiveTransactionExecutor(TransactionalOperator transactionalOperator, Retry conflictRetry) {
         this(transactionalOperator, conflictRetry, false);
@@ -166,7 +167,7 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
     }
 
     /**
-     * The conflict-retry spec applied when the caller has no transaction scope active: 320 retries with exponential backoff
+     * The conflict-retry spec applied where this executor retries: 320 retries with exponential backoff
      * from 10ms to 500ms, about two minutes of waiting, matching the blocking executor and the event store's own
      * transient-conflict retry. It counts retries only. An executor built without a retry of its own adds a
      * 120 second deadline per subscription and a cap of three failed commits on top, which this spec does not include
@@ -190,46 +191,78 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
      * action is told this executor started the synchronization only when the status says its
      * {@link TransactionalOperator} started it for this attempt.
      * <p>
-     * The conflict retry runs only when the subscriber context holds no transaction context. A caller's
-     * {@link TransactionalOperator} puts one there on every propagation, also on one with no transaction, such as
-     * {@code PROPAGATION_SUPPORTS}. Inside it the action runs once and a conflict goes to the caller, since a MongoDB
-     * session that a read binds to the caller's scope stays bound until that scope ends.
+     * The conflict retry doesn't run when the subscriber context holds an actual transaction on entry, or after an
+     * attempt that Spring's {@link GenericReactiveTransaction} reports as joining a transaction, or that ran in a
+     * transaction synchronization the caller started, such as a caller's scope on {@code PROPAGATION_SUPPORTS}. A joined
+     * transaction is started again only by whoever opened it, and a command a store runs in the caller's synchronization,
+     * such as a write through a template on {@code SessionSynchronization.ALWAYS}, joins a session transaction Spring binds
+     * to it until the caller's scope ends. The action then runs once and a conflict goes to the caller. An attempt that
+     * starts a synchronization of its own and joins no transaction is retried, also inside a caller's scope that holds
+     * no transaction, as the blocking {@code SpringTransactionExecutor} does.
      */
     @Override
     public <T> Mono<T> inTransactionTellingIfOpened(Function<ExecutorScope, Mono<T>> action) {
         Objects.requireNonNull(action, "action cannot be null");
-        Mono<T> transaction = transactionalOperator.execute(status -> Mono.defer(() -> action.apply(scopeOf(status)))).singleOrEmpty();
-        // currentContext() signals an error when the subscriber context carries no transaction. Spring keeps that
-        // exception type private, so match it by simple name rather than swallowing every error: anything else means
-        // we cannot tell who owns the transaction, and guessing "nobody" would restore the futile retry.
-        return TransactionContextManager.currentContext()
-                .map(__ -> true)
-                .onErrorResume(throwable -> "NoTransactionInContextException".equals(throwable.getClass().getSimpleName())
-                        ? Mono.just(false)
-                        : Mono.error(throwable))
-                .flatMap(ownedByCaller -> ownedByCaller
-                        // A caller's operator put the context here, with or without a transaction, so the caller owns
-                        // this scope and the action runs once, also on a propagation that opens a new transaction. Only
-                        // the owner of a scope can start it again, so the error goes to the caller. See ADR 0074.
-                        ? transaction
-                        : Mono.defer(() -> {
-                            if (!stopAfterDefaultDeadline) {
-                                return transaction.retryWhen(conflictRetry);
-                            }
-                            AtomicInteger failedCommits = new AtomicInteger();
-                            AtomicReference<Throwable> actionFailure = new AtomicReference<>();
-                            return transactionalOperator.execute(status -> Mono.defer(() -> action.apply(scopeOf(status)))
-                                            .doOnError(actionFailure::set))
-                                    .singleOrEmpty()
-                                    .onErrorMap(TransactionSystemException.class, failure -> failure == actionFailure.get() ? failure : commitFailed(failure, failedCommits))
-                                    .retryWhen(withinDeadline());
-                        }));
+        return actualTransactionActive().flatMap(transactionOpen -> transactionOpen
+                // This executor takes an open transaction as the caller's and runs the action once, also on a propagation
+                // that opens a new one. Only the owner of a transaction can start it again. See ADR 0074.
+                ? transactionalOperator.execute(status -> Mono.defer(() -> action.apply(scopeOf(status)))).singleOrEmpty()
+                : Mono.defer(() -> retriedOutsideCallersScope(action)));
+    }
+
+    private <T> Mono<T> retriedOutsideCallersScope(Function<ExecutorScope, Mono<T>> action) {
+        AtomicBoolean inCallersScope = new AtomicBoolean();
+        AtomicReference<Throwable> actionFailure = new AtomicReference<>();
+        Mono<T> attempt = Mono.defer(() -> {
+            // An attempt whose transaction failed to start ran nothing in the caller's scope, so it can run again
+            inCallersScope.set(false);
+            return transactionalOperator.execute(status -> TransactionSynchronizationManager.forCurrentTransaction()
+                            .flatMap(synchronization -> {
+                                ExecutorScope scope = scopeOf(status);
+                                inCallersScope.set(joinedTransaction(status) || synchronization.isSynchronizationActive() && !scope.startedSynchronization());
+                                return action.apply(scope);
+                            })
+                            .doOnError(actionFailure::set))
+                    .singleOrEmpty();
+        });
+        if (!stopAfterDefaultDeadline) {
+            return attempt.retryWhen(outsideCallersScope(conflictRetry, inCallersScope));
+        }
+        AtomicInteger failedCommits = new AtomicInteger();
+        return attempt.onErrorMap(TransactionSystemException.class, failure -> failure == actionFailure.get() ? failure : commitFailed(failure, failedCommits))
+                .retryWhen(outsideCallersScope(withinDeadline(), inCallersScope));
+    }
+
+    // Ends the retry with the failure of an attempt that ran in the caller's scope, whatever the retry would decide
+    private static Retry outsideCallersScope(Retry retry, AtomicBoolean inCallersScope) {
+        return Retry.from(signals -> retry.generateCompanion(signals.handle((signal, sink) -> {
+            if (inCallersScope.get()) {
+                sink.error(signal.failure());
+            } else {
+                sink.next(signal);
+            }
+        })));
     }
 
     // Spring's own status says whether this attempt's transaction started the synchronization, which an entry check
     // can't tell for a propagation that suspends the caller's synchronization and starts its own
     private static ExecutorScope scopeOf(ReactiveTransaction status) {
         return new ExecutorScope(status.isNewTransaction(), status instanceof GenericReactiveTransaction genericStatus && genericStatus.isNewSynchronization());
+    }
+
+    // Only Spring's own status says reliably whether the attempt joined a transaction
+    private static boolean joinedTransaction(ReactiveTransaction status) {
+        return status instanceof GenericReactiveTransaction genericStatus && genericStatus.hasTransaction() && !genericStatus.isNewTransaction();
+    }
+
+    // Absent context means no transaction. Matched by simple name, since Spring keeps the type private, and swallowing
+    // every error would report no transaction for a genuine failure
+    private static Mono<Boolean> actualTransactionActive() {
+        return TransactionSynchronizationManager.forCurrentTransaction()
+                .map(TransactionSynchronizationManager::isActualTransactionActive)
+                .onErrorResume(throwable -> "NoTransactionInContextException".equals(throwable.getClass().getSimpleName())
+                        ? Mono.just(false)
+                        : Mono.error(throwable));
     }
 
     private static TransactionSystemException commitFailed(TransactionSystemException failure, AtomicInteger failedCommits) {
@@ -314,14 +347,7 @@ public class SpringReactiveTransactionExecutor implements ReactiveTransactionExe
      */
     @Override
     public Mono<Boolean> isTransactional() {
-        return TransactionSynchronizationManager.forCurrentTransaction()
-                .map(TransactionSynchronizationManager::isActualTransactionActive)
-                // Absent context means no transaction. Matched by simple name for the same reason as in
-                // inTransactionTellingIfOpened: Spring keeps the type private, and swallowing every error would report
-                // "no transaction" for a genuine failure.
-                .onErrorResume(throwable -> "NoTransactionInContextException".equals(throwable.getClass().getSimpleName())
-                        ? Mono.just(false)
-                        : Mono.error(throwable));
+        return actualTransactionActive();
     }
 
     @Override

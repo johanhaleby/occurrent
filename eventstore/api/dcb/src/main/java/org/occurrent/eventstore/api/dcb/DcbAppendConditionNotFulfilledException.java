@@ -24,7 +24,8 @@ import java.util.StringJoiner;
  * Thrown when a DCB append condition detects a conflicting event.
  * <p>
  * {@link #appendCondition()} is the condition that was evaluated and
- * {@link #currentPosition()} is the event store position at the time the append failed.
+ * {@link #currentPosition()} is a position taken while the append was refused, for diagnostics. It has no ordering guarantee against the conflicting event or
+ * against the event store's own current position, so don't resume a read or subscription from it.
  */
 @NullMarked
 public class DcbAppendConditionNotFulfilledException extends RuntimeException {
@@ -36,7 +37,7 @@ public class DcbAppendConditionNotFulfilledException extends RuntimeException {
      * every Occurrent event store produces, so prefer this constructor over supplying your own message.
      *
      * @param appendCondition The DCB append condition that was not fulfilled
-     * @param currentPosition The event store position at the time the append failed
+     * @param currentPosition A position taken while the append was refused, for diagnostics, with no ordering guarantee against the conflicting event or against the event store's own current position. Don't resume a read or subscription from it.
      */
     public DcbAppendConditionNotFulfilledException(DcbAppendCondition appendCondition, long currentPosition) {
         this(appendCondition, currentPosition, "Append condition was not fulfilled.");
@@ -59,7 +60,8 @@ public class DcbAppendConditionNotFulfilledException extends RuntimeException {
     }
 
     /**
-     * The current event store sequence position when the conflict was detected.
+     * A position taken while the append was refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own current position.
+     * Don't resume a read or subscription from it.
      */
     public long currentPosition() {
         return currentPosition;

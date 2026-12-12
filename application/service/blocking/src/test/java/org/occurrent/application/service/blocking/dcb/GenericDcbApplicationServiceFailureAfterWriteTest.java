@@ -39,6 +39,7 @@ import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.api.dcb.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.retry.RetryStrategy;
@@ -955,7 +956,7 @@ class GenericDcbApplicationServiceFailureAfterWriteTest {
     }
 
     // Fails the first read after the next append succeeded, which is the re-read of the just-appended block
-    private static final class FailingReReadEventStore implements DcbEventStore {
+    private static final class FailingReReadEventStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
         private final DcbEventStore delegate;
         private @Nullable RuntimeException failAfterNextAppend;
         private @Nullable RuntimeException failNextRead;
@@ -995,6 +996,16 @@ class GenericDcbApplicationServiceFailureAfterWriteTest {
             failNextRead = failAfterNextAppend;
             failAfterNextAppend = null;
             return result;
+        }
+
+        @Override
+        public Object transactionInForce() {
+            return ((DcbSynchronousDispatchTransaction) delegate).transactionInForce();
+        }
+
+        @Override
+        public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, Object inForceBeforeExecutor) {
+            ((DcbSynchronousDispatchTransaction) delegate).requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor);
         }
     }
 }

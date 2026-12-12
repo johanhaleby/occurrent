@@ -222,7 +222,14 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
             assertThatThrownBy(this::newStoreRequiringRepairedEvents)
                     .as("anything else is not a position the store assigned, and reads skip it, read it as another value or fail on it")
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("updateEvent damaged");
+                    .satisfies(refusal -> {
+                        if (shape.position() instanceof Long position && position > StoredPositionShapes.COUNTER) {
+                            assertThat(refusal).hasMessageContaining("The position counter in '" + DcbMarkerModel.positionCollectionName(EVENT_COLLECTION) + "' is " + StoredPositionShapes.COUNTER + " (Integer)")
+                                    .hasMessageContaining("the highest position in '" + EVENT_COLLECTION + "' is " + position + " (Long)");
+                        } else {
+                            assertThat(refusal).hasMessageContaining("updateEvent damaged");
+                        }
+                    });
         }
     }
 
@@ -262,8 +269,14 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
             assertThatThrownBy(this::newStoreRequiringRepairedEvents)
                     .as("every writer stores the counter as an int32 or int64, which $inc keeps exact, a missing one reads as zero, and DCB reads and reads in position order stop at it, so only such a counter covering every position is one the stores handle")
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("updateEvent damaged")
-                    .hasMessageContaining("position counter that is not an int32 or an int64 of 0 or more");
+                    .satisfies(refusal -> {
+                        if (hasCounterDocument()) {
+                            assertThat(refusal).hasMessageContaining("The position counter in '" + DcbMarkerModel.positionCollectionName(EVENT_COLLECTION) + "' is ")
+                                    .hasMessageContaining("the highest position in '" + EVENT_COLLECTION + "' is " + StoredPositionShapes.COUNTER + " (Long)");
+                        } else {
+                            assertThat(refusal).hasMessageContaining("'" + DcbMarkerModel.positionCollectionName(EVENT_COLLECTION) + "' in the same database has no position counter");
+                        }
+                    });
         }
     }
 
@@ -284,8 +297,8 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
             assertThatThrownBy(() -> newEventStore(builder -> builder.withoutStreamPosition().requireRepairedEvents(true)))
                     .as("with no event positioned only the counter itself can be wrong, and a missing one reads as zero, so the store starts over no counter or an int32 or int64 at or above zero and refuses anything else")
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("updateEvent damaged")
-                    .hasMessageContaining("position counter that is not an int32 or an int64 of 0 or more");
+                    .hasMessageContaining("The position counter in '" + DcbMarkerModel.positionCollectionName(EVENT_COLLECTION) + "' is ")
+                    .hasMessageContaining("and no event in '" + EVENT_COLLECTION + "' has a position");
         }
     }
 
@@ -384,6 +397,13 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
     private static Document dcbFields() {
         return new Document(DcbCloudEvents.TAGS, DcbCloudEvents.encodeTags(List.of(TAG)))
                 .append(DcbDocumentMapper.DCB_TAGS_INDEX_FIELD, List.of(TAG.canonical()));
+    }
+
+    private boolean hasCounterDocument() {
+        try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            return blockingClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
+                    .find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first() != null;
+        }
     }
 
     private long counter() {

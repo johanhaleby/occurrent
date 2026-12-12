@@ -43,6 +43,7 @@ import reactor.util.retry.Retry;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -472,6 +473,101 @@ class SpringReactiveTransactionExecutorTest {
         // Given
         StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
         SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(supports(transactionManager));
+        AtomicInteger attempts = new AtomicInteger();
+        TransientDataAccessResourceException conflict = new TransientDataAccessResourceException("conflict");
+
+        // When
+        Mono<String> result = supports(transactionManager).transactional(executor.inTransaction(() -> Mono.fromCallable(() -> {
+            if (attempts.incrementAndGet() > 1) {
+                throw new AssertionError("the action ran again after " + conflict);
+            }
+            throw conflict;
+        })));
+
+        // Then
+        StepVerifier.create(result)
+                .expectErrorSatisfies(error -> assertThat(error).isSameAs(conflict))
+                .verify();
+        assertThat(attempts).hasValue(1);
+    }
+
+    @Test
+    void the_default_executor_runs_the_action_again_after_a_transient_conflict_under_propagation_required_in_a_callers_supports_scope() {
+        // Given
+        StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
+        SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(transactionManager);
+        AtomicInteger attempts = new AtomicInteger();
+
+        // When
+        Mono<String> result = supports(transactionManager).transactional(executor.inTransaction(() -> Mono.fromCallable(() -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new TransientDataAccessResourceException("conflict");
+            }
+            return "done";
+        })));
+
+        // Then
+        StepVerifier.create(result)
+                .expectNext("done")
+                .verifyComplete();
+        assertThat(attempts).hasValue(2);
+    }
+
+    @Test
+    void the_default_executor_runs_the_action_once_and_gives_a_transient_conflict_to_the_caller_in_a_callers_transaction() {
+        // Given
+        StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
+        SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(transactionManager);
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean callerHasActualTransaction = new AtomicBoolean();
+        TransientDataAccessResourceException conflict = new TransientDataAccessResourceException("conflict");
+
+        // When
+        Mono<String> result = TransactionalOperator.create(transactionManager).transactional(
+                TransactionSynchronizationManager.forCurrentTransaction()
+                        .doOnNext(synchronizationManager -> callerHasActualTransaction.set(synchronizationManager.isActualTransactionActive()))
+                        .then(executor.inTransaction(() -> Mono.fromCallable(() -> {
+                            if (attempts.incrementAndGet() > 1) {
+                                throw new AssertionError("the action ran again after " + conflict);
+                            }
+                            throw conflict;
+                        }))));
+
+        // Then
+        StepVerifier.create(result)
+                .expectErrorSatisfies(error -> assertThat(error).isSameAs(conflict))
+                .verify();
+        assertThat(callerHasActualTransaction).isTrue();
+        assertThat(attempts).hasValue(1);
+    }
+
+    @Test
+    void a_retry_passed_to_the_constructor_runs_the_action_again_after_a_transient_conflict_under_propagation_required_in_a_callers_supports_scope() {
+        // Given
+        StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
+        SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(transactionManager, Retry.max(3));
+        AtomicInteger attempts = new AtomicInteger();
+
+        // When
+        Mono<String> result = supports(transactionManager).transactional(executor.inTransaction(() -> Mono.fromCallable(() -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new TransientDataAccessResourceException("conflict");
+            }
+            return "done";
+        })));
+
+        // Then
+        StepVerifier.create(result)
+                .expectNext("done")
+                .verifyComplete();
+        assertThat(attempts).hasValue(2);
+    }
+
+    @Test
+    void a_retry_passed_to_the_constructor_runs_the_action_once_in_a_callers_supports_scope_on_an_executor_that_joins_it() {
+        // Given
+        StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
+        SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(supports(transactionManager), Retry.max(3));
         AtomicInteger attempts = new AtomicInteger();
         TransientDataAccessResourceException conflict = new TransientDataAccessResourceException("conflict");
 

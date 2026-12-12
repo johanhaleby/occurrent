@@ -26,11 +26,13 @@ import org.occurrent.application.service.reactor.ReactiveSynchronousEventDispatc
 import org.occurrent.application.service.reactor.ReactiveTransactionExecutor;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -93,7 +95,11 @@ class ReactiveGenericDcbApplicationServiceWriteCheckTest {
     }
 
     private static DcbEventStore unreachableEventStore() {
-        return (DcbEventStore) Proxy.newProxyInstance(DcbEventStore.class.getClassLoader(), new Class<?>[]{DcbEventStore.class}, (proxy, method, args) -> {
+        return (DcbEventStore) Proxy.newProxyInstance(DcbEventStore.class.getClassLoader(), new Class<?>[]{DcbEventStore.class, DcbSynchronousDispatchTransaction.class}, (proxy, method, args) -> {
+            // The store has no transaction to check, so the service takes it for a store that forwards the check
+            if (method.getDeclaringClass() == DcbSynchronousDispatchTransaction.class) {
+                return method.getName().equals("transactionInForce") ? Mono.just(Optional.empty()) : Mono.empty();
+            }
             throw new AssertionError("The event store is not reached, but " + method.getName() + " was called");
         });
     }

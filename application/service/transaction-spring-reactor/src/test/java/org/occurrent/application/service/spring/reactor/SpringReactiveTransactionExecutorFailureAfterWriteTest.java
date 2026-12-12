@@ -42,6 +42,7 @@ import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.DcbReadOptions;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction;
 import org.occurrent.eventstore.api.reactor.EventStore;
 import org.occurrent.eventstore.api.reactor.EventStream;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -58,6 +59,7 @@ import reactor.core.publisher.Mono;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -217,7 +219,7 @@ class SpringReactiveTransactionExecutorFailureAfterWriteTest {
     }
 
     // The module has no reactive event store to run against, so this puts the in-memory one behind the reactive APIs
-    private record ReactiveInMemoryEventStore(InMemoryEventStore delegate) implements EventStore, DcbEventStore {
+    private record ReactiveInMemoryEventStore(InMemoryEventStore delegate) implements EventStore, DcbEventStore, DcbSynchronousDispatchTransaction {
 
         @Override
         public Mono<EventStream<CloudEvent>> read(String streamId, int skip, int limit) {
@@ -271,6 +273,16 @@ class SpringReactiveTransactionExecutorFailureAfterWriteTest {
         @Override
         public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
             return Mono.fromCallable(() -> delegate.append(events, condition));
+        }
+
+        @Override
+        public Mono<Optional<Object>> transactionInForce() {
+            return Mono.just(Optional.empty());
+        }
+
+        @Override
+        public Mono<Void> requireTransactionForSynchronousDispatch(boolean openedByExecutor, Optional<Object> inForceBeforeExecutor) {
+            return Mono.empty();
         }
     }
 

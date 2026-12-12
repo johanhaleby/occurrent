@@ -114,23 +114,40 @@ other sections compile fine and behave differently, so read them first.
   A `DcbAppendCondition` with a token read with other criteria throws `IllegalArgumentException`, on every store. A
   token value saved under 0.34.0 isn't valid. **Breaks the build** if you create a token, call
   `new DcbEventStream(events, head)` or `new DcbDomainEventStream(events, head)`, or call `value()`, which a
-  `DcbEventStore` of your own usually does.
+  `DcbEventStore` of your own usually does. On MongoDB, a token read in a transaction of yours works only in that
+  transaction, and an append anywhere else throws `IllegalStateException`. A DCB read in a transaction of yours needs
+  read concern `snapshot`.
 - [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). On MongoDB, sharing a type
   with a criteria item that has tags is no longer a reason for a condition to refuse.
 - [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
   On MongoDB, `spreadTypeMarkerWrites(true)` lets appends of one type with different tags commit at the same time.
   Whatever the setting, a read or conditional append on a criteria item without tags uses eight marker documents per
   type. Don't turn it on while a 0.34.0 node uses the store.
+- [A DCB append runs no entity callbacks](#a-dcb-append-runs-no-entity-callbacks). The Spring MongoDB stores skip
+  entity callbacks and mapping event listeners when they insert events in a DCB append. A stream write still runs them.
 - [An append on MongoDB waits for majority on its position reservation](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation).
   This overrides a w:1 on that one write, which on the Spring and reactor stores now runs outside a transaction of yours
   too. On a set of a primary, a secondary and an arbiter with the secondary down, an append throws after
   `markerVersionsCommitTimeout`.
 - [The default transaction executors retry on a MongoDB error label](#the-default-transaction-executors-retry-on-a-mongodb-error-label).
-  A duplicate key from a write made outside the transaction is no longer retried.
+  A duplicate key from a write made outside the transaction is no longer retried. In a Spring scope of yours with no
+  transaction, `SpringReactiveTransactionExecutor` now retries a transaction it opened, where 0.34.0 ran it once, see
+  [In a Spring scope of yours with no transaction](#in-a-spring-scope-of-yours-with-no-transaction).
+- [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
+  `execute` throws `IllegalStateException` before it reads with `noTransaction()`, a Spring executor that opens no
+  transaction or joins yours, and a transaction without read concern `snapshot`. Compiles unchanged.
+- [A DCB event store implements DcbSynchronousDispatchTransaction for synchronous subscriptions](#a-dcb-event-store-implements-dcbsynchronousdispatchtransaction-for-synchronous-subscriptions).
+  With synchronous subscriptions, `execute` throws `IllegalStateException` before it reads over a store of your own or
+  a decorator that doesn't implement the interface. Compiles unchanged.
 - [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
   `execute` throws `IllegalStateException` and writes nothing. Compiles unchanged.
 - [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
   Compiles unchanged.
+- [A `prepareCollection` that moves a DCB collection is refused](#a-preparecollection-that-moves-a-dcb-collection-is-refused).
+  Both Spring MongoDB stores check at startup that `prepareCollection` keeps each collection on the same deployment,
+  in the same database and under the same name. Two clients can use the same collection. If the check fails, the
+  store refuses to start. A missing or damaged position counter can also prevent startup.
+  [#1669](https://github.com/johanhaleby/occurrent/issues/1669) covers overrides that moved only the events. Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 
@@ -399,10 +416,10 @@ other sections compile fine and behave differently, so read them first.
 
 - [DCB snapshots resume from marker versions](#dcb-snapshots-resume-from-marker-versions). The DCB deciders and
   a `@Snapshot` DCB view save at marker versions, and ignore a snapshot 0.34.0 saved at a position. `Snapshot` gains two
-  components. **Breaks the build** if you use a record pattern over `Snapshot`. A DCB application service with
-  synchronous subscriptions on `noTransaction()` or a Spring executor no longer runs your domain function in its
-  transaction executor's transaction outside a Spring transaction scope of yours. On the blocking service that holds only
-  for a command that asks for marker versions, as a snapshot decider's does.
+  components. **Breaks the build** if you use a record pattern over `Snapshot`. Over a MongoDB store, a DCB application
+  service with synchronous subscriptions refuses a command before it reads unless its transaction executor opens the
+  transaction, in a Spring transaction scope of yours too, see
+  [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
 - [The reactive `executeAndReturnState` emits a non-null state](#the-reactive-executeandreturnstate-emits-a-non-null-state).
   The emitted state is declared non-null. Breaks the build only for a Kotlin `Mono<State?>` written by hand.
 
@@ -2438,25 +2455,58 @@ doesn't match a condition's criteria no longer fails it, so you'll see fewer `Dc
 on a busy tag. A condition can still fail with no matching event, for example after a marker was deleted, when a
 0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had written.
 
-Through a mongos, an event that doesn't match the criteria doesn't fail it either. A transaction through a mongos can
-read each shard at another point in time, so the store doesn't query the events in the append's transaction there. It
-starts a read-only transaction of its own on a second session, at read concern `snapshot` and write concern `majority`,
-reads the markers of the criteria again in it, and queries the events in it. When that snapshot shows a marker under
-another epoch or at an earlier version than the append's transaction read, or when the store can't run that
-transaction, the condition fails with no matching event. It also fails there for the reasons it does on a replica set,
-after a marker was deleted, when a 0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had
-written.
+Through a mongos, an event of another transaction that doesn't match the criteria doesn't fail it either. When the
+append's transaction reads from the primary at read concern `snapshot` and write concern `majority`, it reads every
+shard at one point in time, and the store queries the events in that transaction. The transaction managers both Spring
+Boot starters create, and `NativeMongoTransactionExecutor`, open their transactions with those options.
+
+A transaction with other options can read each shard at another point in time, so the store starts a read-only
+transaction of its own on a second session, at read concern `snapshot` and write concern `majority`. It reads the
+markers of the criteria again in it and queries the events in it. When that transaction reads a marker under another epoch
+or at an earlier version than the append's transaction read, or when the store can't run that transaction, the
+condition fails with no matching event.
+
+Through a mongos the condition also fails for the reasons it does on a replica set, after a marker was deleted, when a
+0.34.0 node incremented a marker, or when the read saw a marker only 0.34.0 had written.
 
 The check works the same in the store's own transaction, in one that `SpringTransactionExecutor` or
 `SpringReactiveTransactionExecutor` opened and in a transaction of your own. The store doesn't change the read concern
 or the write concern of any of them. The commit of its own read-only transaction waits for majority for at most
 `markerVersionsCommitTimeout`, 5 seconds by default.
 
-The read-only transaction takes a second connection from the client's pool while the append's transaction is open. With
-`loadBalanced=true` the driver keeps every transaction on one connection until it ends, so when as many conditional appends
-as `maxPoolSize` reach the query at once, each one waits for a connection that none of the others gives back. Each check
-then fails after about `markerVersionsCommitTimeout`, and its append is refused. On a load-balanced deployment, set
-`maxPoolSize` above the number of conditional appends you run at the same time.
+With `loadBalanced=true` the driver pins a session to one connection for its transaction. The MongoDB transactions
+specification says when the driver releases that pin, under
+[When to unpin](https://github.com/mongodb/specifications/blob/master/source/transactions/transactions.md#when-to-unpin).
+These calls take a connection of their own from the client's pool, apart from the one your transaction holds:
+
+- The position reservation of a DCB append, and of a stream write that stores a position.
+- `isConfirmed`.
+- The read-only transaction of the conditional append's check, and that of a read that asks for marker versions.
+
+When as many transactions that call the store as `maxPoolSize` are open at once, each waits for a connection that none
+of the others gives back. Some of these waits end after `markerVersionsCommitTimeout`, 5 seconds by default, and others
+only after `maxWaitTime` or your `timeoutMS`, which with 0 means no limit.
+
+When the position reservation waits too long, the exception is a `MongoTimeoutException`. The Spring stores throw it
+translated the way `mongoTemplate` translates driver exceptions, and `MongoEventStore` throws it as it is.
+`isConfirmed` returns `false`.
+
+When the wait is in a read-only transaction, the conditional check refuses its append. A read that resumes after saved
+marker versions throws `DcbSnapshotInvalidException`, and any other read that asked for marker versions and waited in
+a read-only transaction of the store's own reads again without them.
+
+A transaction the store can't see, for example one on another `MongoDatabaseFactory` that shares the client, holds a
+connection as well, and the same bounds apply.
+
+On a load-balanced deployment, a store call can need a connection while your transaction still holds one. Leave headroom
+in `maxPoolSize` beyond the connections your own transactions and cursors hold. With Reactor, the driver aborts a failed
+read's transaction asynchronously, so a connection can stay checked out after its subscription has ended.
+
+The `currentPosition()` of a `DcbAppendConditionNotFulfilledException` is a position taken while the append was
+refused, for diagnostics. It has no ordering guarantee against the conflicting event or against the event store's own
+current position, so don't resume a read or subscription from it. 0.34.0 documented it as the position at the time the
+append failed. The MongoDB stores now report the last position the refused append reserved for itself, and they read
+nothing to produce it.
 
 A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
 On any deployment, a read whose events are behind its token can do this, for
@@ -2468,7 +2518,7 @@ that didn't match. On 0.34.0 a failover can cause it as well, when it loses a po
 So can a rollback of your transaction on the Spring and reactor stores, when the store's own transaction manager uses
 the same database factory as yours and its transaction is set to `REQUIRES_NEW` or `NOT_SUPPORTED`. The event then
 commits above the last reserved position. 0.35.0 reserves positions outside every transaction and waits for majority on
-the reservation, as [the next section](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
+the reservation, as [the section on the reservation](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
 
 Through a mongos, a read without `withVersions()` reads the markers and the events in separate operations, which can
 reach different shards. Outside a transaction or session of yours, the store reads the markers, the position counter
@@ -2484,8 +2534,8 @@ The store doesn't make a read in a transaction or session of yours wait, as befo
 counter and the events in that session, and so does one in a transaction that `SpringTransactionExecutor` or
 `SpringReactiveTransactionExecutor` opened. That includes a read while transaction synchronization is active, since the
 template then reads in the session bound there, or binds one. On `MongoEventStore`, a read with a session bound in
-`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers and the counter outside that
-session and only the events in it, as 0.34.0 did. No test checks whether such a read can miss the event. A read with `withVersions()`
+`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers, the counter and the events in
+that session's transaction. 0.34.0 read the markers and the counter outside that session. A read with `withVersions()`
 doesn't miss it when its stream reports `markerVersions()`, because it read the markers and the events in one snapshot
 transaction. On a replica set the read is the same as before.
 
@@ -2497,6 +2547,143 @@ held across the prune. A type has eight marker documents, `marker:type:<type>` a
 
 A `DcbEventStore` of your own needs no change, and `DcbConsistencyToken.of(criteria, version)` keeps working for it.
 A MongoDB store throws `IllegalArgumentException` for a token built that way.
+
+### Where a token works on MongoDB
+
+A MongoDB store accepts only a token that a read on the same database and event collection returned, through the same
+client. The client is the `MongoClient` on `MongoEventStore`. On `SpringMongoEventStore` and `ReactorMongoEventStore`
+it's the `MongoClient` of the session the read's commands ran in, which the database factory handed out. Either way
+it's compared as the same object.
+
+The store throws `IllegalArgumentException` for these tokens:
+
+- a token made with `DcbConsistencyToken.of(..)`
+- a token read from a store on another database or event collection
+- a token read outside a transaction of yours through another client, such as a store over a restored copy with the
+  same database and collection names
+- a token from a read on `SpringMongoEventStore` or `ReactorMongoEventStore` that couldn't start a session. The read
+  runs without one and returns its events, as in 0.34.0, but the client it read through isn't known, so read again
+  before a conditional append
+
+A second store over the same client accepts the token.
+
+The store compares the client object, not the deployment behind it. A client that's pointed at another deployment
+between the read and the append, such as on a failover to a restored copy, still accepts the token, so read again after
+such a switch. A Spring store asks its database factory for the database once when a DCB read, `exists` or `count`
+starts, once when a DCB append starts and once when a catch-up read scope opens. Every command of that read, append or scope goes to that
+database in a session, and the token holds the database's name and the session's client. When the factory answers
+another database or another client for the append than for the read, the append throws `IllegalArgumentException`
+before it writes anything, the same as a token from a store on another database.
+
+The store takes the settings from the collection that `prepareCollection` returns. It checks the deployment at
+startup and checks the database and collection names again when it prepares a DCB command. See
+[A `prepareCollection` that moves a DCB collection is refused](#a-preparecollection-that-moves-a-dcb-collection-is-refused).
+
+A token read in a transaction of yours holds what that transaction saw, including the events it appended and hasn't
+committed yet. The store accepts it only in a conditional append in that same transaction. An append with it in any of
+these cases throws `IllegalStateException` before it reserves a position, and appends nothing:
+
+- after the transaction committed or aborted, with no transaction of yours
+- in another transaction, also one on the same session
+
+The store checks this before it reserves a position and again before it writes, also when the token holds no markers.
+A token read outside any transaction of yours works in any transaction on a store over the same client.
+
+This affects code that reads in one transaction and appends in a later one, for example a read in one
+`TransactionTemplate.execute(..)` and the append in the next. Read and append in the same transaction, or read outside
+any transaction of yours.
+
+Through a mongos, a conditional append in a transaction of yours that isn't at read concern `snapshot` and write concern
+`majority` is refused when the transaction already moved a marker of its criteria with an event of its own that doesn't
+match them, and the marker comparison has to query the events. The store runs that query in a read-only transaction of
+its own, which can't see what your transaction hasn't committed, so a retry of the same transaction is refused again.
+
+To avoid that, open the transaction with `ReadConcern.SNAPSHOT` and `WriteConcern.MAJORITY`, as the starters and
+`NativeMongoTransactionExecutor` do. The store then queries the events in your transaction, which sees its own events.
+
+`SpringMongoEventStore` and `ReactorMongoEventStore` set the template you give them to
+`SessionSynchronization.ALWAYS` when they're created. A DCB append, and a DCB `read`, `exists` and `count` in a
+transaction of yours, run their commands in the session of the transaction the store checked, also when you set the
+template back to `SessionSynchronization.NEVER` afterwards. `ReactorMongoEventStore` finds that transaction when the
+append runs, not when you build the `Mono`.
+
+The stores call the driver directly, so an override of `find`, `count` or `insert` on your template won't see those
+commands. Reads still run the template's listeners and callbacks. An append skips them when it inserts events.
+See [callbacks on a DCB append](#a-dcb-append-runs-no-entity-callbacks).
+
+An append throws `IllegalStateException` after it reserves its positions if it finds no transaction on the store's
+database.
+
+In a transaction of yours, a DCB `read`, `exists` and `count` also return the events the transaction appended. Those
+events have positions above the position counter the read saw, so they're above the head the stream reports, and a
+read that pages on from that head can return them again. The explicit bounds, direction, skip and limit of
+`DcbReadOptions` still apply.
+
+On `MongoEventStore`, a read with a session bound in `ClientSessionHolder` throws `IllegalStateException` when the session
+has no transaction. So does a DCB append, before it reserves a position or writes anything. In 0.34.0 it wrote with no
+transaction, so each insert and marker increment committed alone and a refused append could leave part of itself stored.
+Start the transaction on the session before you append, or don't bind the session.
+
+A stream `write` in a bound session with no transaction runs in a transaction the store starts on that session for the
+write alone, and commits before the write returns. In 0.34.0 it inserted the events with no transaction, so a write that
+failed on a later event left the events before it stored. A `write` in a session with an active transaction joins that
+transaction.
+
+On `SpringMongoEventStore` and `ReactorMongoEventStore`, a DCB `read` throws `IllegalStateException` before it reads
+when the template's database factory reports a transaction in force, and no Spring transaction is bound to that
+factory. That's a template on a factory that `withSession` bound to a session, after you started a transaction on that
+session yourself. The store can't tell which transaction the read runs in, so it can't tell whether its token may be
+used outside that transaction. Build the store on a template whose factory isn't bound to a session, and start the
+transaction with a Spring transaction manager. On a template from `withSession`, an append reserves its positions, and
+`isConfirmed` reads, in a session the store opens itself, so aborting the transaction you started on that session
+doesn't roll the position counter back below the events the append committed. While such a transaction is in force,
+`readInPositionOrder` reads the counter in a session of its own too, so it returns the events you wrote in that
+transaction.
+
+On every MongoDB store, a DCB `read`, `exists` or `count` in a transaction of yours throws `IllegalStateException` unless
+the transaction reads from the primary with read concern `snapshot`. Through a mongos it also needs write concern
+`majority`. Read concern `snapshot` is the only one for which MongoDB promises that a transaction reads every collection
+at one point in time. With the default read concern of a transaction, `local`, the markers, the counter and the events
+could come from different points in time. Start your transactions with these options:
+
+```java
+TransactionOptions options = TransactionOptions.builder()
+        .readConcern(ReadConcern.SNAPSHOT)
+        .writeConcern(WriteConcern.MAJORITY)
+        .build();
+```
+
+Where to set them:
+
+| Transactions opened by | Set the options |
+| --- | --- |
+| `NativeMongoTransactionExecutor` | Nothing to do. It uses them by default, and fills them in where the options you pass leave them unset. |
+| A `ClientSession` of your own, bound in `ClientSessionHolder` | `session.startTransaction(options)` or `session.withTransaction(body, options)` |
+| The Spring Boot starters' transaction manager | Nothing to do. The starters create it with these options. |
+| A `MongoTransactionManager` or `ReactiveMongoTransactionManager` of your own | `new MongoTransactionManager(databaseFactory, options)`, or the same on `CommitRetryingMongoTransactionManager` and the reactive managers |
+
+In 0.34.0 the blocking starter's transaction manager used read concern `majority`, the reactive starter's used the server
+default, and `NativeMongoTransactionExecutor` used the client's defaults.
+
+## A DCB append runs no entity callbacks
+
+On `SpringMongoEventStore` and `ReactorMongoEventStore` a DCB append writes its events with the driver's `insertMany`,
+in the session of the transaction the store checked. No Spring entity callback runs on those events, such as a
+`BeforeConvertCallback`, a `BeforeSaveCallback`, an `AfterSaveCallback` or their reactive counterparts, and no mapping
+event listener, such as an `AbstractMongoEventListener`, gets a `BeforeSaveEvent` or an `AfterSaveEvent` for them. In
+0.34.0 a DCB append went through `insert` on the store's template, so the callbacks and listeners ran.
+
+The append computes the markers it increments from the types and tags of its events before it writes them. A callback
+that changed a tag or a type stored an event that matched a boundary whose marker the append never advanced, so a
+conditional append with a token read before that event passed its check. A reactive callback that completed empty
+dropped its event from the insert, and the append still advanced the markers and reported the event as stored.
+
+On a DCB read or catch-up, Spring publishes `AfterLoadEvent` before conversion and `AfterConvertEvent` afterwards
+when you have mapping events enabled. The store uses the document your `AfterConvertCallback` or
+`ReactiveAfterConvertCallback` returns, so you can keep upcasting stored events there.
+
+A stream `write` still runs the callbacks and listeners. If a callback or listener of yours enriches or checks an
+event, do that before you append, in the `CloudEvent` you pass. See [ADR 167](../architecture/decisions/0167-a-dcb-read-reports-marker-versions-as-the-first-operation-of-a-transaction-the-service-opened.md).
 
 ## An append on MongoDB waits for majority on its position reservation
 
@@ -2534,7 +2721,7 @@ committed with it. It now commits on its own, before the append writes its event
 - Two appends in transactions of yours no longer conflict on the counter, only on a marker or a partition stream they
   share. An append that loses throws a `DataIntegrityViolationException` or a `TransientDataAccessException`, and your
   transaction has to be retried. `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry it when they
-  opened it outside a Spring transaction scope of yours.
+  opened it while no transaction of yours was open.
 - In a Spring scope of yours with no transaction, a read through the store's template can bind a MongoDB session to
   that scope. A stream `write` or a DCB append in that session no longer retries a conflict, since the conflict aborted
   the session's transaction. It fails at once, as in your transaction.
@@ -2676,8 +2863,8 @@ beyond the first of each type stay in the store, and 0.34.0 doesn't use them.
 
 ## The default transaction executors retry on a MongoDB error label
 
-The default `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry a transaction they opened outside
-a Spring transaction scope of yours when it loses a conflict. In 0.34.0 that meant any `DataIntegrityViolationException`, because Spring translates MongoDB's write
+The default `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor` retry a transaction they opened while no
+transaction of yours was open when it loses a conflict. In 0.34.0 that meant any `DataIntegrityViolationException`, because Spring translates MongoDB's write
 conflict to it. That also matched a duplicate key and a validation failure, which no new transaction can get past, so
 the unit of work ran 15 times on the blocking executor and 16 on the reactive one before the error reached the caller. The 0.35.0 budget is 240 attempts, so the same
 predicate would have run it for two minutes.
@@ -2721,12 +2908,25 @@ rival's insert surfaces as a labelled conflict and is retried.
 
 ### In a Spring scope of yours with no transaction
 
-In a Spring transaction scope of yours that has no transaction, such as a `TransactionTemplate` on
-`PROPAGATION_SUPPORTS`, `SpringTransactionExecutor` no longer runs a unit of work again after it ran in your scope's
-synchronization. The conflict reaches you, as it already did with `SpringReactiveTransactionExecutor`. A MongoDB session
-that a read binds to your scope stays bound until your scope ends, so a second run would use the session the conflict
-aborted. With a retry policy that isn't a `RetryStrategy.Retry`, the executor runs the unit of work once whenever your
-scope is active. To get the retry back, retry around your scope, so the next attempt binds a new session.
+In a Spring transaction scope of yours that has no transaction, such as a `TransactionTemplate` or a
+`TransactionalOperator` on `PROPAGATION_SUPPORTS`, `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor`
+decide after each attempt whether to run the unit of work again. An attempt that ran in your scope's synchronization, as
+one on an executor on `PROPAGATION_SUPPORTS` does, or that joined a transaction, runs once and the conflict reaches you.
+A write through a template on `SessionSynchronization.ALWAYS` in your scope binds a MongoDB session with a transaction
+that stays bound until your scope ends, so a second run would use the transaction the conflict aborted. An executor that
+starts after that write joins the transaction. An attempt that starts a synchronization of its own and joins no
+transaction, as one on the default `PROPAGATION_REQUIRED` does while no MongoDB session is bound to your scope, is
+retried.
+
+`SpringTransactionExecutor` retried the attempt that ran in your scope's synchronization in 0.34.0. With a retry policy
+that isn't a `RetryStrategy.Retry`, it now runs the unit of work once whenever your scope's synchronization is active.
+To get the retry back, retry around your scope, so the next attempt binds a new session.
+
+`SpringReactiveTransactionExecutor` ran the unit of work once in your scope in 0.34.0, as soon as your
+`TransactionalOperator` had put its transaction context in the subscriber context. If you relied on that one run, for
+example to handle the conflict in your scope, it now runs the unit of work again after a transient conflict in a
+transaction the executor opened. To keep one run, open a transaction in your scope, or build the executor with a
+`Retry` that doesn't retry, such as `Retry.max(0)`.
 
 ## DCB snapshots resume from marker versions
 
@@ -2772,14 +2972,11 @@ after them. In 0.34.0 they saved the position of the last event and lost an appe
   snapshots. On a replica set the store reads them in that transaction. On a sharded cluster it reads them in a
   read-only transaction of its own, on a second session, and the decider's append still runs in the executor's
   transaction.
-- On a Spring executor that opens no transaction, outside a Spring transaction scope of yours, a Spring MongoDB store
-  on a replica set reads them in the session transaction its read binds. On a sharded cluster it reads them in a
-  transaction of its own and then binds a session transaction. The decider's append joins the bound transaction, so a
-  failing handler undoes the append.
-- In a Spring scope of yours with no transaction, on an executor that opens none, the service doesn't mark the read,
-  so with no session bound for the store's database factory yet, a decider there reads in a transaction of the
-  store's own, and its append runs in one too, which the store retries on a conflict and which doesn't
-  join your scope, so a failing handler doesn't undo it.
+- Over a MongoDB store, a service with synchronous subscriptions refuses an executor that doesn't open the transaction,
+  before it reads. See [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
+- In a Spring scope with synchronization and no transaction, with no session bound for the store's database factory, a
+  Spring MongoDB store runs a DCB read on a session of its own and binds nothing, whether the service marked the read
+  or not.
 - In a Spring scope of yours with no transaction and a session already bound there, a read that asks for marker
   versions, such as a snapshot decider's, reads in a transaction of the store's own until the store writes in that
   session, with an append for example. After that it reads in that session and gets no versions, and a read after
@@ -2825,6 +3022,105 @@ after them. In 0.34.0 they saved the position of the last event and lost an appe
   `var markerVersions, var highestFoldedPosition`.
 - A `SnapshotPolicy` of your own that reads `SnapshotDecision.newVersion()` gets 0 from a DCB decider, where 0.34.0 gave
   it the position of the append. Use `eventsSinceSnapshot()`.
+
+## Synchronous DCB subscriptions on MongoDB need a transaction the executor opens
+
+A DCB application service that dispatches to synchronous subscriptions over a MongoDB event store throws
+`IllegalStateException` before it reads, unless its transaction executor opens the transaction the command runs in. In
+0.34.0 such a service appended and then ran the handlers with whatever transaction there was, or none, so a handler
+that threw could leave the append stored. It applies to the blocking and the reactive `GenericDcbApplicationService`,
+and so to the snapshot deciders and to the Spring Boot starters' DCB services, over `MongoEventStore`,
+`SpringMongoEventStore` and `ReactorMongoEventStore`.
+
+### Who is affected
+
+You use a DCB application service with synchronous subscriptions over one of those stores, and the executor doesn't
+open the transaction. That's `noTransaction()`, the default, a Spring executor on `PROPAGATION_SUPPORTS`,
+`PROPAGATION_NOT_SUPPORTED` or `PROPAGATION_NEVER`, an executor that joins a transaction you opened, and a
+`NativeMongoTransactionExecutor` called with a `ClientSession` already bound. A Spring executor on
+`PROPAGATION_REQUIRES_NEW`, or on `PROPAGATION_REQUIRED` called outside your transactions, isn't affected when its
+transaction manager has the options below. A service without synchronous subscriptions, and a service over
+`InMemoryEventStore`, behave as before.
+
+### What changes
+
+- `execute` throws `IllegalStateException` before it reads, reserves a position or writes. The message says the
+  executor joined a transaction it didn't open, or runs in none, and names the executors that work.
+- It throws too when the transaction the executor opened isn't the one in force on the event store's database, for
+  example when the executor's transaction manager is on another database factory than the store. The store then runs
+  in no transaction, or in a transaction of yours that was in force before the executor ran, and a handler that throws
+  wouldn't roll the append back.
+- It throws when the transaction the executor opened doesn't read from the primary with read concern `snapshot`, and,
+  through a mongos, with write concern `majority`. The message quotes the option that's missing.
+- The default retry strategy retries only `DcbAppendConditionNotFulfilledException`, so it doesn't run the command
+  again.
+- On the blocking service, a refusal in a transaction of yours that the executor joins doesn't mark that transaction
+  rollback-only, so you can catch it and commit the rest of your work.
+- In a Spring scope with synchronization and no transaction, the Spring MongoDB stores no longer bind a session
+  transaction to the synchronization when they read. A DCB read, `exists` and `count` there run on a session of the
+  store's own.
+
+### What to do
+
+- Give the service an executor that opens the transaction, and call `execute` outside your own transactions. With the
+  Spring Boot starters that's the default, since their `SpringTransactionExecutor` and `SpringReactiveTransactionExecutor`
+  run on a transaction manager with read concern `snapshot` and write concern `majority`.
+- A transaction manager of your own needs those options, for example
+  `new MongoTransactionManager(databaseFactory, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build())`,
+  on the same database factory as the event store.
+- With `NativeMongoTransactionExecutor`, call it with no `ClientSession` bound in `ClientSessionHolder`.
+- If you call `execute` inside a transaction of yours, use `PROPAGATION_REQUIRES_NEW` on the executor so it opens a
+  transaction of its own, or move the call outside your transaction.
+- If you relied on a handler running after the append with no transaction, move that handler to an asynchronous
+  subscription, or drop `synchronousSubscriptions(..)` from the service.
+
+## A DCB event store implements DcbSynchronousDispatchTransaction for synchronous subscriptions
+
+A DCB application service with synchronous subscriptions throws `IllegalStateException` before it reads, unless the
+event store you gave it implements `DcbSynchronousDispatchTransaction`. The service asks that interface whether the
+transaction the command runs in can roll the append back, as the section above describes. `MongoEventStore`,
+`SpringMongoEventStore`, `ReactorMongoEventStore` and `InMemoryEventStore` implement it. It applies to the blocking and
+the reactive `GenericDcbApplicationService`, and so to the snapshot deciders and to the Spring Boot starters' DCB
+services.
+
+### Who is affected
+
+You use a DCB application service with synchronous subscriptions over a `DcbEventStore` of your own, or over a
+decorator around one of the stores above, for example one that records metrics or tracing. In 0.34.0 such a service
+dispatched over any store, so a handler that threw could leave the append stored. A service without synchronous
+subscriptions doesn't check the store.
+
+### What to do
+
+Implement the interface for your blocking store, `org.occurrent.eventstore.api.dcb.DcbSynchronousDispatchTransaction`.
+A decorator forwards both methods to the store it wraps:
+
+```java
+public class TracingDcbEventStore implements DcbEventStore, DcbSynchronousDispatchTransaction {
+    private final DcbEventStore delegate; // a MongoDB store, which implements the interface
+
+    @Override
+    public @Nullable Object transactionInForce() {
+        return ((DcbSynchronousDispatchTransaction) delegate).transactionInForce();
+    }
+
+    @Override
+    public void requireTransactionForSynchronousDispatch(boolean openedByExecutor, @Nullable Object inForceBeforeExecutor) {
+        ((DcbSynchronousDispatchTransaction) delegate).requireTransactionForSynchronousDispatch(openedByExecutor, inForceBeforeExecutor);
+    }
+
+    // the DcbEventStore methods, which trace and call the delegate
+}
+```
+
+For a reactive store, implement `org.occurrent.eventstore.api.dcb.reactor.DcbSynchronousDispatchTransaction` the same
+way. Its `transactionInForce()` returns `Mono<Optional<Object>>`, and its
+`requireTransactionForSynchronousDispatch(boolean, Optional<Object>)` returns `Mono<Void>`.
+
+A store of your own with no transactions to check returns `null` from `transactionInForce()`, or an empty `Optional`
+on the reactive interface, and accepts every call to `requireTransactionForSynchronousDispatch`, as
+`InMemoryEventStore` does. Do that only when a handler that throws can't leave the append stored, or when you accept
+that it can.
 
 ## A failure after the write doesn't run the command again
 
@@ -2872,12 +3168,11 @@ subscriptions behaves as before.
 
 - If you catch nothing around `execute` because a retry used to hide a handler's failure, handle it now. What's stored
   by then depends on your executor, its propagation and the store, so read it back before you run the command again.
-  With `noTransaction()` and no transaction of yours the events are stored. With a Spring executor over the Spring
-  MongoDB stores a write to a stream often rolled back, even on `PROPAGATION_NOT_SUPPORTED`, `PROPAGATION_SUPPORTS` or
-  `PROPAGATION_NEVER`, and there a retry that used to work is gone. When `execute` runs outside every Spring transaction
-  scope of yours, a DCB append on `PROPAGATION_NOT_SUPPORTED` rolls back as a write to a stream does, and a snapshot
-  decider's does too. In a Spring scope of yours on `PROPAGATION_SUPPORTS` or `PROPAGATION_NOT_SUPPORTED`, which opens
-  no transaction, the append of a plain `execute` rolls back too when you don't catch the failure inside that scope.
+  With `noTransaction()` and no transaction of yours the events of a stream write are stored. With a Spring executor
+  over the Spring MongoDB stores a write to a stream often rolled back, even on `PROPAGATION_NOT_SUPPORTED`,
+  `PROPAGATION_SUPPORTS` or `PROPAGATION_NEVER`, and there a retry that used to work is gone. A DCB application
+  service over a MongoDB store refuses `noTransaction()` and those three propagations before it writes, see
+  [Synchronous DCB subscriptions on MongoDB need a transaction the executor opens](#synchronous-dcb-subscriptions-on-mongodb-need-a-transaction-the-executor-opens).
   [ADR 165](../architecture/decisions/0165-a-failure-after-the-write-is-retried-only-in-a-transaction-the-attempt-opened.md) has a table of the cases I ran.
 - If your executor opens a transaction, override `isTransactional()` so the retry stays. Answer for the moment of the call,
   so `false` until the transaction is open. An executor that answers a fixed `true` counts as joining one. If it can open
@@ -3920,6 +4215,9 @@ ReactiveMongoTransactionManager transactionManager = new CommitRetryingReactiveM
 
 When your code starts a transaction and the event store joins it, the commit belongs to your transaction manager, so
 that one has to be the new manager for the retry to apply.
+
+A manager of your own also needs read concern `snapshot` for a DCB read in its transactions, see
+[where to set the options](#where-a-token-works-on-mongodb). Pass them as `transactionOptions`.
 
 An append whose commit is still unknown after two minutes fails as before, and it may or may not be saved.
 
@@ -5699,6 +5997,79 @@ and `getCloudEventType` return a type that isn't blank.
 them, so `DcbCriteria.type(" OrderPlaced")` reads only the events stored under `" OrderPlaced"`.
 
 Pass each type and excluded type exactly as the events are stored under it. A criterion that relied on the stripping, such as `DcbCriteria.type("TicketSold ")` for events stored as `TicketSold`, now reads none of them, so remove its whitespace before or with the upgrade, and old and new nodes then read the same events.
+
+## A `prepareCollection` that moves a DCB collection is refused
+
+`SpringMongoEventStore` and `ReactorMongoEventStore` check that the collection your template's `prepareCollection`
+returns and the one the database factory supplies have the same name, database and deployment. The constructor throws
+`IllegalStateException` if it can't verify that. In 0.34.0 an override could send inserts to another deployment
+while the store reserved positions on the factory's deployment.
+
+| Capabilities | Collections checked at startup | Where commands run |
+| --- | --- | --- |
+| `STREAM` | Events, plus the counter if the store writes positions or you set `requireRepairedEvents(true)` | Stream reads, inserts and startup checks use the template's collections. The factory supplies the counter for reservations. |
+| `DCB` | Events, position counter and markers | DCB commands, scoped catch-up and startup checks use the factory's collections. |
+| `STREAM` and `DCB` | Events, position counter and markers | Stream operations use the template's collections. Reservations, DCB commands, scoped catch-up and startup checks use the factory's collections. |
+
+Two clients on the same replica set can keep their events and checkpoints in place. If the hook returns a different
+collection object, the store tries a read on both collections with one session. If the clients differ or it can't
+open a session, it compares the collection UUID and storage identifier on the primary with `$listCatalog`. Both
+clients need permission to run that query. If the server doesn't support it or the check fails, apply your settings
+to the collection passed to `prepareCollection` and use the database factory to select the client.
+
+Keep the deployment fixed while the store runs. The check runs at startup and can't distinguish physical copies
+with identical catalog entries. If you cloned a deployment, point the factory at the one you want and apply
+settings to the collection passed to `prepareCollection`.
+
+The store checks the database and collection names again for a DCB read, `exists`, `count`, append, stream position
+reservation or scoped catch-up. It throws `IllegalStateException` if either changed. A different name also makes
+`isConfirmed` throw.
+
+Each DCB operation or catch-up scope calls `prepareCollection` once per collection it uses. The store copies the
+hook's read preference, read concern, write concern, codec registry and any timeout it sets onto the factory's
+collection. In a transaction the driver uses the transaction's read preference, read
+concern and write concern. The startup checks for damage and missing positions read from the primary at majority.
+The counter check reads at local first and then at majority.
+
+`currentPosition` and ordinary `readInPositionOrder` use the template. In a transaction, `readInPositionOrder` reads
+the counter in a separate session on the factory's client.
+
+A factory that answers one append a session of another client than its database makes the append throw
+`IllegalStateException`, since the MongoDB driver refuses a command whose session comes from another client than its
+collection. Such an append has already reserved its positions, and they stay unused. That makes a gap in the
+positions, which [ADR 21](../architecture/decisions/0021-dcb-write-path-query-scoped-concurrency.md) permits.
+
+### Who is affected
+
+If you use a second client for the same collections, check that the store starts and that a subscription resumes
+from its saved checkpoint. You don't need to move the data or reset checkpoints.
+
+You're also affected if the position counter in `<name>_position` of a store that writes a position is missing, isn't
+an int32 or an int64 of 0 or more, or is below the highest position of the events in `<name>`. That position is a
+number, or a string that reads as a whole number above 0. No Occurrent store writes that combination. It comes from a
+counter document that was deleted, from events that were restored or copied without their counter, and from a 0.34.0
+`prepareCollection` that moved only the event collection. That left the counter and the markers under the configured
+name in the factory's database, which 0.34.0 never supported.
+
+### What refuses
+
+The constructor of the store throws `IllegalStateException` before it appends anything. For a `prepareCollection` that
+moves a collection, that is the refusal described above. For the counter, the message names the counter and the highest
+position that is above it.
+
+The counter check reads the events and the counter on the primary at local read concern and then at majority, and
+refuses when either read fails it. It reads `<name>_position` when an event has a position, so the database user of
+the store needs `find` on that collection. It doesn't see a counter that is lowered after the store started, or a
+position a consumer recorded that no stored event holds.
+
+### What to do
+
+If the counter is damaged or your override sent events to a different collection, stop every writer and subscriber.
+Stay on 0.34.0, or restore a backup from before the damage, and open an issue at
+[github.com/johanhaleby/occurrent/issues](https://github.com/johanhaleby/occurrent/issues).
+
+Moving a store whose 0.34.0 `prepareCollection` moved only the event collection onto 0.35.0 is tracked in
+[#1669](https://github.com/johanhaleby/occurrent/issues/1669), so stay on 0.34.0 until it is documented there.
 
 ## A second push registration on a feed a parent context holds fails at startup
 

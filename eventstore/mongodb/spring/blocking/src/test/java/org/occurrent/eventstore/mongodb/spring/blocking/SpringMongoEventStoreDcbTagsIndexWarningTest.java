@@ -27,6 +27,7 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.model.Indexes;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -39,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.Tag;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTagsIndexCheck;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
@@ -252,7 +254,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
 
     @Test
     void a_dcb_only_store_warns_once_and_names_both_indexes_when_two_dcb_tags_indexes_are_unusable() {
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createTwoUnusableDcbTagsIndexes();
 
         logAppender.list.clear();
@@ -267,7 +269,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
 
     @Test
     void the_commands_printed_for_two_unusable_dcb_tags_indexes_run_on_a_real_collection_and_leave_one_index_on_dcb_tags_alone() {
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createTwoUnusableDcbTagsIndexes();
         logAppender.list.clear();
         newDcbStore();
@@ -285,7 +287,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
 
     @Test
     void a_dcb_only_store_says_nothing_after_the_commands_printed_for_two_unusable_dcb_tags_indexes_have_run() {
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createTwoUnusableDcbTagsIndexes();
         logAppender.list.clear();
         newDcbStore();
@@ -302,7 +304,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
     @Test
     void a_dcb_only_store_prints_the_unhide_and_the_drop_when_one_dcb_tags_index_is_hidden_and_another_is_not_sparse() {
         assumeTrue(serverIsAtLeast(4, 4), "hidden indexes need MongoDB 4.4");
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createHiddenAndNonSparseDcbTagsIndexes();
 
         logAppender.list.clear();
@@ -319,7 +321,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
     @Test
     void the_commands_printed_for_a_hidden_and_a_non_sparse_dcb_tags_index_run_on_a_real_collection_and_leave_one_index_on_dcb_tags_alone() {
         assumeTrue(serverIsAtLeast(4, 4), "hidden indexes need MongoDB 4.4");
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createHiddenAndNonSparseDcbTagsIndexes();
         logAppender.list.clear();
         newDcbStore();
@@ -341,7 +343,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
     @Test
     void a_dcb_only_store_says_nothing_after_the_commands_printed_for_a_hidden_and_a_non_sparse_dcb_tags_index_have_run() {
         assumeTrue(serverIsAtLeast(4, 4), "hidden indexes need MongoDB 4.4");
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         createHiddenAndNonSparseDcbTagsIndexes();
         logAppender.list.clear();
         newDcbStore();
@@ -357,7 +359,7 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
 
     @Test
     void a_dcb_only_store_says_nothing_when_the_dcb_tags_index_is_partial_on_an_and_of_dcb_tags_existing() {
-        insertPositionedStreamEvent(events());
+        insertPositionedStreamEvent(mongoClient.getDatabase(databaseName));
         Document andOfExistsDcbTags = Document.parse("{ \"$and\": [ { \"dcbTags\": { \"$exists\": true } } ] }");
         Document stored = createDcbTagsIndex(new IndexOptions().partialFilterExpression(andOfExistsDcbTags));
         System.out.println("DCB_TAGS_INDEX_AND_FORM stored=" + stored.toJson());
@@ -419,24 +421,32 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
         return mongoClient.getDatabase(databaseName).getCollection(EVENT_COLLECTION);
     }
 
-    private static void insertPositionedStreamEvent(MongoCollection<Document> events) {
-        events.insertOne(new Document("id", UUID.randomUUID().toString())
+    private static void insertPositionedStreamEvent(MongoDatabase database) {
+        database.getCollection(EVENT_COLLECTION).insertOne(new Document("id", UUID.randomUUID().toString())
                 .append("source", SOURCE.toString())
                 .append("type", "Defined")
                 .append("streamid", "stream:1")
                 .append("streamversion", 1L)
                 .append("position", 1L));
+        insertCounterOfPosition1(database);
     }
 
     // Appending through a store needs a transaction, which a standalone mongod does not have.
-    private static void insertDcbEvent(MongoCollection<Document> events) {
-        events.insertOne(new Document("id", UUID.randomUUID().toString())
+    private static void insertDcbEvent(MongoDatabase database) {
+        database.getCollection(EVENT_COLLECTION).insertOne(new Document("id", UUID.randomUUID().toString())
                 .append("source", SOURCE.toString())
                 .append("type", "Defined")
                 .append("streamid", "dcb:1")
                 .append("streamversion", 1L)
                 .append(DCB_TAGS, List.of("name:1"))
                 .append("position", 1L));
+        insertCounterOfPosition1(database);
+    }
+
+    private static void insertCounterOfPosition1(MongoDatabase database) {
+        Document counter = new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID).append(DcbMarkerModel.COUNTER_POSITION, 1L);
+        database.getCollection(DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
+                .replaceOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID), counter, new ReplaceOptions().upsert(true));
     }
 
     private void createTwoUnusableDcbTagsIndexes() {
@@ -484,15 +494,16 @@ class SpringMongoEventStoreDcbTagsIndexWarningTest {
 
     private void givenARestrictedClientOnACollectionHoldingAPositionedStreamEvent() {
         try (MongoClient root = DcbTagsIndexRestrictedMongo.rootClient(restrictedMongoContainer)) {
-            MongoCollection<Document> events = rootCollectionWithTheStoreIndexes(root);
-            insertPositionedStreamEvent(events);
+            rootCollectionWithTheStoreIndexes(root);
+            insertPositionedStreamEvent(root.getDatabase(DcbTagsIndexRestrictedMongo.DATABASE));
             restrictedClient = DcbTagsIndexRestrictedMongo.restrictedClient(restrictedMongoContainer, root, EVENT_COLLECTION);
         }
     }
 
     private void givenARestrictedClientOnACollectionHoldingOnlyDcbEvents() {
         try (MongoClient root = DcbTagsIndexRestrictedMongo.rootClient(restrictedMongoContainer)) {
-            insertDcbEvent(rootCollectionWithTheStoreIndexes(root));
+            rootCollectionWithTheStoreIndexes(root);
+            insertDcbEvent(root.getDatabase(DcbTagsIndexRestrictedMongo.DATABASE));
             restrictedClient = DcbTagsIndexRestrictedMongo.restrictedClient(restrictedMongoContainer, root, EVENT_COLLECTION);
         }
     }

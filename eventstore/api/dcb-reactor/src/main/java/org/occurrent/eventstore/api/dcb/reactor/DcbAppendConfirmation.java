@@ -35,8 +35,9 @@ public interface DcbAppendConfirmation {
      * append id} at a position from its first to its last sequence position, in a read that doesn't join a session or
      * transaction the subscriber context carries. A MongoDB store reads at read concern majority on the primary.
      * <p>
-     * Emits {@code false} when the result has no append id. The implementations in Occurrent don't emit an error. They
-     * log it at debug level and emit {@code false}.
+     * Emits {@code false} when the result has no append id. The implementations in Occurrent log a failed read at
+     * debug level and emit {@code false}, except a Spring MongoDB store whose {@code prepareCollection} moves the
+     * event collection to another namespace, which emits an {@code IllegalStateException}.
      *
      * @param appendResult the result of the append to confirm
      * @return whether the append is confirmed

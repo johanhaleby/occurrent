@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.spring.reactor;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.reactivestreams.client.MongoClient;
@@ -25,7 +28,6 @@ import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonDocument;
 import org.bson.BsonString;
-import org.bson.BsonValue;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -86,6 +88,7 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
     private static final String ENROLLED = "StudentEnrolledInCourse";
     private static final String CONCERT_K1 = "concert:k1";
     private static final DcbCriteria TICKETS_OF_K1 = DcbCriteria.type(TICKET_SOLD).tags(tag(CONCERT_K1));
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
 
     @Container
     private static final MongoDBContainer mongos =
@@ -121,7 +124,7 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
                 .addCommandListener(commandRecorder)
                 .build());
         databaseFactory = new SimpleReactiveMongoDatabaseFactory(transactionalClient, database);
-        transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, SNAPSHOT_AND_MAJORITY);
         transactionalStore = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -220,13 +223,12 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
-                .as("the snapshot transaction of the read runs in a session of its own")
-                .isNotEmpty()
-                .doesNotContain(sessionOfTheTransaction);
+                .as("the snapshot transaction of the read runs in a session of its own, beside the caller's transaction that runs at snapshot too")
+                .anySatisfy(lsid -> assertThat(lsid).isNotEqualTo(sessionOfTheTransaction));
     }
 
     @Test
-    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_and_rolls_back_an_append_in_the_scope() {
+    void reports_marker_versions_for_a_read_that_confirms_an_append_before_saving_in_a_scope_without_a_transaction_binds_nothing_and_keeps_an_append_in_the_scope_when_the_scope_throws() {
         append("before");
         AtomicReference<DcbEventStream> read = new AtomicReference<>();
         AtomicBoolean sessionBoundAfterRead = new AtomicBoolean();
@@ -239,30 +241,9 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
                 .then(Mono.error(new IllegalStateException("scope fails after the append")))).block());
 
         assertThat(failure).hasMessage("scope fails after the append");
-        assertThat(read.get().markerVersions()).isPresent();
-        assertThat(sessionBoundAfterRead).as("the read binds a session to the scope").isTrue();
-        assertThat(transactionalStore.read(TICKETS_OF_K1).block().events()).as("the append joined the session transaction the read bound, which rolled back").extracting(CloudEvent::getId).containsExactly("before");
-    }
-
-    @Test
-    void reads_the_versions_for_a_read_that_confirms_an_append_before_saving_in_a_transaction_beside_the_one_it_binds() {
-        append("before");
-
-        recordingCommands.set(true);
-        catchThrowable(() -> inScopeWithoutTransaction(transactionalStore.read(TICKETS_OF_K1, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving())
-                .then(transactionalStore.append(List.of(taggedEventWithId("own", TICKET_SOLD, CONCERT_K1))))
-                .then(Mono.error(new IllegalStateException("scope fails after the append")))).block());
-        recordingCommands.set(false);
-
-        // The driver pools server sessions, so the bound session can reuse the lsid of the read's closed one
-        List<BsonValue> boundTransaction = commands.stream().filter(command -> command.containsKey("abortTransaction"))
-                .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))).findFirst().orElseThrow();
-        assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
-                        && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
-                .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))))
-                .as("the read runs in a snapshot transaction beside the one it binds")
-                .isNotEmpty()
-                .doesNotContain(boundTransaction);
+        assertThat(read.get().markerVersions()).as("a mongos reads the versions in a snapshot transaction of the store's own").isPresent();
+        assertThat(sessionBoundAfterRead).as("a session bound to the scope by the read").isFalse();
+        assertThat(transactionalStore.read(TICKETS_OF_K1).block().events()).as("the append ran in the store's own transaction, which the failing scope doesn't undo").extracting(CloudEvent::getId).containsExactly("before", "own");
     }
 
     @Test
@@ -277,6 +258,27 @@ class ReactorMongoEventStoreDcbShardedClusterTest {
         assertThat(failure).as("the store refuses no read after saved versions that is the first operation of the transaction").isNull();
         assertThat(read.get().events()).as("a mongos resumes after the saved versions in a snapshot transaction of the store's own").extracting(CloudEvent::getId).containsExactly("later");
         assertThat(read.get().markerVersions()).isPresent();
+    }
+
+    @Test
+    void refuses_a_read_in_a_callers_transaction_with_the_default_transaction_options_through_a_mongos_and_stores_nothing() {
+        AtomicReference<Throwable> read = new AtomicReference<>();
+        AtomicReference<Throwable> exists = new AtomicReference<>();
+        AtomicReference<Throwable> count = new AtomicReference<>();
+
+        TransactionalOperator.create(new ReactiveMongoTransactionManager(databaseFactory)).execute(status -> {
+            status.setRollbackOnly();
+            return transactionalStore.read(TICKETS_OF_K1).doOnError(read::set).onErrorResume(e -> Mono.empty())
+                    .then(transactionalStore.exists(TICKETS_OF_K1, DcbReadOptions.fromBeginning()).doOnError(exists::set).onErrorResume(e -> Mono.empty()))
+                    .then(transactionalStore.count(TICKETS_OF_K1, DcbReadOptions.fromBeginning()).doOnError(count::set).onErrorResume(e -> Mono.empty()))
+                    .then();
+        }).then().block();
+
+        assertThat(read.get()).as("A read through a mongos in a transaction without read concern snapshot reads each shard at its own point in time")
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(exists.get()).as("exists reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(count.get()).as("count reads in the same transaction as read does").isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot");
+        assertThat(transactionalStore.read(DcbCriteria.all()).block().events()).as("The refused reads stored nothing").isEmpty();
     }
 
     private void append(String id) {

@@ -62,12 +62,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
 
 /**
  * Without a transaction the write has committed by the time a synchronous handler runs, so a retried conflict it throws
  * must reach the caller as it is, over a real MongoDB event store. Running the command again would decide and write it
- * a second time. The subclasses supply the store.
+ * a second time. On a DCB boundary the service refuses such a command before it decides. The subclasses supply the store.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -125,20 +126,24 @@ abstract class MongoBackedFailureAfterWriteTest {
     }
 
     @Test
-    void a_retried_conflict_thrown_by_a_handler_after_the_append_reaches_the_caller_without_running_the_command_again_on_a_dcb_boundary() {
+    void a_command_with_synchronous_subscriptions_and_no_transaction_is_refused_before_it_decides_on_a_dcb_boundary() {
         DcbEventStore eventStore = eventStore();
         DcbAppendConditionNotFulfilledException conflict = new DcbAppendConditionNotFulfilledException(DcbAppendCondition.failIfEventsMatch(CRITERIA), 1);
+        FailingOnceDispatcher dispatcher = new FailingOnceDispatcher(conflict);
         var applicationService = GenericDcbApplicationService.builder(eventStore, cloudEventConverter)
                 .tagGenerator(event -> Set.of(TAG))
-                .synchronousSubscriptions(new FailingOnceDispatcher(conflict))
+                .synchronousSubscriptions(dispatcher)
                 .transactionExecutor(TransactionExecutor.noTransaction())
                 .build();
 
         Throwable thrown = catchThrowable(() -> applicationService.execute(CRITERIA, this::decide));
 
-        assertThat(decisions.get()).as("domain function runs").isEqualTo(1);
-        assertThat(thrown).as("exception reaching the caller").isSameAs(conflict);
-        assertThat(eventStore.read(CRITERIA).events().stream().map(CloudEvent::getId).toList()).as("events in the boundary").isEqualTo(decidedEventIds);
+        assertAll(
+                () -> assertThat(thrown).as("exception reaching the caller").isExactlyInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs its transaction executor to open the transaction the append runs in"),
+                () -> assertThat(decisions.get()).as("domain function runs").isZero(),
+                () -> assertThat(eventStore.read(CRITERIA).events()).as("events in the boundary").isEmpty(),
+                () -> assertThat(dispatcher.dispatches).as("dispatches to the handler").isZero());
     }
 
     private List<DomainEvent> decide(List<DomainEvent> events) {
@@ -156,6 +161,7 @@ abstract class MongoBackedFailureAfterWriteTest {
         }
 
         private @Nullable RuntimeException failure;
+        private int dispatches;
 
         FailingOnceDispatcher(RuntimeException failure) {
             this.failure = failure;
@@ -163,6 +169,7 @@ abstract class MongoBackedFailureAfterWriteTest {
 
         @Override
         public void dispatch(List<CloudEvent> writtenCloudEvents, boolean transactional) {
+            dispatches++;
             RuntimeException toThrow = failure;
             failure = null;
             if (toThrow != null) {

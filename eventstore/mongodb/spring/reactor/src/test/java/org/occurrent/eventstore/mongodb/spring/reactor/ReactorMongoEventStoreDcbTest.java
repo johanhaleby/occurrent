@@ -16,9 +16,15 @@
 
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
+import com.mongodb.ClientSessionOptions;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
+import com.mongodb.reactivestreams.client.MongoDatabase;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
@@ -35,6 +41,7 @@ import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.mongodb.ReactiveMongoDatabaseFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
@@ -78,6 +85,7 @@ import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactorMongoEventStoreDcbTest {
 
+    private static final TransactionOptions SNAPSHOT_AND_MAJORITY = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final URI SOURCE = URI.create("urn:test");
 
     @Container
@@ -98,8 +106,14 @@ class ReactorMongoEventStoreDcbTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".dcbreactor");
         mongoClient = MongoClients.create(connectionString);
         databaseName = requireNonNull(connectionString.getDatabase());
-        mongoTemplate = new ReactiveMongoTemplate(mongoClient, databaseName);
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())));
+        // The template starts the transaction of a read that is the first command of a transaction, with these options
+        mongoTemplate = new ReactiveMongoTemplate(new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
+            @Override
+            public Mono<ClientSession> getSession(ClientSessionOptions options) {
+                return super.getSession(ClientSessionOptions.builder(options).defaultTransactionOptions(SNAPSHOT_AND_MAJORITY).build());
+            }
+        });
+        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())), SNAPSHOT_AND_MAJORITY);
         eventStore = storeWith(STREAM, DCB);
     }
 
@@ -453,17 +467,9 @@ class ReactorMongoEventStoreDcbTest {
      * counts how many inserts it was asked for.
      */
     private ReactorMongoEventStore storeThatFailsFirstInsert(AtomicInteger inserts) {
-        // Reuse the client and database this test class already connected to, so the failing template and the
+        // Reuse the client and database this test class already connected to, so the failing database and the
         // caller-owned transaction genuinely share one database.
-        ReactiveMongoTemplate failingTemplate = new ReactiveMongoTemplate(mongoClient, databaseName) {
-            @Override
-            public <T> Flux<T> insert(java.util.Collection<? extends T> batchToSave, String collectionName) {
-                if ("events".equals(collectionName) && inserts.incrementAndGet() == 1) {
-                    return Flux.error(new DuplicateKeyException("Simulated partition stream-version collision"));
-                }
-                return super.insert(batchToSave, collectionName);
-            }
-        };
+        ReactiveMongoTemplate failingTemplate = new ReactiveMongoTemplate(failingFirstInsert(inserts));
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -471,6 +477,21 @@ class ReactorMongoEventStoreDcbTest {
                 .eventStoreCapabilities(STREAM, DCB)
                 .build();
         return new ReactorMongoEventStore(failingTemplate, config);
+    }
+
+    // The append inserts its events with the driver on the database the factory hands out, so the database fails the same way
+    private ReactiveMongoDatabaseFactory failingFirstInsert(AtomicInteger inserts) {
+        return new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName) {
+            @Override
+            public Mono<MongoDatabase> getMongoDatabase() {
+                return super.getMongoDatabase().map(database -> EventInsertsIntercepted.over(database, insert -> {
+                    if (inserts.incrementAndGet() == 1) {
+                        return Mono.error(new DuplicateKeyException("Simulated partition stream-version collision"));
+                    }
+                    return insert.get();
+                }));
+            }
+        };
     }
 
     private static CloudEvent event(String type) {

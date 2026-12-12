@@ -17,6 +17,9 @@
 package org.occurrent.application.service.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -211,6 +214,38 @@ class NativeMongoTransactionExecutorTest {
     }
 
     @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_with_its_default_options_returns_the_stored_events() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:default-options"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "default-options")));
+
+        List<String> types = new NativeMongoTransactionExecutor(mongoClient).inTransaction(() -> eventStore.read(criteria).events().stream().map(CloudEvent::getType).toList());
+
+        assertThat(types).containsExactly("NameDefined");
+    }
+
+    @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_still_has_read_concern_snapshot_when_only_the_write_concern_is_supplied() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:write-concern-only"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "write-concern-only")));
+        TransactionOptions writeConcernOnly = TransactionOptions.builder().writeConcern(WriteConcern.MAJORITY).build();
+
+        List<String> types = new NativeMongoTransactionExecutor(mongoClient, writeConcernOnly).inTransaction(() -> eventStore.read(criteria).events().stream().map(CloudEvent::getType).toList());
+
+        assertThat(types).containsExactly("NameDefined");
+    }
+
+    @Test
+    void a_dcb_read_in_a_transaction_the_executor_opened_with_read_concern_local_is_refused() {
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:read-concern-local"));
+        dcbApplicationService(new SynchronousSubscriptionModel()).execute(criteria, DcbExecuteOptions.empty(), __ -> List.of(new NameDefined(UUID.randomUUID().toString(), "read-concern-local")));
+        TransactionOptions local = TransactionOptions.builder().readConcern(ReadConcern.LOCAL).build();
+
+        Throwable failure = catchThrowable(() -> new NativeMongoTransactionExecutor(mongoClient, local).inTransaction(() -> eventStore.read(criteria)));
+
+        assertThat(failure).isExactlyInstanceOf(IllegalStateException.class).hasMessageContaining("read concern snapshot").hasMessageContaining("local");
+    }
+
+    @Test
     void throwing_synchronous_handler_rolls_back_the_dcb_append() {
         SynchronousSubscriptionModel subscriptions = new SynchronousSubscriptionModel();
         subscriptions.subscribe("side-effect", null, StartAt.now(), cloudEvent -> {
@@ -369,14 +404,15 @@ class NativeMongoTransactionExecutorTest {
     }
 
     @Test
-    void a_retried_conflict_thrown_by_a_handler_after_the_append_reaches_the_caller_without_running_the_command_again_in_a_session_the_caller_owns_on_a_dcb_boundary() {
+    void a_command_with_synchronous_subscriptions_in_a_session_the_caller_owns_is_refused_before_it_decides_on_a_dcb_boundary() {
         Tag tag = Tag.parse("name:caller-owned");
         DcbCriteria criteria = DcbCriteria.tags(tag);
         DcbAppendConditionNotFulfilledException conflict = new DcbAppendConditionNotFulfilledException(DcbAppendCondition.failIfEventsMatch(criteria), 1);
+        FailingOnceDispatcher dispatcher = new FailingOnceDispatcher(conflict);
         DcbApplicationService<NameDefined> applicationService = GenericDcbApplicationService.<NameDefined>builder(eventStore, converter)
                 .tagGenerator(event -> Set.of(tag))
                 .transactionExecutor(transactionExecutor)
-                .synchronousSubscriptions(new FailingOnceDispatcher(conflict))
+                .synchronousSubscriptions(dispatcher)
                 .build();
         AtomicInteger decisions = new AtomicInteger();
 
@@ -385,9 +421,11 @@ class NativeMongoTransactionExecutorTest {
             return List.of(new NameDefined(UUID.randomUUID().toString(), "caller-owned"));
         }));
 
-        assertThat(thrown).as("[exception reaching the caller]").isSameAs(conflict);
-        assertThat(decisions.get()).as("[domain function runs]").isEqualTo(1);
-        assertThat(eventStore.read(criteria).events()).as("[events in the boundary once the caller committed]").hasSize(1);
+        assertThat(thrown).as("[exception reaching the caller]").isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("needs its transaction executor to open the transaction the append runs in");
+        assertThat(decisions.get()).as("[domain function runs]").isZero();
+        assertThat(eventStore.read(criteria).events()).as("[events in the boundary once the caller committed]").isEmpty();
+        assertThat(dispatcher.failed).as("[handler ran]").isFalse();
     }
 
     @Test
@@ -428,7 +466,7 @@ class NativeMongoTransactionExecutorTest {
         try (ClientSession session = mongoClient.startSession()) {
             ClientSessionHolder.set(session);
             try {
-                session.startTransaction();
+                session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
                 Throwable thrown = catchThrowable(command::run);
                 session.commitTransaction();
                 return thrown;

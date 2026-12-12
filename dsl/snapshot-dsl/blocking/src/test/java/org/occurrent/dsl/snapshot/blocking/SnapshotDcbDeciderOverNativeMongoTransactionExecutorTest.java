@@ -65,6 +65,7 @@ import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
@@ -139,33 +140,40 @@ class SnapshotDcbDeciderOverNativeMongoTransactionExecutorTest {
     }
 
     @Test
-    void reads_and_decides_inside_the_executor_when_called_inside_it() {
+    void is_refused_before_it_reads_when_called_inside_the_executor_since_the_executor_joins_its_own_outer_transaction() {
         appendSeed();
 
-        transactionExecutor.inTransaction(() -> service.execute(new Add("second"), decider));
+        Throwable thrown = catchThrowable(() -> transactionExecutor.inTransaction(() -> service.execute(new Add("second"), decider)));
 
         assertAll(
-                () -> assertThat(executorDepthsAtDecision).as("executor calls the decision ran in").containsExactly(2),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(2)
+                () -> assertThat(thrown).as("what the outer call threw, since the inner executor joined a transaction it didn't open").isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs its transaction executor to open the transaction the append runs in"),
+                () -> assertThat(executorDepthsAtDecision).as("executor calls the decision ran in, none since it never ran").isEmpty(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot saved").isEmpty()
         );
     }
 
     @Test
-    void reads_and_decides_inside_the_executor_in_a_session_the_caller_bound() {
+    void is_refused_before_it_decides_in_a_session_the_caller_bound_without_a_transaction() {
         appendSeed();
 
+        Throwable thrown;
         try (ClientSession session = mongoClient.startSession()) {
             ClientSessionHolder.set(session);
             try {
-                service.execute(new Add("second"), decider);
+                thrown = catchThrowable(() -> service.execute(new Add("second"), decider));
             } finally {
                 ClientSessionHolder.remove();
             }
         }
 
         assertAll(
-                () -> assertThat(executorDepthsAtDecision).as("executor calls the decision ran in").containsExactly(1),
-                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(2)
+                () -> assertThat(thrown).as("what execute threw, since the bound session has no transaction to read in").isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("needs the session to have an active transaction"),
+                () -> assertThat(executorDepthsAtDecision).as("executor calls the decision ran in, none since it never ran").isEmpty(),
+                () -> assertThat(eventStore.read(criteria()).events()).as("events stored").hasSize(1),
+                () -> assertThat(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria()))).as("the snapshot saved").isEmpty()
         );
     }
 

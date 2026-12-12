@@ -199,8 +199,9 @@ public class SpringTransactionExecutor implements TransactionExecutor {
      * The conflict retry doesn't run when a transaction is open on entry, or after an attempt that Spring's
      * {@link DefaultTransactionStatus} reports as joining a transaction without a savepoint of its own, or that ran in a
      * transaction synchronization the caller started, such as a caller's scope on {@code PROPAGATION_SUPPORTS}.
-     * A MongoDB session that a read binds to that synchronization stays bound until the caller's scope ends, so running
-     * the action again would run it in the session the conflict aborted. An attempt that starts a synchronization of its
+     * A command a store runs in that synchronization, such as a write through a template on
+     * {@code SessionSynchronization.ALWAYS}, joins a session transaction Spring binds to it until the caller's scope ends,
+     * so running the action again would run it in the transaction the conflict aborted. An attempt that starts a synchronization of its
      * own and joins no transaction is retried. A retry policy that isn't a {@link RetryStrategy.Retry} can't be told to
      * stop, so with one the action runs once when a synchronization is active on entry.
      */
@@ -214,8 +215,9 @@ public class SpringTransactionExecutor implements TransactionExecutor {
             markCallersSynchronization();
             return transactionTemplate.execute(status -> action.apply(scopeOf(status)));
         }
-        // A session a read binds to a caller's synchronization stays bound until the caller's scope ends, and a joined
-        // transaction is started again only by whoever opened it, so an attempt that ran in either isn't run again
+        // A session transaction a store command binds to a caller's synchronization stays bound until the caller's scope
+        // ends, and a joined transaction is started again only by whoever opened it, so an attempt that ran in either isn't
+        // run again
         AtomicBoolean inCallersScope = new AtomicBoolean();
         Function<TransactionStatus, T> attempt = status -> {
             ExecutorScope scope = scopeOf(status);

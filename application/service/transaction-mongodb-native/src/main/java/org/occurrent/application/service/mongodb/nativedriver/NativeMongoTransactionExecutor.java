@@ -16,7 +16,9 @@
 
 package org.occurrent.application.service.mongodb.nativedriver;
 
+import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import org.jspecify.annotations.NullMarked;
@@ -46,21 +48,26 @@ import java.util.function.Supplier;
 @NullMarked
 public class NativeMongoTransactionExecutor implements TransactionExecutor {
 
+    private static final TransactionOptions DCB_TRANSACTION_OPTIONS = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
+
     private final MongoClient mongoClient;
     private final TransactionOptions transactionOptions;
 
     /**
-     * Create an executor using default {@link TransactionOptions}.
+     * Create an executor whose transactions use {@code ReadConcern.SNAPSHOT} and {@code WriteConcern.MAJORITY}, which a
+     * DCB read in the transaction requires.
      *
      * @param mongoClient The {@link MongoClient} used to open sessions. The same client must back the
      *                    {@code MongoEventStore} whose writes should join the transaction.
      */
     public NativeMongoTransactionExecutor(MongoClient mongoClient) {
-        this(mongoClient, TransactionOptions.builder().build());
+        this(mongoClient, DCB_TRANSACTION_OPTIONS);
     }
 
     /**
-     * Create an executor using the supplied {@link TransactionOptions}.
+     * Create an executor using the supplied {@link TransactionOptions}. A read concern or write concern they leave unset is
+     * {@code ReadConcern.SNAPSHOT} or {@code WriteConcern.MAJORITY}. A DCB read in a transaction with another read concern
+     * throws {@link IllegalStateException}, and so does one through a mongos with another write concern.
      *
      * @param mongoClient        The {@link MongoClient} used to open sessions. The same client must back the
      *                           {@code MongoEventStore} whose writes should join the transaction.
@@ -68,7 +75,7 @@ public class NativeMongoTransactionExecutor implements TransactionExecutor {
      */
     public NativeMongoTransactionExecutor(MongoClient mongoClient, TransactionOptions transactionOptions) {
         this.mongoClient = Objects.requireNonNull(mongoClient, "mongoClient cannot be null");
-        this.transactionOptions = Objects.requireNonNull(transactionOptions, "transactionOptions cannot be null");
+        this.transactionOptions = TransactionOptions.merge(Objects.requireNonNull(transactionOptions, "transactionOptions cannot be null"), DCB_TRANSACTION_OPTIONS);
     }
 
     @Override

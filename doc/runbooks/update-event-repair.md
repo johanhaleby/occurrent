@@ -216,11 +216,18 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
 `requireRepairedEvents` off rather than guess.
 
-**A missing or unreadable position counter keeps `requireRepairedEvents` refusing.** Every store reads a missing
-counter document as zero, so DCB reads and reads in position order return nothing and the next append reserves a
-position an event already holds. An event collection renamed without its `_position` collection is in that state.
-Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
-the store refusing too.
+**A missing or unreadable position counter, or one below the highest position, keeps the store refusing.**
+`SpringMongoEventStore` and `ReactorMongoEventStore` refuse it by default once an event has a numeric position, or a
+position stored as a string that reads as a whole number above 0, and every store refuses it under
+`requireRepairedEvents`. Every store reads a missing counter document as zero, so DCB reads and reads in position order
+return nothing and the next append reserves a position an event already holds. An event collection renamed without
+its `_position` collection is in that state. Every writer stores the counter as an int32 or an int64 at or above zero,
+and a counter that is anything else keeps the store refusing too.
+
+The default check runs when the store starts. It reads the highest numeric position, the highest position stored as a
+string that reads as a whole number, and the counter, on the primary at local read concern and then at majority. It
+doesn't see a counter that is lowered after the store started, or a position a consumer recorded that no stored event
+holds.
 
 No command in this runbook puts the counter below any value the stores have read from it. A DCB read returns the
 counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
