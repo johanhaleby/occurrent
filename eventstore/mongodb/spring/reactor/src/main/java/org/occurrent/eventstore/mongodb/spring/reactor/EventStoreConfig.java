@@ -352,8 +352,9 @@ public class EventStoreConfig {
          * produced such events in 0.33.0 or earlier, by storing a position as a string or by dropping a DCB event's
          * {@code dcbTags} index, its position, or both, and a position set by hand can produce one too. A non DCB event
          * with no position field at all is what {@code requireBackfilledPosition} checks instead. Off by default, and
-         * then a store that writes position logs a warning about a string position and says nothing about the rest.
-         * Turn it on to keep the application down while such an event is left.
+         * then a store that writes position logs a warning about a string position and says nothing about the other
+         * events. Once an event has a position, a store that writes position refuses the counter cases above whether
+         * or not this is on. Turn it on to keep the application down while such an event is left.
          *
          * <p>An event the repair described in {@code doc/runbooks/update-event-repair.md} cannot fix, such as a DCB
          * event whose position is gone, can keep the store from starting until you fix it by hand, as step 5 of that

@@ -148,7 +148,8 @@ class ReactorMongoEventStoreStartupCollectionOfAnotherDeploymentTest {
         assertThatThrownBy(() -> new ReactorMongoEventStore(templateAnsweringTheOtherDeployment(), config(false, true)))
                 .as("Construction over a counter at 2 and events up to position 5, when the template answers clean collections of another deployment")
                 .isExactlyInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("configured to require repaired events");
+                .hasMessageContaining("The position counter in '" + DcbMarkerModel.positionCollectionName(EVENTS) + "' is 2 (Long)")
+                .hasMessageContaining("the highest position in '" + EVENTS + "' is 5 (Long)");
     }
 
     @Test

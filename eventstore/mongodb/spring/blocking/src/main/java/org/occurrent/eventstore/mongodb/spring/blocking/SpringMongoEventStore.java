@@ -244,11 +244,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
         if (writesPosition() || config.requireRepairedEvents) {
-            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
+            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, mongoTemplate, startup, config.requireRepairedEvents);
+            // After the indexes exist, since a store that writes position hints the lookup on the position index
+            failOnWrongCounter(startup, config.requireRepairedEvents);
         }
         if (writesPosition()) {
-            // After the indexes exist, since the lookup is hinted on the position index
-            failOnPositionedEventsWithoutCounter(startup);
             checkForUnpositionedEvents(eventStoreCollectionName, mongoTemplate, startup, config.requireBackfilledPosition);
         }
     }
@@ -2073,17 +2073,15 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * Warns, or fails when {@code requireRepairedEvents} is set, when the collection holds events whose position or
      * tag index is wrong. The warning looks for a string position only, what {@code updateEvent} wrote before 0.34.0,
      * which reads no index keys on a store that was never damaged. {@code requireRepairedEvents} refuses every event
-     * whose position is not a positive integer, every event whose tag fields are not what an append writes, a counter
-     * no writer would store and a position above the counter, a missing one counting as zero, at the cost of a
-     * collection scan.
+     * whose position is not a positive integer and every event whose tag fields are not what an append writes, at the
+     * cost of a collection scan. {@link #failOnWrongCounter(Function, boolean)} checks the counter.
      */
-    private void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
+    private void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, MongoTemplate mongoTemplate, Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        boolean hasDamagedEvents = hasAny(startup.apply(eventStoreCollectionName), damaged);
-        if (!hasDamagedEvents && !(requireRepairedEvents && wrongCounter(eventStoreCollectionName, positionCollectionName, startup))) {
+        if (!hasAny(startup.apply(eventStoreCollectionName), damaged)) {
             return;
         }
         if (requireRepairedEvents) {
@@ -2093,63 +2091,52 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     }
 
     /**
-     * Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-     * position above it. {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
+     * Refuses to start when the position counter is missing, holds a value no writer stores, or is below the highest
+     * position, as {@link UpdateEventDamage#counterRefusal(String, String, Document, Document)} decides. The check
+     * reads the highest position h and then the counter c, and the counter read sees a state at least as recent as
+     * the event read, so the store starts only when c is at least h. With no positioned event no counter is needed,
+     * so only {@code requireRepairedEvents} reads the counter then, to refuse a value no writer stores.
+     * <p>
+     * Both reads go to the primary with majority read concern, see {@link #startupCollections(MongoTemplate, boolean)}.
+     * {@link UpdateEventDamage#counterMissing(String, String)} says what that guarantees and what it doesn't. A store
+     * that writes position hints the event read on the position index, so it walks that index from its highest key
+     * instead of scanning the collection.
      */
-    private boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, Function<String, MongoCollection<Document>> startup) {
+    private void failOnWrongCounter(Function<String, MongoCollection<Document>> startup, boolean requireRepairedEvents) {
         Document highestPositioned;
-        Document counter;
+        Document counter = null;
         try {
-            highestPositioned = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
+            FindIterable<Document> highest = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
                     .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                     .limit(1)
-                    .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
-                    .first();
-            counter = startup.apply(positionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        } catch (RuntimeException e) {
-            throw translated(e);
-        }
-        return UpdateEventDamage.wrongCounter(highestPositioned, counter);
-    }
-
-    /**
-     * Refuses to start when the event collection holds an event with a numeric position and the counter collection has
-     * no counter document. {@link UpdateEventDamage#counterMissing(String, String)} says why no writer produces that layout
-     * and what goes wrong when such a store starts. It's one lookup on the position index and one on the counter,
-     * which is why it runs by default while {@code requireRepairedEvents} keeps the full counter check opt-in.
-     */
-    private void failOnPositionedEventsWithoutCounter(Function<String, MongoCollection<Document>> startup) {
-        Document positioned;
-        Document counter;
-        try {
-            positioned = startup.apply(eventStoreCollectionName).find(UpdateEventDamage.positionIsANumber())
-                    .hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION))
-                    .limit(1)
-                    .projection(Projections.include(ID))
-                    .first();
-            if (positioned == null) {
-                return;
+                    .projection(Projections.include(OccurrentCloudEventExtension.POSITION));
+            highestPositioned = (writesPosition() ? highest.hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION)) : highest).first();
+            if (highestPositioned != null || requireRepairedEvents) {
+                counter = startup.apply(dcbPositionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
             }
-            counter = startup.apply(dcbPositionCollectionName).find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID))
-                    .projection(Projections.include(ID))
-                    .first();
         } catch (RuntimeException e) {
             throw translated(e);
         }
-        if (counter == null) {
-            throw UpdateEventDamage.counterMissing(eventStoreCollectionName, dcbPositionCollectionName);
+        IllegalStateException refusal = UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName, highestPositioned, counter);
+        if (refusal != null) {
+            throw refusal;
         }
     }
 
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
     // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
-    // without DCB reads through the template, as its stream commands do.
+    // without DCB reads through the template, as its stream commands do. Every startup read then goes to the primary with
+    // majority read concern, whatever the hook or the template sets, so while one primary answers them a read sees a
+    // state at least as recent as the reads before it, which failOnWrongCounter needs.
     private Function<String, MongoCollection<Document>> startupCollections(MongoTemplate mongoTemplate, boolean dcbEnabled) {
-        if (!dcbEnabled) {
-            return name -> mongoTemplate.execute(name, collection -> collection);
+        Function<String, MongoCollection<Document>> collections;
+        if (dcbEnabled) {
+            OneDatabase own = new OneDatabase(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), null);
+            collections = own::collection;
+        } else {
+            collections = name -> mongoTemplate.execute(name, collection -> collection);
         }
-        OneDatabase own = new OneDatabase(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase(), null);
-        return own::collection;
+        return collections.andThen(collection -> collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY));
     }
 
     private boolean hasAny(MongoCollection<Document> collection, Bson filter) {

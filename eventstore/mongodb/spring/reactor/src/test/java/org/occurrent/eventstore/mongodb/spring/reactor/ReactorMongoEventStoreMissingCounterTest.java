@@ -21,6 +21,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -41,6 +43,8 @@ import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
+import org.occurrent.testsupport.mongodb.RecordingCommandListener;
+import org.occurrent.testsupport.mongodb.RecordingCommandListener.Command;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.ReactiveMongoDatabaseFactory;
@@ -68,9 +72,10 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * A store refuses to start when its event collection holds events with a position and {@code <name>_position} has no
- * counter. It starts over an empty collection, over positioned events with their counter and over events without a
- * position.
+ * A store that writes position refuses to start when its event collection holds events with a position and
+ * {@code <name>_position} has no counter, or a counter below the highest position. It starts over an empty collection,
+ * over positioned events with a counter at or above them and over events without a position. Its startup reads go to
+ * the primary at majority read concern.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -220,6 +225,118 @@ class ReactorMongoEventStoreMissingCounterTest {
         assertThat(documentsOf(EVENTS_MARKERS)).as("Marker documents in %s", EVENTS_MARKERS).isNotEmpty();
     }
 
+    @Test
+    void a_dcb_store_refuses_to_start_when_the_counter_is_below_the_highest_position() {
+        leaveThreeDcbEventsWithPositions();
+        setTheCounterIn(EVENTS_POSITION, 2L);
+
+        assertThatThrownBy(this::newDcbStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 2 (Long)")
+                .hasMessageContaining("the highest position in '" + EVENTS + "' is 3 (Long)");
+    }
+
+    @Test
+    void a_stream_store_with_the_default_position_refuses_to_start_when_the_counter_is_below_the_highest_position() {
+        newStreamStore().write("stream", Flux.just(plainEvent("e1"), plainEvent("e2"), plainEvent("e3"))).block(TIMEOUT);
+        setTheCounterIn(EVENTS_POSITION, 1L);
+
+        assertThatThrownBy(this::newStreamStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 1 (Long)")
+                .hasMessageContaining("the highest position in '" + EVENTS + "' is 3 (Long)");
+    }
+
+    @Test
+    void a_default_store_refuses_to_start_when_an_array_position_sorts_first_and_hides_a_position_above_the_counter() {
+        leaveThreeDcbEventsWithPositions();
+        insertRawEventWithPosition("raw-10", 1L, 10L);
+        insertRawEventWithPosition("raw-array", 2L, List.of(20L));
+
+        assertThatThrownBy(this::newDcbStore).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("The position counter in '" + EVENTS_POSITION + "' is 3 (Integer)")
+                .hasMessageContaining("the highest position in '" + EVENTS + "' is [20] (ArrayList)");
+    }
+
+    @Test
+    void a_dcb_store_over_events_with_a_counter_at_the_highest_position_starts() {
+        leaveThreeDcbEventsWithPositions();
+        assertThat(((Number) counterValue()).longValue()).as("Counter the DCB store left").isEqualTo(3L);
+
+        assertThatCode(this::newDcbStore).doesNotThrowAnyException();
+    }
+
+    @Test
+    void a_dcb_store_over_events_with_a_counter_above_the_highest_position_starts() {
+        leaveThreeDcbEventsWithPositions();
+        setTheCounterIn(EVENTS_POSITION, 7L);
+
+        assertThatCode(this::newDcbStore).doesNotThrowAnyException();
+    }
+
+    @Test
+    void a_stream_store_over_events_with_a_counter_above_the_highest_position_starts() {
+        newStreamStore().write("stream", Flux.just(plainEvent("e1"), plainEvent("e2"))).block(TIMEOUT);
+        setTheCounterIn(EVENTS_POSITION, 7L);
+
+        assertThatCode(this::newStreamStore).doesNotThrowAnyException();
+    }
+
+    @Test
+    void every_startup_read_of_the_events_and_the_counter_is_sent_at_majority_read_concern_whatever_the_client_sets() {
+        List<Command> finds = startupFindsOverAClientThatReadsFromSecondariesAtLocalReadConcern();
+
+        assertThat(finds).as("Read concern of every find the constructor sent: %s", finds).extracting(Command::readConcernLevel).containsOnly("majority");
+    }
+
+    @Test
+    void every_startup_read_of_the_events_and_the_counter_is_sent_to_the_primary_whatever_the_client_sets() {
+        List<Command> finds = startupFindsOverAClientThatReadsFromSecondariesAtLocalReadConcern();
+
+        // Over this test's connection the driver sends primaryPreferred for a primary read, and secondaryPreferred is the control
+        assertThat(finds).as("Read preference of every find the constructor sent: %s", finds).extracting(ReactorMongoEventStoreMissingCounterTest::modeOf).isSubsetOf("primary", "primaryPreferred");
+    }
+
+    private List<Command> startupFindsOverAClientThatReadsFromSecondariesAtLocalReadConcern() {
+        leaveThreeDcbEventsWithPositions();
+        RecordingCommandListener commands = new RecordingCommandListener();
+        MongoClientSettings settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl()))
+                .readPreference(ReadPreference.secondaryPreferred()).readConcern(ReadConcern.LOCAL).addCommandListener(commands).build();
+        try (MongoClient lenient = MongoClients.create(settings);
+             com.mongodb.reactivestreams.client.MongoClient reactiveLenient = com.mongodb.reactivestreams.client.MongoClients.create(settings)) {
+            lenient.getDatabase(database.getName()).getCollection(EVENTS).find().first();
+            assertThat(commands.commands("find", EVENTS)).as("Finds a plain read on the client sent, as a control that the listener sees what the client sets")
+                    .singleElement().satisfies(find -> {
+                        assertThat(find.readConcernLevel()).isEqualTo("local");
+                        assertThat(modeOf(find)).isEqualTo("secondaryPreferred");
+                    });
+            commands.clear();
+
+            newStore(new SimpleReactiveMongoDatabaseFactory(reactiveLenient, database.getName()), builder -> builder.eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB));
+
+            List<Command> finds = commands.commands().stream().filter(command -> command.name().equals("find")
+                    && (EVENTS.equals(command.collection()) || EVENTS_POSITION.equals(command.collection()))).toList();
+            assertThat(finds).as("Finds the constructor sent to the events and the counter: %s", finds).extracting(Command::collection).contains(EVENTS, EVENTS_POSITION);
+            return finds;
+        }
+    }
+
+    private static String modeOf(Command command) {
+        return command.document().containsKey("$readPreference") ? command.document().getDocument("$readPreference").getString("mode").getValue() : "primary";
+    }
+
+    private void setTheCounterIn(String collection, long position) {
+        assertThat(database.getCollection(collection).replaceOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID), counter(position)).getModifiedCount())
+                .as("Counter documents replaced in %s", collection).isEqualTo(1L);
+    }
+
+    private Object counterValue() {
+        return counterIn(EVENTS_POSITION).get(DcbMarkerModel.COUNTER_POSITION);
+    }
+
+    private void insertRawEventWithPosition(String id, long streamVersion, Object position) {
+        database.getCollection(EVENTS).insertOne(new Document("id", id).append("source", "urn:occurrent:test").append("type", DEPOSITED)
+                .append("specversion", "1.0").append("streamid", "raw").append("streamversion", streamVersion).append("position", position));
+    }
+
     private void leaveThreeDcbEventsWithPositions() {
         newDcbStore().append(List.of(
                 taggedEventWithId("e1", DEPOSITED, ACCOUNT), taggedEventWithId("e2", DEPOSITED, ACCOUNT), taggedEventWithId("e3", DEPOSITED, ACCOUNT))).block(TIMEOUT);
@@ -246,6 +363,10 @@ class ReactorMongoEventStoreMissingCounterTest {
     }
 
     private ReactorMongoEventStore newStore(UnaryOperator<EventStoreConfig.Builder> customize) {
+        return newStore(databaseFactory, customize);
+    }
+
+    private ReactorMongoEventStore newStore(ReactiveMongoDatabaseFactory databaseFactory, UnaryOperator<EventStoreConfig.Builder> customize) {
         EventStoreConfig.Builder builder = new EventStoreConfig.Builder()
                 .eventStoreCollectionName(EVENTS)
                 .transactionConfig(new ReactiveMongoTransactionManager(databaseFactory))

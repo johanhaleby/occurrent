@@ -150,7 +150,8 @@ other sections compile fine and behave differently, so read them first.
   another `MongoClient` under the same name gives only its settings, and the DCB commands still run through the store's
   client. Choose the
   client and database with the `MongoDatabaseFactory` instead. If your 0.34.0 override moved only the event collection,
-  move the events into the database of their counter and markers, under the name those derive from, before you upgrade.
+  move the counter and the markers next to the events, under the names the event collection derives, before you
+  upgrade.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
@@ -6009,8 +6010,9 @@ collections of the database the factory answered, with the settings the template
 too. A subclass of `MongoTemplate` or `ReactiveMongoTemplate` that sets a read preference, a read concern, a write
 concern, a codec registry or a timeout there keeps working. Inside a transaction the MongoDB driver takes the read
 preference, the read concern and the write concern from the transaction, so there those settings of the collection
-make no difference. The startup checks of a store with the DCB capability read the event and position collections the
-same way, so they check the history that DCB reads.
+make no difference. The startup checks of a store with the DCB capability read the event and position collections of
+that database too, so they check the history that DCB reads. They read on the primary with majority read concern,
+whatever the hook sets.
 
 The store calls `prepareCollection` once for each collection a read, `exists`, `count`, an append or a catch-up read
 scope uses. It copies those settings from the collection the hook returns onto its own collection of the same name, and
@@ -6054,30 +6056,42 @@ of the event collection `<name>`, where `<name>` is what you pass to `eventStore
 two names the same way. A `prepareCollection` that moved only the event collection was never supported, and in 0.34.0
 it left the counter and the markers under the configured name in the factory's database.
 
-If your override did that, put the three collections in one database under the names the store derives, before you
-upgrade. 0.34.0 runs on that layout too, so you can make the move on 0.34.0 and roll back to it without moving anything
-again:
+If your override did that, move the counter and the markers next to the events before you upgrade, and leave the
+event collection where it is. Say 0.34.0 was configured with `orders` and the override returned `orders_v2`:
 
 1. Stop every application that writes events.
-2. Give the event collection the name the counter and the markers derive from, in their database. If 0.34.0 was
-   configured with `orders` and the override returned `orders_v2` in the same database, rename `orders_v2` to `orders`
-   with `renameCollection`. It refuses a target that exists, so if an `orders` collection is there, check that it's
-   empty and drop it first. If the override returned a collection in another database, copy the events into
-   `orders` in the database that holds `orders_position` and `orders_dcb_checkpoints`.
-3. Remove the redirect from `prepareCollection`. Point the `MongoDatabaseFactory` or `ReactiveMongoDatabaseFactory`
-   you build the template with at that database, for example `new SimpleMongoClientDatabaseFactory(client, "events-db")`,
-   and pass `orders` to `eventStoreCollectionName(..)`.
-4. Start the writers again.
+2. If `orders_v2` is in the database that holds `orders_position` and `orders_dcb_checkpoints`, rename those two to
+   `orders_v2_position` and `orders_v2_dcb_checkpoints` with `renameCollection`. It refuses a target that exists, so
+   if one is there, check that it's empty and drop it first.
+3. If `orders_v2` is in another database, copy `orders_position` and `orders_dcb_checkpoints` into that database as
+   `orders_v2_position` and `orders_v2_dcb_checkpoints`, for example with `mongodump` and `mongorestore`. A copy has
+   to keep the counter an int32 or an int64, since the store refuses any other type.
+4. Remove the redirect from `prepareCollection`. Point the `MongoDatabaseFactory` or `ReactiveMongoDatabaseFactory`
+   you build the template with at the database of `orders_v2`, for example
+   `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and pass `orders_v2` to `eventStoreCollectionName(..)`.
+5. Start the writers again.
+
+Nothing renames or copies `orders_v2`, so a subscription that watches it keeps its change stream and the position it
+has stored.
+
+Give every application that builds an event store the configuration from step 4 before it next starts. A store still
+configured with `orders`, without the redirect, reads and appends to the collection `orders`, which holds none of the
+events, and nothing refuses it.
+
+0.34.0 derives `orders_v2_position` and `orders_v2_dcb_checkpoints` from `orders_v2` too, so it runs on that layout
+with the configuration from step 4. You can make the move on 0.34.0 and roll back to it later, keeping that
+configuration, without moving anything again.
 
 `PositionBackfill` and `UpdateEventRepair` derive the counter name from the event collection name you give them, so
-give them `orders` too.
+give them `orders_v2` too.
 
-If your override also gave the counter or the markers other names, rename them to `orders_position` and
-`orders_dcb_checkpoints` in step 2.
+If your override also gave the counter or the markers other names, rename or copy the collections it returned in
+step 2 or 3 instead.
 
-A store whose event collection holds events with a position, and whose `<name>_position` has no counter document,
-throws `IllegalStateException` from its constructor. So a counter that the move left behind stops the upgrade, instead
-of letting a catch-up start from position 0 and skip the history.
+A store whose event collection holds events with a position throws `IllegalStateException` from its constructor
+when `<name>_position` has no counter document, one of another type or one below the highest position. So a counter that the move left
+behind, or an old copy of it, stops the upgrade, instead of letting a catch-up start from the counter and skip the
+events above it.
 
 When the events have a position, the check reads `<name>_position`, so the database user of the store needs `find` on
 that collection. A store that appends events with a position already has it, since it raises the counter with

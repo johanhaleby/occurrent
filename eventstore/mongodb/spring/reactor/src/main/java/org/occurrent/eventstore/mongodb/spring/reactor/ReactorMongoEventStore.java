@@ -1859,12 +1859,12 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned history,
         // and an operator who asked to be refused meant both.
         if (writesPosition || requireRepairedEvents) {
-            chain = chain.then(warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, mongoTemplate));
+            // After the indexes exist, since a store that writes position hints the counter check on the position index
+            chain = chain.then(warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName))
+                    .then(failOnWrongCounter(writesPosition));
         }
         if (writesPosition) {
-            // After the indexes exist, since the lookup is hinted on the position index
-            chain = chain.then(failOnPositionedEventsWithoutCounter())
-                    .then(warnIfUnpositionedEventsExist(eventStoreCollectionName, mongoTemplate));
+            chain = chain.then(warnIfUnpositionedEventsExist(eventStoreCollectionName, mongoTemplate));
         }
 
         // SessionSynchronization must be ALWAYS for TransactionTemplate to work with MongoTemplate. See
@@ -1914,13 +1914,18 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     // The collections the startup checks read. A store that serves DCB reads them like every DCB command does, from its
     // own database with only the hook's settings, so a hook can't make a check pass over history it never reads. A store
-    // without DCB reads through the template, as its stream commands do.
+    // without DCB reads through the template, as its stream commands do. Every startup read then goes to the primary with
+    // majority read concern, whatever the hook or the template sets, so while one primary answers them a read sees a
+    // state at least as recent as the reads before it, which failOnWrongCounter needs.
     private Function<String, Mono<MongoCollection<Document>>> startupCollections(ReactiveMongoTemplate mongoTemplate, boolean dcbEnabled) {
-        if (!dcbEnabled) {
-            return name -> mongoTemplate.execute(name, Mono::just).next();
+        Function<String, Mono<MongoCollection<Document>>> collections;
+        if (dcbEnabled) {
+            OneDatabase own = new OneDatabase(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().block()), null);
+            collections = name -> Mono.fromSupplier(() -> own.collection(name));
+        } else {
+            collections = name -> mongoTemplate.execute(name, Mono::just).next();
         }
-        OneDatabase own = new OneDatabase(requireNonNull(mongoTemplate.getMongoDatabaseFactory().getMongoDatabase().block()), null);
-        return name -> Mono.fromSupplier(() -> own.collection(name));
+        return name -> collections.apply(name).map(collection -> collection.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY));
     }
 
     private Mono<Boolean> hasAny(String collectionName, Bson filter) {
@@ -1933,13 +1938,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // Warns, or errors when requireRepairedEvents is set, when the collection holds events whose position or tag
     // index is wrong. The warning looks for a string position only, what updateEvent wrote before 0.34.0, which reads no
     // index keys on a store that was never damaged. requireRepairedEvents refuses every event whose position is not a
-    // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
-    // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
-    private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+    // positive integer and every event whose tag fields are not what an append writes, at the cost of a collection
+    // scan. failOnWrongCounter checks the counter.
+    private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        return hasAny(eventStoreCollectionName, damaged)
-                .flatMap(hasDamagedEvents -> hasDamagedEvents || !requireRepairedEvents ? Mono.just(hasDamagedEvents) : wrongCounter(eventStoreCollectionName, mongoTemplate))
-                .flatMap(hasDamagedEvents -> {
+        return hasAny(eventStoreCollectionName, damaged).flatMap(hasDamagedEvents -> {
             if (!hasDamagedEvents) {
                 return Mono.<Void>empty();
             }
@@ -1951,43 +1954,33 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         });
     }
 
-    // Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-    // position above it. UpdateEventDamage.wrongCounter says why.
-    private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+    // Errors when the position counter is missing, holds a value no writer stores, or is below the highest position, as
+    // UpdateEventDamage.counterRefusal decides. The check reads the highest position h and then the counter c, and the
+    // counter read sees a state at least as recent as the event read, so the store starts only when c is at least h.
+    // With no positioned event no counter is needed, so only requireRepairedEvents reads the counter then, to refuse a
+    // value no writer stores. Both reads go to the primary with majority read concern, see startupCollections, and
+    // UpdateEventDamage.counterMissing says what that guarantees and what it doesn't. A store that writes position
+    // hints the event read on the position index, so it walks that index from its highest key instead of scanning the
+    // collection.
+    private Mono<Void> failOnWrongCounter(boolean writesPosition) {
         return startup.apply(eventStoreCollectionName)
-                .flatMap(collection -> Mono.from(collection.find(UpdateEventDamage.positionIsANumber())
-                        .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
-                        .limit(1)
-                        .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
-                        .first()))
+                .flatMap(collection -> {
+                    FindPublisher<Document> highest = collection.find(UpdateEventDamage.positionIsANumber())
+                            .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
+                            .limit(1)
+                            .projection(Projections.include(OccurrentCloudEventExtension.POSITION));
+                    return Mono.from((writesPosition ? highest.hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION)) : highest).first());
+                })
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> startup.apply(dcbPositionCollectionName)
-                        .flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first()))
+                .flatMap(highestPositioned -> (highestPositioned.isEmpty() && !requireRepairedEvents
+                        ? Mono.<Document>empty()
+                        : startup.apply(dcbPositionCollectionName).flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())))
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))))
-                .onErrorMap(RuntimeException.class, this::translated);
-    }
-
-    // Errors when the event collection holds an event with a numeric position and the counter collection has no counter
-    // document. UpdateEventDamage.counterMissing says why no writer produces that layout and what goes wrong
-    // when such a store starts. It's one lookup on the position index and one on the counter, which is why it runs by
-    // default while requireRepairedEvents keeps the full counter check opt-in.
-    private Mono<Void> failOnPositionedEventsWithoutCounter() {
-        return startup.apply(eventStoreCollectionName)
-                .flatMap(collection -> Mono.from(collection.find(UpdateEventDamage.positionIsANumber())
-                        .hint(Indexes.ascending(OccurrentCloudEventExtension.POSITION))
-                        .limit(1)
-                        .projection(Projections.include(ID))
-                        .first()))
-                .flatMap(positioned -> startup.apply(dcbPositionCollectionName)
-                        .flatMap(collection -> Mono.from(collection.find(Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID))
-                                .projection(Projections.include(ID))
-                                .first()))
-                        .hasElement())
+                        .mapNotNull(counter -> UpdateEventDamage.counterRefusal(eventStoreCollectionName, dcbPositionCollectionName, highestPositioned.orElse(null), counter.orElse(null))))
                 .onErrorMap(RuntimeException.class, this::translated)
-                .flatMap(hasCounter -> hasCounter ? Mono.<Void>empty() : Mono.<Void>error(UpdateEventDamage.counterMissing(eventStoreCollectionName, dcbPositionCollectionName)));
+                .flatMap(Mono::<Void>error);
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {
