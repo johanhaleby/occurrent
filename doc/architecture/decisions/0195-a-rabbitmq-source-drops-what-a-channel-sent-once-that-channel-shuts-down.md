@@ -65,20 +65,28 @@ the source doesn't need a consumer per channel instance to tell a late delivery 
    its count of recoveries and its checks are the ones ADR 153 describes, and it follows only the client's own
    `AutorecoveringConnection`. With topology recovery off, the source registers a new consumer on its first poll after
    the recovery.
-5. **The poll registers a new consumer only once the old one has handed over every delivery.** The source counts a
-   consumer from just before its `basicConsume` call until the client has called its `handleConsumeOk`, and then its
-   `handleCancelOk`, `handleCancel` or `handleShutdownSignal`. The client calls one channel's consumers back in the
-   order the frames arrived, and `basicConsume` and `basicCancel` can return before it has run those callbacks. The
-   poll also waits until the worker has no delivery left. Otherwise the deliveries the old consumer still had would
-   wait in memory while the new one got a full `prefetchCount` of its own.
+5. **The poll registers a new consumer only once the old one has handed over every delivery.** When the source's
+   own cancel of its consumer returns on the client's own `AutorecoveringChannel`, the worker reads the last delivery
+   tag the channel issued. The broker sends every delivery for the consumer before its reply to the cancel, so the
+   poll registers no new consumer until the worker was handed a delivery with that tag, or a shutdown of the channel
+   recorded a tag at or above it. On any other channel the worker has no tag to read. It counts one registration for
+   the source's `basicConsume` and one for every later `handleConsumeOk`, and waits until `handleCancelOk`,
+   `handleCancel` or `handleShutdownSignal` has ended them all, or the channel open at the cancel shuts down. The poll
+   also waits until the worker has no delivery left. Otherwise the deliveries the old consumer still had would wait in
+   memory while the new one got a full `prefetchCount` of its own.
 6. **`discardOnRecovery(Channel)` stays.** It shipped in 0.34.0, and it stays as a deprecated method that calls
    `discardOnShutdown(Channel)`.
-7. **A broker cancel drops what the cancelled consumer handed over.** RabbitMQ 4.3 cancels a quorum queue consumer
-   whose delivery outlived `consumer_timeout`, keeps the channel open, and puts the consumer's unacknowledged
-   deliveries back on the queue, where another consumer can get them. The consumer's `handleCancel` calls
-   `Intake#dropHandedOver()`, which drops the delivery held at the head and every one queued or waiting behind it, as a
-   shutdown does in point 1. The broker sends no delivery for a consumer after cancelling it, so a delivery the client
-   hands the same consumer after the cancel comes from a recovery that registered it again, and the worker handles it.
+7. **A broker cancel stops the worker until the source's own cancel of the tag tells what to drop.** RabbitMQ 4.3
+   cancels a quorum queue consumer whose delivery outlived `consumer_timeout`, keeps the channel open, and puts the
+   consumer's unacknowledged deliveries back on the queue, where another consumer can get them. The client doesn't
+   say whether a `handleCancel` comes from the channel open now or from one a recovery replaced. So when the source
+   still owns the tag, `handleCancel` only stops the worker from starting deliveries and retires the tag, and the next
+   poll cancels it. When the client throws `Unknown consumerTag`, the broker cancelled the consumer on the open
+   channel. The worker then drops every delivery at or below the tag point 5 reads, whether it is held, waits or is
+   handed over later, as a shutdown does in point 1. When the cancel returns, the broker's cancel came from a replaced
+   channel and the source's cancel ended the consumer a recovery registered again, so the worker goes on with its
+   deliveries. On any other channel `Unknown consumerTag` drops every delivery of the consumer the source registered
+   last.
 8. **A stopped worker holds no delivery.** Once the worker thread has exited, the worker drops the delivery held at
    the head and every one waiting behind it. A stopped source that stays in a Spring context keeps none of their
    bodies. A delivery still queued for the worker thread when it stops never starts, and the worker counts it as
@@ -102,6 +110,14 @@ acknowledgement.
   client drops it once the last consumer it recorded on it is cancelled.
 - With topology recovery on, the client gives the consumer it registers again a new `prefetchCount` of deliveries,
   also while a handler is blocked across the recovery. The worker queues them behind the blocked one.
+- A broker cancel that crosses the source's own cancel of the same consumer, on a pause, isn't seen as a broker
+  cancel. RabbitMQ answers the source's cancel normally, and the client calls `handleCancel` after the source has let
+  go of the tag, so the source ignores it. The worker may then hand the deliveries the broker put back on the queue to
+  the model or feed, and a message can be handled twice. Treating that late `handleCancel` as a broker cancel would
+  instead drop the deliveries of a consumer a stale cancel from a replaced channel hit, which nothing puts back on the
+  queue until the channel closes.
+- On a channel that isn't the client's own `AutorecoveringChannel` but recovers underneath, the wait in point 5 can end
+  after the closed channel's `handleShutdownSignal` and before the recovered consumer's `handleConsumeOk`.
 - A `Channel` wrapper that drops `basicCancel` keeps a retired consumer registered, and the source registers no new
   consumer while the client still calls the retired one back.
 - On a `Connection` that wraps the client's own, with topology recovery off, the source consumes nothing after a
@@ -139,7 +155,13 @@ acknowledgement.
   - `RabbitMqCloudEventSourcePauseResumeWhileCallbacksQueuedTest` keeps the client's consumer callbacks waiting across
     a pause and a resume, and checks that the source calls `basicConsume` once until they have run.
   - `RabbitMqRetiredConsumerDeliveriesTest` checks that a delivery queued behind the one being handled when its
-    consumer is retired and cancelled is handled once and acknowledged.
+    consumer is retired and cancelled is handled once and acknowledged, and that the worker then reads as drained.
+  - `RabbitMqCloudEventSourceCallbackOrderTest` and its domain twin hold the client's consumer callbacks on the
+    client's own connection. They check that a source whose `handleConsumeOk` a connection loss discarded consumes
+    again after a recovery with topology recovery off, and that the deliveries a recovered consumer handed over before
+    a stale `handleCancel` from the replaced channel are handled, with one consumer left. They also check that a pause
+    and a resume register no second consumer while the cancelled one still has deliveries waiting in the client, and
+    that a broker cancel of the live consumer drops the held delivery and those behind it.
   - `RabbitMqCloudEventSourceAutoDeleteQueueRecordTest` checks, on a classic queue, that a recovery doesn't declare an
     auto-delete queue again after its last source stopped. It also checks that a recovery declares it again while a
     source still consumes it, also after another source or the application's own consumer on it was cancelled.
@@ -149,8 +171,8 @@ acknowledgement.
     recovery, and checks that a second source on the same connection receives a message within 25 seconds.
   - `RabbitMqCloudEventSourceDeliveryLimitTest` and its domain twin check that a handler failing more often than the
     queue's `x-delivery-limit` still applies the message, and that the broker never delivers it again.
-  - Without a broker, `RabbitMqConsumerRecoveryTest` checks the points of ADR 153 that point 4 keeps,
-    `RabbitMqConsumerRecoveryCallingBackTest` checks point 5,
+  - Without a broker, `RabbitMqConsumerRecoveryTest` checks the points of ADR 153 that point 4 keeps, and which
+    cancels report `Unknown consumerTag` for point 7,
     `RabbitMqDeliveryWorkerHeldHeadTest` checks point 8 by stopping a worker that holds a delivery with 2 waiting behind
     it, and one with deliveries still queued behind a running one, both on a plain stop and after an interrupt,
     `RabbitMqDeliveryWorkerShutdownDuringScanTest` checks that the worker starts the next delivery when a shutdown

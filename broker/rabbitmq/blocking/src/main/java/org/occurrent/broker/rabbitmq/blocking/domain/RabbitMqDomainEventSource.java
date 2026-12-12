@@ -100,9 +100,12 @@ import static java.util.Objects.requireNonNull;
  * in the order the broker sent them. This source never sends a negative acknowledgement. One would put the delivery
  * behind the ones after it, and on a quorum queue every return counts toward the queue's delivery limit, 20 by
  * default on RabbitMQ 4.x, after which the broker drops the message. A held delivery still stays unacknowledged for as
- * long as it fails, and the broker closes a channel whose delivery stays unacknowledged past its
+ * long as it fails, and RabbitMQ 4.2 or older closes a channel whose delivery stays unacknowledged past its
  * {@code consumer_timeout}, 30 minutes by default. That close stops this source and hands every unacknowledged delivery
- * back to the broker, which on a quorum queue counts toward the delivery limit too.
+ * back to the broker, which on a quorum queue counts toward the delivery limit too. On a quorum queue RabbitMQ 4.3
+ * cancels the consumer instead and keeps the channel open. The broker puts the consumer's unacknowledged deliveries
+ * back on the queue, and this source drops the ones it holds without offering them to the feed and registers a new
+ * consumer on a later poll.
  * <p>
  * <strong>{@link UnreadableLiveFilterException} is different, and permanent.</strong> It means the projection this
  * feed carries was registered with a {@code data} payload filter this feed has no {@link org.occurrent.filtermatching.DataFieldReader}
@@ -224,12 +227,12 @@ import static java.util.Objects.requireNonNull;
  * goes through {@link DeliveryFailurePolicy} like any other projection failure.
  * <p>
  * This source also stops for good on its next poll, also when it holds no delivery, when its channel is closed and
- * nothing reopens it. The broker closes the channel after a delivery outlived the broker's {@code consumer_timeout},
- * say, and nothing reopens the client's own channel of a connection without automatic recovery. On a channel that
- * wraps the client's own and isn't {@code Recoverable}, a connection close that amqp-client's default
- * recovery-triggering condition accepts doesn't stop this source, whether or not anything underneath recovers, since a
- * recovery may reopen the channel. If nothing reopens it, this source stays up and consumes nothing. This source logs
- * a warning when it's built on such a channel.
+ * nothing reopens it. RabbitMQ 4.2 or older closes the channel after a delivery outlived the broker's
+ * {@code consumer_timeout}, say, and nothing reopens the client's own channel of a connection without automatic
+ * recovery. On a channel that wraps the client's own and isn't {@code Recoverable}, a connection close that
+ * amqp-client's default recovery-triggering condition accepts doesn't stop this source, whether or not anything
+ * underneath recovers, since a recovery may reopen the channel. If nothing reopens it, this source stays up and
+ * consumes nothing. This source logs a warning when it's built on such a channel.
  * <p>
  * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
@@ -471,11 +474,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 if (!shouldConsume && tag != null) {
                     consumerRecovery.retire(tag);
                 }
-                // Waits for the worker to settle what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle
-                if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null
-                        && consumeChannel.isOpen() && !consumerRecovery.isCallingBack() && worker.isIdle()) {
-                    Consumer consumer = newConsumer();
-                    consumerRecovery.consume(consumer, () -> consumeChannel.basicConsume(queue, false, consumer));
+                // A cancel tells the worker which deliveries to wait for or drop, and a new consumer waits until the
+                // worker has them all and has settled them, see RabbitMqDeliveryWorker#isDrained and #isIdle
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel,
+                        unknownTag -> worker.consumerCancelled(consumeChannel, unknownTag));
+                if (noneRetired) {
+                    worker.resume();
+                }
+                if (noneRetired && shouldConsume && consumerTag.get() == null && consumeChannel.isOpen()
+                        && worker.isDrained() && worker.isIdle()) {
+                    consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, newConsumer()));
                 }
             } finally {
                 consumeLock.unlock();
@@ -547,14 +555,18 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     // RabbitMQ 4.3 cancels a quorum queue consumer whose delivery outlived consumer_timeout and requeues its deliveries
-    // on a channel that stays open, so another consumer can get them while this source still holds them
-    private void handleCancel(RabbitMqDeliveryWorker.Intake intake, String cancelledConsumerTag) {
-        intake.dropHandedOver();
+    // on a channel that stays open, so another consumer can get them while this source still holds them. The cancel can
+    // also come from a channel a recovery replaced, so the worker waits until the poll's own cancel of the tag tells
+    // the two apart.
+    private void handleCancel(String cancelledConsumerTag) {
         consumeLock.lock();
         try {
             // The client keeps its record of a consumer the broker cancelled, and a recovery with topology recovery on
-            // would register it again, so it is retired for a cancel that removes the record
-            consumerRecovery.retire(cancelledConsumerTag);
+            // would register it again, so it is retired for a cancel that removes the record. A tag this source no longer
+            // owns was already cancelled by the poll, which also told the worker
+            if (consumerRecovery.retireIfOwned(cancelledConsumerTag)) {
+                worker.suspend();
+            }
         } finally {
             consumeLock.unlock();
         }
@@ -563,9 +575,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // A new intake for every consumer. The callbacks run on the client's shared consumer thread, so they only hand the
     // delivery over.
     private Consumer newConsumer() {
-        RabbitMqDeliveryWorker.Intake intake = worker.intake(consumeChannel);
-        return consumerRecovery.consumer((consumerTag, delivery) -> intake.submit(delivery, this::handleDeliveryOrStop),
-                cancelledConsumerTag -> handleCancel(intake, cancelledConsumerTag));
+        return worker.intake(consumeChannel).consumer(this::handleDeliveryOrStop, this::handleCancel);
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,

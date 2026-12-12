@@ -16,15 +16,9 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
-import com.rabbitmq.client.AMQP;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.Consumer;
-import com.rabbitmq.client.DeliverCallback;
-import com.rabbitmq.client.Delivery;
-import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -38,7 +32,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -61,10 +54,9 @@ import static java.util.Objects.requireNonNull;
  * could not tell the two cases apart.
  * <p>
  * Topology recovery registers every consumer the client has a record of when the recovery reaches its consumers, after
- * the channels have recovered, including one the source cancels while the recovery runs. So
- * {@link #consume(Consumer, Consume)} and {@link #cancelRetired(Channel)} do nothing from the start of a recovery to its
- * end, and a consumer the source no longer wants stays retired until a cancel that no recovery overlapped has removed
- * it.
+ * the channels have recovered, including one the source cancels while the recovery runs. So {@link #consume(Consume)}
+ * and {@link #cancelRetired(Channel)} do nothing from the start of a recovery to its end, and a consumer the source no
+ * longer wants stays retired until a cancel that no recovery overlapped has removed it.
  * <p>
  * The client calls {@code handleRecovery} on its listeners one after another and stops at the first that throws. A
  * listener that throws from {@code handleTopologyRecoveryStarted} or {@code handleRecovery} stops the client before it
@@ -85,10 +77,6 @@ public final class RabbitMqConsumerRecovery {
     private long recoveryCount;
     // Consumers the source no longer wants and has not yet seen cancelled. Under lock.
     private final Set<String> retired = new LinkedHashSet<>();
-    // Consumers the client may still call back with a delivery, see consumer(..)
-    private final Set<String> calledBack = ConcurrentHashMap.newKeySet();
-    // Consumers consume(..) has registered or is registering whose handleConsumeOk has not run yet. Equal by identity
-    private final Set<Consumer> awaitingConsumeOk = ConcurrentHashMap.newKeySet();
     // When cancelRetired first found the channel open during the current recovery, and whether it has warned about
     // that recovery. Under lock.
     private boolean openDuringRecovery;
@@ -175,85 +163,15 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * The consumer a source registers, which hands each delivery to {@code onDelivery} and a cancel the broker sends to
-     * {@code onCancel}, and also keeps track of whether the client may still call it back with a delivery, see
-     * {@link #isCallingBack()}.
-     * <p>
-     * The client calls one channel's consumers back one at a time, in the order the frames arrived. A {@code CancelOk}
-     * follows every delivery sent to that consumer before it, so once the client has called {@code handleCancelOk},
-     * {@code handleCancel} or {@code handleShutdownSignal}, the consumer has handed over every delivery it got.
-     * {@code basicCancel} returns before that, as soon as the reply arrives, and {@code basicConsume} can return before
-     * the client has called {@code handleConsumeOk}. So the consumer counts from {@link #consume(Consumer, Consume)} on.
-     * <p>
-     * A second {@code handleConsumeOk} is the client registering the consumer again in a recovery, and the consumer
-     * goes on handing over deliveries.
-     */
-    public Consumer consumer(DeliverCallback onDelivery, CancelCallback onCancel) {
-        requireNonNull(onDelivery, "onDelivery cannot be null");
-        requireNonNull(onCancel, "onCancel cannot be null");
-        return new Consumer() {
-            @Override
-            public void handleConsumeOk(String consumerTag) {
-                // Added before the removal, so isCallingBack() never reads false in between
-                calledBack.add(consumerTag);
-                awaitingConsumeOk.remove(this);
-            }
-
-            @Override
-            public void handleCancelOk(String consumerTag) {
-                calledBack.remove(consumerTag);
-            }
-
-            @Override
-            public void handleCancel(String consumerTag) throws IOException {
-                // After onCancel, so the source drops what the consumer handed over before a new consumer can start
-                try {
-                    onCancel.handle(consumerTag);
-                } finally {
-                    calledBack.remove(consumerTag);
-                }
-            }
-
-            @Override
-            public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
-                calledBack.remove(consumerTag);
-            }
-
-            @Override
-            public void handleRecoverOk(String consumerTag) {
-            }
-
-            @Override
-            public void handleDelivery(String consumerTag, Envelope envelope, AMQP.BasicProperties properties, byte[] body) throws IOException {
-                onDelivery.handle(consumerTag, new Delivery(envelope, properties, body));
-            }
-        };
-    }
-
-    /**
-     * Whether the client may still call back a consumer from {@link #consumer(DeliverCallback, CancelCallback)} with a
-     * delivery. A source that cancelled its consumer starts a new one only once this is {@code false}, since a delivery
-     * the client has not handed over yet would otherwise wait in memory while the new consumer gets a full
-     * {@code prefetchCount} of its own.
-     */
-    public boolean isCallingBack() {
-        return !calledBack.isEmpty() || !awaitingConsumeOk.isEmpty();
-    }
-
-    /**
-     * Registers {@code consumer}, which came from {@link #consumer(DeliverCallback, CancelCallback)}, by calling
-     * {@code basicConsume}, and holds the tag it returns. Does nothing while a recovery runs. {@link #isCallingBack()}
-     * counts {@code consumer} from before the call until the client has called its {@code handleConsumeOk}, or until
-     * the call fails. A call that timed out may still have registered it, and its {@code handleConsumeOk} counts it
-     * again. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
+     * Registers the source's consumer by calling {@code basicConsume}, and holds the tag it returns. Does nothing while
+     * a recovery runs. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
      * the call. With topology recovery on, the client may then replay the new consumer's tag on the same channel. The
      * broker answers with a 530 connection close and a second recovery registers a consumer again. Unacknowledged
      * deliveries go back on their queues and are delivered again, and no event is lost. The source does not hold the
      * tag in that case. It retires it, and the next {@link #cancelRetired(Channel)} cancels it. Holding the lock
      * across the call would avoid the close, see issue 1354.
      */
-    public void consume(Consumer consumer, Consume basicConsume) throws IOException {
-        requireNonNull(consumer, "consumer cannot be null");
+    public void consume(Consume basicConsume) throws IOException {
         requireNonNull(basicConsume, "basicConsume cannot be null");
         long before;
         synchronized (lock) {
@@ -262,14 +180,7 @@ public final class RabbitMqConsumerRecovery {
             }
             before = recoveryCount;
         }
-        awaitingConsumeOk.add(consumer);
-        String tag;
-        try {
-            tag = basicConsume.consume();
-        } catch (Throwable e) {
-            awaitingConsumeOk.remove(consumer);
-            throw e;
-        }
+        String tag = basicConsume.consume();
         synchronized (lock) {
             if (recoveryCount == before) {
                 consumerTag.set(tag);
@@ -295,6 +206,31 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
+     * Retires {@code tag} like {@link #retire(String)} when the source holds it or has retired it and not yet seen it
+     * cancelled, and does nothing otherwise.
+     *
+     * @return Whether {@code tag} is retired.
+     */
+    public boolean retireIfOwned(String tag) {
+        requireNonNull(tag, "tag cannot be null");
+        synchronized (lock) {
+            if (!replaceHeldTag(tag, null) && !retired.contains(tag)) {
+                return false;
+            }
+            retired.add(tag);
+            return true;
+        }
+    }
+
+    /**
+     * Does what {@link #cancelRetired(Channel, Cancelled)} does, without telling anyone which consumers it forgot.
+     */
+    public boolean cancelRetired(Channel channel) throws IOException {
+        return cancelRetired(channel, unknownTag -> {
+        });
+    }
+
+    /**
      * Cancels every retired consumer on {@code channel}. Does nothing while a recovery runs.
      * <p>
      * A consumer is forgotten once a cancel that no recovery overlapped returns, or fails with a
@@ -304,11 +240,15 @@ public final class RabbitMqConsumerRecovery {
      * Kotlin or a {@link ChannelContinuationTimeoutException} say, may leave the consumer registered, and the next call
      * cancels it again.
      *
+     * <p>
+     * Calls {@code cancelled} for every consumer it forgets, right after the cancel returned or failed.
+     *
      * @return {@code true} when no retired consumer is left.
      * @throws IOException The failure of a cancel after which the consumer may still be registered.
      */
-    public boolean cancelRetired(Channel channel) throws IOException {
+    public boolean cancelRetired(Channel channel, Cancelled cancelled) throws IOException {
         requireNonNull(channel, "channel cannot be null");
+        requireNonNull(cancelled, "cancelled cannot be null");
         List<String> toCancel;
         long before;
         synchronized (lock) {
@@ -348,6 +288,7 @@ public final class RabbitMqConsumerRecovery {
             if (failure != null) {
                 log.debug("Cancelling consumer \"{}\" on queue \"{}\" failed, and the client no longer has it.", tag, queue, failure);
             }
+            cancelled.cancelled(isUnknownTag(failure));
         }
         synchronized (lock) {
             return retired.isEmpty();
@@ -365,8 +306,11 @@ public final class RabbitMqConsumerRecovery {
         if (failure instanceof ShutdownSignalException) {
             return true;
         }
-        return failure instanceof IOException
-                && (UNKNOWN_CONSUMER_TAG.equals(failure.getMessage()) || failure.getCause() instanceof ShutdownSignalException);
+        return isUnknownTag(failure) || failure instanceof IOException && failure.getCause() instanceof ShutdownSignalException;
+    }
+
+    private static boolean isUnknownTag(@Nullable Throwable failure) {
+        return failure instanceof IOException && UNKNOWN_CONSUMER_TAG.equals(failure.getMessage());
     }
 
     // Under lock. By value, since a tag the client decodes from a frame can equal the held one without being the same
@@ -435,7 +379,22 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * The {@code basicConsume} call {@link #consume(Consumer, Consume)} makes.
+     * Told about a consumer {@link #cancelRetired(Channel, Cancelled)} forgot.
+     */
+    @FunctionalInterface
+    public interface Cancelled {
+        /**
+         * @param unknownTag {@code true} when the client threw for a tag it has no consumer for on the channel open
+         *                   now. The client removes a consumer the broker cancels, and a recovery without topology
+         *                   recovery never registers it on the new channel. Either way the broker has put the
+         *                   consumer's unacknowledged deliveries back on the queue. {@code false} when the cancel
+         *                   returned, or failed because the channel shut down.
+         */
+        void cancelled(boolean unknownTag);
+    }
+
+    /**
+     * The {@code basicConsume} call {@link #consume(Consume)} makes.
      */
     @FunctionalInterface
     public interface Consume {

@@ -16,10 +16,13 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.Envelope;
+import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker.Settlement;
@@ -45,8 +48,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A consumer that is retired and cancelled has deliveries the client already sent it. Its intake lasts across the
- * cancel, so the worker still handles them and acknowledges them on a quorum queue.
+ * A consumer that is retired and cancelled has deliveries the client already sent it. The cancel returns normally, so
+ * the worker still handles them and acknowledges them on a quorum queue, and reads as drained once it was handed them.
  * <p>
  * No delivery is lost. A message published after the cancel stays ready on the queue.
  * <p>
@@ -101,13 +104,10 @@ class RabbitMqRetiredConsumerDeliveriesTest {
                 }
                 return Settlement.SETTLED;
             };
-            Consumer consumer = recovery.consumer((tag, delivery) -> {
-                delivered.add(new String(delivery.getBody(), StandardCharsets.UTF_8));
-                intake.submit(delivery, attempt);
-            }, tag -> {
-            });
+            Consumer consumer = recordingDeliveries(intake.consumer(attempt, tag -> {
+            }), delivered);
             AtomicReference<String> consumerTag = new AtomicReference<>();
-            recovery.consume(consumer, () -> {
+            recovery.consume(() -> {
                 String tag = channel.basicConsume(queue, false, consumer);
                 consumerTag.set(tag);
                 return tag;
@@ -119,14 +119,19 @@ class RabbitMqRetiredConsumerDeliveriesTest {
 
             // When
             recovery.retire(consumerTag.get());
-            boolean noRetiredConsumerLeft = recovery.cancelRetired(channel);
+            List<Boolean> unknownTags = new CopyOnWriteArrayList<>();
+            boolean noRetiredConsumerLeft = recovery.cancelRetired(channel, unknownTag -> {
+                unknownTags.add(unknownTag);
+                worker.consumerCancelled(channel, unknownTag);
+            });
             handlingMayFinish.countDown();
             publish(PUBLISHED_AFTER_THE_CANCEL);
 
             // Then
             assertThat(noRetiredConsumerLeft).as("no retired consumer left after the cancel").isTrue();
+            assertThat(unknownTags).as("whether each cancel found no consumer for its tag").containsExactly(false);
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-                assertThat(recovery.isCallingBack()).as("client still calls the consumer back").isFalse();
+                assertThat(worker.isDrained()).as("worker was handed every delivery of the cancelled consumer").isTrue();
                 assertThat(worker.isIdle()).as("worker idle").isTrue();
                 assertThat(unacknowledged()).as("unacknowledged messages").isZero();
                 assertThat(ready()).as("ready messages").isOne();
@@ -136,6 +141,41 @@ class RabbitMqRetiredConsumerDeliveriesTest {
             handlingMayFinish.countDown();
             worker.stop(Duration.ofSeconds(5));
         }
+    }
+
+    private static Consumer recordingDeliveries(Consumer consumer, List<String> delivered) {
+        return new Consumer() {
+            @Override
+            public void handleConsumeOk(String consumerTag) {
+                consumer.handleConsumeOk(consumerTag);
+            }
+
+            @Override
+            public void handleCancelOk(String consumerTag) {
+                consumer.handleCancelOk(consumerTag);
+            }
+
+            @Override
+            public void handleCancel(String consumerTag) throws IOException {
+                consumer.handleCancel(consumerTag);
+            }
+
+            @Override
+            public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
+                consumer.handleShutdownSignal(consumerTag, sig);
+            }
+
+            @Override
+            public void handleRecoverOk(String consumerTag) {
+                consumer.handleRecoverOk(consumerTag);
+            }
+
+            @Override
+            public void handleDelivery(String consumerTag, Envelope envelope, AMQP.BasicProperties properties, byte[] body) throws IOException {
+                delivered.add(new String(body, StandardCharsets.UTF_8));
+                consumer.handleDelivery(consumerTag, envelope, properties, body);
+            }
+        };
     }
 
     private static void awaitQuietly(CountDownLatch latch) {
