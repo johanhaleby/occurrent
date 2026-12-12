@@ -6058,7 +6058,12 @@ two names the same way. A `prepareCollection` that moved only the event collecti
 it left the counter and the markers under the configured name in the factory's database.
 
 If your override did that, move the counter and the markers next to the events before you upgrade, and leave the
-event collection where it is. Say 0.34.0 was configured with `orders` and the override returned `orders_v2`:
+event collection where it is. Say 0.34.0 was configured with `orders` and the override returned `orders_v2`.
+
+A move of the event collection within one database keeps every event visible to every subscription and assigns no
+position a subscriber has already passed, when two things hold. Every writer and every subscriber stays stopped from
+step 1 until step 6 starts them, and no subscriber restarts on a resume token or a position saved against `orders`.
+Each subscriber restarts from a point you can prove covers everything it hasn't handled yet, and step 6 says which.
 
 1. Stop every application that writes events, and every application that runs subscriptions, and keep them stopped
    until step 6. Step 5 can move what the subscriptions keep, and the copies in steps 3 and 4 must not change under
@@ -6075,7 +6080,8 @@ event collection where it is. Say 0.34.0 was configured with `orders` and the ov
    you build the template with at the database of `orders_v2`, for example
    `new SimpleMongoClientDatabaseFactory(client, "events-db")`, and pass `orders_v2` to `eventStoreCollectionName(..)`.
    In a Spring Boot starter application, set `occurrent.event-store.mongodb.collection` to `orders_v2` instead.
-6. Start the writers and the subscribers again.
+6. Start the subscribers from the beginning of the history, with no stored checkpoint to resume from, and then start
+   the writers.
 
 Nothing renames or copies `orders_v2`.
 
@@ -6089,10 +6095,39 @@ Don't give the event store a template of its own to avoid that copy. A starter b
 template bean it injects and from `occurrent.event-store.mongodb.collection`, not from the event store bean, so the
 subscriptions would go on watching the old database while the appends went to the new one.
 
-The starter code says the subscription model then watches `orders_v2` in the database of the template, and no test
-shows it. It isn't verified whether a resume token stored for `orders` resumes there. Try a subscriber against a copy
-of your data before you upgrade, and once its catch-up has finished, append an event and check that the subscriber
-receives it.
+The starter builds its subscription model from the collection in `occurrent.event-store.mongodb.collection`, so after
+step 5 it watches `orders_v2` in the database of the template. No test shows that.
+
+A resume token a subscription stored while it watched `orders` doesn't resume on `orders_v2`. The MongoDB server answers
+a token it can't find, such as one from another collection, with `ChangeStreamFatalError` (code 280), as a comment in
+`ReactorMongoSubscriptionModel` says. `ReactorMongoSubscriptionModelDriverCursorTest` builds a token from another
+collection of the same database, and shows that the server accepts it as the stream opens and can't find it once the
+stream reads an event.
+
+In 0.34.0 the starter's subscription model watched the collection named by its configuration, `orders`, so those are
+the tokens in your checkpoint storage. It isn't verified what the blocking subscription model does with such a token,
+or what a starter subscription does when the server refuses its stored checkpoint at startup. So start every
+subscription that watched `orders` from the beginning in step 6, and let none of them resume from a stored checkpoint.
+
+With `resumeBehavior = DEFAULT`, delete the stored checkpoint of each of those subscriptions while every instance is
+stopped, as [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
+describes. The starter resumes a subscription from its stored checkpoint instead of from its `startAt`. With
+`resumeBehavior = SAME_AS_START_AT` the starter ignores a stored checkpoint and keeps none.
+
+Start each subscription at the beginning. On `@Subscription`, `@Projection`, `@Saga` and `@Snapshot` that is
+`startAt = StartPosition.BEGINNING`, which the starter turns into `StartAt.checkpoint(GlobalCheckpoint.of(0))`. A
+subscription declared with `startAt = NOW` or the default needs it changed for step 6, since deleting its checkpoint
+alone starts it at the present. In your own code use `StartAt.checkpoint(GlobalCheckpoint.of(0))`, or
+`DcbStartAt.beginning()` for a DCB subscription.
+
+Don't start a subscription after a position above 0. [A catch-up refuses that start](#a-catch-up-refuses-a-start-that-could-skip-an-event-committed-below-it)
+unless the checkpoint holds a live start, and it isn't verified that a live start stored while the subscription watched
+`orders` works on `orders_v2`.
+
+A start from the beginning delivers every event again, so a handler has to run a repeat safely. A handler whose side
+effect can't run twice, such as one that sends an email, needs reconciling before step 6, as
+[step 7 of the update-event repair runbook](../runbooks/update-event-repair.md#7-you-recover-consumers-that-read-past-a-repaired-position)
+says about a replay. Start the writers once every subscriber has started.
 
 Give every application that builds an event store the configuration from step 5 before it next starts. A store still
 configured with `orders`, without the redirect, reads and appends to the collection `orders`, which holds none of the
@@ -6114,9 +6149,13 @@ position. So a counter that the move left under the old name makes the store ref
 catch-up start from no counter and skip every event.
 
 A collection whose positions are all strings has no numeric position for the check to find, so the store logs a
-warning and starts without a counter under the new name. If yours has string positions, repair them first as
-[step 5 of the update-event repair runbook](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired)
-says. Then read the counter yourself with `db.orders_v2_position.findOne({ _id: "dcb" })` before you start the writers.
+warning and starts without a counter under the new name. If yours has string positions, repair them first with steps 4,
+5 and 7 of the update-event repair runbook, in that order. [Step 4, run the repair](../runbooks/update-event-repair.md#4-tool-run-the-repair)
+converts the string positions it can. [Step 5, deal with what could not be repaired](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired)
+handles the ones it couldn't, and the counter. [Step 7, recover consumers that read past a repaired position](../runbooks/update-event-repair.md#7-you-recover-consumers-that-read-past-a-repaired-position)
+replays or reconciles a consumer whose checkpoint is already past one.
+
+Then read the counter yourself with `db.orders_v2_position.findOne({ _id: "dcb" })` before you start the writers.
 
 The check reads the counter and the highest numeric position once, when the store starts. A copy of the counter that
 still covers every stored event passes, even when the live counter was higher when you copied it, and a counter
