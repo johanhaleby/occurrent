@@ -584,8 +584,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param liveCalls               The calls the live delegate has in the subscriber's action for the subscription,
      *                                so a later subscribe of the id waits for them once a cancel has forgotten it.
      * @param resumedAtAHandover      How many times the handover of a replay a resume started has resumed the
-     *                                subscription in the live delegate, so a start(true) that listed it as paused before
-     *                                one of them doesn't ask the live delegate to resume it again, see ResumeAlone.
+     *                                subscription in the live delegate, so a start(true) that found it paused before one
+     *                                of them doesn't ask the live delegate to resume it again, see ResumeAlone.
      */
     record Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action,
                       CompletableFuture<Void> cancelledReplayReturned, AtomicReference<@Nullable Checkpoint> lostLiveStart,
@@ -1260,8 +1260,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * claim, asked again after each {@code StartAt.dynamic(..)} function and {@link CatchupListener} it calls, and
      * starts its replay parked where {@link OwedResume#parksOn} answers true. With {@code listed} set, it is the resume
      * of a subscription made through the catch-up that a start found paused, and it changes nothing once a replay of
-     * the same subscribe has resumed the subscription in the live delegate at its handover since the start asked, as
-     * {@link ResumesAtAHandover#resumedSince} answers under the claim once no replay of it runs. The live delegate runs
+     * the same subscribe has resumed the subscription in the live delegate at its handover after the live delegate
+     * reported it paused, as {@link ResumesAtAHandover#resumedSince} answers under the claim once no replay of it runs.
+     * A handover that resumed it before then doesn't keep the start from resuming it. The live delegate runs
      * it by then, unless a pause has counted since, which the resume doesn't undo. Without {@code listed}, such as for
      * a subscription made on the live delegate directly, the live delegate is asked to resume it.
      */
@@ -1272,12 +1273,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * The record of a subscription made through the catch-up and the count of its resumes at a handover, as a
-     * {@code start(true)} began to ask the live delegate which subscriptions it holds paused.
+     * {@code start(true)} found it once the live delegate had answered which subscriptions it holds paused.
      */
     record ResumesAtAHandover(Subscribed made, long counted) {
         // Whether a replay of the same subscribe has resumed the subscription in the live delegate at its handover since
         boolean resumedSince(@Nullable Subscribed now) {
             return now != null && now.isFromTheSameSubscribeAs(made) && made.resumedAtAHandover().get() != counted;
+        }
+
+        // Whether both are of the same subscribe with the same count, or neither is there
+        static boolean same(@Nullable ResumesAtAHandover before, @Nullable ResumesAtAHandover after) {
+            return before == null ? after == null : after != null && after.made.isFromTheSameSubscribeAs(before.made) && after.counted == before.counted;
         }
     }
 
@@ -1435,10 +1441,26 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         // In the turn. The subscriptions lister's live delegate holds paused, with each record's resumes at a handover
-        // counted before the live delegate is asked, so a handover that resumes one after it answered moves its count
+        // counted before and after the live delegate is asked, and asked again while the count of one it holds paused
+        // moved in between. A handover counts its resume under the handover lock, which a pause made through the
+        // catch-up also holds, so no such pause falls between a handover's resume and its count. A count that moves
+        // after this then counts a resume made after the live delegate found the subscription paused
         Set<String> subscriptionsTheLiveDelegateHoldsPaused(AbstractCatchupSubscriptionModel lister) {
-            subscribed.forEach((id, made) -> listed.put(id, new ResumesAtAHandover(made, made.resumedAtAHandover().get())));
-            return lister.subscriptionsTheLiveDelegateHoldsPaused();
+            while (true) {
+                Map<String, ResumesAtAHandover> before = resumesAtAHandover();
+                Set<String> paused = lister.subscriptionsTheLiveDelegateHoldsPaused();
+                Map<String, ResumesAtAHandover> after = resumesAtAHandover();
+                if (paused.stream().allMatch(id -> ResumesAtAHandover.same(before.get(id), after.get(id)))) {
+                    listed.putAll(after);
+                    return paused;
+                }
+            }
+        }
+
+        private Map<String, ResumesAtAHandover> resumesAtAHandover() {
+            Map<String, ResumesAtAHandover> counted = new HashMap<>();
+            subscribed.forEach((id, made) -> counted.put(id, new ResumesAtAHandover(made, made.resumedAtAHandover().get())));
+            return counted;
         }
 
         // In the turn. One not read in time, or whose read moved, is left until after the turn
