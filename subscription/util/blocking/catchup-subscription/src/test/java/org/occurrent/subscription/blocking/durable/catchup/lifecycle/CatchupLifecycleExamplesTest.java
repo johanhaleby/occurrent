@@ -34,6 +34,9 @@ class CatchupLifecycleExamplesTest {
             assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo(SubscriptionNotRunningException.class.getSimpleName());
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isPaused("a")).as("whether the refused second pause left the original pause in place").isTrue();
         } finally {
             run.history.gate.countDown();
             InterleavingRunner.quiesce(run);

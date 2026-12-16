@@ -30,6 +30,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -349,6 +350,37 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
+    /**
+     * A second pause while the takeover is due, and backing off after the write of the position it replays from failed,
+     * is refused as a pause of a paused subscription is. It writes nothing to the live delegate, and the first pause stays.
+     */
+    @Test
+    @Timeout(60)
+    void a_second_pause_while_the_takeover_is_due_is_refused_without_reaching_the_live_delegate_and_keeps_the_first_pause() throws Exception {
+        // Given a subscription paused while the takeover is due, whose takeover can't store the position it replays from
+        storage.failsTheSaveAtTheOriginOfTheReplay = true;
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
+        awaitTheTakeoverAsked();
+        catchup.pauseSubscription(ID);
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").isNotEmpty());
+        int pausesTheLiveDelegateGot = liveModel.pauseCalls.get();
+
+        // When it is paused again
+        Throwable secondPauseThrew = null;
+        try {
+            catchup.pauseSubscription(ID);
+        } catch (Throwable e) {
+            secondPauseThrew = e;
+        }
+
+        // Then the second pause is refused and writes nothing to the live delegate
+        assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
+        assertThat(liveModel.pauseCalls.get()).as("the pauses the live delegate got after the first pause").isEqualTo(pausesTheLiveDelegateGot);
+
+        // And the first pause is kept
+        assertThat(catchup.isPaused(ID)).as("whether the subscription is still paused").isTrue();
+    }
+
     private void pauseOffTheLiveThread(AtomicReference<@Nullable Throwable> pauseThrew) {
         try {
             catchup.pauseSubscription(ID);
@@ -472,6 +504,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
     private static final class SavesRecordingStorage extends InMemoryCheckpointStorage {
         final List<Checkpoint> saves = new CopyOnWriteArrayList<>();
+        volatile boolean failsTheSaveAtTheOriginOfTheReplay;
         // Runs before every read, on the thread that reads
         volatile Runnable beforeEachRead = () -> {
         };
@@ -485,6 +518,9 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         @Override
         public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
             saves.add(checkpoint);
+            if (failsTheSaveAtTheOriginOfTheReplay && checkpoint.asString().startsWith("position:0;")) {
+                throw new IllegalStateException("The save of the checkpoint failed");
+            }
             return super.save(subscriptionId, checkpoint, condition);
         }
 

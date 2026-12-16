@@ -3499,6 +3499,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // replay cursor, which this class does not do.
                 pauseRequestedDuringCatchup.put(subscriptionId, true);
             } else if (takeover != null && takeover.owner() == this && (takeover.takeOverAsked().get() || takeover.takingOver().get())) {
+                if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
+                    throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+                }
                 // The takeover keeps the subscription paused once it finds the pause. Until the live delegate holds the
                 // subscription paused for the takeover, the pause goes to the live delegate too. The live delegate can
                 // pause it for the takeover in between and then refuse this pause, which counts once the takeover is due
