@@ -231,8 +231,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_whatever_the_executor_does_with_that_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_whether_the_executor_joins_or_suspends_that_transaction(int propagationBehavior) {
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
@@ -248,8 +248,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_leaves_that_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_suspends_that_transaction(int propagationBehavior) {
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
@@ -268,8 +268,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_leaves_the_callers_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_suspends_the_callers_transaction(int propagationBehavior) {
         ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagationBehavior));
 
         List<String> state = TransactionalOperator.create(transactionManager).execute(status ->
@@ -277,6 +277,28 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
         ).single().block(TIMEOUT);
 
         assertThat(state).as("the state after the second command").containsExactly("first", "second");
+    }
+
+    @Test
+    void a_snapshot_deciders_command_in_the_callers_transaction_is_refused_when_the_executor_suspends_that_transaction_without_opening_one() {
+        appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
+        ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
+
+        Throwable thrown = catchThrowable(() -> TransactionalOperator.create(transactionManager).execute(status -> service.execute(new Add("first"), decider)).collectList().block(TIMEOUT));
+
+        assertAppendOutcome("PROPAGATION_NOT_SUPPORTED", positionBefore, thrown);
+    }
+
+    @Test
+    void a_plain_command_in_the_callers_transaction_is_refused_when_the_executor_suspends_that_transaction_without_opening_one() {
+        appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+
+        Throwable thrown = catchThrowable(() -> TransactionalOperator.create(transactionManager).execute(status -> service.execute(criteria(), events -> List.of(nameWasChanged("first")))).collectList().block(TIMEOUT));
+
+        assertAppendOutcome("PROPAGATION_NOT_SUPPORTED", positionBefore, thrown);
     }
 
     @ParameterizedTest(name = "caller {0}, executor {1}")

@@ -115,8 +115,9 @@ class ReactiveSnapshotDcbDeciderOverReactorMongoEventStoreTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".reactivesnapshotdecider");
         String database = requireNonNull(connectionString.getDatabase());
         mongoClient = MongoClients.create(connectionString);
-        template = new ReactiveMongoTemplate(mongoClient, database);
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, database), TransactionOptions.builder()
+        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, database);
+        template = new ReactiveMongoTemplate(databaseFactory);
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, TransactionOptions.builder()
                 .readPreference(ReadPreference.primary())
                 .readConcern(ReadConcern.SNAPSHOT)
                 .writeConcern(WriteConcern.MAJORITY)

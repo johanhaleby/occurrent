@@ -409,12 +409,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        ClientSession ambient = ClientSessionHolder.get();
+        // A session bound without a transaction is outside the caller's transaction, so the read takes a snapshot of the store's own
+        ClientSession ambient = activeTransactionSession(ClientSessionHolder.get());
         DcbTokenProvenance.Generation before = null;
         if (ambient != null) {
-            if (!ambient.hasActiveTransaction()) {
-                throw new IllegalStateException("A DCB read with a bound ClientSession requires an active transaction");
-            }
             DcbTokenProvenance.requireReadableTransaction(ambient.getTransactionOptions(), deployment);
             before = DcbTokenProvenance.Generation.of(ambient);
         }
@@ -432,7 +430,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private static DcbTokenProvenance.@Nullable Generation activeGeneration(@Nullable ClientSession session) {
-        return session != null && session.hasActiveTransaction() ? DcbTokenProvenance.Generation.of(session) : null;
+        ClientSession active = activeTransactionSession(session);
+        return active == null ? null : DcbTokenProvenance.Generation.of(active);
+    }
+
+    private static @Nullable ClientSession activeTransactionSession(@Nullable ClientSession session) {
+        return session != null && session.hasActiveTransaction() ? session : null;
     }
 
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, @Nullable ClientSession ambient) {
