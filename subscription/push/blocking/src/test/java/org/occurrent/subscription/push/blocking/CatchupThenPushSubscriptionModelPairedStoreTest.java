@@ -34,7 +34,10 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.RegisteringSubscribable;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.lang.management.ManagementFactory;
@@ -43,19 +46,18 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static java.lang.Thread.State.BLOCKED;
 import static java.lang.Thread.State.TERMINATED;
-import static java.lang.Thread.State.TIMED_WAITING;
-import static java.lang.Thread.State.WAITING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -507,26 +509,26 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
     }
 
     @Test
-    void stop_returns_only_once_a_handler_call_already_running_has_returned() throws Exception {
-        assertThatTheCallWaitsForTheRunningHandler(CatchupThenPushSubscriptionModel::stop, true);
+    void stop_returns_without_waiting_for_a_handler_call_already_running() throws Exception {
+        assertThatTheCallReturnsWithoutWaitingForTheRunningHandler(CatchupThenPushSubscriptionModel::stop, true);
     }
 
     @Test
-    void pausing_the_subscription_returns_only_once_a_handler_call_already_running_has_returned() throws Exception {
-        assertThatTheCallWaitsForTheRunningHandler(model -> model.pauseSubscription("proj"), true);
+    void pausing_the_subscription_returns_without_waiting_for_a_handler_call_already_running() throws Exception {
+        assertThatTheCallReturnsWithoutWaitingForTheRunningHandler(model -> model.pauseSubscription("proj"), true);
     }
 
     @Test
-    void cancelling_the_subscription_returns_only_once_a_handler_call_already_running_has_returned() throws Exception {
-        assertThatTheCallWaitsForTheRunningHandler(model -> model.cancelSubscription("proj"), true);
+    void cancelling_the_subscription_returns_without_waiting_for_a_handler_call_already_running() throws Exception {
+        assertThatTheCallReturnsWithoutWaitingForTheRunningHandler(model -> model.cancelSubscription("proj"), true);
     }
 
     @Test
-    void shutdown_returns_only_once_a_handler_call_already_running_has_returned() throws Exception {
-        assertThatTheCallWaitsForTheRunningHandler(CatchupThenPushSubscriptionModel::shutdown, false);
+    void shutdown_returns_without_waiting_for_a_handler_call_already_running() throws Exception {
+        assertThatTheCallReturnsWithoutWaitingForTheRunningHandler(CatchupThenPushSubscriptionModel::shutdown, false);
     }
 
-    private void assertThatTheCallWaitsForTheRunningHandler(Consumer<CatchupThenPushSubscriptionModel> call, boolean handlesNoLaterWrite) throws Exception {
+    private void assertThatTheCallReturnsWithoutWaitingForTheRunningHandler(Consumer<CatchupThenPushSubscriptionModel> call, boolean handlesNoLaterWrite) throws Exception {
         // Given
         PushSubscriptionModel feed = readyFeed();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
@@ -549,22 +551,185 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
         assertThat(entered.await(5, TimeUnit.SECONDS)).as("the handler is running").isTrue();
 
         // When
-        FutureTask<Boolean> inHandlerWhenTheCallReturned = new FutureTask<>(() -> {
+        AtomicBoolean inHandlerWhenTheCallReturned = new AtomicBoolean();
+        CountDownLatch returned = new CountDownLatch(1);
+        new Thread(() -> {
             call.accept(model);
-            return inHandler.get();
-        });
-        Thread caller = new Thread(inHandlerWhenTheCallReturned);
-        caller.start();
-        // Returned, or waiting for the handler to return
-        await().atMost(DELIVERY).until(() -> Set.of(TERMINATED, WAITING, TIMED_WAITING, BLOCKED).contains(caller.getState()));
+            inHandlerWhenTheCallReturned.set(inHandler.get());
+            returned.countDown();
+        }).start();
+        // Under the 5 seconds a shutdown can wait, so a call that waits for the handler fails the check below
+        boolean returnedWhileTheHandlerRan = returned.await(3, TimeUnit.SECONDS);
         release.countDown();
 
         // Then
-        assertThat(inHandlerWhenTheCallReturned.get(5, TimeUnit.SECONDS)).as("in the handler when the call returned").isFalse();
+        assertThat(returnedWhileTheHandlerRan).as("the call returned while the handler call was running").isTrue();
+        assertThat(inHandlerWhenTheCallReturned.get()).as("in the handler when the call returned").isTrue();
         if (handlesNoLaterWrite) {
+            await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled once the handler was released").containsExactly("held"));
             store.write("s1", List.of(cloudEvent("later", "Updated")));
             await().during(LONGER_THAN_A_TICK).atMost(LONGER_THAN_A_TICK.plusSeconds(1)).untilAsserted(() ->
                     assertThat(handled).as("handled after the call returned").containsExactly("held"));
+        }
+    }
+
+    @Test
+    void shutdown_does_not_deliver_an_event_written_while_it_runs() throws Exception {
+        // Given
+        PushSubscriptionModel feed = readyFeed();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        AtomicInteger running = new AtomicInteger();
+        AtomicInteger mostRunningAtOnce = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = latchReleasedOnTeardown();
+        List<String> handled = new CopyOnWriteArrayList<>();
+        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
+            mostRunningAtOnce.accumulateAndGet(running.incrementAndGet(), Math::max);
+            try {
+                if (e.getId().equals("held")) {
+                    entered.countDown();
+                    awaitLatch(release);
+                }
+                handled.add(e.getId());
+            } finally {
+                running.decrementAndGet();
+            }
+        }).waitUntilStarted();
+        await().atMost(DELIVERY).until(() -> model.isReadyForLiveDelivery("proj"));
+        store.write("s1", List.of(cloudEvent("held", "Created")));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).as("the handler is running").isTrue();
+        FutureTask<Void> shutdown = new FutureTask<>(model::shutdown, null);
+        new Thread(shutdown).start();
+        // The store is open for deletes once the shutdown has closed the reader
+        await().atMost(DELIVERY).pollInterval(Duration.ofMillis(5)).ignoreExceptions().until(() -> {
+            store.deleteEventStream("no-such-stream");
+            return true;
+        });
+
+        // When
+        store.write("s1", List.of(cloudEvent("written-during-shutdown", "Updated")));
+        release.countDown();
+        shutdown.get(10, TimeUnit.SECONDS);
+
+        // Then
+        await().atMost(DELIVERY).until(() -> handled.contains("held"));
+        assertThat(handled).as("handled by a subscription being shut down").containsExactly("held");
+        assertThat(mostRunningAtOnce.get()).as("handler calls running at once").isEqualTo(1);
+        await().during(LONGER_THAN_A_TICK).atMost(LONGER_THAN_A_TICK.plusSeconds(1)).untilAsserted(() ->
+                assertThat(handled).as("handled after the shutdown returned").containsExactly("held"));
+    }
+
+    @Test
+    void an_event_fed_to_the_push_feed_while_a_paired_subscription_registers_is_refused_and_the_catchup_succeeds() {
+        // Given
+        FeedWithAGapAfterRegistering feed = new FeedWithAGapAfterRegistering();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        store.write("s1", List.of(cloudEvent("e1", "Created")));
+        AtomicReference<Throwable> fedInTheGap = new AtomicReference<>();
+        feed.inTheGap = () -> fedInTheGap.set(catchThrowable(() -> feed.accept(cloudEvent("fed", "Created"))));
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        // When
+        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+        // Then
+        assertThat(fedInTheGap.get()).as("what feeding the push feed in the gap threw").isInstanceOf(IllegalStateException.class);
+        assertThat(subscription.waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
+        store.write("s1", List.of(cloudEvent("e2", "Updated")));
+        await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled").containsExactly("e1", "e2"));
+    }
+
+    @Test
+    void a_store_write_while_a_paired_subscription_registers_is_handled_once() {
+        // Given
+        FeedWithAGapAfterRegistering feed = new FeedWithAGapAfterRegistering();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        AtomicReference<Throwable> writeInTheGap = new AtomicReference<>();
+        feed.inTheGap = () -> writeInTheGap.set(catchThrowable(() -> store.write("s1", List.of(cloudEvent("gap", "Created")))));
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        // When
+        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+        // Then
+        assertThat(writeInTheGap.get()).as("what writing to the store in the gap threw").isNull();
+        assertThat(subscription.waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
+        await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled").containsExactly("gap"));
+        await().during(LONGER_THAN_A_TICK).atMost(LONGER_THAN_A_TICK.plusSeconds(1)).untilAsserted(() ->
+                assertThat(handled).as("handled after the first time").containsExactly("gap"));
+    }
+
+    @Test
+    void shutdown_returns_only_once_a_racing_paired_subscribe_has_released_its_claim() throws Exception {
+        // Given
+        CountDownLatch claimed = new CountDownLatch(1);
+        CountDownLatch proceed = latchReleasedOnTeardown();
+        PushSubscriptionModel feed = readyFeed();
+        InMemoryEventStore store = new StoreHoldingItsClaim(feed::accept, claimed, proceed);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        FutureTask<Void> subscribe = new FutureTask<>(() -> {
+            try {
+                model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
+                });
+            } catch (IllegalStateException refused) {
+                // Refused, or installed and then closed by the shutdown, depending on which takes the model first
+            }
+            return null;
+        });
+        Thread subscriber = new Thread(subscribe);
+        subscriber.start();
+        assertThat(claimed.await(5, TimeUnit.SECONDS)).as("the subscribe has claimed the store").isTrue();
+        FutureTask<Throwable> shutdown = new FutureTask<>(() -> {
+            model.shutdown();
+            return catchThrowable(() -> store.deleteEventStream("no-such-stream"));
+        });
+        Thread shutter = new Thread(shutdown);
+
+        // When
+        shutter.start();
+        await().atMost(DELIVERY).until(() -> shutter.getState() == TERMINATED || isBlockedOn(shutter, subscriber));
+        proceed.countDown();
+        subscribe.get(5, TimeUnit.SECONDS);
+        Throwable deleteRightAfterShutdown = shutdown.get(10, TimeUnit.SECONDS);
+
+        // Then
+        assertThat(deleteRightAfterShutdown).as("a delete right after shutdown returned").isNull();
+        assertThatCode(store::deleteAll).as("a delete once both have returned").doesNotThrowAnyException();
+    }
+
+    private static final class FeedWithAGapAfterRegistering extends PushSubscriptionModel {
+        volatile Runnable inTheGap = () -> {
+        };
+
+        @Override
+        Subscription subscribeCatchupThenPush(String subscriptionId, SubscriptionFilter filter, StartAt startAt, RegisteringSubscribable.RoutingAction action, boolean holdPaused) {
+            Subscription subscription = super.subscribeCatchupThenPush(subscriptionId, filter, startAt, action, holdPaused);
+            inTheGap.run();
+            return subscription;
+        }
+    }
+
+    private static final class StoreHoldingItsClaim extends InMemoryEventStore {
+        private final CountDownLatch claimed;
+        private final CountDownLatch proceed;
+
+        StoreHoldingItsClaim(Consumer<List<CloudEvent>> listener, CountDownLatch claimed, CountDownLatch proceed) {
+            super(listener);
+            this.claimed = claimed;
+            this.proceed = proceed;
+        }
+
+        @Override
+        public Runnable claimAppendOnly(String owner) {
+            Runnable release = super.claimAppendOnly(owner);
+            claimed.countDown();
+            awaitLatch(proceed);
+            return release;
         }
     }
 

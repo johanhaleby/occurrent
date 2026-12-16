@@ -113,6 +113,9 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     private volatile @Nullable PairableEventStore pairedStore;
     // Wakes the cursor reader of the paired catch-up subscription while one is registered
     private volatile @Nullable Runnable pairedReaderWake;
+    // True on a thread while it routes a commit of the paired store. A paired subscription refuses any other event
+    // routed to it
+    private final ThreadLocal<Boolean> routingPairedCommit = ThreadLocal.withInitial(() -> false);
 
     /**
      * Creates a model that refuses a subscription filter on a {@code data} payload field, which is what it has always
@@ -292,9 +295,9 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
         }
     }
 
-    // True when the notification is handled here and nothing is routed. A store announcing itself pairs this feed with
-    // it, a commit from that store wakes the paired cursor reader, and a commit from another store is refused. A commit
-    // from that store with no paired subscription registered routes as an ordinary batch does.
+    // True when the notification is handled here. A store announcing itself pairs this feed with it, a commit from that
+    // store wakes the paired cursor reader, and a commit from another store is refused. A commit from that store with
+    // no paired reader attached routes as an ordinary batch does, and false hands an unpaired feed's batch back to the caller.
     private boolean acceptCommitNotification(CommitNotification notification) {
         PairableEventStore store = notification.store();
         synchronized (pairing) {
@@ -314,15 +317,33 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
             return true;
         }
         Runnable wake = pairedReaderWake;
-        if (wake == null) {
-            return false;
+        if (wake != null) {
+            wake.run();
+            return true;
         }
-        wake.run();
+        // Routed here, since a reader attached after the wake check above would make refuseIfPaired throw at the writer
+        boolean outer = routingPairedCommit.get();
+        routingPairedCommit.set(true);
+        try {
+            for (CloudEvent cloudEvent : notification) {
+                acceptEvent(cloudEvent);
+            }
+        } finally {
+            routingPairedCommit.set(outer);
+        }
         return true;
     }
 
     private void refuseIfPaired() {
         if (pairedReaderWake != null) {
+            throw new IllegalStateException(MANUAL_INGRESS_ON_PAIRED_FEED);
+        }
+    }
+
+    // Package-private. Lets the paired catch-up subscription refuse an event that passed refuseIfPaired before its
+    // reader was attached
+    void refuseUnlessRoutingPairedCommit() {
+        if (!routingPairedCommit.get()) {
             throw new IllegalStateException(MANUAL_INGRESS_ON_PAIRED_FEED);
         }
     }
