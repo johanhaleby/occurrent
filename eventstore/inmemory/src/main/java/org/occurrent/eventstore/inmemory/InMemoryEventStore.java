@@ -29,6 +29,8 @@ import org.occurrent.eventstore.api.SortBy.NaturalImpl;
 import org.occurrent.eventstore.api.SortBy.SingleFieldImpl;
 import org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import org.occurrent.eventstore.api.blocking.*;
+import org.occurrent.eventstore.api.blocking.internal.CommitNotification;
+import org.occurrent.eventstore.api.blocking.internal.PairableEventStore;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
 import org.occurrent.eventstore.api.dcb.*;
@@ -77,7 +79,7 @@ import static org.occurrent.inmemory.filtermatching.FilterMatcher.matchesFilter;
  * when the store first increments it and again after {@link #deleteAll()}, and no marker has unstamped increments.
  */
 @NullMarked
-public class InMemoryEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class InMemoryEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads, PairableEventStore {
 
     // The one stripe of a type marker this store writes. It derives every stripe key a condition reads, so the versions it reports mean the same as on the MongoDB stores.
     private static final int TYPE_MARKER_STRIPE = 0;
@@ -114,6 +116,10 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
     private final Map<String, String> markerEpochs = new HashMap<>();
     private final Map<Long, Map<String, Long>> markerVersionsByPosition = new HashMap<>();
 
+    // Who keeps this store append-only (PairableEventStore.claimAppendOnly), guarded by the "state" monitor. Each claim
+    // is its own object, so two claims naming the same owner are released one at a time.
+    private final Map<Object, String> appendOnlyClaims = new IdentityHashMap<>();
+
     /**
      * Create an instance of {@link InMemoryEventStore}
      */
@@ -128,6 +134,13 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      * after events have been written to the event store. This is typically not something you should implement
      * yourself, it's mainly here to allow the in-memory repository to work with "subscriptions". See the
      * in-memory subscription model implementation.
+     * <p>
+     * The listener runs on the writing thread once the events are stored, so an exception it throws reaches the
+     * caller of the write although the events are kept. It is also called with an empty list when a
+     * {@code CatchupThenPushSubscriptionModel} is built on this store, which is how that model learns whether the
+     * listener feeds its push feed. While a subscription of such a model reads this store, {@link #deleteAll()},
+     * {@link #deleteEventStream(String)}, {@link #deleteEvent(String, URI)}, {@link #delete(Filter)} and
+     * {@link #updateEvent(String, URI, Function)} throw an {@link IllegalStateException} before they change anything.
      *
      * @param listener A listener that will be invoked after events have been written to the datastore (synchronously!)
      */
@@ -244,7 +257,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         List<CloudEvent> addedEvents = newCloudEvents.get();
         final long oldStreamVersion = currentStreamVersionContainer.get();
         if (addedEvents != null && !addedEvents.isEmpty()) {
-            listener.accept(addedEvents);
+            listener.accept(CommitNotification.of(this, addedEvents));
             CloudEvent cloudEvent = addedEvents.getLast();
             long newStreamVersion = OccurrentExtensionGetter.getStreamVersion(cloudEvent);
             writeResult = new WriteResult(streamId, oldStreamVersion, newStreamVersion, appendId);
@@ -550,7 +563,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
             result = new DcbAppendResult(firstPosition, lastPosition, addedEvents.size(), Optional.of(appendId), appendedVersions);
         }
 
-        listener.accept(addedEvents);
+        listener.accept(CommitNotification.of(this, addedEvents));
         return result;
     }
 
@@ -595,6 +608,34 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         requirePosition();
         synchronized (state) {
             return nextPosition.get() - 1;
+        }
+    }
+
+    @Override
+    public void announceToListener() {
+        listener.accept(CommitNotification.announcement(this));
+    }
+
+    @Override
+    public Runnable claimAppendOnly(String owner) {
+        requireNonNull(owner, "owner cannot be null");
+        Object claim = new Object();
+        synchronized (state) {
+            appendOnlyClaims.put(claim, owner);
+        }
+        return () -> {
+            synchronized (state) {
+                appendOnlyClaims.remove(claim);
+            }
+        };
+    }
+
+    // Call while holding the "state" monitor, before changing anything
+    private void refuseWhileClaimed(String operation) {
+        if (!appendOnlyClaims.isEmpty()) {
+            throw new IllegalStateException(operation + " was refused because " + String.join(", ", new LinkedHashSet<>(appendOnlyClaims.values()))
+                    + " reads this store from a cursor over its positions, and changing or removing a stored event would make it skip or misread events."
+                    + " Cancel that subscription, or shut its subscription model down, before you change stored events.");
         }
     }
 
@@ -644,6 +685,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
     public void deleteEventStream(String streamId) {
         requireNonNull(streamId, "StreamId cannot be null");
         synchronized (state) {
+            refuseWhileClaimed("deleteEventStream");
             CopyOnWriteArrayList<CloudEvent> removed = state.remove(streamId);
             if (removed != null) {
                 removed.forEach(event -> insertionOrderByEventKey.remove(insertionKey(event)));
@@ -662,6 +704,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         }
 
         synchronized (state) {
+            refuseWhileClaimed("deleteEvent");
             state.computeIfPresent(streamId, (__, events) -> {
                 forgetMarkerVersions(events.stream().filter(cloudEventMatchesInput).toList());
                 CopyOnWriteArrayList<CloudEvent> newEvents = events.stream().filter(cloudEventMatchesInput.negate()).collect(Collectors.toCollection(CopyOnWriteArrayList::new));
@@ -676,6 +719,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
 
     public void deleteAll() {
         synchronized (state) {
+            refuseWhileClaimed("deleteAll");
             state.clear();
             insertionOrderByEventKey.clear();
             insertionSequence.set(0);
@@ -695,6 +739,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         // views needs the monitor, and holding it also keeps the delete atomic against a concurrent write the way the
         // single replaceAll call this replaced was.
         synchronized (state) {
+            refuseWhileClaimed("delete");
             new ArrayList<>(state.keySet()).forEach(streamId -> state.computeIfPresent(streamId, (__, cloudEvents) -> {
                 Map<Boolean, List<CloudEvent>> partitioned = cloudEvents.stream()
                         .collect(Collectors.partitioningBy(cloudEvent -> matchesFilter(cloudEvent, filter, dataFieldReader)));
@@ -714,6 +759,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         AtomicReference<CloudEvent> result = new AtomicReference<>();
         findStreamIdByCloudEvent(cloudEventPredicate)
                 .ifPresent(streamId -> state.computeIfPresent(streamId, (__, events) -> {
+                    refuseWhileClaimed("updateEvent");
                     Optional<CloudEvent> currentCloudEvent = events.stream().filter(cloudEventPredicate).findFirst();
                     if (currentCloudEvent.isEmpty()) {
                         return events;

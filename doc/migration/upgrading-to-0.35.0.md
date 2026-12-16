@@ -5825,6 +5825,34 @@ A `goLive()` or `goLive(id)` on a target that has no request queued, no replay o
 
 See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
 
+## A catch-up subscription on an in-memory event store reads the store itself
+
+In 0.34.0 an event written to an `InMemoryEventStore` while a caught-up blocking `CatchupThenPushSubscriptionModel` subscription was stopped or paused was stored and never handled. Neither `start(true)` nor `resumeSubscription` brought it back, since the subscription took its events only from what the store's listener routed while it ran.
+
+When the store is built with the push feed as its listener, as in `new InMemoryEventStore(feed::accept)`, and the model is built on that same store, each subscription reads the store itself once its catch-up is done. It keeps the position of the last event it handled and handles the events after it in position order, so an event written while it was stopped or paused is handled once it runs again. A reader that wraps the store, or a store whose listener doesn't reach the push feed, keeps the 0.34.0 behaviour.
+
+This changes the following for a subscription that reads the store:
+
+| What | 0.34.0 | 0.35.0 |
+|---|---|---|
+| When the handler runs | On the writing thread, before the write returns | On a thread of its own, after the write returns |
+| A handler that throws | The write throws, and the event is never handled | The write returns, and the event is handled again after 100 ms, doubling up to 10 seconds, while the events after it wait |
+| `deleteAll`, `deleteEventStream`, `deleteEvent`, `delete` and `updateEvent` on the store | Change the store | Throw `IllegalStateException` before they change anything |
+| `accept` or `acceptOrDefer` on the push feed | Routes the event | Throws `IllegalStateException` |
+| A catch-up-complete marker for the subscription id | Skips the replay | The replay reads the whole history |
+| A `PushObserver` on the push feed | Told about each event the write routes | Told `DELIVERED` for each event the handler has handled |
+
+Building the model calls the store's listener once with an empty list. A listener that does more than call the push feed sees that call too.
+
+What to do:
+
+1. Replace a check that expects the handler's effect as soon as the write returns with a wait, for example with Awaitility.
+2. Cancel the subscription, or shut the model down, before you call one of the five store operations above.
+3. Feed events to such a push feed only through the store. To feed the push feed yourself as well, build the model on a reader that isn't that store.
+4. Make a handler that can throw after it has changed something safe to run twice for the same event.
+
+`InMemorySubscriptionModel`, and a subscription made directly on a `PushSubscriptionModel`, still handle only the events written while they run. See [#1599](https://github.com/johanhaleby/occurrent/issues/1599).
+
 ## A blocking catch-up waits for its live feed before it replays
 
 A blocking `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a blocking `DomainEventFeed` or
