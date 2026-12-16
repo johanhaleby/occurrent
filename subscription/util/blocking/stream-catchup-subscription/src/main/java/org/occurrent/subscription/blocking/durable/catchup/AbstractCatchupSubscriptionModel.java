@@ -3491,6 +3491,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // replay, and would throw UnknownSubscriptionException
                 throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
             } else if (runningCatchupSubscriptions.containsKey(subscriptionId)) {
+                if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
+                    throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+                }
                 // Recorded for the handover, or for runAgainAfter when the replay fails first. The replay itself keeps
                 // running until the handover since interrupting and resuming it would require persisting the exact
                 // replay cursor, which this class does not do.

@@ -694,9 +694,6 @@ These are disabled today:
   property without a pause, and 1 example.
 * [#1520](https://github.com/johanhaleby/occurrent/issues/1520), a `start(true)` whose wrapped model throws after it
   started keeps the parked replays parked. The serial property on scripts that can hold such a call, and 1 example.
-* [#1524](https://github.com/johanhaleby/occurrent/issues/1524), a second `pauseSubscription(X)` during a replay that a
-  subscribe started returns normally instead of throwing `SubscriptionNotRunningException`. Both serial-order
-  properties with a pause, and 1 example.
 * [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 32, a catch-up that is cancelled once its history
   has been read still returns true and writes the marker. 2 handover properties and 2 examples.
 
