@@ -178,8 +178,8 @@ class SpringMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
         subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
-        // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
+        // The history stays lost for every reopen from now on, since the paused run can still send a reopen it began before the pause
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, CHANGE_STREAM_HISTORY_LOST);
         subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
 
         // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
@@ -205,8 +205,8 @@ class SpringMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
         subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
-        // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failing(mongoClient, "aggregate", FailPoint.times(1), CHANGE_STREAM_HISTORY_LOST);
+        // The history stays lost for every reopen from now on, since the paused run can still send a reopen it began before the pause
+        FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, CHANGE_STREAM_HISTORY_LOST);
         subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(timeAsString));
 
         // Then the listener is asked with the checkpoint the resume opened at, not the token, since a resume at a position of its own opens at that position
