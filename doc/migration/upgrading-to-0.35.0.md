@@ -5817,7 +5817,7 @@ There is no OpenRewrite recipe, since the fix depends on where your event classe
 
 ## Activation calls from another blocking catch-up's callback run after it returns
 
-When each of two blocking feeds called `catchUp()` or `goLive()` on the other while applying an event, both calls could wait forever. Each feed waited for the other to finish applying its event. The target now queues the request. After the outermost callback on that thread returns, the target starts processing the requests it received on a virtual thread, in the order the callback made them. Requests for other targets run on their own threads.
+When each of two blocking feeds called `catchUp()` or `goLive()` on the other while applying an event, both calls could wait forever. Each feed waited for the other to finish applying its event. The target now queues the request. When the outermost callback on that thread returns, it submits its requests. Each target runs the requests on a virtual thread in the order it receives them, including requests from successive callbacks. Other targets can run while one target is busy.
 
 This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `DomainEventFeed.catchUp(id)`, `catchUpAll()` and `goLive(id)`. A callback can return from the call before the target reads its marker, replays or goes live. If you need the target to finish a replay before doing more work, call it from outside the callback and continue after the call returns. Keep that call outside any lock the target needs to apply an event.
 

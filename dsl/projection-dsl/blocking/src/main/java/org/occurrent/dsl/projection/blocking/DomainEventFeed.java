@@ -34,6 +34,7 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.SubscriptionFilterMatcher;
 import org.occurrent.subscription.UnreadableLiveFilterException;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.dsl.projection.blocking.internal.LiveOnlyFeedActivation;
 import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.SingleConsumerMessages;
@@ -193,6 +194,9 @@ public final class DomainEventFeed<E> {
             Registered<E> existing = feed.get();
             throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
                     "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
+        }
+        if (registrationKey instanceof LiveOnlyFeedActivation activation) {
+            activation.attach(() -> registering.goLiveWhile(activation::isWanted), registering::stopCatchUp);
         }
     }
 

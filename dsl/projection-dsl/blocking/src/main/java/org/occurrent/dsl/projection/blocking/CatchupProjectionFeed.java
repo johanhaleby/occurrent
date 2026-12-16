@@ -404,7 +404,7 @@ public final class CatchupProjectionFeed<E> {
      * <p>
      * A call from another blocking catch-up's callback queues the request without reading this feed's marker or
      * changing its readiness. The request runs on a virtual thread after the outermost callback on the calling thread
-     * returns. Requests from that callback to this feed run in order. A failure is logged and handled as a failure
+     * returns. This feed runs requests in the order callbacks submit them as they return. A failure is logged and handled as a failure
      * of the requested activation.
      * <p>
      * Outside a callback, this runs on the calling thread. A caller that wants the replay on another thread runs it
@@ -642,6 +642,10 @@ public final class CatchupProjectionFeed<E> {
                 throw new AssertionError("isAlreadyCaughtUp() is true, so nothing here was caught up to mark.");
             }
         });
+    }
+
+    boolean goLiveWhile(BooleanSupplier stillWanted) {
+        return handover.goLiveWhile(stillWanted);
     }
 
     /**

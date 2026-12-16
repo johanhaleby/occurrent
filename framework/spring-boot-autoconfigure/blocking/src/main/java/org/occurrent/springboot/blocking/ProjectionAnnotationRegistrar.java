@@ -33,6 +33,7 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.dsl.projection.blocking.ProjectionRunner;
 import org.occurrent.dsl.projection.blocking.Projections;
 import org.occurrent.dsl.projection.blocking.RecordingMaterializedView;
+import org.occurrent.dsl.projection.blocking.internal.LiveOnlyFeedActivation;
 import org.occurrent.dsl.projection.internal.ProjectionFilters;
 import org.occurrent.dsl.subscription.blocking.StreamSubscriptions;
 import org.occurrent.dsl.subscription.blocking.Subscriptions;
@@ -78,7 +79,9 @@ import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Queue;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static org.occurrent.subscription.StreamSubscriptionFilter.filter;
@@ -128,10 +131,13 @@ class ProjectionAnnotationRegistrar {
     // projection, withdrawn by close(), see registeredForCatchUp. Kept rather than drained, since a feed's catch-up can
     // be asked for again long after its first one ended.
     private final Queue<Object> domainFeedRegistrations = new ConcurrentLinkedQueue<>();
+    private final List<LiveOnlyFeedActivation> liveOnlyActivations = new ArrayList<>();
     // Set by close(). A background catch-up checks it before starting, because stopping a feed only takes effect once
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
     // catch-up itself and the replay would run into a closing store.
     private volatile boolean closing = false;
+    // A live-only feed registration can outlive the registrar and keeps a reference to this flag.
+    private final AtomicBoolean liveOnlyContextOpen = new AtomicBoolean(true);
 
     // The applied-append recording poll's pacing (ADR 132 decision 7), the timer that fires each projection's due
     // tick, and the executor that actually runs one. All three created lazily on the first recordAppliedAppends =
@@ -151,7 +157,10 @@ class ProjectionAnnotationRegistrar {
     private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted) {
     }
 
-    private record BackgroundCatchUp(Future<?> task, Runnable stop) {
+    private record BackgroundCatchUp(Future<?> task, Runnable stop, @Nullable Thread skipJoinOnClose) {
+        private BackgroundCatchUp(Future<?> task, Runnable stop) {
+            this(task, stop, null);
+        }
     }
 
     ProjectionAnnotationRegistrar(ApplicationContext applicationContext, StartPositionSupport startPositionSupport, StartupSubscribes startupSubscribes) {
@@ -179,8 +188,12 @@ class ProjectionAnnotationRegistrar {
         // clear cannot hold this method open forever.
         ScheduledExecutorService pollSchedulerToClose;
         ExecutorService tickExecutorToClose;
+        List<LiveOnlyFeedActivation> activationsToCancel;
         synchronized (recordingLock) {
+            liveOnlyContextOpen.set(false);
             closing = true;
+            activationsToCancel = List.copyOf(liveOnlyActivations);
+            liveOnlyActivations.clear();
             pollSchedulerToClose = recordingPollScheduler;
             if (pollSchedulerToClose != null) {
                 pollSchedulerToClose.shutdownNow();
@@ -192,6 +205,7 @@ class ProjectionAnnotationRegistrar {
         }
         // Before anything is stopped, see registeredForCatchUp
         domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
+        activationsToCancel.forEach(LiveOnlyFeedActivation::cancel);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
         // The models first, because their shutdown is what stops a push replay and so releases the watcher joined
@@ -215,6 +229,9 @@ class ProjectionAnnotationRegistrar {
         draining.forEach(background -> background.stop().run());
         long deadline = System.nanoTime() + SHUTDOWN_CATCHUP_TIMEOUT.toNanos();
         for (BackgroundCatchUp background : draining) {
+            if (background.skipJoinOnClose() == Thread.currentThread()) {
+                continue;
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
                 break;
@@ -294,11 +311,15 @@ class ProjectionAnnotationRegistrar {
     // Answers whether the work ran, so a caller that has to report what it started can tell an abandoned catch-up
     // from a finished one.
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop) {
+        return runTrackedOnThisThread(work, stop, null);
+    }
+
+    private boolean runTrackedOnThisThread(Runnable work, Runnable stop, @Nullable Thread skipJoinOnClose) {
         FutureTask<Void> task = new FutureTask<>(() -> {
             work.run();
             return null;
         });
-        BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop);
+        BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop, skipJoinOnClose);
         backgroundCatchUps.add(tracked);
         if (closing) {
             removeThenStop(backgroundCatchUps, tracked, entry -> entry.stop().run());
@@ -368,14 +389,50 @@ class ProjectionAnnotationRegistrar {
         return runInBackground("occurrent-domain-feed-catchup", id, backgroundReplay, feed::stopCatchUp, true);
     }
 
-    private void goLive(DomainEventFeed<?> feed, String id) {
-        Runnable activation = () -> {
-            feed.goLive(id);
-            withPushCatchupStatus(status -> status.recordLive(id));
-        };
-        if (!deferDomainFeedActivation(feed, id, activation)) {
-            activation.run();
+    private <E> @Nullable LiveOnlyFeedActivation registerLiveOnly(DomainEventFeed<E> feed, String id,
+                                                                   MaterializedView<E> view, Filter replayFilter) {
+        LiveOnlyFeedActivation activation = new LiveOnlyFeedActivation(liveOnlyContextOpen::get);
+        synchronized (recordingLock) {
+            if (closing) {
+                return null;
+            }
+            liveOnlyActivations.add(activation);
         }
+        try {
+            CatchUpWanted.registerAs(activation, () -> feed.register(id, view, replayFilter));
+            return activation;
+        } catch (Throwable failure) {
+            forgetLiveOnly(activation);
+            throw failure;
+        }
+    }
+
+    private void forgetLiveOnly(LiveOnlyFeedActivation activation) {
+        synchronized (recordingLock) {
+            liveOnlyActivations.remove(activation);
+        }
+    }
+
+    private boolean goLive(DomainEventFeed<?> feed, String id, LiveOnlyFeedActivation registered) {
+        Runnable activation = () -> {
+            if (registered.goLive()) {
+                withPushCatchupStatus(status -> {
+                    synchronized (recordingLock) {
+                        if (!closing) {
+                            status.recordLive(id);
+                        }
+                    }
+                });
+            }
+        };
+        BooleanSupplier start = () -> {
+            try {
+                return runTrackedOnThisThread(activation, registered::cancel, Thread.currentThread());
+            } finally {
+                forgetLiveOnly(registered);
+            }
+        };
+        return deferDomainFeedActivation(feed, id, start::getAsBoolean) || start.getAsBoolean();
     }
 
     private boolean deferDomainFeedActivation(DomainEventFeed<?> feed, String id, Runnable activation) {
@@ -931,10 +988,12 @@ class ProjectionAnnotationRegistrar {
                     domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted));
                 }
             } else {
-                feed.register(id, materializedView, eventFilter);
+                LiveOnlyFeedActivation activation = registerLiveOnly(feed, id, materializedView, eventFilter);
                 // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(). Live once the startup
                 // scan is done, like every other asynchronous start.
-                startupSubscribes.run(() -> goLive(feed, id));
+                if (activation != null) {
+                    startupSubscribes.run(() -> goLive(feed, id, activation));
+                }
             }
         } else {
             // register(...) alone puts the feed into buffering mode immediately, so deferring only the catch-up would
@@ -949,9 +1008,8 @@ class ProjectionAnnotationRegistrar {
                     return false;
                 }
                 if (!catchesUp) {
-                    feed.register(id, materializedView, eventFilter);
-                    goLive(feed, id);
-                    return true;
+                    LiveOnlyFeedActivation activation = registerLiveOnly(feed, id, materializedView, eventFilter);
+                    return activation != null && goLive(feed, id, activation);
                 }
                 // Checked again before the registration, see registeredForCatchUp
                 if (!registeredForCatchUp(feed, id, materializedView, eventFilter)) {
