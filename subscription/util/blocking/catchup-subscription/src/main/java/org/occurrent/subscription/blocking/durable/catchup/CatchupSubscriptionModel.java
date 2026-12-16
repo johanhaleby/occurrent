@@ -358,14 +358,15 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * <p>
      * From any other thread it runs alone against a start, a stop or a shutdown of any child, waits for the calls such
      * actions handed over before it and takes effect after them, or changes nothing when a {@code shutdown()} has begun
-     * by then.
+     * by then. If the live delegate is already resuming subscriptions, this stop waits up to ten seconds in all
+     * for those calls to return. If they take longer, this stop throws {@link IllegalStateException} and changes nothing.
      *
      * @throws IllegalStateException as {@link AbstractCatchupSubscriptionModel#stop()} describes, and when the live
      *                               delegate's {@code shutdown()}, run on the thread that runs the calls handed over
      *                               from an action, calls it without the model lock. That shutdown has no lock only while
      *                               a start is in the live delegate's own {@code start(..)} or the thread that holds the
      *                               lock waits for one subscription. Under the lock the call isn't refused for that.
-     *                               Nothing was changed when it throws.
+     *                               In that case the call changes nothing.
      */
     @Override
     public void stop() {
@@ -487,7 +488,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes, long shutdownsBegunBefore,
                                 boolean forAResume) {
         // Refused before anything changes, so a refused start leaves every child as it was
-        AbstractCatchupSubscriptionModel.requireStartWithoutResuming(getWrappedSubscriptionModel(), getClass());
+        anyCatchupModel().requireStartWithoutResuming(getWrappedSubscriptionModel(), getClass());
         record Begun(AbstractCatchupSubscriptionModel.LifecycleCall call, Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts) {
         }
         Supplier<Begun> begin = () -> {
@@ -600,14 +601,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * begun since this resume began, or a catch-up replay of the subscription holds its handover lock for ten seconds
      * more.
      * <p>
-     * It runs alone against the {@link #start(boolean)}, {@link #stop()} and {@code shutdown()} calls of this model, so
-     * none of them takes effect between the moment it finds the model stopped or running and the moment it starts the
-     * model or the live delegate resumes the subscription. It reads the positions stored for the subscription before
+     * This resume decides whether to start the model in turn with {@link #start(boolean)}, {@link #stop()} and
+     * {@code shutdown()}. Once it gives back the model lock, a stop can leave the subscription paused or wait up to
+     * ten seconds for the live delegate to resume it. This resume reads the positions stored for the subscription before
      * that, without the model lock unless the calling thread holds it, such as in code a start runs, and reads them
      * again when a stop, or a write of the subscription's position by this model, came in between, so a checkpoint
      * storage that doesn't answer holds up this resume alone. A write by another node, or by another model instance
-     * over the same storage, isn't seen, and the resume goes on from what it read. It waits with no deadline for one
-     * of them under way, and one of them made while it runs waits for it the same way. It also waits with no deadline for the calls that actions
+     * over the same storage, isn't seen, and the resume goes on from what it read. It also waits for the calls that actions
      * handed over before it, so a resume made after an action's {@code stop()} takes effect after that stop. When it
      * waited for such calls and a {@code shutdown()} began meanwhile, it changes nothing, and the
      * {@code waitUntilStarted} of the handle it returns answers {@code false}. When a {@code shutdown()} begins while it

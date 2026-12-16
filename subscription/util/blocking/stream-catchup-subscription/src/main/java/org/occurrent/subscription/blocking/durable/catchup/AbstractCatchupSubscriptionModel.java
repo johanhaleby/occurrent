@@ -204,8 +204,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The model lock whose turn on this thread is a resume's own, which that resume may give back, see
     // openUnderTheClaimAlone
     private static final ThreadLocal<@Nullable ReentrantLock> RESUME_TURN = new ThreadLocal<>();
-    // The model lock a resume on this thread gave back before its turn ended, which the end of that turn doesn't release
-    private static final ThreadLocal<@Nullable ReentrantLock> MODEL_LOCK_GIVEN_BACK = new ThreadLocal<>();
     // The threads that run the resumes a start(true) left until after its turn, one for each subscription, so one whose
     // checkpoint storage doesn't answer holds up no other. Platform threads, as HANDED_PER_ID_CALL_THREADS are, since the
     // live delegate can wait inside synchronized
@@ -1087,11 +1085,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * this began is waited for too, before the live delegate stops. So the live delegate holds the subscription when it
      * stops, the subscription reads as paused once this returns, and the next start runs it.
      * <p>
-     * A resume that has given the lock back to open its subscription under its claim alone, see
-     * {@link #openUnderTheClaimAlone}, is waited for only while it is inside the live delegate's
-     * {@code resumeSubscription(id)}, with no deadline, before the live delegate stops. A resume this stop reaches
-     * before that call never makes the call. So the live delegate holds the subscription paused once this returns, and
-     * no such resume resumes it there, or starts the live delegate, afterwards.
+     * Once a resume gives back the model lock, this stop can still prevent it from calling the live delegate.
+     * If the live delegate has already begun resuming subscriptions, this stop waits up to {@link #LIFECYCLE_WAIT}
+     * in all for those calls to return. If they take longer, this stop throws {@link IllegalStateException} and
+     * changes nothing. Once they return, call {@code stop()} again to stop the model.
      * <p>
      * Parking a replay, or waiting for such a handover, gives up when another call holds its subscription's claim or
      * handover lock for {@link #LIFECYCLE_WAIT}. The live delegate's {@code stop()} still runs, and this throws
@@ -1366,8 +1363,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *
      * @throws UnsupportedOperationException When {@code liveDelegate} has no {@link StartWithoutResumingSubscriptions}.
      */
-    static void requireStartWithoutResuming(SubscriptionModel liveDelegate, Class<?> catchupModel) {
-        if (StartWithoutResumingSubscriptions.findIn(liveDelegate).isEmpty()) {
+    void requireStartWithoutResuming(SubscriptionModel liveDelegate, Class<?> catchupModel) {
+        if (askCallersCode(() -> StartWithoutResumingSubscriptions.findIn(liveDelegate)).isEmpty()) {
             throw new UnsupportedOperationException(catchupModel.getSimpleName() + " can't start over " +
                     liveDelegate.getClass().getName() + ", since it has no start that resumes nothing (" + StartWithoutResumingSubscriptions.class.getSimpleName() + "). " +
                     "It would resume subscriptions a catch-up replay is about to hand over. Wrap the catch-up model in the competing consumer model instead, as the Spring Boot starter does.");
@@ -1938,10 +1935,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * unless a {@code shutdown()} has begun since this resume began, or a catch-up replay of the subscription holds its
      * handover lock for {@link #LIFECYCLE_WAIT} more.
      * <p>
-     * It runs alone against the {@link #start(boolean)}, {@link #stop()} and {@code shutdown()} calls of this model, so
-     * none of them takes effect between the moment it finds the model stopped or running and the moment it starts the
-     * model or the live delegate resumes the subscription. It waits with no deadline for one of them under way, and one
-     * of them made while it runs waits for it the same way. It also waits with no deadline for the calls that actions
+     * This resume decides whether to start the model in turn with {@link #start(boolean)}, {@link #stop()} and
+     * {@code shutdown()}. Once it gives back the model lock, a stop can leave the subscription paused or wait up to
+     * {@link #LIFECYCLE_WAIT} for the live delegate to resume it, as {@link #stop()} describes.
+     * This resume also waits for the calls that actions
      * of the subscription, actions that called {@code pauseSubscription}, {@code cancelSubscription}, a resume or a
      * subscribe for it, and actions that called {@code start(..)} or {@code stop()}, handed over before it, as
      * {@link #awaitTheHandedCalls(String, String)} describes, so a resume made after an action's {@code stop()} takes
@@ -6665,8 +6662,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // under it left until then starts, each on a thread of its own, see onceTheModelLockIsFree. The end of a turn whose
     // resume gave the lock back already releases nothing
     private void unlockTheModel() {
-        if (!modelLock.isHeldByCurrentThread() && MODEL_LOCK_GIVEN_BACK.get() == modelLock) {
-            MODEL_LOCK_GIVEN_BACK.remove();
+        // A nested resume can release another model's lock on this thread. Check this lock's owner at the end of each turn.
+        if (!modelLock.isHeldByCurrentThread()) {
             return;
         }
         List<Runnable> left = List.of();
@@ -6690,9 +6687,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * A {@link #stop()} can then come before the subscription is open. So the resume is listed as opening the
      * subscription before the lock is given back, and a stop marks it before it stops the live delegate. The resume
      * doesn't resume the live delegate once it is marked, see {@link #resumeTheLiveDelegateUnlessAStopCame}, so the
-     * subscription stays paused there and the two read as the resume followed by the stop. A stop that comes while the
-     * live delegate's resume runs waits for that call to return, and its stop of the live delegate then stops the
-     * subscription. A {@code start(true)} after a stop that marked the resume lists the subscription as one to resume
+     * subscription stays paused there and the two read as the resume followed by the stop. If the live delegate is
+     * already resuming subscriptions, the stop waits up to {@link #LIFECYCLE_WAIT} in all before it marks anything.
+     * A {@code start(true)} after a stop that marked the resume lists the subscription as one to resume
      * after its turn, see {@link #subscriptionsOpeningUnderTheClaimAlone}, and that resume waits for the claim, so the
      * subscription runs again once the start has resumed it.
      * <p>
@@ -6713,7 +6710,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             openingsUnderTheClaimAlone.put(subscriptionId, opening);
             RESUME_TURN.remove();
             unlockTheModel();
-            MODEL_LOCK_GIVEN_BACK.set(modelLock);
             return opening;
         }
         if (modelLock.isHeldByCurrentThread()) {
@@ -6726,7 +6722,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (stopsBegun.get() != before.stopsBegun()) {
             LifecycleCall last = lastLifecycleCall.get();
             if (last.number() <= before.lastCall().number() || last.liveDelegateStopped()) {
-                opening.stopCame();
+                opening.stopCame = true;
             }
         }
         return opening;
@@ -6746,13 +6742,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * Resumes the subscription {@code read} was read for in the live delegate, as {@link #resumeTheLiveDelegateAsRead}
      * does, unless a {@link #stop()} marked {@code opening} first, and answers {@code null} then, with the subscription
-     * still paused in the live delegate. A stop that comes while the live delegate's resume runs waits for that call to
-     * return, marks nothing, and stops the live delegate after it. So a resume a stop overtook never resumes the live
-     * delegate after the stop stopped it, and leaves neither the subscription nor the live delegate running. With
-     * {@code opening} {@code null} the thread holds the model lock through the resume, so no stop can come before it.
+     * still paused in the live delegate. Once the live delegate starts its resume, a stop waits for it as
+     * {@link #stopBegins()} describes. With {@code opening} {@code null} the thread keeps the model lock.
      */
     @Nullable Subscription resumeTheLiveDelegateUnlessAStopCame(@Nullable OpeningUnderTheClaim opening, ResumeRead read) {
-        return opening == null ? resumeTheLiveDelegateAsRead(read) : opening.resumeUnlessAStopCame(() -> resumeTheLiveDelegateAsRead(read));
+        if (opening == null) {
+            return resumeTheLiveDelegateAsRead(read);
+        }
+        synchronized (openingsUnderTheClaimAlone) {
+            if (opening.stopCame) {
+                return null;
+            }
+            opening.resuming = true;
+        }
+        try {
+            return resumeTheLiveDelegateAsRead(read);
+        } finally {
+            opening.returned.complete(null);
+        }
     }
 
     // A resume a stop marked throws what the live delegate's resume would have thrown before that stop, for a failed
@@ -6794,42 +6801,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return opening;
     }
 
-    // What a stop() marks while a resume opens its subscription under its claim alone, see openUnderTheClaimAlone. The
-    // mark and the live delegate's resume each run under lock, so a stop either marks the opening before the live
-    // delegate's resume, which then doesn't run, or once that resume has returned, and then stops the live delegate
-    // after it
+    // A stop and a resume decide under the same monitor which goes first. Neither holds it while calling the delegate.
     static final class OpeningUnderTheClaim {
-        private final ReentrantLock lock = new ReentrantLock();
         private volatile boolean stopCame;
-        private boolean opened;
-
-        // Marks nothing once the live delegate has resumed the subscription, since the stop's own stop of the live
-        // delegate comes after that resume
-        private void stopCame() {
-            lock.lock();
-            try {
-                if (!opened) {
-                    stopCame = true;
-                }
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        // Runs resume unless a stop marked this first, and answers null then
-        private @Nullable Subscription resumeUnlessAStopCame(Supplier<Subscription> resume) {
-            lock.lock();
-            try {
-                if (stopCame) {
-                    return null;
-                }
-                Subscription resumed = resume.get();
-                opened = true;
-                return resumed;
-            } finally {
-                lock.unlock();
-            }
-        }
+        private boolean resuming;
+        private final CompletableFuture<Void> returned = new CompletableFuture<>();
     }
 
     // Runs body with turn as the resume turn of this thread, see openUnderTheClaimAlone, and puts back
@@ -6876,10 +6852,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private IllegalStateException callersCodeHeldUp(String call, String whatChanged) {
-        log.error("{} waited {} ms for the model lock while code the caller supplied, such as a StartAt.dynamic function or a call into the live delegate, ran under it, and gives up. {}",
-                call, LIFECYCLE_WAIT.toMillis(), whatChanged);
-        return new IllegalStateException("Cannot run " + call + ", because code the caller supplied, such as a StartAt.dynamic function, a CatchupListener or a call into the live delegate, ran under the model lock for "
-                + LIFECYCLE_WAIT.toMillis() + " ms while this call waited for the lock, and that code may be waiting for this call. Don't wait inside such code for a lifecycle call"
+        return callersCodeHeldUp(call, whatChanged, "the model lock");
+    }
+
+    private IllegalStateException callersCodeHeldUp(String call, String whatChanged, String waitingFor) {
+        log.error("{} waited {} ms for {} while code the caller supplied ran, and gives up. {}", call, LIFECYCLE_WAIT.toMillis(), waitingFor, whatChanged);
+        return new IllegalStateException("Cannot run " + call + ", because code the caller supplied, such as a StartAt.dynamic function, a CatchupListener or a call into the live delegate, ran for "
+                + LIFECYCLE_WAIT.toMillis() + " ms while this call waited for " + waitingFor + ", and that code may be waiting for this call. Don't wait inside such code for a lifecycle call"
                 + " made on another thread. " + whatChanged);
     }
 
@@ -6904,8 +6883,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * supplied too. Every such call these models make under the model lock goes through here, so a caller that waits
      * for the lock never waits for good behind one that doesn't return. A few calls into the live delegate, such as the
      * resume that opens a subscription, hold the lock only when made from inside such a call, and the mark of that
-     * outer call stays set while they run. A call that only reads the live delegate's capabilities doesn't go through
-     * here, since it reads the type and asks the live delegate nothing that can block.
+     * outer call stays set while they run. The check for {@link StartWithoutResumingSubscriptions} calls the live
+     * delegate's overridable {@code capability(..)} under the lock. A stop waiting for the live delegate to resume
+     * subscriptions marks that wait here too, even though the delegate runs on another thread.
      * <p>
      * On a thread that holds the model lock, as a subscribe, a resume or a {@link #start(boolean)} does on the lifecycle
      * thread or in turn, a call from another thread that waits for the lock or for the lifecycle thread meanwhile gives
@@ -6981,19 +6961,34 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Records that a {@code stop()} of these children or of their dispatcher runs.
+     * Waits up to {@link #LIFECYCLE_WAIT} in all for live resumes to return before recording the stop.
+     * A resume can begin while we wait, so check again under the same monitor that admits it.
      */
     void stopBegins() {
-        stopsBegun.incrementAndGet();
-        // Before the live delegate stops, so a resume that opens its subscription after that finds the mark and doesn't
-        // resume the live delegate. A live delegate's resume under way is waited for, see OpeningUnderTheClaim, and
-        // counts as a wait for one subscription, so a shutdown() waiting for the model lock shuts the live delegate down
-        // meanwhile
-        whileWaitingForOneSubscription(() -> {
-            openingsUnderTheClaimAlone.values().forEach(OpeningUnderTheClaim::stopCame);
-            return null;
-        });
-        lastLifecycleCall.updateAndGet(last -> last.next(true, true));
+        long deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
+        while (true) {
+            CompletableFuture<?>[] pending;
+            synchronized (openingsUnderTheClaimAlone) {
+                pending = openingsUnderTheClaimAlone.values().stream()
+                        .filter(opening -> opening.resuming && !opening.returned.isDone())
+                        .map(opening -> opening.returned).toArray(CompletableFuture<?>[]::new);
+                if (pending.length == 0) {
+                    // A timeout must leave every subscription alone, including those a start still owes a resume.
+                    stopsBegun.incrementAndGet();
+                    openingsUnderTheClaimAlone.values().forEach(opening -> {
+                        if (!opening.resuming) {
+                            opening.stopCame = true;
+                        }
+                    });
+                    lastLifecycleCall.updateAndGet(last -> last.next(true, true));
+                    return;
+                }
+            }
+            CompletableFuture<Void> returned = CompletableFuture.allOf(pending);
+            if (!whileWaitingForOneSubscription(() -> askCallersCode(() -> completesWithin(returned, Duration.ofNanos(deadline - System.nanoTime()))))) {
+                throw callersCodeHeldUp("stop()", NOTHING_CHANGED, "the live delegate's resume");
+            }
+        }
     }
 
     /**

@@ -4931,10 +4931,12 @@ the catch-up is not affected.
   `CatchupListener` doesn't wait, since the call it would wait for can be waiting for the replay that runs the
   listener. It takes effect before that call, and when the model was stopped by then and the subscription is paused,
   it throws `IllegalStateException` and changes nothing, as `start(..)` does there.
-* A `resumeSubscription(id)` from any other thread waits for a `start(..)`, `stop()` or `shutdown()` under way, and one of them made while the resume runs waits for it. So none of them takes effect
-  between the moment the resume finds the model stopped or running and the moment it starts the model or the wrapped
-  model resumes the subscription. A `stop()` from another thread made while a resume waits for a cancelled replay, up
-  to ten seconds, waits that long too.
+* A `resumeSubscription(id)` from another thread waits for its turn to decide whether to start the model. Once it
+  has decided, it can open the subscription while other subscriptions resume. If a `stop()` comes before it calls
+  the wrapped model's resume, the subscription stays paused.
+* If the wrapped model is already resuming subscriptions, `stop()` waits up to 10 seconds in all for those calls to
+  return. If they take longer, `stop()` throws `IllegalStateException` and changes nothing. Once the calls return,
+  call `stop()` again to stop the model.
 * A `start(..)` or `stop()` throws `IllegalStateException` with "Nothing was changed." in its message when called on a
   replay's thread outside the action, such as in a `CatchupListener`, or on a thread on which the model is in the
   middle of a call for one of its subscriptions.
@@ -4993,10 +4995,11 @@ the catch-up is not affected.
   then shut down with no further call. A `start(..)`, `stop()` or `resumeSubscription(id)` made before that shutdown
   has returned changes nothing. That covers a `shutdown()` the Spring context makes while it closes.
 * The calls into the wrapped model that a `start(..)`, `stop()`, `shutdown()` or `resumeSubscription(id)` makes under
-  the model's lock count as code the caller supplied too. Those are its `start(..)`, `stop()`, `shutdown()` and `isPaused(id)`, and the `isRunning()` a
-  `resumeSubscription(id)` asks after the wrapped model's `start(..)` threw. So a call on another thread that waits
-  behind one that doesn't return throws `IllegalStateException` after 10 seconds, as above. A `shutdown()` made while
-  the wrapped model's `start(..)` or that `isRunning()` runs has shut the wrapped model down before it waits.
+  the model's lock count as code the caller supplied too. They include the `capability(..)` check for
+  `StartWithoutResumingSubscriptions`, `start(false)`, `stop()`, `shutdown()`, `isPaused(id)` and the `isRunning()` a
+  resume calls after `start(false)` throws. A caller waiting for the lock behind one of these calls throws
+  `IllegalStateException` after 10 seconds. A `shutdown()` made while the wrapped model's `start(false)` or that
+  `isRunning()` runs has shut the wrapped model down before it waits.
 
 ### What to do
 

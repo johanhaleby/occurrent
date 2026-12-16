@@ -315,11 +315,10 @@ model or a takeover. It takes effect once it gets to that second turn, also afte
 the `StartAt.dynamic(..)` function of a handed subscribe runs without the lock, and a `start(..)`, `stop()` or
 `shutdown()` made meanwhile doesn't wait for it. Another call for X waits for X's claim, at most 10 seconds.
 
-A thread that holds the model lock and waits for one subscription gives up after 10 seconds, apart from the wrapped
-model's resume in case 2 below, and a `stop()` waiting for the wrapped model's resume in case 3, neither of which has a
-deadline of its own. That covers a `stop()` waiting for the claim or the handover lock of a replay it parks, while the replay waits for its
-checkpoint storage or the wrapped model, and a resume's turn waiting for a cancelled replay to return. A `stop()` that
-gives up has stopped the model all the same (`STOPPED_ALL_THE_SAME`), and that replay parks itself, as described below.
+A thread holding the model lock waits up to 10 seconds for a subscription's claim or handover lock, for a cancelled
+replay to return or for the wrapped model to finish resuming subscriptions. The wrapped model's own calls can take
+longer, as in case 2 below. If a `stop()` times out while parking a replay, it still stops the model
+(`STOPPED_ALL_THE_SAME`) and the replay parks itself as described below.
 A replay a resume started can be in its handover then, waiting for its storage to give it the live start. Once the read
 returns, it finds the model stopped and parks instead of resuming the wrapped model. A resume in the wrapped model that
 blocks until after the stop gave up still resumes the subscription there.
@@ -330,8 +329,11 @@ wrapped model down again under the lock, as behind code the caller supplied, des
 
 The three cases that still hold the model lock across I/O or code the caller supplied are these:
 
-1. The wrapped model's own `start(..)`, `stop()` and `shutdown()`, and whatever they read.
-2. The wrapped model's `resumeSubscription(X)`, which the turn calls. A wrapped model that doesn't implement
+1. The wrapped model's `start(false)`, `stop()`, `shutdown()`, `isPaused(id)` and the `isRunning()` a resume calls after
+   a failed start. The check for `StartWithoutResumingSubscriptions` calls the wrapped model's `capability(..)`, which
+   a wrapper can override. The catch-up marks that call too.
+2. A resume made from inside one of those calls can keep the model lock while it calls the wrapped model's
+   `resumeSubscription(X)`. A wrapped model that doesn't implement
    `PreparedResumeSubscriptions` reads in it. A wrapped model that isn't part of Occurrent and whose resume blocks holds
    the lock until it returns, also when a `DurableSubscriptionModel` around it prepared the resume. A
    `shutdown()` that waits for the lock meanwhile shuts the wrapped model down without the lock, as above, so the
@@ -347,18 +349,20 @@ The three cases that still hold the model lock across I/O or code the caller sup
    lock for its own turn, also one a `start(true)` left until after its own turn, gives the lock back once it has
    decided to open the subscription and holds its claim. The `StartAt.dynamic(..)` function it then asks, the
    `CatchupListener` of a parked replay it runs again, and the wrapped model's resume all run under that claim alone,
-   so they hold up no other subscription. A `stop()` can then come before the wrapped model's resume opens the
-   subscription. So the resume lists the subscription before it gives the lock back, and a `stop()` marks it there
-   before it stops the wrapped model. A resume that finds the mark doesn't call the wrapped model's resume, so the
-   subscription stays paused there, and the two read as the resume followed by the stop. A `stop()` that comes while
-   the wrapped model's resume runs waits for that call to return, with no deadline, and then stops the wrapped model
-   after it. So no resume a `stop()` overtook resumes the subscription in the wrapped model, or starts the wrapped
-   model, after that `stop()` has stopped it. A `start(true)` after that `stop()` resumes the subscription once the
-   claim is free.
-   A resume made from that code, such as from the `CatchupListener` of another subscription's replay, has no turn and
-   decides without the lock. It is listed the same way, and it marks itself when a `stop()` began after it read the
-   lifecycle calls and no `start(..)` since left the wrapped model running, since that `stop()` can have looked for the
-   listing before it was made.
+   so the resume can open another subscription on the same thread. Each model checks whether the thread still holds
+   its lock at the end of the call.
+
+   A `stop()` waits up to 10 seconds in all for the wrapped model's resumes to return. It marks that wait as a call into
+   the wrapped model so other callers waiting for the model lock can give up too. If the wait expires, `stop()` throws
+   `IllegalStateException` before it marks any subscription or stops the wrapped model.
+
+   Once no resume is running in the wrapped model, `stop()` marks the subscriptions still opening and stops the wrapped
+   model. A resume checks for that mark under the same monitor before it calls the wrapped model. If the stop came
+   first, the subscription stays paused. A later `start(true)` resumes it once the claim is free.
+
+   A resume from another subscription's `CatchupListener` can register after the stop checked which subscriptions
+   were opening. It checks for a stop since its decision and marks itself unless a later start kept the wrapped
+   model running.
 
 For a `start(..)`, `stop()` or resume made on a thread that runs no action, the one bound on the wait for the lock
 comes from code the caller supplied. A call handed over from an action waits for the lock with no deadline. A
