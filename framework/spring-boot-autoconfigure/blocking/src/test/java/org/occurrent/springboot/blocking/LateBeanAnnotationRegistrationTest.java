@@ -529,10 +529,9 @@ class LateBeanAnnotationRegistrationTest {
         });
     }
 
-    // The catch-up drain polls until the queue is empty rather than iterating it and clearing, so a feed added
-    // while the drain is running is still caught up. Iterating and then clearing drops such an entry, and a
-    // dropped entry there is a projection that never replays its history. Since #1605 the late feed's catch-up
-    // runs after the first feed's callback returns, on an activation thread, so the test waits for it.
+    // A feed registered from inside another feed's catch-up during startup is still caught up, after that
+    // catch-up's callback returns (#1605). Since #1605 a late registration starts its own drain, so a drain that
+    // drops entries is not what this test exercises.
     @Test
     @Timeout(60)
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
