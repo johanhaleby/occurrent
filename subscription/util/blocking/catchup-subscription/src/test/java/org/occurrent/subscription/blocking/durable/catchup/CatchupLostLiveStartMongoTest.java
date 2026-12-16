@@ -30,6 +30,7 @@ import org.bson.Document;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -69,6 +70,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.awaitility.core.ConditionTimeoutException;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -87,6 +89,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -323,9 +326,17 @@ class CatchupLostLiveStartMongoTest {
     // A change stream opened at the present then opens in a later second than the one the event was written in, which
     // MongoDB rounds a time down to. So only a resume at the position the takeover keeps can deliver the event
     private void waitsUntilTheServerClockIsInALaterSecondThanTheWrite() {
-        long secondOfTheWrite = secondOfTheServerClock();
-        await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20)).untilAsserted(() ->
-                assertThat(secondOfTheServerClock()).as("the second the server's clock shows, after the one the event was written in").isGreaterThan(secondOfTheWrite));
+        AtomicLong secondOfTheFirstRead = new AtomicLong(Long.MIN_VALUE);
+        try {
+            // The first read is made inside the polled condition, which Awaitility runs on a thread of its own, so the deadline bounds a reply that never comes
+            await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20)).untilAsserted(() -> {
+                long second = secondOfTheServerClock();
+                secondOfTheFirstRead.compareAndSet(Long.MIN_VALUE, second);
+                assertThat(second).as("the second the server's clock shows, after the one the event was written in").isGreaterThan(secondOfTheFirstRead.get());
+            });
+        } catch (ConditionTimeoutException e) {
+            throw new AssertionError("the server's clock did not show a later second than the one the event was written in within ten seconds", e);
+        }
     }
 
     private long secondOfTheServerClock() {
@@ -333,14 +344,13 @@ class CatchupLostLiveStartMongoTest {
         return Math.floorDiv(requireNonNull(localTime, "hello answered no localTime").getTime(), 1000L);
     }
 
-    // Answers whether the thread the start runs on got to wait inside the start, which it does for the lock the thread
-    // that called this holds. Gives up after ten seconds, since a start that never gets there ran outside the window
+    // Answers whether the thread the start runs on got to wait for the model's lifecycle turn, which it does for the lock
+    // the thread that called this holds. Gives up after ten seconds, since a start that never gets there ran outside the window
     private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread) {
         long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < giveUpAt) {
             Thread startThread = thread.get();
-            if (startThread != null && startThread.getState() != Thread.State.RUNNABLE && Arrays.stream(startThread.getStackTrace())
-                    .anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("start"))) {
+            if (startThread != null && startWaitsForTheTurn(startThread.getState(), startThread.getStackTrace())) {
                 return true;
             }
             try {
@@ -351,6 +361,46 @@ class CatchupLostLiveStartMongoTest {
             }
         }
         return false;
+    }
+
+    // The start the takeover must overlap is parked in startInTurn, in the resume of its subscription that waits for the
+    // handover lock the takeover holds. A start(true) first reads the resume state of its subscriptions in
+    // readBeforeTheTurn, which can park on those reads, and that is before the turn and not the wait this looks for
+    static boolean startWaitsForTheTurn(Thread.State state, StackTraceElement[] stack) {
+        return state != Thread.State.RUNNABLE
+                && Arrays.stream(stack).anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("start"))
+                && Arrays.stream(stack).anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("startInTurn"))
+                && Arrays.stream(stack).anyMatch(frame -> frame.getMethodName().equals("lockHandover"))
+                && Arrays.stream(stack).noneMatch(frame -> frame.getMethodName().equals("readBeforeTheTurn"));
+    }
+
+    @Test
+    void the_probe_of_the_start_accepts_the_wait_for_the_handover_lock_and_not_the_read_before_the_turn_or_a_running_thread() {
+        String catchup = CatchupSubscriptionModel.class.getName();
+        String abstractModel = "org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel";
+        StackTraceElement[] readingBeforeTheTurn = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel + "$StartResumes", "readBeforeTheTurn", "AbstractCatchupSubscriptionModel.java", 1380),
+                new StackTraceElement(catchup, "lambda$start$0", "CatchupSubscriptionModel.java", 460),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1530),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        StackTraceElement[] waitingForTheHandoverLock = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel, "lockHandover", "AbstractCatchupSubscriptionModel.java", 4434),
+                new StackTraceElement(catchup, "resumeAlone", "CatchupSubscriptionModel.java", 726),
+                new StackTraceElement(catchup, "startInTurn", "CatchupSubscriptionModel.java", 503),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1543),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        StackTraceElement[] waitingBeforeTheTurnBody = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel, "runAfterTheHandedCalls", "AbstractCatchupSubscriptionModel.java", 6300),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1543),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        assertAll(
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, readingBeforeTheTurn)).as("parked in the read before the turn").isFalse(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, waitingBeforeTheTurnBody)).as("parked before the body of the turn ran").isFalse(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, waitingForTheHandoverLock)).as("parked waiting for the handover lock in the turn").isTrue(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.RUNNABLE, waitingForTheHandoverLock)).as("running").isFalse());
     }
 
 
