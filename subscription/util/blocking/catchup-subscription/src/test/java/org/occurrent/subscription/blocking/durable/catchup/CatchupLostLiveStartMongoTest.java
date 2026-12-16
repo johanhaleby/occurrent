@@ -25,6 +25,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import io.cloudevents.CloudEvent;
+import org.assertj.core.api.ListAssert;
 import org.bson.Document;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -80,13 +81,17 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
@@ -162,45 +167,12 @@ class CatchupLostLiveStartMongoTest {
     @MethodSource("everyCombination")
     void a_live_start_the_oplog_loses_as_the_change_stream_opens_replays_again_and_delivers_what_was_written_in_between(Driver driver, Replay replay, boolean restartOnHistoryLost, boolean storing) {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
-        client = MongoClients.create(connectionString);
-        subscriptionClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).applicationName(SUBSCRIPTION_APP)
-                .addCommandListener(new CommandListener() {
-                    @Override
-                    public void commandFailed(CommandFailedEvent event) {
-                        if (event.getThrowable() instanceof MongoCommandException e && e.getErrorCode() == HISTORY_LOST) {
-                            historyLostReplies.incrementAndGet();
-                        }
-                    }
-                }).build());
+        SpringMongoEventStore eventStore = eventStoreAndLiveModel(connectionString, driver, replay, restartOnHistoryLost);
         MongoTemplate template = new MongoTemplate(client, requireNonNull(connectionString.getDatabase()));
-        EventStoreConfig.Builder storeConfig = new EventStoreConfig.Builder()
-                .eventStoreCollectionName("events")
-                .transactionConfig(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(client, requireNonNull(connectionString.getDatabase()))))
-                .timeRepresentation(TimeRepresentation.RFC_3339_STRING);
-        SpringMongoEventStore eventStore = new SpringMongoEventStore(template, switch (replay) {
-            case POSITION -> storeConfig.eventStoreCapabilities(STREAM).withStreamPosition().build();
-            case TIME -> storeConfig.eventStoreCapabilities(STREAM).withoutStreamPosition().build();
-            case DCB -> storeConfig.eventStoreCapabilities(STREAM, DCB).build();
-        });
-        cloudEventConverter = new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), SOURCE).idMapper(DomainEvent::eventId).build();
         List<DomainEvent> history = List.of(nameDefined("event1"), nameDefined("event2"));
         history.forEach(event -> write(eventStore, replay, event));
         NameDefined writtenInTheGap = nameDefined("writtenInTheGap");
-        RetryStrategy retries = RetryStrategy.fixed(Duration.ofMillis(100));
-        CheckpointAwareSubscriptionModel mongoModel;
-        if (driver == Driver.SPRING) {
-            SpringMongoSubscriptionModel spring = new SpringMongoSubscriptionModel(new MongoTemplate(subscriptionClient, requireNonNull(connectionString.getDatabase())),
-                    SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).restartSubscriptionsOnChangeStreamHistoryLost(restartOnHistoryLost).retryStrategy(retries));
-            liveModel = spring;
-            mongoModel = spring;
-        } else {
-            nativeExecutor = Executors.newCachedThreadPool();
-            NativeMongoSubscriptionModel nativeModel = new NativeMongoSubscriptionModel(subscriptionClient.getDatabase(requireNonNull(connectionString.getDatabase())), "events",
-                    TimeRepresentation.RFC_3339_STRING, nativeExecutor,
-                    NativeMongoSubscriptionModelConfig.withConfig().restartSubscriptionsOnChangeStreamHistoryLost(restartOnHistoryLost).retryStrategy(retries));
-            liveModel = nativeModel;
-            mongoModel = nativeModel;
-        }
+        CheckpointAwareSubscriptionModel mongoModel = (CheckpointAwareSubscriptionModel) liveModel;
         ArmsTheFailpointAfterTheFinalCheck armed = new ArmsTheFailpointAfterTheFinalCheck(mongoModel, () -> {
             client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
                     .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIPTION_APP)));
@@ -235,7 +207,15 @@ class CatchupLostLiveStartMongoTest {
         write(eventStore, replay, afterHandOver);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
         assertAll(
-                () -> assertThat(received).as("the event written between the final check and the open of the change stream").filteredOn(writtenInTheGap::equals).hasSize(1),
+                () -> {
+                    ListAssert<DomainEvent> gapEvent = assertThat(received).as("the event written between the final check and the open of the change stream" + (replay == Replay.TIME
+                            ? ", which can arrive twice since a time based live start rounds down to the second" : "")).filteredOn(writtenInTheGap::equals);
+                    if (replay == Replay.TIME) {
+                        gapEvent.hasSizeGreaterThanOrEqualTo(1);
+                    } else {
+                        gapEvent.hasSize(1);
+                    }
+                },
                 () -> assertThat(received).as("the history").containsAll(history),
                 () -> assertThat(received).as("the event written after the hand over").filteredOn(afterHandOver::equals).hasSize(1),
                 () -> assertThat(catchupStarts).as("the catch-up started once for each replay").hasSize(2),
@@ -252,16 +232,107 @@ class CatchupLostLiveStartMongoTest {
         }
     }
 
+    enum Start {WRAPPED_MODEL, CATCHUP_MODEL}
+
+    static Stream<Arguments> everyStartCombination() {
+        return Stream.of(Driver.values()).flatMap(driver -> Stream.of(Replay.values()).flatMap(replay -> Stream.of(true, false).flatMap(restart ->
+                Stream.of(Start.values()).map(start -> Arguments.of(driver, replay, restart, start)))));
+    }
+
+    // The takeover's final check arms the failpoint again and writes an event after the new live start. A start(true)
+    // comes just before the takeover resumes the subscription at that live start, and resumes it where the live start
+    // was lost, which the failpoint then fails once more. Every event written meanwhile arrives at least once, since a
+    // subscription resumed where the history was lost can deliver what the takeover's replay delivers too.
+    @ParameterizedTest(name = "{0}, {1} replay, restartOnHistoryLost={2}, start(true) of the {3}")
+    @MethodSource("everyStartCombination")
+    void a_start_that_resumes_a_lost_live_start_just_before_the_takeover_resumes_the_subscription_skips_nothing(Driver driver, Replay replay, boolean restartOnHistoryLost, Start start) throws Exception {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
+        SpringMongoEventStore eventStore = eventStoreAndLiveModel(connectionString, driver, replay, restartOnHistoryLost);
+        List<DomainEvent> history = List.of(nameDefined("event1"), nameDefined("event2"));
+        history.forEach(event -> write(eventStore, replay, event));
+        NameDefined writtenInTheGap = nameDefined("writtenInTheGap");
+        NameDefined afterTheNewLiveStart = nameDefined("afterTheNewLiveStart");
+        CheckpointAwareSubscriptionModel mongoModel = (CheckpointAwareSubscriptionModel) liveModel;
+        AtomicInteger repliesWhenTheStartReturned = new AtomicInteger(-1);
+        AtomicReference<@Nullable Future<?>> startOfTheCatchupModel = new AtomicReference<>();
+        ExecutorService startThread = Executors.newSingleThreadExecutor();
+        try {
+            ArmsTheFailpointAfterTheFinalCheck armed = new ArmsTheFailpointAfterTheFinalCheck(mongoModel, () -> armsTheFailpointAfterWriting(eventStore, replay, writtenInTheGap),
+                    () -> armsTheFailpointAfterWriting(eventStore, replay, afterTheNewLiveStart), () -> {
+                if (start == Start.WRAPPED_MODEL) {
+                    mongoModel.start(true);
+                    // The start returns when the change stream it opened has failed, so it was the failpoint armed after the second final check that failed it
+                    repliesWhenTheStartReturned.set(historyLostReplies.get());
+                } else {
+                    // On a thread of its own, since the takeover thread holds what the start waits for
+                    startOfTheCatchupModel.set(startThread.submit(() -> catchup.start(true)));
+                }
+            });
+            catchup = switch (replay) {
+                case POSITION, TIME -> new CatchupSubscriptionModel(armed, eventStore, new CatchupSubscriptionModelConfig(100));
+                case DCB -> new CatchupSubscriptionModel(armed, eventStore, DcbCriteria.tags(Tag.parse("name:1")), new CatchupSubscriptionModelConfig(100));
+            };
+            CopyOnWriteArrayList<DomainEvent> received = new CopyOnWriteArrayList<>();
+
+            Subscription started = catchup.subscribe(SUBSCRIPTION_ID, replay == Replay.TIME ? StartAtTime.beginningOfTime() : StartAt.checkpoint(GlobalCheckpoint.of(0)), toDomainEvents(received));
+
+            assertThat(started.waitUntilStarted(Duration.ofSeconds(20))).as("started").isTrue();
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertAll(
+                    () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(2),
+                    () -> assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("running").isTrue(),
+                    () -> assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("paused").isFalse(),
+                    () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart)));
+            if (start == Start.CATCHUP_MODEL) {
+                Future<?> startMade = requireNonNull(startOfTheCatchupModel.get(), "the start was made while the takeover resumed the subscription");
+                assertThat(catchThrowable(() -> startMade.get(30, TimeUnit.SECONDS))).as("what the start of the catch-up model threw").isNull();
+            }
+            NameDefined afterHandOver = nameDefined("afterHandOver");
+            write(eventStore, replay, afterHandOver);
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
+            assertAll(
+                    () -> assertThat(repliesWhenTheStartReturned.get()).as("the replies that said the oplog lost the history when the start returned, which is the second when it resumed the subscription at the lost live start before the takeover resumed it")
+                            .isEqualTo(start == Start.WRAPPED_MODEL ? 2 : -1),
+                    () -> assertThat(received).as("the event written between the final check and the open of the change stream").contains(writtenInTheGap),
+                    () -> assertThat(received).as("the history").containsAll(history),
+                    () -> assertThat(received).as("the event written after the hand over").contains(afterHandOver),
+                    () -> assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("running").isTrue(),
+                    () -> assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("paused").isFalse()
+            );
+        } finally {
+            startThread.shutdownNow();
+        }
+    }
+
+    // Fails the next change stream open once with 286, and writes an event between the live start and that open
+    private void armsTheFailpointAfterWriting(SpringMongoEventStore eventStore, Replay replay, DomainEvent event) {
+        client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIPTION_APP)));
+        write(eventStore, replay, event);
+    }
+
     private static final class ArmsTheFailpointAfterTheFinalCheck implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions {
         private final CheckpointAwareSubscriptionModel delegate;
         private final Runnable afterTheFirstFinalCheck;
+        private final @Nullable Runnable afterTheSecondFinalCheck;
+        private final @Nullable Runnable beforeTheFirstResumeAtAPosition;
+        private final AtomicInteger checksPassed = new AtomicInteger();
+        private final AtomicBoolean resumedAtAPosition = new AtomicBoolean();
         private final AtomicBoolean armed = new AtomicBoolean();
         private volatile @Nullable Checkpoint armedFor;
         final List<Checkpoint> probes = new CopyOnWriteArrayList<>();
 
         private ArmsTheFailpointAfterTheFinalCheck(CheckpointAwareSubscriptionModel delegate, Runnable afterTheFirstFinalCheck) {
+            this(delegate, afterTheFirstFinalCheck, null, null);
+        }
+
+        // With the second task, it runs once after the second resume check that passes, and the first resume at a
+        // position runs the third before it resumes the subscription
+        private ArmsTheFailpointAfterTheFinalCheck(CheckpointAwareSubscriptionModel delegate, Runnable afterTheFirstFinalCheck, @Nullable Runnable afterTheSecondFinalCheck,
+                                                   @Nullable Runnable beforeTheFirstResumeAtAPosition) {
             this.delegate = delegate;
             this.afterTheFirstFinalCheck = afterTheFirstFinalCheck;
+            this.afterTheSecondFinalCheck = afterTheSecondFinalCheck;
+            this.beforeTheFirstResumeAtAPosition = beforeTheFirstResumeAtAPosition;
         }
 
         @Override
@@ -273,9 +344,12 @@ class CatchupLostLiveStartMongoTest {
             }
             boolean canResume = delegate.canResumeFrom(checkpoint);
             probes.add(checkpoint);
+            int passed = canResume ? checksPassed.incrementAndGet() : 0;
             if (canResume && armed.compareAndSet(false, true)) {
                 armedFor = checkpoint;
                 afterTheFirstFinalCheck.run();
+            } else if (passed == 2 && afterTheSecondFinalCheck != null) {
+                afterTheSecondFinalCheck.run();
             }
             return canResume;
         }
@@ -337,6 +411,9 @@ class CatchupLostLiveStartMongoTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            if (beforeTheFirstResumeAtAPosition != null && resumedAtAPosition.compareAndSet(false, true)) {
+                beforeTheFirstResumeAtAPosition.run();
+            }
             return RepositionableSubscriptions.findIn(delegate)
                     .orElseThrow(() -> new UnsupportedOperationException(delegate.getClass().getSimpleName() + " is not repositionable"))
                     .resumeSubscription(subscriptionId, startAt);
@@ -346,6 +423,43 @@ class CatchupLostLiveStartMongoTest {
         public boolean restartsAt(Checkpoint checkpoint) {
             return RepositionableSubscriptions.findIn(delegate).map(model -> model.restartsAt(checkpoint)).orElse(true);
         }
+    }
+
+    private SpringMongoEventStore eventStoreAndLiveModel(ConnectionString connectionString, Driver driver, Replay replay, boolean restartOnHistoryLost) {
+        client = MongoClients.create(connectionString);
+        subscriptionClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).applicationName(SUBSCRIPTION_APP)
+                .addCommandListener(new CommandListener() {
+                    @Override
+                    public void commandFailed(CommandFailedEvent event) {
+                        if (event.getThrowable() instanceof MongoCommandException e && e.getErrorCode() == HISTORY_LOST) {
+                            historyLostReplies.incrementAndGet();
+                        }
+                    }
+                }).build());
+        MongoTemplate template = new MongoTemplate(client, requireNonNull(connectionString.getDatabase()));
+        EventStoreConfig.Builder storeConfig = new EventStoreConfig.Builder()
+                .eventStoreCollectionName("events")
+                .transactionConfig(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(client, requireNonNull(connectionString.getDatabase()))))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING);
+        SpringMongoEventStore eventStore = new SpringMongoEventStore(template, switch (replay) {
+            case POSITION -> storeConfig.eventStoreCapabilities(STREAM).withStreamPosition().build();
+            case TIME -> storeConfig.eventStoreCapabilities(STREAM).withoutStreamPosition().build();
+            case DCB -> storeConfig.eventStoreCapabilities(STREAM, DCB).build();
+        });
+        cloudEventConverter = new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), SOURCE).idMapper(DomainEvent::eventId).build();
+        RetryStrategy retries = RetryStrategy.fixed(Duration.ofMillis(100));
+        if (driver == Driver.SPRING) {
+            SpringMongoSubscriptionModel spring = new SpringMongoSubscriptionModel(new MongoTemplate(subscriptionClient, requireNonNull(connectionString.getDatabase())),
+                    SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).restartSubscriptionsOnChangeStreamHistoryLost(restartOnHistoryLost).retryStrategy(retries));
+            liveModel = spring;
+        } else {
+            nativeExecutor = Executors.newCachedThreadPool();
+            NativeMongoSubscriptionModel nativeModel = new NativeMongoSubscriptionModel(subscriptionClient.getDatabase(requireNonNull(connectionString.getDatabase())), "events",
+                    TimeRepresentation.RFC_3339_STRING, nativeExecutor,
+                    NativeMongoSubscriptionModelConfig.withConfig().restartSubscriptionsOnChangeStreamHistoryLost(restartOnHistoryLost).retryStrategy(retries));
+            liveModel = nativeModel;
+        }
+        return eventStore;
     }
 
     private NameDefined nameDefined(String name) {

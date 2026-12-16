@@ -333,9 +333,23 @@ class ReactorCatchupLostLiveStartMongoTest {
                         new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
                                 .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIBER_APPLICATION_NAME))))
                 .then(writeReactively(replay, event))
-                // The ping brings the cluster time the client knows past the event, and the delay moves the present a second past it
+                // The ping brings the cluster time the client knows past the event, and the wait moves the server clock a second past it
                 .then(Mono.from(subscriberClient.getDatabase("admin").runCommand(new Document("ping", 1))).then())
-                .then(Mono.delay(Duration.ofMillis(1100)).then());
+                .then(waitsUntilTheServerClockIsInALaterSecondThanNow());
+    }
+
+    // Polls the server's own clock, so the wait does not depend on the clock of the test machine
+    private Mono<Void> waitsUntilTheServerClockIsInALaterSecondThanNow() {
+        return serverEpochSecond().flatMap(writtenAt -> Mono.defer(this::serverEpochSecond)
+                .filter(now -> now > writtenAt)
+                .repeatWhenEmpty(repeats -> repeats.delayElements(Duration.ofMillis(50)))
+                .timeout(Duration.ofSeconds(10))
+                .then());
+    }
+
+    private Mono<Long> serverEpochSecond() {
+        return Mono.from(writerClient.getDatabase("admin").runCommand(new Document("hello", 1)))
+                .map(hello -> hello.getDate("localTime").toInstant().getEpochSecond());
     }
 
     private static SubscriptionFilter filter(Replay replay) {
