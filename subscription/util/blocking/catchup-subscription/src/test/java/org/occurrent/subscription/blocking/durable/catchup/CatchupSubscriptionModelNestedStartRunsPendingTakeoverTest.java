@@ -153,8 +153,8 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
     /**
      * The takeover that the nested start runs once the model lock is free goes live before the outer start's resume after
-     * its turn reads the stored checkpoint. That resume finds the live delegate already running the subscription, and the
-     * outer start returns normally.
+     * its turn reads the stored checkpoint. That resume finds the live delegate already running the subscription, doesn't
+     * ask the live delegate to resume it, and the outer start returns normally.
      */
     @Test
     @Timeout(60)
@@ -186,7 +186,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThat(resumeHeldUntilTheTakeoverWentLive).as("whether the takeover went live while the resume after the outer start's turn was held")
                 .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(true);
         assertThatBothStartsReturnedWithoutThrowing();
-        assertThat(liveModel.resumesRefusedAsRunning).as("whether the outer start's resume was refused while the live delegate ran the subscription").containsExactly(true);
+        assertThat(liveModel.resumesRefusedAsRunning).as("the resumes the live delegate refused as running, which the outer start's resume no longer asks for once the live delegate runs the subscription").isEmpty();
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
