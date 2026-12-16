@@ -23,6 +23,7 @@ import ch.qos.logback.classic.spi.IThrowableProxy;
 import ch.qos.logback.core.AppenderBase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.cloudevents.CloudEvent;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -368,7 +369,7 @@ class StreamCatchupTakeoverLifecycleTest {
         storage = new InMemoryCheckpointStorage() {
             @Override
             public Checkpoint save(String id, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-                if (Thread.currentThread().getName().startsWith("occurrent-catchup-takeover-") && threw.compareAndSet(false, true)) {
+                if (storesWhereTheTakeoverReplaysFrom(checkpoint) && threw.compareAndSet(false, true)) {
                     throw sneaky(unreachable);
                 }
                 return super.save(id, checkpoint, condition);
@@ -382,6 +383,7 @@ class StreamCatchupTakeoverLifecycleTest {
 
         // Then
         assertThat(threw).as("the storage threw as the takeover stored where it replays from").isTrue();
+        assertThat(liveModel.listenerFailures).as("what failed the attempt the live model then made again").containsExactly(unreachable);
         assertThat(delivered).as("the event written in between, delivered once the takeover tried again").isTrue();
     }
 
@@ -394,7 +396,7 @@ class StreamCatchupTakeoverLifecycleTest {
         storage = new InMemoryCheckpointStorage() {
             @Override
             public Checkpoint save(String id, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-                if (Thread.currentThread().getName().startsWith("occurrent-catchup-takeover-") && savesByTheTakeover.incrementAndGet() == 1) {
+                if (storesWhereTheTakeoverReplaysFrom(checkpoint) && savesByTheTakeover.incrementAndGet() == 1) {
                     throw sneaky(new InterruptedException("The checkpoint storage was interrupted"));
                 }
                 return super.save(id, checkpoint, condition);
@@ -605,9 +607,9 @@ class StreamCatchupTakeoverLifecycleTest {
     @ValueSource(booleans = {true, false})
     @Timeout(60)
     void a_pause_that_gets_the_subscription_before_the_takeover_does_leaves_it_paused_until_it_is_resumed(boolean storing) throws InterruptedException {
-        TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription theTakeover = new TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription(storing, () -> catchup.pauseSubscription(ID));
+        ACallGetsTheSubscriptionBeforeTheTakeover theTakeover = new ACallGetsTheSubscriptionBeforeTheTakeover(storing, () -> catchup.pauseSubscription(ID));
 
-        theTakeover.isAskedForWhileACallIsQueued();
+        theTakeover.isAnsweredThenACallIsQueuedBeforeTheTakeoverStarts();
 
         assertAll(
                 () -> assertThat(catchup.isRunning(ID)).as("running while the takeover starts").isTrue(),
@@ -645,8 +647,8 @@ class StreamCatchupTakeoverLifecycleTest {
     @Timeout(60)
     void a_loss_the_live_model_reports_again_for_a_subscription_it_holds_paused_after_a_takeover_that_a_pause_beat_logs_that_a_cancel_deletes_the_checkpoint_and_how_to_delete_it_when_several_instances_run_it() throws InterruptedException {
         // Given a takeover that a pause got to first, so no replay runs and the live model holds the subscription paused
-        TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription theTakeover = new TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription(true, () -> catchup.pauseSubscription(ID));
-        theTakeover.isAskedForWhileACallIsQueued();
+        ACallGetsTheSubscriptionBeforeTheTakeover theTakeover = new ACallGetsTheSubscriptionBeforeTheTakeover(true, () -> catchup.pauseSubscription(ID));
+        theTakeover.isAnsweredThenACallIsQueuedBeforeTheTakeoverStarts();
         theTakeover.letTheCallsGo();
         assertThat(waitUpTo(Duration.ofSeconds(10), () -> logged.events.stream().anyMatch(StreamCatchupTakeoverLifecycleTest::decidesTheTakeover))).as("the takeover found the pause").isTrue();
         assertThat(catchup.isPaused(ID)).as("paused").isTrue();
@@ -669,9 +671,9 @@ class StreamCatchupTakeoverLifecycleTest {
     @ValueSource(booleans = {true, false})
     @Timeout(60)
     void a_cancel_that_gets_the_subscription_before_the_takeover_does_drops_the_takeover(boolean storing) throws InterruptedException {
-        TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription theTakeover = new TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription(storing, () -> catchup.cancelSubscription(ID));
+        ACallGetsTheSubscriptionBeforeTheTakeover theTakeover = new ACallGetsTheSubscriptionBeforeTheTakeover(storing, () -> catchup.cancelSubscription(ID));
 
-        theTakeover.isAskedForWhileACallIsQueued();
+        theTakeover.isAnsweredThenACallIsQueuedBeforeTheTakeoverStarts();
         theTakeover.letTheCallsGo();
 
         boolean takenOverAnyway = waitUpTo(Duration.ofMillis(1500), () -> signals.size() > 2 || liveModel.resumeCalls.get() > 0);
@@ -682,6 +684,35 @@ class StreamCatchupTakeoverLifecycleTest {
                 () -> assertThat(received).as("received").doesNotContain(writtenInTheGap).hasSize(history.size()),
                 () -> assertThat(catchup.isRunning(ID)).as("running").isFalse(),
                 () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse()
+        );
+    }
+
+    @Test
+    @Timeout(60)
+    void a_loss_reported_while_a_pause_holds_the_subscription_is_not_taken_over_until_the_pause_returns_and_a_resume_then_delivers_what_was_written_in_the_gap() throws InterruptedException {
+        // Given a loss of the live start reported while a pause holds the subscription and another pause waits for it
+        ACallGetsTheSubscriptionBeforeTheTakeover theLoss = new ACallGetsTheSubscriptionBeforeTheTakeover(true, () -> catchup.pauseSubscription(ID));
+        theLoss.isReportedWhileACallIsQueued();
+        int takeOversAskedWhileThePauseHeldIt = liveModel.takeOversAsked.get();
+        // And a live model that resumes the subscription where it held it, as a MongoDB subscription model does
+        liveModel.resumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+
+        // When the pauses return and the subscription is resumed
+        theLoss.letTheCallsGo();
+        boolean pausedOnceThePausesReturned = catchup.isPaused(ID);
+        catchup.resumeSubscription(ID);
+        boolean delivered = waitUpTo(Duration.ofSeconds(10), () -> received.contains(writtenInTheGap));
+
+        // Then
+        assertAll(
+                () -> assertThat(takeOversAskedWhileThePauseHeldIt).as("takeovers the live model was answered with while the pause held the subscription").isZero(),
+                () -> assertThat(liveModel.listenerFailures).as("what the catch-up threw when asked while the pause held the subscription").first(InstanceOfAssertFactories.THROWABLE)
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("since another call for the subscription is under way"),
+                () -> assertThat(failedOnTheirOwnThreads).as("failures").isEmpty(),
+                () -> assertThat(pausedOnceThePausesReturned).as("paused once the pauses returned").isTrue(),
+                () -> assertThat(delivered).as("the event written in the gap, delivered once resumed").isTrue(),
+                () -> assertThat(received).as("received, none skipped").containsAll(history)
         );
     }
 
@@ -852,41 +883,66 @@ class StreamCatchupTakeoverLifecycleTest {
     }
 
     /**
-     * Gets the live model to lose the live start while a pause that holds the subscription for as long as the test
-     * wants is under way, and another call for the subscription waits for it. The takeover is asked for in between,
-     * and waits for the subscription behind the call that waits.
+     * Has a pause that holds the subscription for as long as the test wants, and another call for the subscription that
+     * waits for it, get the subscription before the takeover does. Either once the catch-up answered that it takes the
+     * subscription over and before the live model holds it paused for the takeover, whose thread then waits behind the
+     * call that waits, or before the live model reports the loss of the live start at all.
      */
-    private final class TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription {
+    private final class ACallGetsTheSubscriptionBeforeTheTakeover {
         private final CountDownLatch openGate = new CountDownLatch(1);
+        private final CountDownLatch answered = new CountDownLatch(1);
+        private final CountDownLatch takeoverGate = new CountDownLatch(1);
         private final CountDownLatch holding = new CountDownLatch(1);
         private final CountDownLatch holdGate = new CountDownLatch(1);
         private final Runnable queuedCall;
         private Thread holder;
         private Thread queued;
 
-        private TheTakeoverIsAskedForWhileAnotherCallHoldsTheSubscription(boolean storing, Runnable queuedCall) {
+        private ACallGetsTheSubscriptionBeforeTheTakeover(boolean storing, Runnable queuedCall) {
             this.queuedCall = queuedCall;
             liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap))
                     .beforeTheFirstOpen(() -> awaitUnchecked(openGate))
                     .beforeTheFirstPause(() -> {
                         holding.countDown();
                         awaitUnchecked(holdGate);
+                    })
+                    .beforeTheFirstTakeOverIsHeldPaused(() -> {
+                        answered.countDown();
+                        awaitUnchecked(takeoverGate);
                     });
             create(storing);
         }
 
-        void isAskedForWhileACallIsQueued() throws InterruptedException {
+        void isAnsweredThenACallIsQueuedBeforeTheTakeoverStarts() throws InterruptedException {
+            subscribeUntilHandedOver();
+            openGate.countDown();
+            assertThat(answered.await(10, TimeUnit.SECONDS)).as("the catch-up answered that it takes the subscription over").isTrue();
+            queueTheCalls();
+            takeoverGate.countDown();
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(liveModel.takeOversAsked).as("takeovers asked for").hasValue(1));
+        }
+
+        void isReportedWhileACallIsQueued() throws InterruptedException {
+            takeoverGate.countDown();
+            subscribeUntilHandedOver();
+            queueTheCalls();
+            openGate.countDown();
+            await().atMost(Duration.ofSeconds(10)).until(() -> liveModel.takeOversAsked.get() == 1 || !liveModel.listenerFailures.isEmpty());
+        }
+
+        private void subscribeUntilHandedOver() {
             catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
                 assertThat(signals).as("signals").contains("historyRead");
                 assertThat(catchup.isCatchingUp(ID)).as("catching up").isFalse();
             });
+        }
+
+        private void queueTheCalls() throws InterruptedException {
             holder = onItsOwnThread(() -> catchup.pauseSubscription(ID));
             assertThat(holding.await(10, TimeUnit.SECONDS)).as("a pause holds the subscription").isTrue();
             queued = onItsOwnThread(queuedCall);
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(queued.getState()).as("the queued call").isIn(Thread.State.WAITING, Thread.State.TIMED_WAITING));
-            openGate.countDown();
-            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(liveModel.takeOversAsked).as("takeovers asked for").hasValue(1));
         }
 
         void letTheCallsGo() throws InterruptedException {
@@ -1104,6 +1160,12 @@ class StreamCatchupTakeoverLifecycleTest {
         protected void append(ILoggingEvent event) {
             events.add(event);
         }
+    }
+
+    // A catch-up position that goes live from a live start the live model lost
+    private boolean storesWhereTheTakeoverReplaysFrom(Checkpoint checkpoint) {
+        return CatchupCheckpoints.isPosition(checkpoint) && CatchupCheckpoints.parse(checkpoint) instanceof CatchupCheckpoints.Position position
+               && liveModel.lostLiveStarts.contains(position.liveFrom());
     }
 
     private static boolean decidesTheTakeover(ILoggingEvent logged) {

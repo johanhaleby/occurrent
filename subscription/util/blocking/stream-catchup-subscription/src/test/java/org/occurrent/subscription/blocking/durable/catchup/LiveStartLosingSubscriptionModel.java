@@ -62,7 +62,9 @@ import java.util.function.Supplier;
  * that a pause took the place of waits for a later open to go live, and never answers once a cancel or an open that
  * gives up forgets the subscription. An open that a pause or a cancel took the place of once {@code writtenInTheGap} ran
  * reports nothing, and the next open at that live start loses it. A listener that takes the subscription over gets it
- * paused, otherwise it restarts from the present or is forgotten. A pause while it restarts holds it paused at the
+ * paused, otherwise it restarts from the present or is forgotten. A listener that throws fails that attempt, and the
+ * listeners are asked again after a short backoff while the open is still current, as a MongoDB subscription model
+ * tries again as its retry strategy says. A pause while it restarts holds it paused at the
  * present, and the restart stays current until a resume or a cancel, as a MongoDB subscription model's run does. A stop
  * pauses every subscription the delegate runs.
  * <p>
@@ -142,6 +144,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     final AtomicInteger resumeCalls = new AtomicInteger();
     final List<String> resumedInTheDelegate = new CopyOnWriteArrayList<>();
     final AtomicInteger takeOversAsked = new AtomicInteger();
+    // What the listeners threw, each failing an attempt that was made again
+    final List<Throwable> listenerFailures = new CopyOnWriteArrayList<>();
+
+    private static final long LISTENER_RETRY_BACKOFF_MILLIS = 10;
 
     LiveStartLosingSubscriptionModel(InMemorySubscriptionModel delegate, boolean restartSubscriptionsOnHistoryLost, boolean opensOnTheCallingThread, Runnable writtenInTheGap) {
         this.delegate = delegate;
@@ -643,7 +649,41 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
     }
 
+    // A listener that throws fails the attempt, which is made again after a short backoff, asking every listener again
+    // unless the open is no longer current, as a MongoDB subscription model tries again as its retry strategy says
     private void historyLost(String subscriptionId, Opening open, Checkpoint lostFrom) {
+        while (true) {
+            try {
+                listenersAsked(subscriptionId, open, lostFrom);
+                return;
+            } catch (ListenerFailed failed) {
+                listenerFailures.add(failed.getCause());
+                try {
+                    Thread.sleep(LISTENER_RETRY_BACKOFF_MILLIS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw failed;
+                }
+            }
+        }
+    }
+
+    private static HistoryLossHandling answerOf(HistoryLossListener listener, String subscriptionId, Checkpoint lostFrom) {
+        try {
+            return listener.handleHistoryLoss(subscriptionId, lostFrom);
+        } catch (Exception e) {
+            // Exception, since a listener backed by a storage written in Kotlin can throw a checked exception
+            throw new ListenerFailed(e);
+        }
+    }
+
+    private static final class ListenerFailed extends RuntimeException {
+        private ListenerFailed(Exception cause) {
+            super(cause);
+        }
+    }
+
+    private void listenersAsked(String subscriptionId, Opening open, Checkpoint lostFrom) {
         if (!isCurrent(subscriptionId, open)) {
             // Paused or cancelled since the open began, so no listener is asked, as a MongoDB subscription model asks none
             // for a run it finds no longer current
@@ -651,7 +691,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
         Held heldAtTheLoss = new Held(open.from.filter(), open.from.action(), StartAt.checkpoint(lostFrom));
         for (HistoryLossListener listener : listeners) {
-            if (listener.handleHistoryLoss(subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver takeOver) {
+            if (answerOf(listener, subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver takeOver) {
                 if (firstTakeOverHeld.compareAndSet(true, false)) {
                     whileCurrent(subscriptionId, open, () -> open.heldAtTheLoss = heldAtTheLoss);
                     try {

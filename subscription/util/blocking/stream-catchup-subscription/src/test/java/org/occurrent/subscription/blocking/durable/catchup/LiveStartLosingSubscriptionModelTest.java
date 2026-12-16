@@ -712,6 +712,73 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     // Holds the first open of a subscribe at HELD_AT while step runs, then lets it go and waits for it to end
+    /**
+     * A listener that throws fails the attempt, and the listeners are asked again, as a MongoDB subscription model tries
+     * again as its retry strategy says.
+     */
+    @Test
+    @Timeout(60)
+    void a_listener_that_throws_is_asked_again_and_its_takeover_then_holds_the_subscription_paused() {
+        // Given a model of its own whose listener throws the first time it is asked and takes the subscription over after that
+        String lostId = "lost-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        RuntimeException failure = new IllegalStateException("the listener failed on purpose");
+        AtomicInteger asked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        });
+        model.addHistoryLossListener(new Answering(() -> {
+            if (asked.incrementAndGet() == 1) {
+                throw failure;
+            }
+            return HistoryLossHandling.takeOver(() -> {
+            });
+        }));
+        try {
+            // When the subscription is opened at a checkpoint whose live start is lost
+            model.subscribe(lostId, null, StartAt.checkpoint(HELD_AT), action());
+
+            // Then the listener is asked again, and its takeover holds the subscription paused
+            await().atMost(15, TimeUnit.SECONDS).until(() -> model.isPaused(lostId));
+            assertThat(model.listenerFailures).as("what failed the attempt that was made again").containsExactly(failure);
+            assertThat(asked).as("how often the listener was asked").hasValue(2);
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * Once a pause took the place of the open whose listener threw, no listener is asked again, as a MongoDB subscription
+     * model asks none for a run that is no longer current.
+     */
+    @Test
+    @Timeout(60)
+    void a_listener_that_throws_is_not_asked_again_once_a_pause_took_the_place_of_the_open() throws Exception {
+        // Given a model of its own whose listener pauses the subscription and then throws
+        String lostId = "lost-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicInteger asked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        });
+        model.addHistoryLossListener(new Answering(() -> {
+            asked.incrementAndGet();
+            model.pauseSubscription(lostId);
+            throw new IllegalStateException("the listener failed on purpose");
+        }));
+        CountDownLatch openEnded = new CountDownLatch(1);
+        model.afterTheNextOpenEnds(openEnded::countDown);
+        try {
+            // When the subscription is opened at a checkpoint whose live start is lost
+            model.subscribe(lostId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
+
+            // Then the listener was asked once, and the subscription stays paused
+            assertThat(asked).as("how often the listener was asked").hasValue(1);
+            assertThat(model.isPaused(lostId)).as("whether the subscription reads paused").isTrue();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
     private void holdTheFirstOpenWhile(LiveStartLosingSubscriptionModel model, String subscriptionId, Runnable step) throws InterruptedException {
         holdTheFirstOpenWhile(model, subscriptionId, StartAt.checkpoint(HELD_AT), step);
     }

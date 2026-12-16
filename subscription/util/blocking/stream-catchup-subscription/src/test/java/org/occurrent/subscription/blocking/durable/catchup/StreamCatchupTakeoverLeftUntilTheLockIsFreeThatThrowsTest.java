@@ -26,8 +26,6 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
-import org.occurrent.subscription.Checkpoint;
-import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -53,9 +51,8 @@ import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStor
 
 /**
  * A {@code resumeSubscription(..)} made on a thread that holds the model lock, while a takeover is pending after the live
- * delegate lost the history from its live start, leaves the takeover until the lock is free, since the takeover stores
- * the position it replays from. The handle the resume returns fails with what that takeover throws, rather than waiting
- * for good.
+ * delegate lost the history from its live start, leaves the takeover until the lock is free. The handle the resume
+ * returns fails with what that takeover throws, rather than waiting for good.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -66,7 +63,6 @@ class StreamCatchupTakeoverLeftUntilTheLockIsFreeThatThrowsTest {
 
     private InMemorySubscriptionModel inMemory;
     private InMemoryEventStore eventStore;
-    private FailingTakeoverSaveStorage storage;
     private LiveStartLosingSubscriptionModel liveModel;
     private StreamCatchupSubscriptionModel catchup;
     private final CountDownLatch takeoverAsked = new CountDownLatch(1);
@@ -76,20 +72,30 @@ class StreamCatchupTakeoverLeftUntilTheLockIsFreeThatThrowsTest {
     private final AtomicReference<@Nullable Subscription> handleOfTheResume = new AtomicReference<>();
     private final AtomicReference<@Nullable Throwable> resumeThrew = new AtomicReference<>();
     private final AtomicReference<@Nullable Throwable> startThrew = new AtomicReference<>();
+    private final AtomicBoolean failTheNextAskOfTheTakeover = new AtomicBoolean();
+    private final AtomicBoolean failed = new AtomicBoolean();
+    private final RuntimeException failure = new IllegalStateException("the live model failed on purpose when the takeover asked whether it holds the subscription paused");
 
     @BeforeEach
     void create_a_catch_up_whose_live_model_loses_its_live_start_and_whose_takeover_is_held() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory);
-        storage = new FailingTakeoverSaveStorage();
-        // The first live start the live model opens is lost, and the takeover the live model's own thread asks for is held until the test ends
+        // The first live start the live model opens is lost, and the takeover the live model's own thread asks for is
+        // held until the test ends. Once armed, the next time a takeover thread asks whether the live model holds the
+        // subscription paused throws
         liveModel = new LiveStartLosingSubscriptionModel(inMemory, true, false, () -> {
         }).betweenTheFirstTakeOverPauseAndWhatFollows(() -> {
             takeoverAsked.countDown();
             await().atMost(60, TimeUnit.SECONDS).until(() -> letTheTakeoverThreadGo.getCount() == 0);
+        }).answeringIsPausedWith(subscriptionId -> {
+            if (Thread.currentThread().getName().startsWith("occurrent-catchup-takeover-") && failTheNextAskOfTheTakeover.compareAndSet(true, false)) {
+                failed.set(true);
+                throw failure;
+            }
+            return null;
         });
         catchup = new StreamCatchupSubscriptionModel(liveModel, eventStore,
-                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
+                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(new InMemoryCheckpointStorage()).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
         for (int i = 1; i <= 3; i++) {
             write();
         }
@@ -118,7 +124,7 @@ class StreamCatchupTakeoverLeftUntilTheLockIsFreeThatThrowsTest {
                 resumeReturned.countDown();
             }
         });
-        storage.failTheNextTakeoverSave.set(true);
+        failTheNextAskOfTheTakeover.set(true);
 
         // When the model is started, and the live delegate's start resumes the subscription while the start holds the model lock
         CompletableFuture.runAsync(() -> {
@@ -137,8 +143,8 @@ class StreamCatchupTakeoverLeftUntilTheLockIsFreeThatThrowsTest {
         assertThat(resumeThrew.get()).as("what the resume made from the live delegate's start threw").isNull();
         assertThat(startThrew.get()).as("what the start threw").isNull();
         Throwable thrownByTheHandle = catchThrowable(() -> handleOfTheResume.get().waitUntilStarted(WAIT));
-        assertThat(storage.failed.get()).as("whether the takeover's save of the position it replays from failed").isTrue();
-        assertThat(thrownByTheHandle).as("what the handle of the resume threw, whose takeover threw").isSameAs(storage.failure);
+        assertThat(failed.get()).as("whether the takeover's ask of the live model failed").isTrue();
+        assertThat(thrownByTheHandle).as("what the handle of the resume threw, whose takeover threw").isSameAs(failure);
     }
 
     private void write() {
@@ -159,23 +165,6 @@ class StreamCatchupTakeoverLeftUntilTheLockIsFreeThatThrowsTest {
             CompletableFuture.runAsync(shutdown, daemonExecutor("shutdown")).get(10, TimeUnit.SECONDS);
         } catch (Exception e) {
             // A start that never returned holds the lock, and the daemon threads end with the test JVM
-        }
-    }
-
-    // Once armed, the next save a takeover thread makes of the position its replay starts at throws
-    private static final class FailingTakeoverSaveStorage extends InMemoryCheckpointStorage {
-        final AtomicBoolean failTheNextTakeoverSave = new AtomicBoolean();
-        final AtomicBoolean failed = new AtomicBoolean();
-        final RuntimeException failure = new IllegalStateException("the takeover's save failed on purpose");
-
-        @Override
-        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-            if (Thread.currentThread().getName().startsWith("occurrent-catchup-takeover-") && checkpoint.asString().startsWith("position:0;")
-                && failTheNextTakeoverSave.compareAndSet(true, false)) {
-                failed.set(true);
-                throw failure;
-            }
-            return super.save(subscriptionId, checkpoint, condition);
         }
     }
 }
