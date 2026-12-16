@@ -14,8 +14,13 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSink;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
@@ -108,7 +113,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      *                         together with {@code parkingPublisher} when {@code policy} is {@code PARK}.
      * @param listener         Told when a delivery is parked or redelivered.
      */
-    RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
+    public RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
                                           @Nullable RabbitMqDestination parkingDestination, Logger log, RabbitMqSourceListenerCalls listener) {
         this.listener = requireNonNull(listener, "listener cannot be null");
         this.consumeChannel = requireNonNull(consumeChannel, "consumeChannel cannot be null");

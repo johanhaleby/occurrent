@@ -17,6 +17,7 @@
 
 package org.occurrent.springboot.reactor;
 
+import org.occurrent.springboot.reactor.internal.PositionOrderedEventStores;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.annotation.ResumeBehavior;
 import org.occurrent.annotation.StreamSubscription.StartPosition;

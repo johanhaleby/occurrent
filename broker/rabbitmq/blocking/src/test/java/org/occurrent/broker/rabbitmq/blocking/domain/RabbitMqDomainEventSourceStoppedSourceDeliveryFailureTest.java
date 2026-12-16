@@ -30,7 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
@@ -170,7 +170,7 @@ class RabbitMqDomainEventSourceStoppedSourceDeliveryFailureTest {
     private void handleDeliveryOrStop() throws ReflectiveOperationException {
         Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0));
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0, System.nanoTime()));
     }
 
     private List<ILoggingEvent> errorsLogged() {

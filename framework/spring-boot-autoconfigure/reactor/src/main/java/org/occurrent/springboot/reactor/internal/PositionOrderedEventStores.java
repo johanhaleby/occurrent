@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.springboot.reactor;
+package org.occurrent.springboot.reactor.internal;
 
 import org.jspecify.annotations.Nullable;
 import org.occurrent.eventstore.api.reactor.EventStore;
@@ -59,7 +59,7 @@ public final class PositionOrderedEventStores {
      * @throws IllegalStateException when several event stores can be read in position order and none is
      *                               {@code @Primary}, rather than picking one in registration order.
      */
-    static @Nullable String findName(ApplicationContext applicationContext) {
+    public static @Nullable String findName(ApplicationContext applicationContext) {
         // Narrowed by bean name first so that only an event store is ever instantiated, and never some unrelated
         // PositionOrderedReader. The reader test is on the instance, because a bean declared as EventStore hides
         // whether the implementation behind it also reads in position order.

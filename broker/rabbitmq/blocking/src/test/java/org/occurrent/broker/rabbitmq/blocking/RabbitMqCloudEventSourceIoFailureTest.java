@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
@@ -420,7 +421,7 @@ class RabbitMqCloudEventSourceIoFailureTest {
     private static void handleDeliveryOrStop(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
         Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0));
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0, System.nanoTime()));
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

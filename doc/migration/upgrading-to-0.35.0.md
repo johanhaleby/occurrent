@@ -6121,8 +6121,18 @@ call that already compiles against the 0.35.0 constructor is left as it is. See
 
 With `DeliveryFailurePolicy.REDELIVER`, both RabbitMQ sources keep a failed delivery without acknowledging it and offer it to their worker on the next poll. Later deliveries can run while the retry waits, subject to the queue's prefetch limit. A retry already running uses the same worker as other deliveries.
 
-By default the poll runs once per second. A retry is eligible on the next poll, about one second after a failure when the poll and worker are free. The source keeps trying while the consumer remains registered, so there is no total retry deadline. The [retry code](../../broker/rabbitmq/blocking/src/main/java/org/occurrent/broker/rabbitmq/blocking/internal/RabbitMqLocalRetries.java) submits the original delivery tag without sending a negative acknowledgement. Local attempts therefore do not count toward RabbitMQ's delivery limit.
+By default the poll runs once per second. A retry is eligible on the next poll, about one second after a failure when the poll and worker are free. The [retry code](../../broker/rabbitmq/blocking/src/main/java/org/occurrent/broker/rabbitmq/blocking/internal/RabbitMqLocalRetries.java) submits the original delivery tag without sending a negative acknowledgement, so a local attempt does not count toward RabbitMQ's delivery limit.
+
+The source retries a delivery until `localRetryWindow(Duration)` on the builder has passed since the delivery arrived, 15 minutes by default. Time the delivery spends waiting for the worker counts. After that the source returns the delivery once with a negative acknowledgement and requeue, which counts once toward the delivery limit, and RabbitMQ delivers it again with a new delivery tag and a new window. The source keeps consuming throughout.
+
+Keep the window below the acknowledgement timeout your broker is configured with, `consumer_timeout`, which is 30 minutes by default. Leave room for the longest handler call and one poll interval. RabbitMQ 4.1 and 4.2 close the channel of a delivery left unacknowledged past that timeout, and the source then stops for good. With the Spring Boot starter, set `occurrent.broker.rabbitmq.source.local-retry-window`.
 
 When the application pauses the subscription or the channel or connection closes while a delivery waits for or sits behind a local retry, each waiting delivery may be charged one attempt that 0.34.0 would not have spent. A pause returns failed deliveries with a negative acknowledgement and requeue enabled. Closing the channel can return deliveries that still await acknowledgement.
 
 Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination. `DEFERRED` and `UNAVAILABLE` still use the poll to return deliveries to the queue.
+
+### RabbitMQ and reactor autoconfiguration helpers move to internal packages
+
+`RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move to `org.occurrent.broker.rabbitmq.blocking.internal`. `PositionOrderedEventStores` moves to `org.occurrent.springboot.reactor.internal`. Applications using the source builders or Spring Boot starter need no changes.
+
+If your code imports one of these types, `org.occurrent.UpgradeToOccurrent_0_35` rewrites the import. The internal packages are outside the supported API.

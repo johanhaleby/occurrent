@@ -33,7 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
@@ -425,7 +425,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
     private static void handleDeliveryOrStop(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
         Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0));
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0, System.nanoTime()));
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

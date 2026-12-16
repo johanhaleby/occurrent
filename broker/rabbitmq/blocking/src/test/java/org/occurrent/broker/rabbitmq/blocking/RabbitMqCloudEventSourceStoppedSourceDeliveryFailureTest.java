@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -163,7 +164,7 @@ class RabbitMqCloudEventSourceStoppedSourceDeliveryFailureTest {
     private void handleDeliveryOrStop() throws ReflectiveOperationException {
         Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0));
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0, System.nanoTime()));
     }
 
     private List<ILoggingEvent> errorsLogged() {

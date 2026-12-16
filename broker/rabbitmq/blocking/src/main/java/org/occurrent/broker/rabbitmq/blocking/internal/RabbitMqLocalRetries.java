@@ -18,8 +18,8 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.Delivery;
 import org.jspecify.annotations.Nullable;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.locks.Lock;
@@ -30,29 +30,47 @@ import java.util.function.Supplier;
 /**
  * Keeps failed deliveries for the next poll. The source's consume lock also protects the handoff
  * between submitting a retry and returning a delivery after cancellation.
+ * <p>
+ * A delivery is retried here until the window has passed since the source received it, time spent waiting for the
+ * worker included. After that it is returned to the broker once, which issues a fresh delivery tag, so no tag outlives
+ * the broker's acknowledgement timeout while the window stays below it.
  */
 public final class RabbitMqLocalRetries {
+    /**
+     * Half of RabbitMQ's default {@code consumer_timeout} of 30 minutes.
+     */
+    public static final Duration DEFAULT_WINDOW = Duration.ofMinutes(15);
+
     private final Lock consumeLock;
     private final RabbitMqDeliveryWorker worker;
     private final Supplier<@Nullable String> activeConsumer;
     private final LongSupplier channelShutdowns;
     private final LongConsumer release;
+    private final long windowNanos;
+    private final LongSupplier nanoClock;
     private final Map<Long, Pending> waiting = new LinkedHashMap<>();
 
     public RabbitMqLocalRetries(Lock consumeLock, RabbitMqDeliveryWorker worker,
                                 Supplier<@Nullable String> activeConsumer, LongSupplier channelShutdowns,
-                                LongConsumer release) {
+                                LongConsumer release, Duration window, LongSupplier nanoClock) {
         this.consumeLock = consumeLock;
         this.worker = worker;
         this.activeConsumer = activeConsumer;
         this.channelShutdowns = channelShutdowns;
         this.release = release;
+        this.windowNanos = window.toNanos();
+        this.nanoClock = nanoClock;
     }
 
-    public record ReceivedDelivery(String consumerTag, Delivery delivery, long channelShutdowns) {
+    public record ReceivedDelivery(String consumerTag, Delivery delivery, long channelShutdowns, long receivedNanos) {
         public long tag() {
             return delivery.getEnvelope().getDeliveryTag();
         }
+    }
+
+    // Runs on the client's consumer thread when the delivery arrives, so its age includes the wait for the worker
+    public ReceivedDelivery received(String consumerTag, Delivery delivery) {
+        return new ReceivedDelivery(consumerTag, delivery, channelShutdowns.getAsLong(), nanoClock.getAsLong());
     }
 
     public void retain(ReceivedDelivery delivery, Runnable retry) {
@@ -61,7 +79,7 @@ public final class RabbitMqLocalRetries {
             if (channelHasClosed(delivery)) {
                 return;
             }
-            if (consumerIsActive(delivery)) {
+            if (consumerIsActive(delivery) && !windowExpired(delivery)) {
                 waiting.put(delivery.tag(), new Pending(delivery, retry));
             } else {
                 release.accept(delivery.tag());
@@ -79,7 +97,8 @@ public final class RabbitMqLocalRetries {
             ReceivedDelivery delivery = pending.delivery;
             if (channelHasClosed(delivery)) {
                 entries.remove();
-            } else if (!consumerIsActive(delivery)) {
+            } else if (!consumerIsActive(delivery) || windowExpired(delivery)) {
+                // A retry already queued for the worker finds itself removed and doesn't run
                 entries.remove();
                 release.accept(delivery.tag());
             } else if (!pending.submitted) {
@@ -106,7 +125,7 @@ public final class RabbitMqLocalRetries {
             if (!waiting.remove(delivery.tag(), pending) || channelHasClosed(delivery)) {
                 return;
             }
-            if (!consumerIsActive(delivery)) {
+            if (!consumerIsActive(delivery) || windowExpired(delivery)) {
                 release.accept(delivery.tag());
                 return;
             }
@@ -118,6 +137,10 @@ public final class RabbitMqLocalRetries {
 
     private boolean consumerIsActive(ReceivedDelivery delivery) {
         return delivery.consumerTag().equals(activeConsumer.get());
+    }
+
+    private boolean windowExpired(ReceivedDelivery delivery) {
+        return nanoClock.getAsLong() - delivery.receivedNanos() >= windowNanos;
     }
 
     private boolean channelHasClosed(ReceivedDelivery delivery) {

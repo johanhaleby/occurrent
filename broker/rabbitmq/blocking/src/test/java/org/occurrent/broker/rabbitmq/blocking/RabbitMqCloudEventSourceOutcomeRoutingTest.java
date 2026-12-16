@@ -16,6 +16,8 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConfirmPublisher;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Delivery;
@@ -230,7 +232,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", ReceivedDelivery.class);
         method.setAccessible(true);
         try {
-            method.invoke(source, new ReceivedDelivery("consumer", delivery, 0));
+            method.invoke(source, new ReceivedDelivery("consumer", delivery, 0, System.nanoTime()));
         } catch (InvocationTargetException e) {
             if (e.getTargetException() instanceof Exception exception) {
                 throw exception;
