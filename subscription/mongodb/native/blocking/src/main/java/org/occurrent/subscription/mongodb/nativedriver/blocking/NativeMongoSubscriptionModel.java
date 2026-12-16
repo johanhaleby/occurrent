@@ -41,7 +41,10 @@ import org.occurrent.subscription.api.blocking.QuietPositionReportingSubscriptio
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.WaitForSubscriptionStart;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.MongoFilterSpecification;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
@@ -72,7 +75,7 @@ import static java.util.Objects.requireNonNull;
  * module.
  */
 @NullMarked
-public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {
+public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, StartWithoutResumingSubscriptions {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, a restart after the
@@ -520,6 +523,20 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         subscriptions.start(resumeSubscriptionsAutomatically);
+    }
+
+    @Override
+    public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+        if (type == WaitForSubscriptionStart.class) {
+            return Optional.of(type.cast((WaitForSubscriptionStart) this::waitAsStartDoes));
+        }
+        return CheckpointAwareSubscriptionModel.super.capability(type);
+    }
+
+    private void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        if (resumed instanceof NativeMongoSubscription handle) {
+            subscriptions.waitAsStartDoes(subscriptionId, handle, handle.subscriptionStartedLatch());
+        }
     }
 
     @Override

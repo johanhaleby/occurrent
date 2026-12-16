@@ -30,14 +30,18 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.PreparedResumeSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -46,12 +50,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.occurrent.subscription.blocking.durable.catchup.HookedSubscriptionModel.awaitLatch;
 
-/**
- * A {@code start(true)} that resumes each subscription the wrapped model reports as paused, one at a time, resumes no
- * further one once a {@code shutdown()} from another thread has set the flag in the meantime. The start is held at the
- * first of them by a cancel under way, which every resume of that id waits for.
- */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StreamCatchupShutdownDuringResumeEachTest {
 
@@ -75,6 +75,7 @@ class StreamCatchupShutdownDuringResumeEachTest {
     void release_everything_and_shut_down() {
         try {
             wrapped.releaseTheCancel();
+            wrapped.resumeReadsReleased.countDown();
             calls.forEach(CallOnAThread::awaitEnded);
         } finally {
             model.shutdown();
@@ -98,19 +99,20 @@ class StreamCatchupShutdownDuringResumeEachTest {
 
     @Test
     @Timeout(40)
-    void a_shutdown_from_another_thread_while_a_start_waits_for_a_cancel_stops_the_start_from_resuming_the_paused_subscriptions_after_it() throws InterruptedException {
-        // Given
+    void a_shutdown_while_start_resumes_are_preparing_keeps_them_from_opening_subscriptions() throws InterruptedException {
+        wrapped.holdResumeReads = true;
         aStartWaitingForACancel();
+        assertThat(wrapped.resumeReadsEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
-        // When
         CallOnAThread shutdown = new CallOnAThread(model::shutdown);
         calls.add(shutdown);
-        shutdown.awaitReturnedOrWaiting();
+        shutdown.awaitEnded();
         wrapped.releaseTheCancel();
+        wrapped.resumeReadsReleased.countDown();
 
         // Then
         calls.forEach(CallOnAThread::awaitEnded);
-        assertThat(wrapped.resumed).as("the subscriptions resumed on the wrapped model, of which a start that a shutdown overtook while it waited for a cancel resumes none after it").doesNotContain(FIRST, SECOND);
+        assertThat(wrapped.resumed).as("subscriptions resumed after shutdown").doesNotContain(FIRST, SECOND);
     }
 
     private CallOnAThread aStartWaitingForACancel() throws InterruptedException {
@@ -132,10 +134,13 @@ class StreamCatchupShutdownDuringResumeEachTest {
     }
 
     // It reports FIRST and SECOND as paused, in that order, and holds the cancel of CANCELLED until it is released
-    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions {
+    private static final class ReportsTwoAsPaused implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         final CountDownLatch cancelEntered = new CountDownLatch(1);
         final List<String> resumed = new CopyOnWriteArrayList<>();
+        private volatile boolean holdResumeReads;
+        private final CountDownLatch resumeReadsEntered = new CountDownLatch(3);
+        private final CountDownLatch resumeReadsReleased = new CountDownLatch(1);
         private final CountDownLatch cancelReleased = new CountDownLatch(1);
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
 
@@ -150,6 +155,15 @@ class StreamCatchupShutdownDuringResumeEachTest {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             return delegate.subscribe(subscriptionId, filter, StartAt.now(), action);
+        }
+
+        @Override
+        public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+            if (holdResumeReads && type == PreparedResumeSubscriptions.class) {
+                resumeReadsEntered.countDown();
+                awaitLatch(resumeReadsReleased);
+            }
+            return CheckpointAwareSubscriptionModel.super.capability(type);
         }
 
         @Override

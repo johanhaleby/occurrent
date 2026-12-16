@@ -34,6 +34,8 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -80,6 +82,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
     private static final String ID = "subscription";
     private static final Checkpoint EVENT_BEFORE_THE_PAUSE = new StringBasedCheckpoint("event-before-the-pause");
     private static final Checkpoint EVENT_OF_THE_RUNNING_HANDLER = new StringBasedCheckpoint("event-of-the-running-handler");
+    private static final Checkpoint EVENT_AFTER_START = new StringBasedCheckpoint("event-after-start");
     private static final Checkpoint STORED_BY_ANOTHER_NODE = new StringBasedCheckpoint("stored-by-another-node");
     private static final long THIS_NODES_VERSION = 2;
 
@@ -102,6 +105,41 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
         if (catchup != null) {
             catchup.shutdown();
         }
+    }
+
+    @Test
+    void start_resumes_subscriptions_registered_below_the_catch_up_and_the_durable_model() {
+        StreamCatchupSubscriptionModel model = catchupSubscribingAndDeliveringBeforeAPause(new DurableSubscriptionModelConfig(everyEvent()));
+        List<Checkpoint> delivered = new CopyOnWriteArrayList<>();
+        wrapped.subscribe("direct", null, StartAt.now(), event -> delivered.add(((CheckpointAwareCloudEvent) event).getCheckpoint()));
+
+        model.stop();
+        assertThat(wrapped.isPaused("direct")).isTrue();
+        model.start(false);
+        assertThat(wrapped.isPaused("direct")).isTrue();
+
+        model.start(true);
+
+        assertThat(wrapped.isRunning("direct")).as("whether the direct subscription restarted").isTrue();
+        assertThat(wrapped.isRunning(ID)).as("whether the catch-up subscription restarted").isTrue();
+        wrapped.deliver("direct", EVENT_AFTER_START);
+        assertThat(delivered).containsExactly(EVENT_AFTER_START);
+    }
+
+    @Test
+    void stop_and_start_keep_the_position_of_the_last_delivered_event_between_checkpoint_writes() {
+        AtomicInteger handled = new AtomicInteger();
+        StreamCatchupSubscriptionModel model = catchupSubscribingAndDeliveringBeforeAPause(new DurableSubscriptionModelConfig(event -> handled.incrementAndGet() == 1));
+        wrapped.deliver(ID, EVENT_BEFORE_THE_PAUSE);
+        wrapped.deliver(ID, EVENT_OF_THE_RUNNING_HANDLER);
+        assertThat(handled).hasValue(2);
+        assertThat(storage.read(ID)).as("checkpoint stored after two events").isEqualTo(EVENT_BEFORE_THE_PAUSE);
+
+        model.stop();
+        model.start(true);
+
+        assertThat(wrapped.isRunning(ID)).isTrue();
+        assertThat(wrapped.positions.get(ID)).as("position the live subscription restarted from").isEqualTo(EVENT_OF_THE_RUNNING_HANDLER);
     }
 
     @Nested
@@ -254,15 +292,18 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
     // A wrapped model that can be paused and resumed at a position, restarts at any checkpoint, delivers when the test says,
     // and returns from a pause at once, as a model does that stops waiting for a handler that is still running
-    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
+        private final Map<String, Checkpoint> positions = new ConcurrentHashMap<>();
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
         final List<Checkpoint> resumedAt = new CopyOnWriteArrayList<>();
         final AtomicInteger plainResumes = new AtomicInteger();
+        private volatile boolean running = true;
 
         void deliver(String subscriptionId, Checkpoint position) {
             CloudEvent cloudEvent = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("type").build();
             actions.get(subscriptionId).accept(new CheckpointAwareCloudEvent(cloudEvent, position));
+            positions.put(subscriptionId, position);
         }
 
         @Override
@@ -273,6 +314,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId) {
+            running = true;
             paused.remove(subscriptionId);
             plainResumes.incrementAndGet();
             return subscription(subscriptionId);
@@ -280,8 +322,11 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            running = true;
             paused.remove(subscriptionId);
-            resumedAt.add(((StartAt.StartAtCheckpoint) startAt).checkpoint);
+            Checkpoint position = ((StartAt.StartAtCheckpoint) startAt).checkpoint;
+            positions.put(subscriptionId, position);
+            resumedAt.add(position);
             return subscription(subscriptionId);
         }
 
@@ -298,13 +343,19 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
         @Override
         public void cancelSubscription(String subscriptionId) {
             actions.remove(subscriptionId);
+            positions.remove(subscriptionId);
             paused.remove(subscriptionId);
+        }
+
+        @Override
+        public Set<String> subscriptionIds() {
+            return Set.copyOf(actions.keySet());
         }
 
         // A paused subscription is not running, as a MongoDB model reports it
         @Override
         public boolean isRunning(String subscriptionId) {
-            return actions.containsKey(subscriptionId) && !paused.contains(subscriptionId);
+            return running && actions.containsKey(subscriptionId) && !paused.contains(subscriptionId);
         }
 
         @Override
@@ -314,7 +365,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
         @Override
         public boolean isRunning() {
-            return true;
+            return running;
         }
 
         @Override
@@ -329,10 +380,16 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+            running = true;
+            if (resumeSubscriptionsAutomatically) {
+                paused.clear();
+            }
         }
 
         @Override
         public void stop() {
+            running = false;
+            paused.addAll(actions.keySet());
         }
 
         @Override

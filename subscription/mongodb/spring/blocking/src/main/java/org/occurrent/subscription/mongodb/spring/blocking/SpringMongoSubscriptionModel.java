@@ -40,7 +40,10 @@ import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.WaitForSubscriptionStart;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -57,6 +60,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.CountDownLatch;
@@ -77,7 +81,7 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * from where it's left off on application restart/crash etc.
  */
 @NullMarked
-public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
+public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, StartWithoutResumingSubscriptions, SmartLifecycle {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, a restart after the
@@ -534,6 +538,20 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         subscriptions.start(resumeSubscriptionsAutomatically);
+    }
+
+    @Override
+    public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+        if (type == WaitForSubscriptionStart.class) {
+            return Optional.of(type.cast((WaitForSubscriptionStart) this::waitAsStartDoes));
+        }
+        return CheckpointAwareSubscriptionModel.super.capability(type);
+    }
+
+    private void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+        if (resumed instanceof SpringMongoSubscription handle) {
+            subscriptions.waitAsStartDoes(subscriptionId, handle, handle.startedLatch());
+        }
     }
 
     // Takes the monitor itself while it pauses, and waits for the running actions without it

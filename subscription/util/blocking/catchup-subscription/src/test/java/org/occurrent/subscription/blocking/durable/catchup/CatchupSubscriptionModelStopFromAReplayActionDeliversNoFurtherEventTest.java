@@ -31,6 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -164,7 +165,7 @@ class CatchupSubscriptionModelStopFromAReplayActionDeliversNoFurtherEventTest {
     }
 
     // Wraps the in-memory model so a test can hold its start until it releases it
-    private static final class StartGatedSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class StartGatedSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final InMemorySubscriptionModel delegate;
         private final CountDownLatch released;
         final CountDownLatch startEntered = new CountDownLatch(1);

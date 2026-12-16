@@ -61,6 +61,7 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
@@ -95,9 +96,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -246,7 +247,7 @@ class StreamCatchupResumeReplayMongoTest {
     private final Logger modelLogger = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
     private final CountDownLatch releaseA = new CountDownLatch(1);
     private final CountDownLatch releaseTheClaim = new CountDownLatch(1);
-    private final String subscriptionId = aSubscriptionIdThatAnotherIdPrecedes();
+    private final String subscriptionId = UUID.randomUUID().toString();
     private final CopyOnWriteArrayList<String> receivedByB = new CopyOnWriteArrayList<>();
 
     @BeforeEach
@@ -278,7 +279,6 @@ class StreamCatchupResumeReplayMongoTest {
         Awaitility.reset();
         modelLogger.detachAppender(errorLog);
         errorLog.stop();
-        liveOfB.releaseTheListing();
         storage.unblock();
         releaseA.countDown();
         releaseTheClaim.countDown();
@@ -1193,7 +1193,7 @@ class StreamCatchupResumeReplayMongoTest {
         // And the model is started, with the other subscription resumed
         assertSoftly(softly -> {
             softly.assertThat(start).as("the start").isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining(subscriptionId).hasMessageContaining("started").hasMessageNotContaining("Nothing was changed");
+                    .hasMessageContaining(subscriptionId).hasMessageEndingWith(AbstractCatchupSubscriptionModel.START_TOOK_EFFECT).hasMessageNotContaining("Nothing was changed");
             softly.assertThat(liveOfB.isRunning()).as("the live delegate runs after the start").isTrue();
             softly.assertThat(liveOfB.isRunning(other)).as("the other subscription runs after the start").isTrue();
         });
@@ -1226,11 +1226,13 @@ class StreamCatchupResumeReplayMongoTest {
         // When the model is started with the subscriptions resumed
         Throwable start = catchThrowable(() -> catchupB.start(true));
 
-        // Then the start fails with IllegalStateException that says the replay held for the subscription wasn't run again, and doesn't blame a stop
+        // Then the start fails with IllegalStateException that says it took effect without resuming the subscription, and doesn't blame a stop
         assertThat(start).as("the start").isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(subscriptionId)
-                .hasMessageContaining("The catch-up replay held for the subscription wasn't run again")
+                .hasMessageEndingWith(AbstractCatchupSubscriptionModel.START_TOOK_EFFECT)
                 .hasMessageNotContaining("its stop");
+        // And the replay held for the subscription wasn't run again
+        assertThat(catchupB.hasParkedReplay(subscriptionId)).as("a replay is held").isTrue();
         // And the replay runs when it is resumed once the other call has returned
         releaseTheClaim.countDown();
         catchupB.resumeSubscription(subscriptionId);
@@ -1599,26 +1601,19 @@ class StreamCatchupResumeReplayMongoTest {
                 .untilAsserted(() -> assertThat(readerOfB.failures.get()).isGreaterThanOrEqualTo(2));
         catchupB.stop();
         readerOfB.failTheNext(0);
-        // And a start that resumes has listed the subscription the live delegate holds paused, and waits
-        CompletableFuture<Void> starting = new CompletableFuture<>();
-        Thread starter = Thread.ofPlatform().name("start-with-resume").unstarted(() -> {
-            try {
-                catchupB.start(true);
-                starting.complete(null);
-            } catch (Throwable e) {
-                starting.completeExceptionally(e);
-            }
-        });
-        liveOfB.holdTheListingOn(starter);
-        starter.start();
-        assertThat(liveOfB.listed.await(10, SECONDS)).as("the start has listed what the live delegate holds paused").isTrue();
+        // And a start that resumes has listed the subscription, and its resume of the subscription waits reading the position stored for it, with the replay still held
+        storage.blockReadsOn(StreamCatchupResumeReplayMongoTest::isAStartResumeThread);
+        CompletableFuture<Void> starting = CompletableFuture.runAsync(() -> catchupB.start(true));
+        assertThat(storage.blocked.await(10, SECONDS)).as("the resume of the start reads the position stored for the subscription").isTrue();
+        assertThat(catchupB.hasParkedReplay(subscriptionId)).as("a replay is held").isTrue();
 
-        // When the replay the start ran again has handed over
+        // When the held replay is run again, and it has handed over
+        catchupB.relaunchParkedReplays();
         await("B delivers the history after the stored position").atMost(10, SECONDS)
                 .untilAsserted(() -> assertThat(receivedByB).contains("h2", "h3", "afterBRegistered"));
         await("the live delegate runs the subscription").atMost(10, SECONDS)
                 .untilAsserted(() -> assertThat(liveOfB.isRunning(subscriptionId)).isTrue());
-        liveOfB.releaseTheListing();
+        storage.unblock();
 
         // Then the start returns without failing
         assertThat(failureOf(starting)).as("the start that resumes").isNull();
@@ -1884,7 +1879,7 @@ class StreamCatchupResumeReplayMongoTest {
         catchupB.stop();
         // And the live delegate throws an error for the first subscription the start resumes through it
         AssertionError error = new AssertionError("The live delegate broke");
-        liveOfB.throwOnTheNextResumeOn(Thread.currentThread(), error);
+        liveOfB.throwOnTheNextResumeOn(StreamCatchupResumeReplayMongoTest::isAStartResumeThread, error);
 
         // When B is started with the subscriptions resumed
         Throwable start = catchThrowable(() -> catchupB.start(true));
@@ -2096,10 +2091,7 @@ class StreamCatchupResumeReplayMongoTest {
         assertThatThrownBy(() -> catchupB.cancelSubscription(subscriptionId)).as("the cancel").hasMessageContaining(CancelFailingModel.UNAVAILABLE);
         catchupB.stop();
         storage.delete(subscriptionId);
-        CompletableFuture<Void> starting = callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "awaitTheCancelledReplay");
+        CompletableFuture<Void> starting = startFromAnotherThreadUntilAResumeWaitsIn("awaitTheCancelledReplay");
         append("duringTheHold", 4);
 
         // Then the start does not return, and the live delegate does not call the action, while the cancelled replay is in it
@@ -2179,10 +2171,7 @@ class StreamCatchupResumeReplayMongoTest {
         CountDownLatch inH2 = new CountDownLatch(1);
         CountDownLatch releaseH2 = new CountDownLatch(1);
         AtomicReference<CompletableFuture<?>> startingInTheCancel = new AtomicReference<>();
-        Runnable startFromAnotherThread = () -> startingInTheCancel.set(callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "tryLockWithin"));
+        Runnable startFromAnotherThread = () -> startingInTheCancel.set(startFromAnotherThreadUntilAResumeWaitsIn("tryLockWithin"));
         givenAnotherNodeStoredAPosition(countingEntries(inAction, maxInAction, recording("h2", inH2, releaseH2)), durable -> new CancelFailingModel(durable, startFromAnotherThread));
         catchupB.resumeSubscription(subscriptionId);
         assertThat(inH2.await(10, SECONDS)).as("B's replay reaches h2").isTrue();
@@ -2206,10 +2195,7 @@ class StreamCatchupResumeReplayMongoTest {
         CountDownLatch inH2 = new CountDownLatch(1);
         CountDownLatch releaseH2 = new CountDownLatch(1);
         AtomicReference<CompletableFuture<?>> startingInTheCancel = new AtomicReference<>();
-        Runnable startFromAnotherThread = () -> startingInTheCancel.set(callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "tryLockWithin"));
+        Runnable startFromAnotherThread = () -> startingInTheCancel.set(startFromAnotherThreadUntilAResumeWaitsIn("tryLockWithin"));
         givenAnotherNodeStoredAPosition(countingEntries(inAction, maxInAction, recording("h2", inH2, releaseH2)), durable -> new CancelFailingModel(durable, startFromAnotherThread, false));
         catchupB.resumeSubscription(subscriptionId);
         assertThat(inH2.await(10, SECONDS)).as("B's replay reaches h2").isTrue();
@@ -2349,22 +2335,8 @@ class StreamCatchupResumeReplayMongoTest {
         CompletableFuture<Void> cancelling = CompletableFuture.runAsync(() -> catchupB.cancelSubscription(subscriptionId));
         assertThat(liveDelegate.inCancel.await(10, SECONDS)).as("the live delegate is in the cancel").isTrue();
 
-        // When a start that resumes comes on another thread, and the cancel ends after the start has asked whether the subscription is paused
-        CompletableFuture<Void> starting = new CompletableFuture<>();
-        Thread starter = Thread.ofPlatform().name("start-with-resume").unstarted(() -> {
-            try {
-                catchupB.start(true);
-                starting.complete(null);
-            } catch (Throwable e) {
-                starting.completeExceptionally(e);
-            }
-        });
-        liveDelegate.endTheCancelWhenAskedByTheStartOf(starter, () -> {
-            liveDelegate.endTheCancel();
-            waitUpTo(cancelling, 10);
-        });
-        starter.start();
-        awaitParkedIn(starting, new AtomicReference<>(starter), "tryLockWithin");
+        // When a start that resumes comes on another thread, and the cancel ends once the start has listed the subscription and its resume waits for the cancel
+        CompletableFuture<Void> starting = startFromAnotherThreadUntilAResumeWaitsIn("tryLockWithin");
         liveDelegate.endTheCancel();
         append("afterTheRace", 4);
 
@@ -2417,7 +2389,7 @@ class StreamCatchupResumeReplayMongoTest {
     }
 
     @Test
-    void a_resume_whose_registration_fails_to_take_the_handover_lock_leaves_no_resume_replay_registered() throws Exception {
+    void a_resume_whose_registration_fails_to_take_the_handover_lock_leaves_the_subscription_to_a_start_that_resumes() throws Exception {
         // Given B holds the subscription paused, with the position another node stored, and taking the handover lock fails while a resume replay is registered
         handoverLockOfBCanFail = true;
         givenAnotherNodeStoredAPosition(event -> receivedByB.add(nameOf(event)));
@@ -2429,10 +2401,9 @@ class StreamCatchupResumeReplayMongoTest {
         // And nothing else is left that would resume it from a replay
         storage.delete(subscriptionId);
 
-        // Then no resume replay is registered, so a start that resumes lets the live delegate resume the subscriptions
-        var resumes = catchupB.new StartResumes(catchupB, List.of(catchupB), (id, read, mayStart, owed) -> null);
-        resumes.readBeforeTheTurn();
-        assertThat(catchupB.anyResumeReplays(resumes.reads())).as("a resume replay or a cancel is registered").isFalse();
+        // Then a start that resumes resumes the subscription, as no replay the failed resume registered is left holding it
+        assertThat(catchThrowable(() -> catchupB.start(true))).as("what the start threw").isNull();
+        assertThat(catchupB.isRunning(subscriptionId)).as("the subscription is running").isTrue();
     }
 
     @Test
@@ -2553,29 +2524,20 @@ class StreamCatchupResumeReplayMongoTest {
 
     @Test
     void a_start_that_resumes_and_is_held_up_reading_the_position_of_another_subscription_does_not_let_the_live_delegate_resume_a_subscription_whose_cancel_the_live_delegate_fails_meanwhile() throws Exception {
-        // Given B holds the subscription paused, with the position another node stored, and a second subscription that a start that resumes reads the position of first
+        // Given B holds the subscription paused, with the position another node stored, and B is stopped
         AtomicReference<CompletableFuture<Void>> starting = new AtomicReference<>();
-        AtomicReference<Thread> startingThread = new AtomicReference<>();
+        Set<Thread> beforeTheStart = Thread.getAllStackTraces().keySet();
         Runnable letTheStartReadOnAndWaitForIt = () -> {
             storage.releaseTheHeldRead();
-            awaitParkedIn(requireNonNull(starting.get()), startingThread, "tryLockWithin");
+            awaitAStartResumeParkedIn(requireNonNull(starting.get()), beforeTheStart, "tryLockWithin");
         };
         givenAnotherNodeStoredAPosition(event -> receivedByB.add(nameOf(event)), durable -> new CancelFailingModel(durable, letTheStartReadOnAndWaitForIt));
-        String otherId = requireNonNull(anIdIteratedBefore(subscriptionId));
-        catchupB.subscribePaused(otherId, null, StartAt.subscriptionModelDefault(), event -> {
-        });
-        storage.delete(otherId);
-        assertThat(subscribedOf(catchupB).keySet()).as("the subscriptions B holds, in the order a start reads them").containsExactly(otherId, subscriptionId);
-        assertThat(storage.read(otherId)).as("what is stored for the other subscription").isNull();
         catchupB.stop();
-        storage.holdTheNextReadOf(otherId);
+        storage.holdTheNextReadOf(subscriptionId);
 
-        // When B is started with the subscriptions resumed, and it reads the position of the other subscription first
-        starting.set(CompletableFuture.runAsync(() -> {
-            startingThread.set(Thread.currentThread());
-            catchupB.start(true);
-        }));
-        assertThat(storage.heldRead.await(10, SECONDS)).as("the start reads the position stored for the other subscription").isTrue();
+        // When B is started with the subscriptions resumed, and its resume of the subscription is held up reading the position stored for it
+        starting.set(CompletableFuture.runAsync(() -> catchupB.start(true)));
+        assertThat(storage.heldRead.await(10, SECONDS)).as("the start reads the position stored for the subscription").isTrue();
         // And the live delegate fails to cancel the subscription meanwhile, and something is written afterwards
         assertThatThrownBy(() -> catchupB.cancelSubscription(subscriptionId)).as("the cancel").hasMessageContaining(CancelFailingModel.UNAVAILABLE);
         append("afterTheRace", 4);
@@ -2613,10 +2575,7 @@ class StreamCatchupResumeReplayMongoTest {
         assertThat(listener.started.await(10, SECONDS)).as("the resume tells the listener that the replay starts").isTrue();
 
         // When B is started with the subscriptions resumed
-        CompletableFuture<Void> starting = callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "tryLockWithin");
+        CompletableFuture<Void> starting = startFromAnotherThreadUntilAResumeWaitsIn("tryLockWithin");
 
         // Then the live delegate still holds the subscription paused, since the replay the resume runs again hands over to it
         assertThat(liveOfB.isPaused(subscriptionId)).as("the live delegate holds the subscription paused").isTrue();
@@ -2636,6 +2595,14 @@ class StreamCatchupResumeReplayMongoTest {
         });
         awaitParkedIn(calling, callingThread, method);
         return calling;
+    }
+
+    // A start that resumes runs each resume on a thread of its own, so this waits for one of those to wait inside the method
+    private CompletableFuture<Void> startFromAnotherThreadUntilAResumeWaitsIn(String method) {
+        Set<Thread> before = Thread.getAllStackTraces().keySet();
+        CompletableFuture<Void> starting = CompletableFuture.runAsync(() -> catchupB.start(true));
+        awaitAStartResumeParkedIn(starting, before, method);
+        return starting;
     }
 
     private void assertTheActionIsNotCalledAgainWhileTheCancelledReplayIsInIt(AtomicInteger maxInAction) {
@@ -2812,38 +2779,6 @@ class StreamCatchupResumeReplayMongoTest {
         locks.put(subscriptionId, entry);
     }
 
-    @SuppressWarnings("unchecked")
-    private static ConcurrentMap<String, ?> subscribedOf(AbstractCatchupSubscriptionModel model) throws Exception {
-        Field field = AbstractCatchupSubscriptionModel.class.getDeclaredField("subscribed");
-        field.setAccessible(true);
-        return (ConcurrentMap<String, ?>) field.get(model);
-    }
-
-    // An id that a ConcurrentHashMap holding exactly it and the given id iterates first, as the map of what B's subscriptions were made with
-    // does, or null for an id in the first bin of the map, which no other id precedes
-    private static @Nullable String anIdIteratedBefore(String id) {
-        for (int attempt = 0; attempt < 1_000; attempt++) {
-            String candidate = UUID.randomUUID().toString();
-            ConcurrentMap<String, Boolean> map = new ConcurrentHashMap<>();
-            map.put(id, true);
-            map.put(candidate, true);
-            if (map.keySet().iterator().next().equals(candidate)) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    // A subscription id that another id is iterated before, so a test can make a subscription that a start reads the position of first
-    private static String aSubscriptionIdThatAnotherIdPrecedes() {
-        while (true) {
-            String id = UUID.randomUUID().toString();
-            if (anIdIteratedBefore(id) != null) {
-                return id;
-            }
-        }
-    }
-
     // Waits until the call has returned or its thread waits inside the method, as a call does while another call or an action holds it up
     private static void awaitParkedIn(CompletableFuture<?> call, AtomicReference<Thread> callingThread, String method) {
         await("the call waits inside " + method).atMost(10, SECONDS).until(() -> {
@@ -2851,11 +2786,26 @@ class StreamCatchupResumeReplayMongoTest {
             if (call.isDone()) {
                 return true;
             }
-            if (thread == null || (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING)) {
-                return false;
-            }
-            return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals(method));
+            return thread != null && isParkedIn(thread, method);
         });
+    }
+
+    // Waits until the start has returned or a thread it resumes a subscription on, one not alive before the start, waits inside the method
+    private static void awaitAStartResumeParkedIn(CompletableFuture<?> start, Set<Thread> before, String method) {
+        await("a resume of the start waits inside " + method).atMost(10, SECONDS).until(() -> start.isDone() || Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> !before.contains(thread) && isAStartResumeThread(thread))
+                .anyMatch(thread -> isParkedIn(thread, method)));
+    }
+
+    private static boolean isParkedIn(Thread thread, String method) {
+        if (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING) {
+            return false;
+        }
+        return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals(method));
+    }
+
+    private static boolean isAStartResumeThread(Thread thread) {
+        return thread.getName().startsWith(OwedResumeStreamFixture.OWED_RESUME_THREAD_PREFIX);
     }
 
     // A replay thread sleeps while it waits to run again
@@ -2924,24 +2874,20 @@ class StreamCatchupResumeReplayMongoTest {
     }
 
     /**
-     * The live delegate as it is, except that it can fail a resume, fail a pause, fail a start, fail the first question whether a
-     * subscription is paused on a chosen thread, or hold the listing of the paused subscriptions of a start after it
-     * answered.
+     * The live delegate as it is, except that it can fail a resume, fail a pause, fail a start, or fail the first question whether a
+     * subscription is paused on a chosen thread.
      */
     private static final class ScriptedLiveModel extends SpringMongoSubscriptionModel {
         static final String UNAVAILABLE = "The live delegate is unavailable";
         private final AtomicInteger resumeFailuresLeft = new AtomicInteger();
         private volatile @Nullable Error resumeError;
-        private volatile @Nullable Thread resumeErrorOn;
-        private volatile @Nullable Error resumeErrorOnThread;
+        private volatile Predicate<Thread> resumeErrorOn = thread -> false;
+        private final AtomicReference<@Nullable Error> resumeErrorOnThread = new AtomicReference<>();
         final AtomicInteger resumeFailures = new AtomicInteger();
         private final AtomicInteger pauseFailuresLeft = new AtomicInteger();
         private final AtomicInteger startFailuresLeft = new AtomicInteger();
         final AtomicInteger pauseCalls = new AtomicInteger();
         private volatile @Nullable Thread failIsPausedOn;
-        private volatile @Nullable Thread holdTheListingOn;
-        final CountDownLatch listed = new CountDownLatch(1);
-        private final CountDownLatch releaseListing = new CountDownLatch(1);
 
         ScriptedLiveModel(MongoTemplate mongoTemplate, String eventCollection) {
             super(mongoTemplate, eventCollection, TimeRepresentation.RFC_3339_STRING);
@@ -2955,9 +2901,9 @@ class StreamCatchupResumeReplayMongoTest {
             resumeError = error;
         }
 
-        void throwOnTheNextResumeOn(Thread thread, Error error) {
-            resumeErrorOnThread = error;
+        void throwOnTheNextResumeOn(Predicate<Thread> thread, Error error) {
             resumeErrorOn = thread;
+            resumeErrorOnThread.set(error);
         }
 
         void failTheNextPause() {
@@ -2972,20 +2918,9 @@ class StreamCatchupResumeReplayMongoTest {
             failIsPausedOn = thread;
         }
 
-        void holdTheListingOn(Thread thread) {
-            holdTheListingOn = thread;
-        }
-
-        void releaseTheListing() {
-            holdTheListingOn = null;
-            releaseListing.countDown();
-        }
-
         private void failIfAsked() {
-            Error errorOnThread = resumeErrorOnThread;
-            if (errorOnThread != null && Thread.currentThread() == resumeErrorOn) {
-                resumeErrorOn = null;
-                resumeErrorOnThread = null;
+            Error errorOnThread = resumeErrorOn.test(Thread.currentThread()) ? resumeErrorOnThread.getAndSet(null) : null;
+            if (errorOnThread != null) {
                 resumeFailures.incrementAndGet();
                 throw errorOnThread;
             }
@@ -3032,18 +2967,11 @@ class StreamCatchupResumeReplayMongoTest {
 
         @Override
         public boolean isPaused(String subscriptionId) {
-            Thread asked = Thread.currentThread();
-            if (asked == failIsPausedOn) {
+            if (Thread.currentThread() == failIsPausedOn) {
                 failIsPausedOn = null;
                 throw new IllegalStateException(UNAVAILABLE);
             }
-            boolean paused = super.isPaused(subscriptionId);
-            if (asked == holdTheListingOn && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("subscriptionsTheLiveDelegateHoldsPaused")))) {
-                holdTheListingOn = null;
-                listed.countDown();
-                awaitUninterrupted(releaseListing);
-            }
-            return paused;
+            return super.isPaused(subscriptionId);
         }
     }
 
@@ -3402,7 +3330,7 @@ class StreamCatchupResumeReplayMongoTest {
      * Passes everything on to the model it is made over, and says nothing about being a wrapper of it, so no
      * capability of that model can be found through it.
      */
-    private static class DelegatingModel implements CheckpointAwareSubscriptionModel {
+    private static class DelegatingModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         final CheckpointAwareSubscriptionModel delegate;
 
         DelegatingModel(CheckpointAwareSubscriptionModel delegate) {
@@ -3578,8 +3506,6 @@ class StreamCatchupResumeReplayMongoTest {
         private final CountDownLatch endCancel = new CountDownLatch(1);
         private final AtomicBoolean failed = new AtomicBoolean();
         private volatile boolean reportsNotPaused;
-        private volatile @Nullable Thread whenAskedBy;
-        private volatile @Nullable Runnable whenAsked;
         private final Runnable inTheCancel;
 
         UnpausingCancelFailingModel(CheckpointAwareSubscriptionModel delegate) {
@@ -3597,13 +3523,6 @@ class StreamCatchupResumeReplayMongoTest {
             endCancel.countDown();
         }
 
-        // Runs the step once, on the thread, when it asks whether a subscription is paused for the decision whether any resume replays,
-        // after the answer is read and before it is returned
-        void endTheCancelWhenAskedByTheStartOf(Thread thread, Runnable step) {
-            whenAsked = step;
-            whenAskedBy = thread;
-        }
-
         @Override
         public void cancelSubscription(String subscriptionId) {
             if (failed.compareAndSet(false, true)) {
@@ -3619,14 +3538,7 @@ class StreamCatchupResumeReplayMongoTest {
 
         @Override
         public boolean isPaused(String subscriptionId) {
-            boolean paused = !reportsNotPaused && super.isPaused(subscriptionId);
-            Runnable step = whenAsked;
-            if (step != null && Thread.currentThread() == whenAskedBy
-                    && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("anyResumeReplays")))) {
-                whenAsked = null;
-                step.run();
-            }
-            return paused;
+            return !reportsNotPaused && super.isPaused(subscriptionId);
         }
 
         @Override

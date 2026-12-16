@@ -32,6 +32,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -157,7 +158,7 @@ class StreamCatchupLifecycleCallFromTheLiveShutdownOfAHandedShutdownThrowsTest {
 
     // Keeps the action it was given and calls it when told to. A start it was told to hold returns only once its
     // shutdown() has been called, as the MongoDB change-stream model's does while it waits for its stream to start
-    private static final class StartsOnceShutDownSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class StartsOnceShutDownSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final Map<String, Consumer<CloudEvent>> kept = new ConcurrentHashMap<>();
         private final Set<String> running = ConcurrentHashMap.newKeySet();
         private final CountDownLatch shutdownCalled = new CountDownLatch(1);

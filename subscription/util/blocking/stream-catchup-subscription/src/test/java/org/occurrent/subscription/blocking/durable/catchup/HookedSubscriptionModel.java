@@ -23,6 +23,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -36,12 +37,14 @@ import java.util.function.Consumer;
 /**
  * A live delegate over the in-memory model that runs a hook of the test before each of its {@code start(..)},
  * {@code stop()}, {@code shutdown()}, {@code cancelSubscription(id)}, {@code pauseSubscription(id)} and {@code resumeSubscription(id)}, and counts them, so a test can hold, fail or look at a call from inside it. It
- * records each id passed to {@code resumeSubscription(..)}. It also runs a hook before each {@code isPaused(id)}, which
- * it doesn't count.
+ * records each id passed to {@code resumeSubscription(..)}. It also runs a hook before each {@code isPaused(id)} and
+ * {@code isRunning()}, which it doesn't count.
  */
-class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
+class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
     private final InMemorySubscriptionModel delegate;
     final AtomicInteger starts = new AtomicInteger();
+    // Only start(true), which a catch-up model never makes
+    final AtomicInteger resumingStarts = new AtomicInteger();
     final AtomicInteger stops = new AtomicInteger();
     final AtomicInteger shutdowns = new AtomicInteger();
     final List<String> resumed = new CopyOnWriteArrayList<>();
@@ -60,6 +63,8 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
     volatile Consumer<String> beforePause = id -> {
     };
     volatile Consumer<String> beforeIsPaused = id -> {
+    };
+    volatile Runnable beforeIsRunning = () -> {
     };
     // Off, a shutdown() is counted and hooked but leaves the in-memory delegate running. Its own shutdown() waits for an
     // action that is still running
@@ -100,6 +105,9 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        if (resumeSubscriptionsAutomatically) {
+            resumingStarts.incrementAndGet();
+        }
         starts.incrementAndGet();
         beforeStart.run();
         delegate.start(resumeSubscriptionsAutomatically);
@@ -107,6 +115,7 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
 
     @Override
     public boolean isRunning() {
+        beforeIsRunning.run();
         return delegate.isRunning();
     }
 

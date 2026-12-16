@@ -37,6 +37,7 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -51,10 +52,12 @@ import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStor
 /**
  * A {@code stop()} made on the thread of a {@code start(true)}, either from a {@code StartAt.dynamic} function the
  * start asks for a subscription the live delegate holds paused, or from inside the wrapped model's own {@code start(..)}.
- * No serial order of a start and a stop leaves the wrapped model running while the model is stopped, so once the start
- * returned the model must be stopped and the wrapped model not running, as when the stop came right after the start. A
- * later start must then behave as it does after that order. A stop followed by a start from the same function is the
- * other serial order, and leaves the model started.
+ * No serial order of a start and a stop leaves the wrapped model running while the model is stopped, so once a start
+ * whose wrapped start called the stop returned, the model must be stopped and the wrapped model not running, as when
+ * the stop came right after the start. A later start must then behave as it does after that order. The function is
+ * asked by the subscription's resume after the start's turn, under the subscription's claim, so a {@code stop()} made
+ * there throws and changes nothing, a {@code start(..)} made there returns at once and runs on a thread of its own, and
+ * the start still resumes the subscription.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StreamCatchupStopFromInsideAStartTest {
@@ -68,6 +71,8 @@ class StreamCatchupStopFromInsideAStartTest {
     private final AtomicReference<@Nullable Throwable> actionThrew = new AtomicReference<>();
     private final AtomicReference<@Nullable Throwable> nestedStartFailure = new AtomicReference<>();
     private final List<String> delivered = new CopyOnWriteArrayList<>();
+    private final List<String> deliveredToTheFunctionsSubscription = new CopyOnWriteArrayList<>();
+    private int wrappedStopsBeforeTheStart;
 
     @BeforeEach
     void create_a_model_over_a_wrapped_model() {
@@ -94,25 +99,22 @@ class StreamCatchupStopFromInsideAStartTest {
 
     @Test
     @Timeout(40)
-    void a_stop_called_from_a_start_at_function_the_start_asks_leaves_the_model_stopped_and_the_wrapped_model_not_running_once_the_start_returns() throws Exception {
+    void a_stop_called_from_a_start_at_function_the_start_asks_throws_changes_nothing_and_the_start_resumes_the_subscription() throws Exception {
         // Given
         givenAStoppedModelWhoseHeldPausedSubscriptionHasAStartAtFunctionThatRuns(model::stop);
 
         // When
         start();
 
-        // Then
+        // Then the resume asks the function under the subscription's claim, so its stop throws and the start goes on
         assertThat(acted).as("whether the start asked the function, which called the catch-up model's stop").isTrue();
-        assertThat(actionThrew.get()).as("what the stop called from the function threw").isNull();
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs exactly when the model is not stopped, stopped being %s", model.stopped).isEqualTo(!model.stopped);
-        assertThat(model.stopped).as("whether the model is stopped once the start returned").isTrue();
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned").isFalse();
-        assertThat(wrapped.starts.get()).as("the starts the wrapped model got after a stop that came before it").isZero();
+        assertThatTheFunctionsCallThrewAndChangedNothing(1);
+        assertThatTheFunctionsSubscriptionResumedAndGetsWhatIsWritten();
     }
 
     @Test
     @Timeout(40)
-    void a_start_after_a_stop_called_from_a_start_at_function_replays_the_history_of_a_new_subscription_and_goes_live() throws Exception {
+    void a_start_after_a_start_whose_start_at_function_called_stop_replays_the_history_of_a_new_subscription_and_goes_live() throws Exception {
         // Given
         givenAStoppedModelWhoseHeldPausedSubscriptionHasAStartAtFunctionThatRuns(model::stop);
         start();
@@ -163,21 +165,50 @@ class StreamCatchupStopFromInsideAStartTest {
 
     @Test
     @Timeout(40)
-    void a_stop_followed_by_a_start_from_a_start_at_function_the_start_asks_leaves_the_model_started_and_the_wrapped_model_running() throws Exception {
+    void a_stop_from_a_start_at_function_the_start_asks_throws_and_changes_nothing_a_start_from_it_runs_on_a_thread_of_its_own_and_the_start_resumes_the_subscription() throws Exception {
         // Given
+        AtomicReference<@Nullable Throwable> startThrew = new AtomicReference<>();
+        AtomicReference<@Nullable String> functionsStartRanOn = new AtomicReference<>();
+        CountDownLatch functionsStartReachedTheWrappedStart = new CountDownLatch(1);
         givenAStoppedModelWhoseHeldPausedSubscriptionHasAStartAtFunctionThatRuns(() -> {
-            model.stop();
-            model.start(true);
+            runCatching(model::stop);
+            wrapped.beforeStart = () -> {
+                functionsStartRanOn.set(Thread.currentThread().getName());
+                functionsStartReachedTheWrappedStart.countDown();
+            };
+            try {
+                model.start(true);
+            } catch (Throwable e) {
+                startThrew.set(e);
+            }
         });
 
         // When
         start();
 
-        // Then
+        // Then the resume asks the function under the subscription's claim, so its stop throws and changes nothing, its
+        // start returns at once and runs on a thread of its own, and the start goes on
         assertThat(acted).as("whether the start asked the function, which called stop and then start").isTrue();
-        assertThat(actionThrew.get()).as("what the stop and the start called from the function threw").isNull();
+        assertThat(startThrew.get()).as("what the start called from the function threw").isNull();
+        assertThat(functionsStartReachedTheWrappedStart.await(10, TimeUnit.SECONDS)).as("whether the start from the function reached the wrapped start").isTrue();
+        assertThat(functionsStartRanOn.get()).as("the thread the start from the function ran on").isEqualTo("occurrent-catchup-start-from-a-subscription-call");
+        assertThatTheFunctionsCallThrewAndChangedNothing(2);
+        assertThatTheFunctionsSubscriptionResumedAndGetsWhatIsWritten();
+    }
+
+    private void assertThatTheFunctionsCallThrewAndChangedNothing(int wrappedStarts) {
+        assertThat(actionThrew.get()).as("what the stop called from the function threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("in the middle of a call for one of its subscriptions");
         assertThat(model.stopped).as("whether the model is stopped once the start returned").isFalse();
         assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned").isTrue();
+        assertThat(wrapped.starts.get()).as("the starts the wrapped model got").isEqualTo(wrappedStarts);
+        assertThat(wrapped.stops.get()).as("the stops the wrapped model got, which the function's stop must not have added to").isEqualTo(wrappedStopsBeforeTheStart);
+    }
+
+    private void assertThatTheFunctionsSubscriptionResumedAndGetsWhatIsWritten() {
+        assertThat(model.isPaused("subscription")).as("whether the function's subscription is paused once the start returned").isFalse();
+        String live = write();
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(deliveredToTheFunctionsSubscription).as("the events the function's subscription got once the start returned").containsExactly(live));
     }
 
     @Test
@@ -190,7 +221,7 @@ class StreamCatchupStopFromInsideAStartTest {
         model = new StreamCatchupSubscriptionModel(live, new InMemoryEventStore(inMemory), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
         AtomicBoolean armed = new AtomicBoolean();
         for (String id : List.of("first", "second")) {
-            // A non-null position and a stored one make the start resume this subscription itself, one at a time, after the wrapped start
+            // A non-null position and a stored one make the start resume this subscription itself, until the wrapped start has run
             model.subscribe(id, null, StartAt.dynamic(() -> armed.get() && live.starts.get() == 0 ? StartAtTime.beginningOfTime() : null), event -> {
             });
             model.pauseSubscription(id);
@@ -198,8 +229,11 @@ class StreamCatchupStopFromInsideAStartTest {
         }
         model.stop();
         armed.set(true);
+        AtomicReference<@Nullable Integer> wrappedStartsWhenTheStopWasCalled = new AtomicReference<>();
+        // Installed after the setup calls, so only the start's own listing reaches it
         live.beforeIsPaused = () -> {
-            if (live.starts.get() > 0 && acted.compareAndSet(false, true)) {
+            if (acted.compareAndSet(false, true)) {
+                wrappedStartsWhenTheStopWasCalled.set(live.starts.get());
                 runCatching(model::stop);
             }
         };
@@ -208,7 +242,9 @@ class StreamCatchupStopFromInsideAStartTest {
         start();
 
         // Then
-        assertThat(acted).as("whether the start asked the wrapped model about a paused subscription after its start, which called the catch-up model's stop").isTrue();
+        assertThat(acted).as("whether the start asked the wrapped model about a paused subscription, which called the catch-up model's stop").isTrue();
+        assertThat(wrappedStartsWhenTheStopWasCalled.get()).as("the starts the wrapped model had got when the stop was called while the start listed the paused subscriptions").isEqualTo(0);
+        assertThat(live.starts.get()).as("the starts the wrapped model got, which a stop made while the start lists the paused subscriptions must leave at none").isEqualTo(0);
         assertThat(actionThrew.get()).as("what the stop called while the start listed the paused subscriptions threw").isNull();
         assertThat(wrapped.isRunning()).as("whether the wrapped model runs exactly when the model is not stopped, stopped being %s", model.stopped).isEqualTo(!model.stopped);
         assertThat(model.stopped).as("whether the model is stopped once the start returned").isTrue();
@@ -411,12 +447,13 @@ class StreamCatchupStopFromInsideAStartTest {
                 runCatching(onTheFirstAsk);
             }
             return null;
-        }), event -> {
-        });
+        }), event -> deliveredToTheFunctionsSubscription.add(event.getId()));
         model.pauseSubscription("subscription");
         assertThat(model.isPaused("subscription")).as("whether the subscription is paused before the start").isTrue();
         model.stop();
         assertThat(model.stopped).as("whether the model is stopped before the start").isTrue();
+        wrappedStopsBeforeTheStart = wrapped.stops.get();
+        wrapped.starts.set(0);
         armed.set(true);
     }
 

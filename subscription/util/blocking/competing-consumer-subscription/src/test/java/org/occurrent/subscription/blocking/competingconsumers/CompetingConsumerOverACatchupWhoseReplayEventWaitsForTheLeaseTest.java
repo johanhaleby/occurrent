@@ -40,6 +40,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -247,7 +248,7 @@ class CompetingConsumerOverACatchupWhoseReplayEventWaitsForTheLeaseTest {
     }
 
     // A live model that redelivers an event its action withdrew, which the catch-up model reports as its own
-    private static final class RedeliveringLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions {
+    private static final class RedeliveringLiveModel implements CheckpointAwareSubscriptionModel, RedeliveringSubscriptions, StartWithoutResumingSubscriptions {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             return new Subscription() {

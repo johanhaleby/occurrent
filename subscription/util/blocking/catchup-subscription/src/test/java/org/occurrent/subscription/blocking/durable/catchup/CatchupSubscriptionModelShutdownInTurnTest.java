@@ -31,6 +31,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.net.URI;
@@ -229,7 +230,7 @@ class CatchupSubscriptionModelShutdownInTurnTest {
     }
 
     // A live delegate that records the start and shutdown calls that returned, in order, and can hold its start
-    private static final class RecordingLiveSubscriptionModel implements CheckpointAwareSubscriptionModel {
+    private static final class RecordingLiveSubscriptionModel implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final List<String> events = new CopyOnWriteArrayList<>();
         final CountDownLatch startEntered = new CountDownLatch(1);
         volatile @Nullable CountDownLatch startGate;

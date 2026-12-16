@@ -2,6 +2,7 @@ package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
 
 import net.jqwik.api.Disabled;
 import net.jqwik.api.ForAll;
+import net.jqwik.api.GenerationMode;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
 import net.jqwik.api.Arbitrary;
@@ -9,6 +10,8 @@ import org.occurrent.subscription.blocking.durable.catchup.lifecycle.CatchupLife
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.CatchupLifecycleSpec.State;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.CatchupLifecycleSpec.Step;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.InterleavingRunner.Run;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.Kind;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.StartFailure;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.Scenario;
 
 import java.util.List;
@@ -82,10 +85,20 @@ class CatchupLifecyclePropertyTest {
         assertSerialScriptGivesWhatTheReferenceModelGives(composite, script);
     }
 
-    @Disabled("#1520: a start(true) that throws after the live model started leaves the replays parked, where the reference model, like a start(true) that returns, runs them again. Shrunk composite [stop, subscribe(a), subscribe(a), start(true)!AFTER_EFFECT], seed 4956376150096056713")
     @Property(tries = 400)
     void a_serial_script_gives_what_the_reference_model_gives(@ForAll boolean composite, @ForAll("serialScripts") List<LifecycleCall> script) {
         assertSerialScriptGivesWhatTheReferenceModelGives(composite, script);
+    }
+
+    // Five calls in this order are rarely generated, so the serial properties seldom reach the resume that keeps the model started
+    @Property(generation = GenerationMode.EXHAUSTIVE)
+    void a_resume_whose_start_fails_before_it_took_effect_on_a_live_model_a_failed_start_left_running_gives_what_the_reference_model_gives(@ForAll boolean composite) {
+        assertSerialScriptGivesWhatTheReferenceModelGives(composite, List.of(
+                LifecycleCall.of(Kind.SUBSCRIBE, "a"),
+                LifecycleCall.of(Kind.STOP, null),
+                new LifecycleCall(Kind.START_FALSE, null, StartFailure.AFTER_EFFECT),
+                new LifecycleCall(Kind.RESUME, "a", StartFailure.BEFORE_EFFECT),
+                LifecycleCall.of(Kind.SUBSCRIBE, "b")));
     }
 
     private static void assertSerialScriptGivesWhatTheReferenceModelGives(boolean composite, List<LifecycleCall> script) {
@@ -160,7 +173,6 @@ class CatchupLifecyclePropertyTest {
         assertThat(CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)).as(run.toString()).isTrue();
     }
 
-    @Disabled("#1516: resume(b) after stop() returns ok while the model stays stopped and b parked, when the subscribe(b) it resumes overlapped the stop. Shrunk plain [[subscribe(b)], [stop, resume(b)]], seed 3464570091306833055")
     @Property(tries = 200)
     void mixed_calls_without_pause_end_equal_to_some_serial_order(@ForAll("mixedScenariosWithoutPause") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);

@@ -37,6 +37,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.slf4j.LoggerFactory;
 
@@ -392,7 +393,7 @@ class CatchupSubscriptionModelLiveActionLifecycleCallTest {
     // does that delivers on a thread of its own. Its stop() and shutdown() wait, for a bounded time, for every thread that
     // is inside a call of a kept action, the calling thread included, as a live delegate does that waits for its
     // deliveries to end with no deadline. It records each call that returned, in order, and can hold its stop.
-    private static final class LiveDelegate implements CheckpointAwareSubscriptionModel {
+    private static final class LiveDelegate implements CheckpointAwareSubscriptionModel, StartWithoutResumingSubscriptions {
         private final Map<String, Consumer<CloudEvent>> kept = new ConcurrentHashMap<>();
         private final Set<Thread> inAKeptAction = ConcurrentHashMap.newKeySet();
         private final List<String> events = new CopyOnWriteArrayList<>();

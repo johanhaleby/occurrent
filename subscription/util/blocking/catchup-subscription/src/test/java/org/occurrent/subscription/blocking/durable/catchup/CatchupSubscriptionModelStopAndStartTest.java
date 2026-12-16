@@ -38,6 +38,7 @@ import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
@@ -173,7 +174,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_true_that_throws_after_starting_the_live_model_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_start_true_that_throws_after_starting_the_live_model_puts_the_model_back_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
@@ -182,16 +183,18 @@ class CatchupSubscriptionModelStopAndStartTest {
         assertThat(catchThrowable(() -> model.start(true))).isInstanceOf(IllegalStateException.class);
         List<String> receivedByB = new CopyOnWriteArrayList<>();
 
-        Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+        model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
+        assertThat(live.isRunning()).as("live model running, since the start took effect before it threw").isTrue();
+        assertThat(model.isPaused("b")).as("b made on the model the failed start put back stopped").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed start resumed nothing of").isTrue();
         live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
+        assertThat(receivedByB).isEmpty();
     }
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_false_that_throws_after_starting_the_live_model_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_start_false_that_throws_after_starting_the_live_model_puts_the_model_back_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
         model.stop();
@@ -199,35 +202,123 @@ class CatchupSubscriptionModelStopAndStartTest {
         assertThat(catchThrowable(() -> model.start(false))).isInstanceOf(IllegalStateException.class);
         List<String> receivedByB = new CopyOnWriteArrayList<>();
 
+        model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+
+        assertThat(live.isRunning()).as("live model running, since the start took effect before it threw").isTrue();
+        assertThat(model.isPaused("b")).as("b made on the model the failed start put back stopped").isTrue();
+        live.publish(cloudEvent("3"));
+        assertThat(receivedByB).isEmpty();
+    }
+
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_resume_whose_live_start_throws_after_starting_the_live_model_leaves_the_model_started_so_a_later_subscription_starts(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        FakeLiveModel live = new FakeLiveModel();
+        SubscriptionModel model = modelOver.apply(live, history());
+        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
+        model.stop();
+        live.failNextStart = FailMode.AFTER_EFFECT;
+        assertThat(catchThrowable(() -> model.resumeSubscription("a"))).as("what the resume of a threw").isInstanceOf(IllegalStateException.class);
+        List<String> receivedByB = new CopyOnWriteArrayList<>();
+
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
+        assertThat(live.isRunning()).as("live model running, since the start took effect before it threw").isTrue();
+        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started").isTrue();
+        assertThat(model.isRunning()).as("model running, since the resume started the live model").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed resume didn't resume").isTrue();
         live.publish(cloudEvent("3"));
         assertThat(receivedByB).containsExactly("1", "2", "3");
     }
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_that_throws_after_resuming_one_subscription_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_resume_whose_live_start_throws_before_it_took_effect_leaves_the_model_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
-        List<String> receivedByC = new CopyOnWriteArrayList<>();
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
-        assertThat(model.subscribe("c", StartAtTime.beginningOfTime(), e -> receivedByC.add(e.getId())).waitUntilStarted(STARTED_WITHIN)).as("c handed over").isTrue();
         model.stop();
-        live.failNextStart = FailMode.AFTER_RESUMING_ONE;
-        live.resumedBeforeFailing = "a";
-        assertThat(catchThrowable(() -> model.start(true))).isInstanceOf(IllegalStateException.class);
+        live.failNextStart = FailMode.BEFORE_EFFECT;
+        assertThat(catchThrowable(() -> model.resumeSubscription("a"))).as("what the resume of a threw").isInstanceOf(IllegalStateException.class);
+        List<String> receivedByB = new CopyOnWriteArrayList<>();
+
+        model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+
+        assertThat(live.isRunning()).as("live model running").isFalse();
+        assertThat(model.isRunning()).as("model running").isFalse();
+        assertThat(model.isPaused("b")).as("b made on the model the failed resume left stopped").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed resume didn't resume").isTrue();
+        assertThat(receivedByB).isEmpty();
+    }
+
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_resume_whose_live_start_throws_before_it_took_effect_on_a_live_model_a_failed_start_left_running_leaves_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        FakeLiveModel live = new FakeLiveModel();
+        SubscriptionModel model = modelOver.apply(live, history());
+        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
+        model.stop();
+        live.failNextStart = FailMode.AFTER_EFFECT;
+        assertThat(catchThrowable(() -> model.start(false))).as("what the start(false) threw").isInstanceOf(IllegalStateException.class);
+        live.failNextStart = FailMode.BEFORE_EFFECT;
+        assertThat(catchThrowable(() -> model.resumeSubscription("a"))).as("what the resume of a threw").isInstanceOf(IllegalStateException.class);
         List<String> receivedByB = new CopyOnWriteArrayList<>();
 
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
+        assertThat(live.isRunning()).as("live model running, since the failed start(false) took effect before it threw").isTrue();
+        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started, since the live model runs after the resume's start threw").isTrue();
+        assertThat(model.isRunning()).as("model running").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed resume didn't resume").isTrue();
         live.publish(cloudEvent("3"));
         assertThat(receivedByB).containsExactly("1", "2", "3");
-        assertThat(model.isPaused("c")).as("c, which the failing start did not resume, paused").isTrue();
-        assertThat(model.resumeSubscription("c").waitUntilStarted(STARTED_WITHIN)).as("c resumed").isTrue();
-        assertThat(receivedByC).containsExactly("1", "2", "3");
+    }
+
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_resume_whose_live_start_throws_before_it_took_effect_on_a_live_model_started_beneath_the_stopped_model_leaves_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        FakeLiveModel live = new FakeLiveModel();
+        SubscriptionModel model = modelOver.apply(live, history());
+        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
+        model.stop();
+        live.start(false);
+        live.failNextStart = FailMode.BEFORE_EFFECT;
+        assertThat(catchThrowable(() -> model.resumeSubscription("a"))).as("what the resume of a threw").isInstanceOf(IllegalStateException.class);
+        List<String> receivedByB = new CopyOnWriteArrayList<>();
+
+        Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+
+        assertThat(live.isRunning()).as("live model running, since it was started beneath the stopped model").isTrue();
+        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started, since the live model runs after the resume's start threw").isTrue();
+        assertThat(model.isRunning()).as("model running").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed resume didn't resume").isTrue();
+        live.publish(cloudEvent("3"));
+        assertThat(receivedByB).containsExactly("1", "2", "3");
+    }
+
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_start_true_that_throws_after_starting_the_live_model_puts_the_model_back_stopped_and_resumes_no_subscription(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        FakeLiveModel live = new FakeLiveModel();
+        SubscriptionModel model = modelOver.apply(live, history());
+        List<String> receivedByA = new CopyOnWriteArrayList<>();
+        List<String> receivedByC = new CopyOnWriteArrayList<>();
+        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> receivedByA.add(e.getId())).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
+        assertThat(model.subscribe("c", StartAtTime.beginningOfTime(), e -> receivedByC.add(e.getId())).waitUntilStarted(STARTED_WITHIN)).as("c handed over").isTrue();
+        model.stop();
+        live.failNextStart = FailMode.AFTER_EFFECT;
+        assertThat(catchThrowable(() -> model.start(true))).isInstanceOf(IllegalStateException.class);
+        List<String> receivedByB = new CopyOnWriteArrayList<>();
+
+        model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+
+        assertThat(model.isPaused("b")).as("b made on the model the failed start put back stopped").isTrue();
+        assertThat(model.isPaused("a")).as("a, which the failed start didn't resume").isTrue();
+        assertThat(model.isPaused("c")).as("c, which the failed start didn't resume").isTrue();
+        live.publish(cloudEvent("3"));
+        assertThat(receivedByB).isEmpty();
+        assertThat(receivedByA).as("what a received, the replay it had before the stop and nothing since").containsExactly("1", "2");
+        assertThat(receivedByC).as("what c received, the replay it had before the stop and nothing since").containsExactly("1", "2");
     }
 
     @ParameterizedTest
@@ -278,7 +369,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_resume_from_a_catchup_listener_on_a_replay_thread_still_in_the_live_model_when_a_failing_start_ends_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_resume_from_a_catchup_listener_on_a_replay_thread_still_in_the_live_model_when_a_failing_start_ends_leaves_the_model_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         GatedHistory history = history();
         SubscriptionModel model = modelOver.apply(live, history);
@@ -301,14 +392,14 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started after a resume that started the live model").isTrue();
-        live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
+        assertThat(model.isPaused("b")).as("b paused, since a resume that started the live model doesn't start a model the failed start left stopped").isTrue();
+        assertThat(b.waitUntilStarted(Duration.ofMillis(500))).as("b started").isFalse();
+        assertThat(receivedByB).as("history replayed to b").isEmpty();
     }
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_resume_from_a_catchup_listener_on_a_replay_thread_that_returned_before_a_failing_start_ends_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_resume_from_a_catchup_listener_on_a_replay_thread_that_returned_before_a_failing_start_ends_leaves_the_model_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         GatedHistory history = history();
         SubscriptionModel model = modelOver.apply(live, history);
@@ -326,9 +417,9 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started after a resume that started the live model").isTrue();
-        live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
+        assertThat(model.isPaused("b")).as("b paused, since a resume that started the live model doesn't start a model the failed start left stopped").isTrue();
+        assertThat(b.waitUntilStarted(Duration.ofMillis(500))).as("b started").isFalse();
+        assertThat(receivedByB).as("history replayed to b").isEmpty();
     }
 
     @ParameterizedTest
@@ -427,7 +518,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_failing_start_and_a_resume_from_a_catchup_listener_whose_action_stops_the_model_both_return_when_the_live_model_answers_isRunning_under_the_lock_it_delivers_with(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) throws InterruptedException {
+    void a_failing_start_and_a_resume_from_a_catchup_listener_whose_action_stops_the_model_both_return_when_the_live_start_waits_for_the_monitor_the_live_model_delivers_with(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) throws InterruptedException {
         FakeLiveModel live = new FakeLiveModel();
         GatedHistory history = history();
         SubscriptionModel model = modelOver.apply(live, history);
@@ -444,16 +535,15 @@ class CatchupSubscriptionModelStopAndStartTest {
         Runnable startTheReplayOfC = resumeFromTheReplayOfCWhenItHasReadTheHistory(model, "a", new AtomicReference<>(), resumeReturned);
         model.stop();
         live.publish(cloudEvent("3"));
-        live.isRunningTakesTheMonitor = true;
         CountDownLatch release = new CountDownLatch(1);
         live.blockNextStartUntil = release;
-        live.failNextStart = FailMode.BEFORE_EFFECT;
+        live.failNextStart = FailMode.AFTER_EFFECT;
         Thread failing = Thread.ofPlatform().daemon().unstarted(() -> catchThrowable(() -> model.start(false)));
         failingStart.set(failing);
         failing.start();
         awaitWithin(live.startEntered);
         // A replay thread outside the action calls without the lock, so its resume reaches the live model, which hands it 3
-        // while it holds its monitor, as the start is under way
+        // while it holds its monitor, which the start in the live model then waits for
         startTheReplayOfC.run();
         awaitWithin(delivering);
 
@@ -484,7 +574,7 @@ class CatchupSubscriptionModelStopAndStartTest {
     }
 
     @Test
-    void a_resume_at_a_position_after_a_start_that_threw_starts_the_model_so_a_later_subscription_replays_at_once() {
+    void a_resume_at_a_position_after_a_start_that_threw_leaves_the_model_stopped_so_a_later_subscription_stays_paused() {
         FakeLiveModel live = new FakeLiveModel();
         CatchupSubscriptionModel model = new CatchupSubscriptionModel(live, history());
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
@@ -496,9 +586,9 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started after a resume at a position that started the live model").isTrue();
-        live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
+        assertThat(model.isPaused("b")).as("b paused, since a resume at a position doesn't start a model the failed start left stopped").isTrue();
+        assertThat(b.waitUntilStarted(Duration.ofMillis(500))).as("b started").isFalse();
+        assertThat(receivedByB).as("history replayed to b").isEmpty();
     }
 
     @Test
@@ -586,7 +676,8 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         live.isRunningThrows = false;
         assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessage("start failed before taking effect");
-        assertThat(thrown.getSuppressed()).singleElement().isInstanceOf(IllegalArgumentException.class);
+        // The start reads nothing from the live model, so no failure of isRunning() is added to what it throws
+        assertThat(thrown.getSuppressed()).as("the failures of the isRunning() asks the start made, none").isEmpty();
         // A replay that runs waits in the history read, so a reads as not paused until it is parked
         history.gate = new CountDownLatch(1);
         model.subscribe("a", StartAtTime.beginningOfTime(), e -> {});
@@ -768,20 +859,16 @@ class CatchupSubscriptionModelStopAndStartTest {
         }
     }
 
-    enum FailMode {NONE, BEFORE_EFFECT, AFTER_EFFECT, AFTER_RESUMING_ONE}
+    enum FailMode {NONE, BEFORE_EFFECT, AFTER_EFFECT}
 
     // Behaves as a change-stream model does. A subscription made while stopped is held, a resume starts the model and
     // that one subscription, start(true) starts every held subscription, start(false) none, and a held subscription
     // gets the events published meanwhile once it starts. A start can fail before it takes effect, or after it, as
     // ChangeStreamSubscriptions.start(..) marks the model running before a resume in it throws.
-    static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    static final class FakeLiveModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, StartWithoutResumingSubscriptions {
         private volatile boolean running = true;
-        // isRunning() takes the monitor that publish(..), stop() and a resume hold while they deliver
-        volatile boolean isRunningTakesTheMonitor = false;
         volatile boolean isRunningThrows = false;
         volatile FailMode failNextStart = FailMode.NONE;
-        // With FailMode.AFTER_RESUMING_ONE, the one subscription the failing start resumes
-        volatile @Nullable String resumedBeforeFailing = null;
         // A start that finds this set waits for it before doing anything else, and counts down startEntered
         volatile @Nullable CountDownLatch blockNextStartUntil = null;
         final CountDownLatch startEntered = new CountDownLatch(1);
@@ -821,10 +908,15 @@ class CatchupSubscriptionModelStopAndStartTest {
             subscriptions.values().forEach(subscription -> subscription.started = false);
         }
 
-        // Not synchronized as a whole, so a start blocked by blockNextStartUntil does not hold up another start
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
             startCalls.add(resumeSubscriptionsAutomatically);
+            startFailingAsAsked(resumeSubscriptionsAutomatically);
+        }
+
+        // Recorded as a start(false), since it resumes nothing either
+        // Not synchronized as a whole, so a start blocked by blockNextStartUntil does not hold up another start
+        private void startFailingAsAsked(boolean resumeSubscriptionsAutomatically) {
             FailMode failMode = failNextStart;
             failNextStart = FailMode.NONE;
             CountDownLatch block = blockNextStartUntil;
@@ -838,9 +930,7 @@ class CatchupSubscriptionModelStopAndStartTest {
             }
             synchronized (this) {
                 running = true;
-                if (failMode == FailMode.AFTER_RESUMING_ONE) {
-                    subscriptions.get(resumedBeforeFailing).go();
-                } else if (resumeSubscriptionsAutomatically) {
+                if (resumeSubscriptionsAutomatically) {
                     subscriptions.values().forEach(FakeSubscription::go);
                 }
             }
@@ -853,11 +943,6 @@ class CatchupSubscriptionModelStopAndStartTest {
         public boolean isRunning() {
             if (isRunningThrows) {
                 throw new IllegalArgumentException("isRunning() failed");
-            }
-            if (isRunningTakesTheMonitor) {
-                synchronized (this) {
-                    return running;
-                }
             }
             return running;
         }

@@ -130,16 +130,16 @@ class StreamCatchupResumeReadingFirstOvertakenByAHandedShutdownTest {
     }
 
     @Test
-    void a_start_whose_read_of_the_checkpoint_waits_while_a_handed_shutdown_runs_and_returns_changes_nothing_once_the_read_answers() throws Exception {
-        // Given a stopped model, and a listener of z that holds the model lock until it is told to return
+    void a_start_whose_read_of_the_checkpoint_of_an_owed_resume_waits_while_a_shutdown_is_made_as_a_listener_waits_starts_the_live_delegate_once_and_resumes_nothing_once_the_read_answers() throws Exception {
+        // Given a stopped model, and a listener of z that waits until it is told to return
         model.stop();
-        CountDownLatch listenerHoldsTheLock = new CountDownLatch(1);
+        CountDownLatch listenerWaits = new CountDownLatch(1);
         CountDownLatch listenerMayReturn = new CountDownLatch(1);
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
         model.listenForCatchup(Z, new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
-                listenerHoldsTheLock.countDown();
+                listenerWaits.countDown();
                 try {
                     listenerMayReturn.await(80, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
@@ -154,7 +154,7 @@ class StreamCatchupResumeReadingFirstOvertakenByAHandedShutdownTest {
         model.subscribePaused(Z, null, StartAtTime.beginningOfTime(), event -> {
         });
         CompletableFuture<Subscription> resumeOfZ = CompletableFuture.supplyAsync(() -> model.resumeSubscription(Z), daemonExecutor("resume-of-z"));
-        assertThat(listenerHoldsTheLock.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the listener of z holds the model lock").isTrue();
+        assertThat(listenerWaits.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the listener of z waits").isTrue();
         int startsBefore = wrapped.starts.get();
 
         // And a start whose checkpoint read of x is held back
@@ -162,21 +162,20 @@ class StreamCatchupResumeReadingFirstOvertakenByAHandedShutdownTest {
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-under-test"));
         assertThat(storage.entered.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start read the storage for x").isTrue();
 
-        // And a shutdown that gives up behind the listener and hands its shutdown over
+        // When a shutdown from another thread, which doesn't wait for the listener, shuts the live delegate down and returns while the listener still waits, and then the read of x answers
         CompletableFuture<Void> shutdown = CompletableFuture.runAsync(model::shutdown, daemonExecutor("shutdown-under-test"));
-        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(shutdown).as("the shutdown that waited behind the listener").isCompletedExceptionally());
-
-        // When the listener returns, the handed shutdown shuts the live delegate down and returns, and then the read of x answers
-        listenerMayReturn.countDown();
-        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(wrapped.shutdowns.get()).as("the shutdowns the live delegate got while the read of x was held back").isEqualTo(1));
+        assertThat(shutdown).as("the shutdown made while the listener waited").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(wrapped.shutdowns.get()).as("the shutdowns the live delegate got while the read of x was held back and the listener waited").isEqualTo(1);
+        assertThat(resumeOfZ).as("the resume of z, which waits for its listener, once the shutdown returned").isNotDone();
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(Thread.getAllStackTraces().keySet())
                 .as("the handed shutdown threads still alive")
                 .noneMatch(thread -> thread.getName().equals("occurrent-catchup-handed-shutdown") && thread.isAlive()));
         storage.release.countDown();
+        listenerMayReturn.countDown();
 
-        // Then the start has ended and started nothing in the live delegate that is shut down
+        // Then the start has ended, it started the live delegate once in its own turn before the shutdown, and nothing after the shutdown
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(start).as("the start once its read answered").isDone());
-        assertThat(wrapped.starts.get()).as("the starts the live delegate got after the handed shutdown returned").isEqualTo(startsBefore);
+        assertThat(wrapped.starts.get()).as("the starts the live delegate got from the start, in its own turn before the shutdown, and none after the shutdown returned").isEqualTo(startsBefore + 1);
         assertThat(wrapped.resumed).as("the subscriptions the live delegate resumed").doesNotContain(X);
         resumeOfZ.cancel(true);
     }

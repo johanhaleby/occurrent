@@ -49,6 +49,11 @@ public class SpringMongoSubscription implements Subscription {
         return subscriptionId;
     }
 
+    // The latch of the run this handle was returned for, which tells the model which run to wait for
+    CountDownLatch startedLatch() {
+        return started;
+    }
+
     /**
      * Waits until the change stream of the subscription has opened. Through a mongos, a subscription that opens at a
      * stored position, a checkpoint, an operation time or a resume token, or at the position a resumed subscription

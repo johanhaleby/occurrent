@@ -80,6 +80,9 @@ class CatchupLifecycleStartWithSlowStorageTest {
     // A little more than the ten seconds start(true) waits for the reads made before its turn
     private static final Duration MORE_THAN_THE_WAIT_FOR_READS = Duration.ofMillis(11_500);
     private static final String X_FAILED = "the resume of x failed on purpose";
+    private static final String RESUME_OF_X_DID_NOT_TAKE_EFFECT = "The resume of subscription x that a start(true) made from an action left until after its turn didn't take effect";
+    private static final String STILL_PENDING = "The resume is still pending and takes effect once it gets there.";
+    private static final String WITHDRAWN = "withdrew the resume, so it changes nothing once it gets that far.";
 
     private final StorageThatHoldsReads storage = new StorageThatHoldsReads();
     private final ControllableLiveModel live = new ControllableLiveModel();
@@ -221,11 +224,11 @@ class CatchupLifecycleStartWithSlowStorageTest {
 
     @Test
     void a_start_made_with_the_model_stopped_resumes_a_subscription_from_the_read_that_answered_late_without_reading_it_again() throws Exception {
-        // Given a paused subscription in a stopped model, a storage that holds back its read before the turn, and never answers a read of it made after the turn
+        // Given a paused subscription in a stopped model, and a storage that holds back its first read and never answers a later one
         givenPaused(X);
         model.stop();
         storage.hold(X);
-        storage.holdEveryReadMadeAfterTheTurnUntilReleaseAll(X);
+        storage.holdEveryReadAfterTheFirstUntilReleaseAll(X);
 
         // When the model is started, and its wait for the read expires, which is when the live delegate runs again
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
@@ -243,6 +246,62 @@ class CatchupLifecycleStartWithSlowStorageTest {
         assertThat(start).as("the start once x was resumed").succeedsWithin(BOUND);
     }
 
+    @Test
+    void a_start_made_from_a_live_action_reports_the_resume_of_x_whose_read_does_not_answer_within_the_wait_as_still_pending_and_resumes_x_once_it_answers() throws Exception {
+        // Given a running subscription whose action starts the model, x paused, and a storage that holds back the read of x
+        givenTheActionOfAStartsTheModel();
+        givenPaused(X);
+        storage.hold(X);
+
+        // When a receives an event, and the read of x doesn't answer within the wait of the start
+        publish("go");
+        assertThat(storage.awaitEntered(X)).as("whether the start read the storage for x").isTrue();
+
+        // Then the start reports the resume of x as still pending
+        await().atMost(BOUND).untilAsserted(() -> assertThat(logged.list).as("the log events once the wait of the start for x expired")
+                .anySatisfy(event -> assertThat(describe(event)).contains(RESUME_OF_X_DID_NOT_TAKE_EFFECT).contains(STILL_PENDING)));
+        assertThat(logged.list).as("the log events once the wait of the start for x expired").noneSatisfy(event -> assertThat(describe(event)).contains(WITHDRAWN));
+        assertThat(thrownByTheAction.get()).as("what the action threw").isNull();
+        assertThat(model.isRunning(X)).as("whether x runs before its read answered").isFalse();
+
+        // And once the read answers, x resumes and delivers
+        storage.release(X);
+        await().atMost(BOUND).untilAsserted(() -> assertThat(model.isRunning(X)).as("whether x runs once its read answered").isTrue());
+        publish("live-1");
+        await().atMost(BOUND).untilAsserted(() -> assertThat(deliveredTo(X)).as("the events x delivered").contains("live-1"));
+    }
+
+    @Test
+    void a_start_made_from_a_live_action_reports_the_resume_of_x_that_a_pause_withdrew_before_the_wait_expired_as_withdrawn_and_x_stays_paused() throws Exception {
+        // Given a running subscription whose action starts the model, x paused, and a storage that holds back the read of x
+        givenTheActionOfAStartsTheModel();
+        givenPaused(X);
+        storage.hold(X);
+
+        // When a receives an event, x is paused while its read is held, and the read doesn't answer within the wait of the start
+        publish("go");
+        assertThat(storage.awaitEntered(X)).as("whether the start read the storage for x").isTrue();
+        assertThat(CompletableFuture.runAsync(() -> model.pauseSubscription(X), daemonExecutor("pause-of-x"))).as("the pause of x made while its read is held")
+                .succeedsWithin(BOUND);
+
+        // Then the start reports the resume of x as withdrawn
+        await().atMost(BOUND).untilAsserted(() -> assertThat(logged.list).as("the log events once the wait of the start for x expired")
+                .anySatisfy(event -> assertThat(describe(event)).contains(RESUME_OF_X_DID_NOT_TAKE_EFFECT).contains(WITHDRAWN)));
+        assertThat(logged.list).as("the log events once the wait of the start for x expired").noneSatisfy(event -> assertThat(describe(event)).contains(STILL_PENDING));
+        assertThat(thrownByTheAction.get()).as("what the action threw").isNull();
+
+        // And once the read answers, x stays paused and gets nothing
+        int opensBefore = live.opensOf(X);
+        storage.release(X);
+        publish("live-1");
+        await().atMost(BOUND).untilAsserted(() -> assertThat(deliveredTo(A)).as("the events a delivered").contains("live-1"));
+        await().during(Duration.ofSeconds(1)).atMost(BOUND).untilAsserted(() -> {
+            assertThat(model.isPaused(X)).as("whether x stays paused once its withdrawn resume's read answered").isTrue();
+            assertThat(live.opensOf(X)).as("the opens of x in the live delegate since its read answered").isEqualTo(opensBefore);
+            assertThat(deliveredTo(X)).as("the events x delivered").doesNotContain("live-1");
+        });
+    }
+
     private void givenPaused(String subscriptionId) {
         model.subscribe(subscriptionId, null, StartAt.now(), event -> delivered.computeIfAbsent(subscriptionId, id -> new CopyOnWriteArrayList<>()).add(event.getId()));
         model.pauseSubscription(subscriptionId);
@@ -251,6 +310,7 @@ class CatchupLifecycleStartWithSlowStorageTest {
 
     private void givenTheActionOfAStartsTheModel() {
         model.subscribe(A, null, StartAt.now(), event -> {
+            delivered.computeIfAbsent(A, id -> new CopyOnWriteArrayList<>()).add(event.getId());
             if (event.getId().equals("go")) {
                 try {
                     model.start(true);
@@ -307,15 +367,16 @@ class CatchupLifecycleStartWithSlowStorageTest {
         private final Map<String, CountDownLatch> entered = new ConcurrentHashMap<>();
         private final Set<String> laterReadsNeverAnswer = ConcurrentHashMap.newKeySet();
         private final CountDownLatch everythingReleased = new CountDownLatch(1);
+        private final Map<String, AtomicInteger> reads = new ConcurrentHashMap<>();
 
         void hold(String subscriptionId) {
             entered.put(subscriptionId, new CountDownLatch(1));
             released.put(subscriptionId, new CountDownLatch(1));
+            reads.put(subscriptionId, new AtomicInteger());
         }
 
-        // A read of the subscription not made before the turn waits until releaseAll(), instead of until release(..). The reads
-        // before the turn run on virtual threads of their own, so a read on any other thread is one made again after the turn
-        void holdEveryReadMadeAfterTheTurnUntilReleaseAll(String subscriptionId) {
+        // Every read of the subscription after the first one held waits until releaseAll(), instead of until release(..)
+        void holdEveryReadAfterTheFirstUntilReleaseAll(String subscriptionId) {
             laterReadsNeverAnswer.add(subscriptionId);
         }
 
@@ -334,11 +395,12 @@ class CatchupLifecycleStartWithSlowStorageTest {
 
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
+            int read = reads.computeIfAbsent(subscriptionId, __ -> new AtomicInteger()).incrementAndGet();
             CountDownLatch release = released.get(subscriptionId);
             if (release != null) {
                 entered.get(subscriptionId).countDown();
                 try {
-                    if (!Thread.currentThread().isVirtual() && laterReadsNeverAnswer.contains(subscriptionId)) {
+                    if (read > 1 && laterReadsNeverAnswer.contains(subscriptionId)) {
                         everythingReleased.await(80, TimeUnit.SECONDS);
                     } else {
                         release.await(80, TimeUnit.SECONDS);
