@@ -85,6 +85,8 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -291,6 +293,8 @@ class CatchupLostLiveStartDurableMongoTest {
         durable = new DurableSubscriptionModel((CheckpointAwareSubscriptionModel) liveModel, sharedStorage);
         AtomicInteger repliesWhenTheStartReturned = new AtomicInteger(-1);
         AtomicReference<@Nullable Future<?>> startOfTheCatchupModel = new AtomicReference<>();
+        AtomicReference<@Nullable Thread> startingThread = new AtomicReference<>();
+        AtomicBoolean startWaitedForTheTakeover = new AtomicBoolean();
         ExecutorService startThread = Executors.newSingleThreadExecutor();
         try {
             ArmsTheFailpointAfterTheFinalCheck armed = new ArmsTheFailpointAfterTheFinalCheck(durable, () -> armsTheFailpointAfterWriting(eventStore, replay, writtenInTheGap),
@@ -301,7 +305,11 @@ class CatchupLostLiveStartDurableMongoTest {
                     repliesWhenTheStartReturned.set(historyLostReplies.get());
                 } else {
                     // On a thread of its own, since the takeover thread holds what the start waits for
-                    startOfTheCatchupModel.set(startThread.submit(() -> catchup.start(true)));
+                    startOfTheCatchupModel.set(startThread.submit(() -> {
+                        startingThread.set(Thread.currentThread());
+                        catchup.start(true);
+                    }));
+                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread));
                 }
             });
             CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(sharedStorage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
@@ -321,6 +329,7 @@ class CatchupLostLiveStartDurableMongoTest {
                     () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart)));
             if (start == Start.CATCHUP_MODEL) {
                 Future<?> startMade = requireNonNull(startOfTheCatchupModel.get(), "the start was made while the takeover resumed the subscription");
+                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting inside CatchupSubscriptionModel.start when the takeover resumed the subscription, so it ran in the window rather than before or after it").isTrue();
                 assertThat(catchThrowable(() -> startMade.get(30, TimeUnit.SECONDS))).as("what the start of the catch-up model threw").isNull();
             }
             NameDefined afterHandOver = nameDefined("afterHandOver");
@@ -345,7 +354,42 @@ class CatchupLostLiveStartDurableMongoTest {
         client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
                 .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIPTION_APP)));
         write(eventStore, replay, event);
+        waitsUntilTheServerClockIsInALaterSecondThanTheWrite();
     }
+
+    // A change stream opened at the present then opens in a later second than the one the event was written in, which
+    // MongoDB rounds a time down to. So only a resume at the position the takeover keeps can deliver the event
+    private void waitsUntilTheServerClockIsInALaterSecondThanTheWrite() {
+        long secondOfTheWrite = secondOfTheServerClock();
+        await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20)).untilAsserted(() ->
+                assertThat(secondOfTheServerClock()).as("the second the server's clock shows, after the one the event was written in").isGreaterThan(secondOfTheWrite));
+    }
+
+    private long secondOfTheServerClock() {
+        Date localTime = client.getDatabase("admin").runCommand(new Document("hello", 1)).get("localTime", Date.class);
+        return Math.floorDiv(requireNonNull(localTime, "hello answered no localTime").getTime(), 1000L);
+    }
+
+    // Answers whether the thread the start runs on got to wait inside the start, which it does for the lock the thread
+    // that called this holds. Gives up after ten seconds, since a start that never gets there ran outside the window
+    private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread) {
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < giveUpAt) {
+            Thread startThread = thread.get();
+            if (startThread != null && startThread.getState() != Thread.State.RUNNABLE && Arrays.stream(startThread.getStackTrace())
+                    .anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("start"))) {
+                return true;
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
 
     @ParameterizedTest(name = "{0}, restartOnHistoryLost={1}, {2} storage")
     @MethodSource("everyDriverAndStorage")

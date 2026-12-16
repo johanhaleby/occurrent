@@ -121,6 +121,7 @@ class ReactorCatchupLostLiveStartMongoTest {
     private enum Replay {STREAM, DCB}
 
     private final AtomicInteger historyLostReplies = new AtomicInteger();
+    private final List<long[]> openHeldUntilASecondAfterTheWrite = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Disposable> disposables = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
     private final AtomicInteger catchupsStarted = new AtomicInteger();
@@ -243,6 +244,8 @@ class ReactorCatchupLostLiveStartMongoTest {
         write(replay, afterHandOver);
         assertThat(waitsFor(() -> received.contains(afterHandOver.eventId()))).as("received after the hand over").isTrue();
         assertAll(
+                () -> assertThat(openHeldUntilASecondAfterTheWrite).as("the seconds the server's clock showed when the written event was written and when the open of the change stream was let through, so an open at the present lies after the event").isNotEmpty()
+                        .allSatisfy(seconds -> assertThat(seconds[1]).isGreaterThan(seconds[0])),
                 () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(1),
                 () -> assertThat(received).as("the event written between the final check and the open of the change stream").filteredOn(writtenInTheGap.eventId()::equals).hasSize(1),
                 () -> assertThat(received).as("the history").contains(history1.eventId(), history2.eventId()),
@@ -285,6 +288,8 @@ class ReactorCatchupLostLiveStartMongoTest {
         write(replay, afterHandOver);
         assertThat(waitsFor(() -> received.contains(afterHandOver.eventId()))).as("received after the hand over").isTrue();
         assertAll(
+                () -> assertThat(openHeldUntilASecondAfterTheWrite).as("the seconds the server's clock showed when the written event was written and when the open of the change stream was let through, so an open at the present lies after the event").isNotEmpty()
+                        .allSatisfy(seconds -> assertThat(seconds[1]).isGreaterThan(seconds[0])),
                 () -> assertThat(armed.resumedWhereTheHistoryWasLost).as("the start resumed the subscription at the lost live start before the takeover resumed it").isTrue(),
                 () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart.eventId()),
                 () -> assertThat(received).as("the event written between the final check and the open of the change stream").contains(writtenInTheGap.eventId()),
@@ -308,6 +313,8 @@ class ReactorCatchupLostLiveStartMongoTest {
         write(replay, afterHandOver);
         assertThat(waitsFor(() -> received.contains(afterHandOver.eventId()))).as("received after the hand over").isTrue();
         assertAll(
+                () -> assertThat(openHeldUntilASecondAfterTheWrite).as("the seconds the server's clock showed when the written event was written and when the open of the change stream was let through, so an open at the present lies after the event").isNotEmpty()
+                        .allSatisfy(seconds -> assertThat(seconds[1]).isGreaterThan(seconds[0])),
                 () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(1),
                 () -> assertThat(received).as("the event written between the final check and the open of the change stream").filteredOn(writtenInTheGap.eventId()::equals).hasSize(1),
                 () -> assertThat(received).as("the history").contains(history1.eventId(), history2.eventId()),
@@ -344,6 +351,7 @@ class ReactorCatchupLostLiveStartMongoTest {
                 .filter(now -> now > writtenAt)
                 .repeatWhenEmpty(repeats -> repeats.delayElements(Duration.ofMillis(50)))
                 .timeout(Duration.ofSeconds(10))
+                .doOnNext(now -> openHeldUntilASecondAfterTheWrite.add(new long[]{writtenAt, now}))
                 .then());
     }
 
