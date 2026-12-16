@@ -504,12 +504,15 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             try {
                 anyCatchupModel().startTheLiveDelegate(this, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically && replaysOnResume == null));
             } catch (Throwable e) {
-                undoStart(attempts, e);
-                // A start that undoStart left started resumes what one that returned resumes, and still throws e
-                try {
-                    resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
-                } catch (Throwable resumeFailed) {
-                    AbstractCatchupSubscriptionModel.addSuppressed(e, resumeFailed);
+                // A start that undoStart stopped again resumes nothing. lastCallSince(call) doesn't count that stop,
+                // since undoStart gives it the start's own number. One left started runs the resumes one that returned
+                // runs here, and still throws e
+                if (!undoStart(attempts, e)) {
+                    try {
+                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
+                    } catch (Throwable resumeFailed) {
+                        AbstractCatchupSubscriptionModel.addSuppressed(e, resumeFailed);
+                    }
                 }
                 throw e;
             }
@@ -523,10 +526,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                                                   AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
                                                   long shutdownsBegunBefore) {
         // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after
-        // it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after it either,
-        // and neither is anything after a delegate's start(..) that threw and stopped the children again, which
-        // undoStart turned into such a stop. A stopReplay() of a child made there leaves the delegate running, and the
-        // resumes go on
+        // it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after it either. A
+        // stopReplay() of a child made there leaves the delegate running, and the resumes go on
         if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
             return;
         }
@@ -549,11 +550,16 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
     }
 
-    // Each child that was stopped stops again, unless the delegate runs or a resume of it came in the meantime
-    private void undoStart(Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, Throwable e) {
+    // Each child that was stopped stops again, unless the delegate runs or a resume of it came in the meantime.
+    // Answers whether any child stopped again
+    private boolean undoStart(Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, Throwable e) {
         boolean liveDelegateRuns = attempts.values().stream().anyMatch(AbstractCatchupSubscriptionModel.StartAttempt::wasStopped)
                 && AbstractCatchupSubscriptionModel.runsAfterFailedStart(getWrappedSubscriptionModel(), e);
-        attempts.forEach((model, attempt) -> model.undoStart(attempt, liveDelegateRuns, e));
+        boolean anyStoppedAgain = false;
+        for (Map.Entry<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> child : attempts.entrySet()) {
+            anyStoppedAgain |= child.getKey().undoStart(child.getValue(), liveDelegateRuns, e);
+        }
+        return anyStoppedAgain;
     }
 
     // Asks the catch-up children too, because a replay is running before the live delegate has registered the

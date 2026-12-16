@@ -1109,7 +1109,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * a competing consumer's wait for its lease in the action ends. It doesn't stop again when the delegate runs
      * afterwards, or when a resume of the delegate came while the delegate was starting. When the model stays started,
      * {@code start(true)} runs parked replays again and resumes the subscriptions it resumes after a start that returned, and
-     * throws what the delegate threw once those resumes have run, with what they threw added as suppressed.
+     * throws what the delegate threw once those resumes have run, with what they threw added as suppressed. A
+     * subscription the delegate's own {@code start(true)} resumes stays as that start left it.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.
@@ -1223,12 +1224,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             try {
                 startTheLiveDelegate(this, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically && !resumeEachHere));
             } catch (Throwable e) {
-                undoStart(attempt, attempt.wasStopped() && runsAfterFailedStart(getWrappedSubscriptionModel(), e), e);
-                // A start that undoStart left started resumes what one that returned resumes, and still throws e
-                try {
-                    resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
-                } catch (Throwable resumeFailed) {
-                    addSuppressed(e, resumeFailed);
+                // A start that undoStart stopped again resumes nothing. lastCallSince(call) doesn't count that stop,
+                // since undoStart gives it the start's own number. One left started runs the resumes one that returned
+                // runs here, and still throws e
+                if (!undoStart(attempt, attempt.wasStopped() && runsAfterFailedStart(getWrappedSubscriptionModel(), e), e)) {
+                    try {
+                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
+                    } catch (Throwable resumeFailed) {
+                        addSuppressed(e, resumeFailed);
+                    }
                 }
                 throw e;
             }
@@ -1242,9 +1246,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                                                   long shutdownsBegunBefore) {
         // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after
         // it. A stop() made from inside this start has stopped the live delegate, so nothing is resumed after it
-        // either, and neither is anything after a live delegate's start(..) that threw and stopped the model again,
-        // which undoStart turned into such a stop. A stopReplay() made there leaves the live delegate running, and
-        // the resumes go on
+        // either. A stopReplay() made there leaves the live delegate running, and the resumes go on
         if (shutDownSince(this, shutdownsBegunBefore) || lastCallSince(call).liveDelegateStopped()) {
             return;
         }
@@ -1570,7 +1572,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 try {
                     afterTheTurn.run();
                 } catch (Throwable afterTheTurnFailed) {
-                    e.addSuppressed(afterTheTurnFailed);
+                    addSuppressed(e, afterTheTurnFailed);
                 }
             }
             throw e;
@@ -7177,16 +7179,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param liveDelegateRuns What {@link #runsAfterFailedStart} answered, asked before this is called, so the
      *                         lifecycle lock is never held while the delegate is called
      * @param startFailure     What the start threw, which a failure to park a replay is added to as suppressed
+     * @return Whether it stopped this model again
      */
-    void undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
+    boolean undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
         if (!attempt.wasStopped() || liveDelegateRuns) {
-            return;
+            return false;
         }
         synchronized (lifecycleLock) {
             // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now, and one
             // still under way clears this stop in liveDelegateResumed() once it returns
             if (attempt.generation() != lifecycleGeneration || attempt.liveDelegateResumes() != liveDelegateResumes) {
-                return;
+                return false;
             }
             stopped = true;
             stoppedByFailedStart = true;
@@ -7207,6 +7210,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // tells each one its event is unwanted, as a stop does, since an action waiting for a lease waits for nothing else
             admitted.forEach(action -> action.unwanted().complete(null));
         }
+        return true;
     }
 
     /**
