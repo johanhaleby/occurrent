@@ -36,7 +36,9 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * A handler may write into the bytes of the data it is given. The CloudEvent the default mapper builds wraps the array
- * it was handed, so what the handler writes would otherwise reach the next attempt and the parked copy.
+ * it was handed, so what the handler writes would otherwise reach the next attempt and the parked copy. An inbound
+ * mapper may likewise change the timestamp and the header values of the properties it is given, and neither the next
+ * attempt nor the parked copy sees that either.
  */
 class RabbitMqCloudEventSourceMutatedBodyTest extends RabbitMqHeldHeadTestSupport {
 
@@ -105,6 +107,58 @@ class RabbitMqCloudEventSourceMutatedBodyTest extends RabbitMqHeldHeadTestSuppor
             GetResponse parked = adminChannel.basicGet(parkingQueue, true);
             assertThat(parked).isNotNull();
             assertThat(RabbitMqCloudEventMapper.toCloudEvent(parked.getProps(), parked.getBody()).getData().toBytes()).isEqualTo(ORIGINAL);
+        }
+    }
+
+    @Test
+    void a_retry_after_the_inbound_mapper_changed_the_metadata_it_was_given_sees_the_published_metadata_and_no_broker_redelivery() throws Exception {
+        String queue = declareQueue(QueueType.QUORUM);
+        publishWithMutableMetadata("d0");
+        List<String> handled = new CopyOnWriteArrayList<>();
+        MetadataChangingInboundMapper mapper = new MetadataChangingInboundMapper();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> handled.add(cloudEvent.getId()));
+
+        try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), model, queue)
+                .declareTopology(false)
+                .pollInterval(POLL_INTERVAL)
+                .inboundMapper(mapper)
+                .build()) {
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(handled).containsExactly("d0"));
+
+            assertThat(mapper.attempts()).extracting(MetadataChangingInboundMapper.Attempt::metadata).as("every attempt sees what was published")
+                    .containsExactly(MetadataChangingInboundMapper.PUBLISHED, MetadataChangingInboundMapper.PUBLISHED);
+            assertThat(mapper.attempts()).extracting(MetadataChangingInboundMapper.Attempt::deliveryCount).as("the second attempt is a local retry").containsOnlyNulls();
+        }
+    }
+
+    @Test
+    void the_parked_copy_carries_the_published_metadata_when_the_inbound_mapper_changed_the_metadata_it_was_given() throws Exception {
+        String queue = declareQueue(QueueType.QUORUM);
+        String parkingExchange = "parking-exchange-" + UUID.randomUUID();
+        String parkingQueue = "parking-queue-" + UUID.randomUUID();
+        adminChannel.exchangeDeclare(parkingExchange, "topic", false, true, null);
+        adminChannel.queueDeclare(parkingQueue, true, false, false, null);
+        adminChannel.queueBind(parkingQueue, parkingExchange, "#");
+        publishWithMutableMetadata("d0");
+        MetadataChangingInboundMapper mapper = new MetadataChangingInboundMapper();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> {
+        });
+
+        try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), model, queue)
+                .declareTopology(false)
+                .pollInterval(POLL_INTERVAL)
+                .onDeliveryFailure(DeliveryFailurePolicy.PARK)
+                .parkingDestination(RabbitMqDestination.of(parkingExchange, "parked"))
+                .inboundMapper(mapper)
+                .build()) {
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(ready(parkingQueue)).isEqualTo(1));
+
+            GetResponse parked = adminChannel.basicGet(parkingQueue, true);
+            assertThat(parked).isNotNull();
+            assertThat(MetadataChangingInboundMapper.Metadata.of(parked.getProps())).isEqualTo(MetadataChangingInboundMapper.PUBLISHED);
+            assertThat(mapper.attempts()).hasSize(1);
         }
     }
 }

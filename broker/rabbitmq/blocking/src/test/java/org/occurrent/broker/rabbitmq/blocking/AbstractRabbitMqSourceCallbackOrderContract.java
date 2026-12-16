@@ -19,8 +19,11 @@ package org.occurrent.broker.rabbitmq.blocking;
 import com.rabbitmq.client.Connection;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -68,11 +71,49 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
         }
     }
 
+    @Test
+    void a_delivery_callback_the_client_runs_after_its_channel_shut_down_starts_no_attempt_before_the_recovery_and_is_handled_after_it() throws Exception {
+        try (Connection connection = recoveringConnectionFactory(true, 0, Duration.ofSeconds(5)).newConnection();
+             AutoCloseable ignored = startSource(connection, 5)) {
+            AtomicInteger recoveryStarts = countRecoveryStarts(connection);
+            CountDownLatch shutDown = awaitableShutdown(connection);
+            publish("warm-up");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).containsExactly("warm-up"));
+            await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+
+            Gate lateDelivery = consumerExecutor.holdNext();
+            publish("d0");
+            try {
+                assertThat(lateDelivery.awaitEntered()).isTrue();
+                forceCloseAllConnections();
+                assertThat(shutDown.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+            } finally {
+                lateDelivery.release();
+            }
+            assertThat(lateDelivery.awaitRan()).isTrue();
+            // A first attempt starts within milliseconds of the callback and a local retry on the next poll
+            Thread.sleep(POLL_INTERVAL.toMillis() * 10);
+
+            assertThat(recoveryStarts.get()).as("the window closes before the recovery starts").isZero();
+            assertThat(probe.attempted).as("attempts before the recovery").doesNotContain("d0");
+
+            probe.fail.set(false);
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up", "d0");
+                assertThat(unacknowledged()).isZero();
+                assertThat(consumerCount()).isOne();
+            });
+            assertThat(recoveryStarts.get()).isOne();
+        }
+    }
+
     protected static final class SourceProbe {
         final AtomicBoolean fail = new AtomicBoolean(true);
+        final List<String> attempted = new CopyOnWriteArrayList<>();
         final List<String> applied = new CopyOnWriteArrayList<>();
 
         public void handle(String id) {
+            attempted.add(id);
             if (id.equals("d0") && fail.get()) {
                 throw new IllegalStateException("handler failed");
             }

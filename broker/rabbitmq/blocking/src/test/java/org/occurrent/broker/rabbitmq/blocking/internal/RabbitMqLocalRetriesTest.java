@@ -19,14 +19,23 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
+import com.rabbitmq.client.LongString;
+import com.rabbitmq.client.impl.LongStringHelper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -111,6 +120,82 @@ class RabbitMqLocalRetriesTest {
         assertThat(workerDrained.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(released).containsExactly(3L);
         assertThat(retried.getCount()).as("retry ran").isOne();
+    }
+
+    @Test
+    void an_attempt_that_changes_its_properties_and_body_in_place_leaves_the_next_attempt_with_what_was_delivered() {
+        byte[] body = "body".getBytes(StandardCharsets.UTF_8);
+        ReceivedDelivery delivery = retries.received(CONSUMER, new Delivery(new Envelope(1, false, "", "queue"), deliveredProperties(), body.clone()));
+
+        changeInPlace(delivery.attemptProperties(), delivery.attemptBody());
+
+        assertThat(rendered(delivery.attemptProperties())).isEqualTo(rendered(deliveredProperties()));
+        assertThat(delivery.attemptBody()).isEqualTo(body);
+    }
+
+    // Every value type the client reads a header as that can be changed in place, also nested in a table and an array
+    private static AMQP.BasicProperties deliveredProperties() {
+        Map<String, Object> table = new HashMap<>(Map.of("long-string", longString("in-table"), "bytes", bytes("in-table")));
+        List<Object> array = new ArrayList<>(List.of(longString("in-array"), bytes("in-array"), new Date(3_000),
+                new HashMap<>(Map.of("bytes", bytes("in-array-table"))), new ArrayList<>(List.of(bytes("in-array-array")))));
+        Map<String, Object> headers = new HashMap<>(Map.of("long-string", longString("top"), "bytes", bytes("top"),
+                "date", new Date(2_000), "table", table, "array", array, "number", 7));
+        return new AMQP.BasicProperties.Builder().contentType("text/plain").timestamp(new Date(1_000)).headers(headers).build();
+    }
+
+    private static void changeInPlace(AMQP.BasicProperties properties, byte[] body) {
+        Arrays.fill(body, (byte) 'X');
+        properties.getTimestamp().setTime(0);
+        // The headers map itself is unmodifiable, the values in it are not
+        properties.getHeaders().values().forEach(RabbitMqLocalRetriesTest::changeInPlace);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void changeInPlace(Object value) {
+        if (value instanceof LongString longString) {
+            Arrays.fill(longString.getBytes(), (byte) 'X');
+        } else if (value instanceof byte[] bytes) {
+            Arrays.fill(bytes, (byte) 'X');
+        } else if (value instanceof Date date) {
+            date.setTime(0);
+        } else if (value instanceof Map<?, ?> table) {
+            table.values().forEach(RabbitMqLocalRetriesTest::changeInPlace);
+            ((Map<String, Object>) table).put("added", 1);
+        } else if (value instanceof List<?> array) {
+            array.forEach(RabbitMqLocalRetriesTest::changeInPlace);
+            ((List<Object>) array).add(1);
+        }
+    }
+
+    private static Map<String, Object> rendered(AMQP.BasicProperties properties) {
+        return Map.of("contentType", properties.getContentType(), "timestamp", properties.getTimestamp().getTime(),
+                "headers", rendered((Object) properties.getHeaders()));
+    }
+
+    // A copy comparable by equals, which a byte array is not
+    private static Object rendered(Object value) {
+        if (value instanceof LongString longString) {
+            return "long string " + longString;
+        } else if (value instanceof byte[] bytes) {
+            return "bytes " + new String(bytes, StandardCharsets.UTF_8);
+        } else if (value instanceof Date date) {
+            return "date " + date.getTime();
+        } else if (value instanceof Map<?, ?> table) {
+            Map<Object, Object> rendered = new TreeMap<>();
+            table.forEach((name, element) -> rendered.put(name, rendered(element)));
+            return rendered;
+        } else if (value instanceof List<?> array) {
+            return array.stream().map(RabbitMqLocalRetriesTest::rendered).toList();
+        }
+        return value;
+    }
+
+    private static LongString longString(String value) {
+        return LongStringHelper.asLongString(value);
+    }
+
+    private static byte[] bytes(String value) {
+        return value.getBytes(StandardCharsets.UTF_8);
     }
 
     private ReceivedDelivery receivedDelivery(long tag) {

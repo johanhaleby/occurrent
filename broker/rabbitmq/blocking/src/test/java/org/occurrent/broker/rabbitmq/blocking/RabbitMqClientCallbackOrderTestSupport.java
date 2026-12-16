@@ -120,10 +120,18 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
      *                              the ones not yet run, 0 to wait for them.
      */
     protected ConnectionFactory recoveringConnectionFactory(boolean topologyRecovery, int shutdownTimeoutMillis) throws Exception {
+        return recoveringConnectionFactory(topologyRecovery, shutdownTimeoutMillis, Duration.ofMillis(500));
+    }
+
+    /**
+     * Like {@link #recoveringConnectionFactory(boolean, int)}, with the client waiting {@code recoveryDelay} after a
+     * connection drop, once every shutdown listener has run, before it starts the recovery.
+     */
+    protected ConnectionFactory recoveringConnectionFactory(boolean topologyRecovery, int shutdownTimeoutMillis, Duration recoveryDelay) throws Exception {
         ConnectionFactory connectionFactory = plainConnectionFactory();
         connectionFactory.setAutomaticRecoveryEnabled(true);
         connectionFactory.setTopologyRecoveryEnabled(topologyRecovery);
-        connectionFactory.setNetworkRecoveryInterval(500);
+        connectionFactory.setNetworkRecoveryInterval(recoveryDelay.toMillis());
         connectionFactory.setSharedExecutor(consumerExecutor);
         connectionFactory.setShutdownTimeout(shutdownTimeoutMillis);
         return connectionFactory;
@@ -146,6 +154,34 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
             }
         });
         return recovered;
+    }
+
+    /**
+     * Counts the recoveries of {@code connection} the client has started.
+     */
+    protected static AtomicInteger countRecoveryStarts(Connection connection) {
+        AtomicInteger started = new AtomicInteger();
+        ((Recoverable) connection).addRecoveryListener(new RecoveryListener() {
+            @Override
+            public void handleRecovery(Recoverable recoverable) {
+            }
+
+            @Override
+            public void handleRecoveryStarted(Recoverable recoverable) {
+                started.incrementAndGet();
+            }
+        });
+        return started;
+    }
+
+    /**
+     * Counts down once {@code connection} has shut down. The client runs the shutdown listeners of every channel on a
+     * connection before the connection's own, so by then the source's channel listener has run too.
+     */
+    protected static CountDownLatch awaitableShutdown(Connection connection) {
+        CountDownLatch shutDown = new CountDownLatch(1);
+        connection.addShutdownListener(cause -> shutDown.countDown());
+        return shutDown;
     }
 
     protected void publish(String id) throws Exception {

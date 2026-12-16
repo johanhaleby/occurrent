@@ -383,6 +383,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     // Runs on a thread of the client, so it only records the close for the poll to act on
     private void onChannelShutdown(ShutdownSignalException cause) {
+        // Before the count, so a callback that reads the new count finds its delivery dropped
+        worker.discardIssuedBy(consumeChannel);
         channelShutdowns.incrementAndGet();
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
@@ -727,7 +729,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         long deliveryTag = received.tag();
         CloudEvent cloudEvent;
         try {
-            cloudEvent = inboundMapper.toCloudEvent(delivery.getProperties(), delivery.getBody().clone());
+            cloudEvent = inboundMapper.toCloudEvent(received.attemptProperties(), received.attemptBody());
             if (cloudEvent == null) {
                 throw new IllegalStateException("The " + RabbitMqInboundMapper.class.getSimpleName() + " returned null");
             }

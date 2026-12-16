@@ -51,8 +51,8 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. The broker sends
  * no more than the source's {@code prefetchCount} unacknowledged deliveries to one consumer, the source starts a new
- * consumer only once {@link #isIdle()}, and once an automatic connection recovery starts,
- * {@link #discardOnRecovery(Channel)} makes sure no delivery from the channel that died is started. So the queue in
+ * consumer only once {@link #isIdle()}, and once the channel shuts down, {@link #discardIssuedBy(Channel)} and
+ * {@link #discardOnRecovery(Channel)} make sure no delivery from the channel that died is started. So the queue in
  * front of the thread holds about {@code prefetchCount} deliveries from the current channel, however many pauses or
  * recoveries happen while a handler is blocked. Only about, since {@link #isIdle()} counts what this worker has been
  * handed, and a delivery the client has taken but not yet handed over is not counted when a consumer starts.
@@ -173,6 +173,24 @@ public final class RabbitMqDeliveryWorker {
         }
     }
 
+    /**
+     * Makes sure that no delivery {@code channel} has issued so far is started. The source calls this from its
+     * shutdown listener on {@code channel}, before it counts the shutdown, so a callback that reads the new count is
+     * dropped here too.
+     * <p>
+     * The client runs a channel's shutdown listeners on the thread that reads from the connection, the same thread
+     * that records each delivery's tag before it queues the callback, and before a recovery begins. So the last tag
+     * the channel that died issued is known here, a callback the client queued before the shutdown and runs after it
+     * is dropped, and a recovered channel numbers its deliveries after that tag. Does nothing for a channel that is
+     * not the client's own {@code AutorecoveringChannel} over a {@code RecoveryAwareChannelN}, the same as
+     * {@link #discardOnRecovery(Channel)}.
+     */
+    public void discardIssuedBy(Channel channel) {
+        if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN delegate) {
+            discardUpTo(delegate.getActiveDeliveryTagOffset() + delegate.getMaxSeenDeliveryTag());
+        }
+    }
+
     private void removeRecoveryListeners() {
         List<Runnable> removals;
         synchronized (recoveryListenerRemovals) {
@@ -198,8 +216,8 @@ public final class RabbitMqDeliveryWorker {
         }
         unfinishedDeliveries.addAndGet(-discarded);
         if (discarded > 0) {
-            log.debug("Dropped the deliveries on queue \"{}\" still waiting for the worker when the connection " +
-                    "dropped. RabbitMQ delivers them again on the recovered channel.", queue);
+            log.debug("Dropped the deliveries on queue \"{}\" still waiting for the worker when their channel " +
+                    "shut down. RabbitMQ delivers them again on the recovered channel.", queue);
         }
     }
 

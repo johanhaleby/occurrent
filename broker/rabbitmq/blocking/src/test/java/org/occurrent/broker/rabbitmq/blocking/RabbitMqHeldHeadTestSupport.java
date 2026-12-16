@@ -17,6 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.LongString;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.awaitility.core.ConditionTimeoutException;
@@ -27,6 +28,8 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static org.awaitility.Awaitility.await;
@@ -143,6 +147,24 @@ public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
     }
 
     /**
+     * Publishes an event with {@code id} and the timestamp and header values in
+     * {@link MetadataChangingInboundMapper#PUBLISHED}, one header for every value type the client reads back as a
+     * mutable object.
+     */
+    protected void publishWithMutableMetadata(String id) throws Exception {
+        CloudEvent cloudEvent = cloudEvent(id, id.getBytes(StandardCharsets.UTF_8));
+        BasicProperties properties = RabbitMqCloudEventMapper.toBasicProperties(cloudEvent, Map.of());
+        Map<String, Object> headers = new HashMap<>(properties.getHeaders());
+        MetadataChangingInboundMapper.Metadata published = MetadataChangingInboundMapper.PUBLISHED;
+        headers.put("test-long-string", published.longString());
+        headers.put("test-bytes", published.bytes().getBytes(StandardCharsets.UTF_8));
+        headers.put("test-date", new Date(published.date()));
+        headers.put("test-table", Map.of("value", published.tableValue()));
+        headers.put("test-array", List.of(published.arrayValue()));
+        publish(properties.builder().timestamp(new Date(published.timestamp())).headers(headers).build(), RabbitMqCloudEventMapper.toBody(cloudEvent));
+    }
+
+    /**
      * The ready count, which excludes anything the broker has sent to a consumer and not yet had acknowledged.
      */
     protected long ready(String queue) throws Exception {
@@ -180,6 +202,58 @@ public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
 
         public List<Attempt> attemptsFor(String id) {
             return attempts.stream().filter(attempt -> attempt.id().equals(id)).toList();
+        }
+    }
+
+    /**
+     * Records the metadata {@link #publishWithMutableMetadata(String)} sets as the inbound mapper sees it on every
+     * attempt. On the first attempt it then changes every one of those values in place and throws, and on every later
+     * one it delegates to the default mapper.
+     */
+    public static final class MetadataChangingInboundMapper implements RabbitMqInboundMapper {
+
+        public static final Metadata PUBLISHED = new Metadata(1_700_000_000_000L, "published-long-string",
+                "published-bytes", 1_600_000_000_000L, "published-table-value", "published-array-value");
+
+        public record Metadata(long timestamp, String longString, String bytes, long date, String tableValue, String arrayValue) {
+
+            public static Metadata of(BasicProperties properties) {
+                Map<String, Object> headers = properties.getHeaders();
+                return new Metadata(properties.getTimestamp().getTime(),
+                        headers.get("test-long-string").toString(),
+                        new String((byte[]) headers.get("test-bytes"), StandardCharsets.UTF_8),
+                        ((Date) headers.get("test-date")).getTime(),
+                        ((Map<?, ?>) headers.get("test-table")).get("value").toString(),
+                        ((List<?>) headers.get("test-array")).get(0).toString());
+            }
+        }
+
+        public record Attempt(Object deliveryCount, Metadata metadata) {
+        }
+
+        private final RabbitMqInboundMapper delegate = RabbitMqInboundMapper.cloudEventHeaders();
+        private final AtomicBoolean firstAttempt = new AtomicBoolean(true);
+        private final List<Attempt> attempts = new CopyOnWriteArrayList<>();
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public CloudEvent toCloudEvent(BasicProperties properties, byte[] body) {
+            Map<String, Object> headers = properties.getHeaders();
+            attempts.add(new Attempt(headers.get("x-delivery-count"), Metadata.of(properties)));
+            if (firstAttempt.getAndSet(false)) {
+                properties.getTimestamp().setTime(0);
+                Arrays.fill(((LongString) headers.get("test-long-string")).getBytes(), (byte) 'X');
+                Arrays.fill((byte[]) headers.get("test-bytes"), (byte) 'X');
+                ((Date) headers.get("test-date")).setTime(0);
+                ((Map<String, Object>) headers.get("test-table")).put("value", "changed");
+                ((List<Object>) headers.get("test-array")).set(0, "changed");
+                throw new IllegalStateException("fails after changing the metadata it was given");
+            }
+            return delegate.toCloudEvent(properties, body);
+        }
+
+        public List<Attempt> attempts() {
+            return attempts;
         }
     }
 }

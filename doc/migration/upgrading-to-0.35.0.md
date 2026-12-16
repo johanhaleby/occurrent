@@ -6129,6 +6129,8 @@ Keep the window below the acknowledgement timeout your broker is configured with
 
 When the application pauses the subscription or the channel or connection closes while a delivery waits for or sits behind a local retry, each waiting delivery may be charged one attempt that 0.34.0 would not have spent. A pause returns failed deliveries with a negative acknowledgement and requeue enabled. Closing the channel can return deliveries that still await acknowledgement.
 
+With the client's automatic connection recovery, which is on by default, the source starts no attempt of a delivery once the channel that delivered it has closed, and RabbitMQ delivers it again on the recovered channel. A custom `RabbitMqInboundMapper` gets its own copy of the properties, their headers and the body on every attempt, so a change it makes to them doesn't reach the next attempt or a parked delivery.
+
 Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination. `DEFERRED` and `UNAVAILABLE` still use the poll to return deliveries to the queue.
 
 ### RabbitMQ and reactor autoconfiguration helpers move to internal packages
