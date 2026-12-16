@@ -3232,6 +3232,66 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         });
     }
 
+    // For each takeover of this model a shutdown ends before it stored where it replays from, since storage keeps the
+    // lost live start otherwise and the next start refuses it. Only a takeover whose claim is free, since the call
+    // holding it can be waiting for this shutdown. A takeover thread holding its claim stores it in takeOverIfAsked
+    // when it still finds its record there
+    private void storeWhereTheTakeoversEndedByTheShutdownReplayFrom() {
+        handedOver.forEach((subscriptionId, made) -> {
+            if (made.owner() != this || !(made.takeOverAsked().get() || made.takingOver().get())) {
+                return;
+            }
+            Claim claim = claimIfFree(subscriptionId);
+            if (claim == null) {
+                return;
+            }
+            try (claim; HandoverLock ignored = lockHandover(subscriptionId)) {
+                // A cancel, which deletes the checkpoint, and a resume at a given position, which replaces it, remove
+                // the record under the claim
+                if (handedOver.get(subscriptionId) == made) {
+                    storeWhereTheTakeoverReplaysFrom(subscriptionId, made);
+                }
+            }
+        });
+    }
+
+    // Under the claim and the handover lock of subscriptionId, with made still the takeover recorded for it. Not under
+    // the model lock, as no store is. A failed store is only logged, since a shutdown doesn't wait to try again
+    private void storeWhereTheTakeoverReplaysFrom(String subscriptionId, HandedOver made) {
+        if (made.noLive() || modelLock.isHeldByCurrentThread() || !(config.subscriptionStorageConfig instanceof UseCheckpointInStorage cfg)) {
+            return;
+        }
+        try {
+            cfg.storage().save(subscriptionId, made.replayAgainFrom(), writeConditionFor(cfg, subscriptionId));
+        } catch (Exception e) {
+            // Exception, since a storage written in Kotlin can throw a checked exception
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.error("The catch-up was shut down while it took subscription {} over after the subscription model lost the history from live start {}, and couldn't store \"{}\" to replay from, so the next start refuses that live start. To replay instead, cancel the subscription, which deletes any checkpoint stored for it, and subscribe it again. {}",
+                    subscriptionId, made.liveStart().asString(), made.replayAgainFrom().asString(), SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT, e);
+        } finally {
+            positionMayHaveMoved(subscriptionId);
+        }
+    }
+
+    // The claim of subscriptionId when no other thread holds it, and null otherwise, without waiting
+    private @Nullable Claim claimIfFree(String subscriptionId) {
+        ReentrantLock claim = useClaimLock(subscriptionId);
+        if (!claim.tryLock()) {
+            releaseClaimLock(subscriptionId);
+            return null;
+        }
+        CountedLock held = lifecycleClaims.get(subscriptionId);
+        String before = held.whatChanged;
+        held.whatChanged = NOTHING_CHANGED;
+        return () -> {
+            held.whatChanged = before;
+            claim.unlock();
+            releaseClaimLock(subscriptionId);
+        };
+    }
+
     /**
      * Hands {@code subscriptionId} to the live delegate at {@code firstStartAt} through {@code subscribeLive}, held
      * paused there when {@code holdPaused} is set, unless {@code firstStartAt} is a checkpoint the live delegate no
@@ -3376,6 +3436,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             Subscribed subscription = made.subscribed();
             // A resume asks since again once the live delegate has answered, since a shutdown() goes on past it
             if (shuttingDown || shutDownSince(since) || subscribed.get(subscriptionId) != subscription) {
+                // Under the claim, which markShuttingDown then didn't get
+                if (shuttingDown || shutDownSince(since)) {
+                    storeWhereTheTakeoverReplaysFrom(subscriptionId, made);
+                }
                 handedOver.remove(subscriptionId, made);
                 return null;
             }
@@ -5759,6 +5823,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         currentAttempt.values().forEach(attempt -> attempt.actionUnwanted.complete(null));
         currentAttempt.clear();
         pauseRequestedDuringCatchup.clear();
+        // Before the records are forgotten, since a takeover stops once the model is flagged
+        storeWhereTheTakeoversEndedByTheShutdownReplayFrom();
         // Marked before the clear, so a live call that finds its record gone after the clear finds the mark too. Under
         // the monitor every write that puts a record holds, so no record is put between the marks and the clear
         synchronized (subscribed) {
