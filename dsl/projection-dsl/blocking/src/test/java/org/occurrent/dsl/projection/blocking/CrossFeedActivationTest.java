@@ -28,11 +28,15 @@ import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -357,6 +361,187 @@ class CrossFeedActivationTest {
 
         assertThat(replay).succeedsWithin(WAIT);
         await().atMost(WAIT).until(() -> slowMarker.read("slow") != null);
+    }
+
+    @Test
+    void a_fold_can_take_an_idle_feed_live_and_join_a_delivery_to_it() {
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        AtomicReference<Throwable> joinFailure = new AtomicReference<>();
+        AtomicReference<Future<?>> joined = new AtomicReference<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), Event::id);
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> {
+            b.goLive();
+            Future<?> delivery = executor.submit(() -> b.acceptAndWait(new Event("to-b")));
+            joined.set(delivery);
+            try {
+                delivery.get(WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                joinFailure.set(e);
+            } catch (Exception e) {
+                joinFailure.set(e);
+            }
+        }, new Marker(), Event::id);
+        a.goLive();
+
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+        try {
+            assertThat(liveA).succeedsWithin(WAIT.multipliedBy(3));
+            assertThat(joinFailure.get()).as("joining a delivery to the feed the fold took live").isNull();
+            await().atMost(WAIT).untilAsserted(() -> assertThat(appliedB).containsExactly("to-b"));
+            assertThat(b.isReadyForLiveDelivery()).isTrue();
+        } finally {
+            liveA.cancel(true);
+            Future<?> delivery = joined.get();
+            if (delivery != null) {
+                delivery.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    void repeated_go_live_requests_for_a_feed_whose_drain_stalls_stay_bounded() throws Exception {
+        CountDownLatch stallEntered = new CountDownLatch(1);
+        CountDownLatch releaseStall = new CountDownLatch(1);
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "unused", event -> {
+            appliedB.add(event.id());
+            if (event.id().equals("stall")) {
+                stallEntered.countDown();
+                heldUntil(releaseStall);
+            }
+        }, new Marker(), Event::id);
+        CatchupProjectionFeed<Event> a = feed("a", "unused", event -> b.goLive(), new Marker(), Event::id);
+        a.goLive();
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("stall"));
+        Future<?> drain = executor.submit(() -> b.goLive());
+        try {
+            reached(stallEntered, "B's drain entered the stalled fold");
+
+            for (int i = 0; i < 200; i++) {
+                a.acceptAndWait(new Event("a-" + i));
+            }
+
+            assertThat(queuedRequestsFor(b)).as("go-live requests queued for the feed with the stalled drain").isLessThanOrEqualTo(1);
+        } finally {
+            releaseStall.countDown();
+        }
+
+        assertThat(drain).succeedsWithin(WAIT);
+        assertThat(buffered).succeedsWithin(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> {
+            assertThat(b.isReadyForLiveDelivery()).isTrue();
+            assertThat(appliedB).containsExactly("stall");
+        });
+    }
+
+    @Test
+    void a_feed_refuses_requests_past_the_queue_bound_instead_of_growing() {
+        CountDownLatch stallEntered = new CountDownLatch(1);
+        CountDownLatch releaseStall = new CountDownLatch(1);
+        AtomicInteger accepted = new AtomicInteger();
+        AtomicReference<IllegalStateException> refusal = new AtomicReference<>();
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        Marker markerB = new Marker();
+        markerB.save("b", GlobalCheckpoint.of(1));
+        CatchupProjectionFeed<Event> b = feed("b", "unused", event -> {
+            appliedB.add(event.id());
+            if (event.id().equals("stall")) {
+                stallEntered.countDown();
+                heldUntil(releaseStall);
+            }
+        }, markerB, Event::id);
+        CatchupProjectionFeed<Event> a = feed("a", "unused", event -> {
+            for (int i = 0; i < 5_000; i++) {
+                try {
+                    if (i % 2 == 0) {
+                        b.catchUp();
+                    } else {
+                        b.goLive();
+                    }
+                } catch (IllegalStateException e) {
+                    refusal.set(e);
+                    return;
+                }
+                accepted.incrementAndGet();
+            }
+        }, new Marker(), Event::id);
+        a.goLive();
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("stall"));
+        Future<?> drain = executor.submit(() -> b.goLive());
+        try {
+            reached(stallEntered, "B's drain entered the stalled fold");
+
+            a.acceptAndWait(new Event("burst"));
+
+            assertThat(refusal.get()).as("a request past the queue bound").isNotNull();
+            assertThat(accepted.get()).as("requests accepted before the refusal").isLessThanOrEqualTo(1_000);
+        } finally {
+            releaseStall.countDown();
+        }
+
+        assertThat(drain).succeedsWithin(WAIT);
+        assertThat(buffered).succeedsWithin(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> {
+            assertThat(b.isReadyForLiveDelivery()).isTrue();
+            assertThat(appliedB).containsExactly("stall");
+        });
+    }
+
+    // A go-live that goes live on the calling thread must not run ahead of a catch-up queued before it
+    @Test
+    void an_inline_go_live_does_not_overtake_a_catch_up_queued_before_it() {
+        AtomicReference<CatchupProjectionFeed<Event>> feedB = new AtomicReference<>();
+        AtomicBoolean liveAtLookup = new AtomicBoolean(true);
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        Marker markerB = new Marker(() -> liveAtLookup.set(feedB.get().isReadyForLiveDelivery()));
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), markerB, Event::id);
+        feedB.set(b);
+        CatchupProjectionFeed<Event> a = feed("a", "unused", event -> {
+            b.catchUp();
+            b.goLive();
+        }, new Marker(), Event::id);
+        a.goLive();
+
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+        try {
+            assertThat(liveA).succeedsWithin(WAIT);
+            await().atMost(WAIT).untilAsserted(() -> {
+                assertThat(markerB.read("b")).isNotNull();
+                assertThat(b.isReadyForLiveDelivery()).isTrue();
+                assertThat(appliedB).containsExactly("history-b");
+            });
+            assertThat(liveAtLookup).as("B was live when its catch-up read the marker").isFalse();
+        } finally {
+            liveA.cancel(true);
+        }
+    }
+
+    // Holds the event in the buffer of a feed that is not live, since acceptAndWait keeps it there until the feed goes
+    // live. Returns once the delivering thread waits, so the drain that follows finds the event in the buffer
+    private Future<?> bufferedBehindTheDrain(CatchupProjectionFeed<Event> feed, Event event) {
+        AtomicReference<Thread> caller = new AtomicReference<>();
+        Future<?> delivery = executor.submit(() -> {
+            caller.set(Thread.currentThread());
+            feed.acceptAndWait(event);
+        });
+        await().atMost(WAIT).until(() -> {
+            Thread thread = caller.get();
+            return thread != null && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING);
+        });
+        return delivery;
+    }
+
+    // Reflection because the queue is private and has no accessor, and the proof that this fails without the fix has to
+    // compile against the code that has none. A missing entry means nothing is queued for the target.
+    private static int queuedRequestsFor(Object target) throws ReflectiveOperationException {
+        Field field = BlockingHandover.class.getDeclaredField("dispatchedActivations");
+        field.setAccessible(true);
+        Map<?, ?> dispatched = (Map<?, ?>) field.get(null);
+        synchronized (dispatched) {
+            Object pending = dispatched.get(target);
+            return pending == null ? 0 : ((Collection<?>) pending).size();
+        }
     }
 
     private CatchupProjectionFeed<Event> feed(String id, String history, MaterializedView<Event> view,

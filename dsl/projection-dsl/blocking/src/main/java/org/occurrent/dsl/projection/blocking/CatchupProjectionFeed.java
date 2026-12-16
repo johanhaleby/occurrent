@@ -405,7 +405,8 @@ public final class CatchupProjectionFeed<E> {
      * A call from another blocking catch-up's callback queues the request without reading this feed's marker or
      * changing its readiness. The request runs on a virtual thread after the outermost callback on the calling thread
      * returns. This feed runs requests in the order callbacks submit them as they return. A failure is logged and handled as a failure
-     * of the requested activation.
+     * of the requested activation. A call that finds 1000 requests already queued for this feed throws an
+     * {@link IllegalStateException} and queues nothing.
      * <p>
      * Outside a callback, this runs on the calling thread. A caller that wants the replay on another thread runs it
      * on a thread it owns and can stop it with {@link #stopCatchUp()}. Before it replays, it waits for every event this feed is still
@@ -611,8 +612,10 @@ public final class CatchupProjectionFeed<E> {
      * the view, and applying it waits for the lock, so neither returns. Release the lock before the call, or make the
      * call from another thread without waiting for it while you hold the lock.
      * <p>
-     * From another blocking catch-up's callback, this queues the request the way {@link #catchUp()} does. The
-     * feed can still be offline when the call returns.
+     * From another blocking catch-up's callback, a call goes live before it returns when this feed has no request
+     * queued, no replay or delivery of held events running, and no events held. Otherwise it queues the request the
+     * way {@link #catchUp()} does, and the feed can still be offline when the call returns. A call made while the last
+     * request queued for this feed is a {@code goLive()} adds nothing to the queue.
      * <p>
      * Delivery is still at-least-once here, so the view has to tolerate the same event arriving twice. A redelivery
      * of an event this feed already delivered to the view is skipped only while its id is among the latest
@@ -623,7 +626,7 @@ public final class CatchupProjectionFeed<E> {
     }
 
     void goLive(Object target) {
-        if (handover.deferForeignActivation(target, () -> goLive(target))) {
+        if (handover.deferForeignGoLive(target, () -> goLive(target))) {
             return;
         }
         handover.catchUp(new BlockingHandover.Source<>() {

@@ -5815,11 +5815,13 @@ events get a type of their own. The events already stored under the shared type 
 
 There is no OpenRewrite recipe, since the fix depends on where your event classes live and what is already stored.
 
-## Activation calls from another blocking catch-up's callback run after it returns
+## Activation calls from another blocking catch-up's callback can run after it returns
 
 When each of two blocking feeds called `catchUp()` or `goLive()` on the other while applying an event, both calls could wait forever. Each feed waited for the other to finish applying its event. The target now queues the request. When the outermost callback on that thread returns, it submits its requests. Each target runs the requests on a virtual thread in the order it receives them, including requests from successive callbacks. Other targets can run while one target is busy.
 
 This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `DomainEventFeed.catchUp(id)`, `catchUpAll()` and `goLive(id)`. A callback can return from the call before the target reads its marker, replays or goes live. If you need the target to finish a replay before doing more work, call it from outside the callback and continue after the call returns. Keep that call outside any lock the target needs to apply an event.
+
+A `goLive()` or `goLive(id)` on a target that has no request queued, no replay or delivery of held events running and no events held goes live before the call returns, so the callback can deliver to the target right after it. A `goLive()` made while the last request queued for the target is a `goLive()` adds nothing to the queue. A call that finds 1000 requests already queued for its target throws an `IllegalStateException` and queues nothing, which fails the event the callback was applying.
 
 See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
 

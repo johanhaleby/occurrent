@@ -641,8 +641,9 @@ public final class DomainEventFeed<E> {
      * replay, since that replay cannot end before the call returns. During a replay, a call the view hands to another
      * thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
-     * A call from another blocking catch-up's callback queues the request and can return before the feed goes
-     * live. {@link CatchupProjectionFeed#goLive()} describes when the request runs.
+     * A call from another blocking catch-up's callback goes live before it returns when the feed has nothing queued,
+     * running or held. Otherwise it queues the request and can return before the feed goes live.
+     * {@link CatchupProjectionFeed#goLive()} describes when the request runs.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */

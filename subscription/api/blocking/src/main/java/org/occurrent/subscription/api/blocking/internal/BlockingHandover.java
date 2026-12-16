@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -324,7 +325,10 @@ public final class BlockingHandover<T, K> {
     private static final ThreadLocal<Integer> callsIntoAnyHandover = new ThreadLocal<>();
     private static final ThreadLocal<Callback> activeCallback = new ThreadLocal<>();
     // Only the queue bookkeeping holds this monitor. Activation runs on a worker for each target.
-    private static final Map<Object, Queue<Runnable>> dispatchedActivations = new IdentityHashMap<>();
+    private static final Map<Object, Deque<Activation>> dispatchedActivations = new IdentityHashMap<>();
+    // Requests one feed can have waiting at once. Repeated go-lives collapse into one, so only a run of catch-ups, or
+    // catch-ups alternating with go-lives, reaches it while a request ahead of them waits.
+    private static final int MAX_QUEUED_ACTIVATIONS = 1_000;
     // How many catchUp(Source) calls are running, counted from the first thing each one does. An interrupted call
     // marks the handover stopped only when it is the only one, since every other state where another call owns this
     // handover (a replay running, a replay waiting for its turn, a catch-up with nothing to replay part way through
@@ -2249,12 +2253,51 @@ public final class BlockingHandover<T, K> {
      * The target key lets callers of the same feed share a queue even when they use different entry points.
      */
     public boolean deferForeignActivation(Object target, Runnable activation) {
-        Callback callback = activeCallback.get();
-        if (callback == null || (callback.owner == this && callback.foreignDepth == 0 && callback.lockedDepth == 0)) {
+        Callback callback = deferringCallback();
+        if (callback == null) {
             return false;
         }
-        callback.enqueue(target, activation);
+        callback.enqueue(target, activation, false);
         return true;
+    }
+
+    /**
+     * Like {@link #deferForeignActivation(Object, Runnable)}, for a go-live whose source is already caught up and keeps
+     * the default callbacks. With nothing queued for the target and no replay, drain or buffered payload here, it goes
+     * live on the calling thread, since that waits for nothing and runs no callback. A go-live queued right behind
+     * another one for the same target is dropped, since the one ahead of it goes live just the same.
+     */
+    public boolean deferForeignGoLive(Object target, Runnable goLive) {
+        Callback callback = deferringCallback();
+        if (callback == null) {
+            return false;
+        }
+        if (!callback.hasQueued(target) && !hasDispatched(target) && goLiveAtOnce()) {
+            return true;
+        }
+        callback.enqueue(target, goLive, true);
+        return true;
+    }
+
+    private @Nullable Callback deferringCallback() {
+        Callback callback = activeCallback.get();
+        if (callback == null || (callback.owner == this && callback.foreignDepth == 0 && callback.lockedDepth == 0)) {
+            return null;
+        }
+        return callback;
+    }
+
+    // What a drain of an empty buffer does for a source with the default callbacks, in one lock section.
+    private boolean goLiveAtOnce() {
+        synchronized (lock) {
+            if (replayTurnHeld || replayRunning || draining || !buffer.isEmpty() || bufferOverflow != null) {
+                return false;
+            }
+            stopped = false;
+            live = true;
+            lock.notifyAll();
+            return true;
+        }
     }
 
     /**
@@ -2266,7 +2309,7 @@ public final class BlockingHandover<T, K> {
         if (callback == null) {
             return false;
         }
-        callback.enqueue(target, activation);
+        callback.enqueue(target, activation, false);
         return true;
     }
 
@@ -2313,17 +2356,30 @@ public final class BlockingHandover<T, K> {
         private final BlockingHandover<?, ?> owner;
         private int foreignDepth;
         private int lockedDepth;
-        private @Nullable Map<Object, List<Runnable>> requests;
+        private @Nullable Map<Object, Deque<Activation>> requests;
 
         private Callback(BlockingHandover<?, ?> owner) {
             this.owner = owner;
         }
 
-        private void enqueue(Object target, Runnable activation) {
+        private boolean hasQueued(Object target) {
+            return requests != null && requests.containsKey(target);
+        }
+
+        private void enqueue(Object target, Runnable activation, boolean goLive) {
             if (requests == null) {
                 requests = new IdentityHashMap<>();
             }
-            requests.computeIfAbsent(target, ignored -> new ArrayList<>()).add(activation);
+            Deque<Activation> queued = requests.get(target);
+            if (goLive && queued != null && isGoLive(queued.peekLast())) {
+                return;
+            }
+            if ((queued == null ? 0 : queued.size()) + dispatchedCount(target) >= MAX_QUEUED_ACTIVATIONS) {
+                throw new IllegalStateException("A feed already has " + MAX_QUEUED_ACTIVATIONS + " catch-up or go-live "
+                        + "requests queued from blocking callbacks. Make the call outside the callback, or wait for the "
+                        + "queued requests to run.");
+            }
+            requests.computeIfAbsent(target, ignored -> new ArrayDeque<>()).addLast(new Activation(activation, goLive));
         }
 
         private void dispatch() {
@@ -2334,11 +2390,35 @@ public final class BlockingHandover<T, K> {
         }
     }
 
-    private static void dispatchActivations(Object target, List<Runnable> activations) {
+    // A request that is already running is not in the queue, so a go-live behind it is kept.
+    private record Activation(Runnable run, boolean goLive) {
+    }
+
+    private static boolean isGoLive(@Nullable Activation activation) {
+        return activation != null && activation.goLive();
+    }
+
+    private static boolean hasDispatched(Object target) {
+        synchronized (dispatchedActivations) {
+            return dispatchedActivations.containsKey(target);
+        }
+    }
+
+    private static int dispatchedCount(Object target) {
+        synchronized (dispatchedActivations) {
+            Deque<Activation> pending = dispatchedActivations.get(target);
+            return pending == null ? 0 : pending.size();
+        }
+    }
+
+    private static void dispatchActivations(Object target, Deque<Activation> activations) {
         Throwable startFailure;
         synchronized (dispatchedActivations) {
-            Queue<Runnable> pending = dispatchedActivations.get(target);
+            Deque<Activation> pending = dispatchedActivations.get(target);
             if (pending != null) {
+                if (isGoLive(pending.peekLast()) && isGoLive(activations.peekFirst())) {
+                    activations.removeFirst();
+                }
                 pending.addAll(activations);
                 return;
             }
@@ -2357,9 +2437,9 @@ public final class BlockingHandover<T, K> {
 
     private static void runActivations(Object target) {
         while (true) {
-            Runnable activation;
+            Activation activation;
             synchronized (dispatchedActivations) {
-                Queue<Runnable> pending = Objects.requireNonNull(dispatchedActivations.get(target));
+                Deque<Activation> pending = Objects.requireNonNull(dispatchedActivations.get(target));
                 activation = pending.poll();
                 if (activation == null) {
                     dispatchedActivations.remove(target);
@@ -2367,7 +2447,7 @@ public final class BlockingHandover<T, K> {
                 }
             }
             try {
-                activation.run();
+                activation.run().run();
             } catch (Throwable failure) {
                 log.error("An activation requested from a blocking catch-up callback failed.", failure);
             } finally {
