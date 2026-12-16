@@ -5835,8 +5835,12 @@ This changes the following for a subscription that reads the store:
 
 | What | 0.34.0 | 0.35.0 |
 |---|---|---|
-| When the handler runs | On the writing thread, before the write returns | On a thread of its own, after the write returns |
-| A handler that throws | The write throws, and the event is never handled | The write returns, and the event is handled again after 100 ms, doubling up to 10 seconds, while the events after it wait |
+| When the handler runs | On the writing thread, before the write returns | On a thread of its own, and the write doesn't wait for it, so it can run before or after the write returns |
+| A handler that throws after the catch-up | The write throws, and the event is never handled | The write returns, and the event is handled again 100 ms later at the earliest, doubling up to 10 seconds, while the events after it wait. The subscription looks for work every 500 ms, so a retry can come up to 500 ms after its delay |
+| A handler that throws during the catch-up | The catch-up fails, and the subscription handles nothing more until it's cancelled and subscribed again | The same |
+| Two events with the same id and source in two streams | The second can be taken for a repeat of the first and not handled | The handler gets both |
+| `stop`, `pauseSubscription` or `cancelSubscription` while the handler runs | Returns at once | Waits for the handler to return, unless the handler made the call |
+| `shutdown` while the handler runs | Returns at once | Waits for the handler to return, for up to 5 seconds |
 | `deleteAll`, `deleteEventStream`, `deleteEvent`, `delete` and `updateEvent` on the store | Change the store | Throw `IllegalStateException` before they change anything |
 | `accept` or `acceptOrDefer` on the push feed | Routes the event | Throws `IllegalStateException` |
 | A catch-up-complete marker for the subscription id | Skips the replay | The replay reads the whole history |
@@ -5850,6 +5854,7 @@ What to do:
 2. Cancel the subscription, or shut the model down, before you call one of the five store operations above.
 3. Feed events to such a push feed only through the store. To feed the push feed yourself as well, build the model on a reader that isn't that store.
 4. Make a handler that can throw after it has changed something safe to run twice for the same event.
+5. Don't call `stop`, `pauseSubscription` or `cancelSubscription` while you hold a lock the handler waits for, since the call now waits for the handler.
 
 `InMemorySubscriptionModel`, and a subscription made directly on a `PushSubscriptionModel`, still handle only the events written while they run. See [#1599](https://github.com/johanhaleby/occurrent/issues/1599).
 

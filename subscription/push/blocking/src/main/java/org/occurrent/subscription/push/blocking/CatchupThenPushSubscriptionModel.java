@@ -162,11 +162,19 @@ import java.util.stream.Stream;
  *   <li>It keeps the position of the last event it handled, reads the events after it in position order, and moves
  *       past an event only once its handler has returned. An event written while the subscription is stopped or
  *       paused is handled once {@link #start(boolean) start(true)} or {@link #resumeSubscription(String)} lets it
- *       run again.</li>
- *   <li>A write to the store returns before the handler runs, and the handler runs on a thread of its own. Wait for
- *       the handler's effect rather than expect it once the write returns.</li>
- *   <li>A handler that throws gets the same event again after 100 ms, then after twice as long each time up to 10
- *       seconds, and the events after it wait. Each failure is logged. Other subscriptions keep running.</li>
+ *       run again. Two events with the same id and source in two streams are two events, and the handler gets
+ *       both.</li>
+ *   <li>The handler runs on a thread of its own, and a write to the store doesn't wait for it. The handler can run
+ *       before or after the write returns, so wait for its effect rather than expect it once the write returns.</li>
+ *   <li>A handler that throws after the catch-up gets the same event again 100 ms later at the earliest, then twice
+ *       as long each time up to 10 seconds, and the events after it wait. The subscription looks for work on every
+ *       commit, start and resume and every 500 ms, so a retry can come up to 500 ms after its delay. Each failure
+ *       is logged. A handler that throws during the catch-up fails the catch-up instead, and nothing is retried. The
+ *       subscription handles nothing more until you cancel it and subscribe again.</li>
+ *   <li>{@link #stop()}, {@link #pauseSubscription(String)} and {@link #cancelSubscription(String)} wait for a
+ *       handler call that is already running before they return, unless that handler made the call itself.
+ *       {@link #shutdown()} waits for it for up to 5 seconds. A subscribe after {@link #shutdown()} throws an
+ *       {@link IllegalStateException}.</li>
  *   <li>The replay of a subscription always reads its whole history. A catch-up-complete marker doesn't skip it,
  *       since the marker doesn't say how far the subscription read.</li>
  *   <li>While the subscription is registered, the store throws an {@link IllegalStateException} from
@@ -255,7 +263,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // the one component that actually owns the buffer rather than track readiness separately. Populated once, in
     // subscribe(), and kept for the id's whole lifetime (a stop-then-relaunch reuses the same handover), removed only
     // by cancelSubscription and shutdown.
-    private final ConcurrentMap<String, BlockingHandover<CloudEvent, CloudEventKey>> handoversBySubscriptionId = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, BlockingHandover<CloudEvent, Object>> handoversBySubscriptionId = new ConcurrentHashMap<>();
     // One lock per registered subscription id, so the marker write and the lifecycle calls that move the id are
     // one step against each other without the model monitor being held across a checkpoint store call.
     // Entries are created only by a registration and outlive the subscription, which is the same trade ADR 131
@@ -364,7 +372,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // Fail fast on a filter that cannot be replayed, before registering anything on the live feed.
         Filter replayFilter = ReplayFilters.replayFilterFor(filter);
 
-        BlockingHandover<CloudEvent, CloudEventKey> handover = BlockingHandover.create(action, CloudEventKey::of, options, "subscription", subscriptionId);
+        // A paired subscription takes every event from the store, which can hold two events with the same id and
+        // source in two streams, so it tells events apart by the position the store gave them
+        BlockingHandover<CloudEvent, Object> handover = pairedStore == null
+                ? BlockingHandover.<CloudEvent, Object>create(action, CloudEventKey::of, options, "subscription", subscriptionId)
+                : BlockingHandover.<CloudEvent, Object>create(action, StoredPosition::of, options, "subscription", subscriptionId);
         // Register on the live feed first, so any event that commits during the replay is captured (buffered) and not
         // lost in the gap between the replay head and going live. Registers a delivery-reporting action rather than
         // a plain Consumer, so PushSubscriptionModel.accept(..) (the write path, bufferIfNotLive true) buffers during
@@ -418,6 +430,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // The replay thread this starts needs the monitor only at its own boundaries, and nothing here waits for
         // it, so starting it under the monitor cannot deadlock.
         synchronized (this) {
+            if (pairedReader != null && shuttingDown) {
+                // A reader installed now would outlive the shutdown that has already closed the others, and keep the
+                // store refusing deletes for good
+                pairedReader.close();
+                throw new IllegalStateException("The catch-up subscription '" + subscriptionId + "' was refused because this "
+                        + CatchupThenPushSubscriptionModel.class.getSimpleName() + " is shut down.");
+            }
             try {
                 liveFeed.subscribeCatchupThenPush(subscriptionId, filter, StartAt.subscriptionModelDefault(), routingAction, holdPaused);
             } catch (RuntimeException | Error e) {
@@ -466,7 +485,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      */
     public boolean isReadyForLiveDelivery(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        BlockingHandover<CloudEvent, CloudEventKey> handover = handoversBySubscriptionId.get(subscriptionId);
+        BlockingHandover<CloudEvent, Object> handover = handoversBySubscriptionId.get(subscriptionId);
         return handover != null && handover.isReadyForLiveDelivery();
     }
 
@@ -483,7 +502,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Starts one replay for subscriptionId and returns its handle. Called by subscribe, and again by start(true) or
     // resumeSubscription for a replay that a stop interrupted or that was given up after failing on an interrupt.
-    private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,
+    private Future<Boolean> launchReplay(String subscriptionId, BlockingHandover<CloudEvent, Object> handover, Filter replayFilter,
                                           @Nullable PairedReader pairedReader, AtomicReference<Supplier<Future<Boolean>>> ownLaunch) {
         // The task needs to name itself to forget(), so the entry it removes is its own rather than whatever holds
         // the id by then. Without that, a cancel followed by a re-subscribe of the same id lets this replay keep
@@ -720,7 +739,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // a shutdown() is never held up by it. False once one of them has taken the replay from this attempt, or once the
     // handover refuses for good, which happens when accept(..) fills its live buffer meanwhile. Either is noticed
     // within LiveFeedFence.CHECK_INTERVAL_MILLIS.
-    private boolean awaitLiveFeedReady(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover,
+    private boolean awaitLiveFeedReady(String subscriptionId, BlockingHandover<CloudEvent, Object> handover,
                                        @Nullable Future<Boolean> replay) throws InterruptedException {
         return liveFeed.liveFeedFence().awaitPass(
                 () -> shouldKeepReplaying(subscriptionId, replay) && !handover.refusesPermanently(), LiveFeedFence.WARNING_INTERVAL,
@@ -977,9 +996,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * events written while it was stopped once it runs again.
      */
     @Override
-    public synchronized void stop() {
-        stopped = true;
-        liveFeed.stop();
+    public void stop() {
+        synchronized (this) {
+            stopped = true;
+            liveFeed.stop();
+        }
+        // Outside the monitor, so a handler that calls back into this model while it runs doesn't wait for this call
+        awaitAdmittedPairedFolds();
+    }
+
+    // Waits for every paired fold admitted before the caller changed the state the next fold is admitted against
+    private void awaitAdmittedPairedFolds() {
+        pairedReaders.values().forEach(pairedReader -> pairedReader.awaitAdmittedFold(null));
     }
 
     /**
@@ -1056,14 +1084,22 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * history keeps being handled. A recorded pause is applied at the handover.
      */
     @Override
-    public synchronized void pauseSubscription(String subscriptionId) {
+    public void pauseSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        if (replayingSubscriptions.containsKey(subscriptionId)) {
-            // The live feed would accept the pause, but the replay does not go through it, so pausing there now would
-            // report the subscription paused while its history keeps folding. Record it and apply it at the handover.
-            pauseRequestedDuringReplay.put(subscriptionId, true);
-        } else {
+        PairedReader pairedReader;
+        synchronized (this) {
+            if (replayingSubscriptions.containsKey(subscriptionId)) {
+                // The live feed would accept the pause, but the replay does not go through it, so pausing there now would
+                // report the subscription paused while its history keeps folding. Record it and apply it at the handover.
+                pauseRequestedDuringReplay.put(subscriptionId, true);
+                return;
+            }
             liveFeed.pauseSubscription(subscriptionId);
+            pairedReader = pairedReaders.get(subscriptionId);
+        }
+        // Outside the monitor, as in stop()
+        if (pairedReader != null) {
+            pairedReader.awaitAdmittedFold(null);
         }
     }
 
@@ -1101,8 +1137,20 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     }
 
     @Override
-    public synchronized void cancelSubscription(String subscriptionId) {
+    public void cancelSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        AtomicReference<@Nullable PairedReader> closedReader = new AtomicReference<>();
+        synchronized (this) {
+            cancelUnderMonitor(subscriptionId, closedReader);
+        }
+        // Outside the monitor, as in stop()
+        PairedReader pairedReader = closedReader.get();
+        if (pairedReader != null) {
+            pairedReader.awaitAdmittedFold(null);
+        }
+    }
+
+    private void cancelUnderMonitor(String subscriptionId, AtomicReference<@Nullable PairedReader> closedReader) {
         // On this id's marker lock as well as the monitor, so a cancel arriving while that id's marker write is
         // running waits for the write rather than taking the id from under it. Monitor first and the lock second,
         // the one order every caller uses.
@@ -1126,6 +1174,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             PairedReader pairedReader = pairedReaders.remove(subscriptionId);
             if (pairedReader != null) {
                 pairedReader.close();
+                closedReader.set(pairedReader);
             }
             liveFeed.cancelSubscription(subscriptionId);
         });
@@ -1138,10 +1187,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * one folding into a store that is closing with it, surfacing as an error from a thread nobody owns. A replay
      * notices the shutdown at its next event, so the wait is normally brief. It gives up after five seconds anyway,
      * because the fold is application code and may never return.
+     * <p>
+     * In paired mode, described on this class, it also waits for a handler call that is already running, within the
+     * same five seconds, and releases the store for deletes and updates before it returns.
      */
     @Override
     public void shutdown() {
-        shuttingDown = true;
+        // Under the monitor subscribe installs a paired reader under, so every reader is either installed by now, and
+        // closed below, or refused by its subscribe
+        synchronized (this) {
+            shuttingDown = true;
+        }
+        long deadline = System.nanoTime() + SHUTDOWN_REPLAY_TIMEOUT.toNanos();
         awaitReplays(SHUTDOWN_REPLAY_TIMEOUT);
         replayingSubscriptions.clear();
         catchupListeners.clear();
@@ -1149,8 +1206,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // Unlike stop(), a shutdown keeps nothing to launch again: it drops the registrations too.
         interruptibleReplays.clear();
         handoversBySubscriptionId.clear();
-        pairedReaders.values().forEach(PairedReader::close);
+        List<PairedReader> closedReaders = List.copyOf(pairedReaders.values());
+        closedReaders.forEach(PairedReader::close);
         pairedReaders.clear();
+        // Within the same five seconds as the replays, for the same reason
+        closedReaders.forEach(pairedReader -> pairedReader.awaitAdmittedFold(Duration.ofNanos(Math.max(0, deadline - System.nanoTime()))));
         // markerLocks is deliberately not cleared. A replay that outlived the wait above may still hold one, and
         // dropping the map would not release it, it would only hand the next caller for that id a different lock
         // and lose the exclusion the write is relying on.
@@ -1206,7 +1266,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         private static final Duration MAX_RETRY_DELAY = Duration.ofSeconds(10);
 
         private final String subscriptionId;
-        private final BlockingHandover<CloudEvent, CloudEventKey> handover;
+        private final BlockingHandover<CloudEvent, Object> handover;
         private final Filter filter;
         private final Runnable releaseClaim;
         private final AtomicBoolean requested = new AtomicBoolean();
@@ -1219,8 +1279,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         private int failuresInARow;
         private long retryAtNanos;
         private volatile boolean closed;
+        // The thread inside the handover now, and how many folds have been let in and have returned. Guarded by this
+        private @Nullable Thread folding;
+        private long foldsAdmitted;
+        private long foldsFinished;
 
-        PairedReader(String subscriptionId, BlockingHandover<CloudEvent, CloudEventKey> handover, Filter filter, Runnable releaseClaim) {
+        PairedReader(String subscriptionId, BlockingHandover<CloudEvent, Object> handover, Filter filter, Runnable releaseClaim) {
             this.subscriptionId = subscriptionId;
             this.handover = handover;
             this.filter = filter;
@@ -1274,7 +1338,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     events = read.toList();
                 }
                 for (CloudEvent event : events) {
-                    if (!mayFold() || !fold(event)) {
+                    if (!fold(event)) {
                         return;
                     }
                     advanceTo(readablePosition(event));
@@ -1283,8 +1347,29 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             }
         }
 
-        // False leaves the event at the cursor, for a later wake to fold
+        // False leaves the event at the cursor, for a later wake to fold. Admitted under this reader's monitor, where a
+        // stop, a pause, a cancel or a shutdown waits for the fold it admitted, so a fold that passes the check
+        // finishes before that call returns, and none passes it afterwards
         private boolean fold(CloudEvent event) {
+            synchronized (this) {
+                if (!mayFold()) {
+                    return false;
+                }
+                folding = Thread.currentThread();
+                foldsAdmitted++;
+            }
+            try {
+                return foldAdmitted(event);
+            } finally {
+                synchronized (this) {
+                    folding = null;
+                    foldsFinished++;
+                    notifyAll();
+                }
+            }
+        }
+
+        private boolean foldAdmitted(CloudEvent event) {
             try {
                 // Live by the time this runs, so the handover folds the event on this thread, or answers false when
                 // it is stopped or the same event is being folded elsewhere
@@ -1328,8 +1413,41 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     && liveFeed.isRunning(subscriptionId) && handover.isReadyForLiveDelivery();
         }
 
+        // Waits until the fold admitted before this call, if any, has returned. A fold admitted afterwards is not
+        // waited for, so a start or a resume in between can't hold this back. Returns at once on the folding thread,
+        // a handler stopping its own subscription say, since that fold would wait for itself. Null waits as long as it
+        // takes
+        void awaitAdmittedFold(@Nullable Duration timeout) {
+            long deadline = timeout == null ? 0 : System.nanoTime() + timeout.toNanos();
+            synchronized (this) {
+                if (folding == Thread.currentThread()) {
+                    return;
+                }
+                long admittedSoFar = foldsAdmitted;
+                while (foldsFinished < admittedSoFar) {
+                    long remaining = timeout == null ? 0 : deadline - System.nanoTime();
+                    if (timeout != null && remaining <= 0) {
+                        return;
+                    }
+                    try {
+                        if (timeout == null) {
+                            wait();
+                        } else {
+                            TimeUnit.NANOSECONDS.timedWait(this, remaining);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Releases the claim at once, and leaves waiting for a fold already admitted to awaitAdmittedFold
         void close() {
-            closed = true;
+            synchronized (this) {
+                closed = true;
+            }
             releaseClaim.run();
             liveFeed.detachPairedReader(wake);
         }
@@ -1375,6 +1493,15 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         private static @Nullable CloudEventKey of(CloudEvent event) {
             String id = event.getId();
             return id == null ? null : new CloudEventKey(id, event.getSource());
+        }
+    }
+
+    // A paired store gives each event it holds a position of its own, while its id and source are unique only within
+    // a stream. Null for an event with no position, which the handover refuses.
+    private record StoredPosition(long position) {
+        private static @Nullable StoredPosition of(CloudEvent event) {
+            long position = readablePosition(event);
+            return position <= 0 ? null : new StoredPosition(position);
         }
     }
 }
