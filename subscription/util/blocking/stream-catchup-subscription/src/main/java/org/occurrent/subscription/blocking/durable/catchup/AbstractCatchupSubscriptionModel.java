@@ -3509,7 +3509,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } else if (parkedReplays.containsKey(subscriptionId)) {
                 // Refused here, since the live delegate doesn't have the subscription yet when a subscribe started the
                 // replay, and would throw UnknownSubscriptionException
-                throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+                throw alreadyPausedByAPendingPause(subscriptionId);
             } else if (runningCatchupSubscriptions.containsKey(subscriptionId)) {
                 if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
                     throw alreadyPausedByAPendingPause(subscriptionId);

@@ -378,15 +378,16 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThat(liveModel.pauseCalls.get()).as("the pauses the live delegate got after the first pause").isEqualTo(pausesTheLiveDelegateGot);
 
         // And once storage recovers, the takeover stores where it replays from, and neither replays nor goes live while the first pause holds
-        int savesBeforeRecovery = storage.savedAtTheOriginOfTheReplay().size();
         storage.failsTheSaveAtTheOriginOfTheReplay = false;
-        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from, once storage recovered").hasSizeGreaterThan(savesBeforeRecovery));
+        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.persistedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from that storage kept, once storage recovered").isNotEmpty());
         assertThat(waitUpTo(2000, () -> received.size() > history.size())).as("whether the paused subscription replayed the lost history, got " + received.size() + " events").isFalse();
         assertThat(received).as("the events the paused subscription got").containsExactlyElementsOf(history);
         assertThat(liveModel.openedAt).as("the live starts the live model opened for the paused subscription").isEmpty();
 
         // And the first pause is kept
         assertThat(catchup.isPaused(ID)).as("whether the subscription is still paused").isTrue();
+        assertThat(storage.read(ID)).as("the position storage holds for the paused subscription").isNotNull()
+                .satisfies(kept -> assertThat(kept.asString()).as("the position storage holds, which is the one the takeover replays from").startsWith("position:0;"));
     }
 
     /**
@@ -404,6 +405,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         catchup.pauseSubscription(ID);
         await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").isNotEmpty());
         catchup.stop();
+        String writtenWhilePending = write();
         CountDownLatch readEntered = new CountDownLatch(1);
         CountDownLatch releaseTheRead = new CountDownLatch(1);
         AtomicBoolean holdsTheNextRead = new AtomicBoolean(true);
@@ -424,6 +426,14 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
             // Then the second pause is refused, and the resume is still owed
             assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
             assertThat(theResumeOwedFor(ID)).as("whether the start still owes the subscription the resume after the refused pause").isTrue();
+
+            // And once storage recovers and the read answers, the start returns, the owed resume ran, and the takeover replayed once
+            storage.failsTheSaveAtTheOriginOfTheReplay = false;
+            releaseTheRead.countDown();
+            assertThat(outerStartReturned.await(30, TimeUnit.SECONDS)).as("whether the start returned once the read answered").isTrue();
+            assertThat(outerStartThrew.get()).as("what the start threw").isNull();
+            assertThat(catchup.isRunning(ID)).as("whether the subscription runs once the start ran the resume it owed").isTrue();
+            assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
         } finally {
             releaseTheRead.countDown();
         }
@@ -516,7 +526,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         letTheTakeoverThreadGo.countDown();
         assertThat(waitUpTo(2000, () -> received.size() > everyDelivery.size())).as("whether the subscription replayed again after the takeover").isFalse();
         assertThat(received).as("the events the subscription got").containsExactlyElementsOf(everyDelivery);
-        assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").hasSize(1);
+        assertThat(storage.persistedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from that storage kept").hasSize(1);
         assertThat(liveModel.openedAt).as("the live starts the live model opened").hasSize(1);
         assertThat(liveModel.restartedFromThePresent).as("restarts from the present").isEmpty();
     }
@@ -565,6 +575,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
     private static final class SavesRecordingStorage extends InMemoryCheckpointStorage {
         final List<Checkpoint> saves = new CopyOnWriteArrayList<>();
+        final List<Checkpoint> persisted = new CopyOnWriteArrayList<>();
         volatile boolean failsTheSaveAtTheOriginOfTheReplay;
         // Runs before every read, on the thread that reads
         volatile Runnable beforeEachRead = () -> {
@@ -582,13 +593,20 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
             if (failsTheSaveAtTheOriginOfTheReplay && checkpoint.asString().startsWith("position:0;")) {
                 throw new IllegalStateException("The save of the checkpoint failed");
             }
-            return super.save(subscriptionId, checkpoint, condition);
+            Checkpoint kept = super.save(subscriptionId, checkpoint, condition);
+            persisted.add(checkpoint);
+            return kept;
         }
 
         // The takeover stores the position it replays from, which no replay stores again, since each stores what it has
         // delivered, and the first event it delivers is position 1
         List<String> savedAtTheOriginOfTheReplay() {
             return saves.stream().map(Checkpoint::asString).filter(saved -> saved.startsWith("position:0;")).toList();
+        }
+
+        // The ones of those that storage kept, which a failing attempt that is recorded before it throws is not
+        List<String> persistedAtTheOriginOfTheReplay() {
+            return persisted.stream().map(Checkpoint::asString).filter(saved -> saved.startsWith("position:0;")).toList();
         }
     }
 }
