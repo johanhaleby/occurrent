@@ -59,6 +59,7 @@ import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.api.blocking.internal.CatchUpWanted;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
@@ -352,19 +353,40 @@ class ProjectionAnnotationRegistrar {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
-            DomainFeedCatchUp pending = polled;
-            if (pending.waitUntilStarted() && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady())) {
-                runTrackedOnThisThread(recordingProgress(pending.id(), () -> pending.feed().catchUpAll()),
-                        pending.feed()::stopCatchUp);
-            } else {
-                // startupMode = BACKGROUND, or a feed whose liveFeedReady() hasn't been called yet. The feed itself deliberately has no background overload, since a caller
-                // that wants the replay off its own thread can run catchUpAll() on a thread it owns. This is that
-                // caller: the registrar is what knows the startupMode, so it is what decides the threading.
-                runInBackground("occurrent-domain-feed-catchup", pending.id(),
-                        recordingProgress(pending.id(), retryingAfterInterruptedFailure(pending.id(), pending.feed(),
-                                pending.feed()::catchUpAll)), pending.feed()::stopCatchUp, true);
-            }
+            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
         }
+    }
+
+    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp) {
+        Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
+        if (deferDomainFeedActivation(feed, id, () -> runTrackedOnThisThread(backgroundReplay, feed::stopCatchUp))) {
+            return true;
+        }
+        if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
+            return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp);
+        }
+        return runInBackground("occurrent-domain-feed-catchup", id, backgroundReplay, feed::stopCatchUp, true);
+    }
+
+    private void goLive(DomainEventFeed<?> feed, String id) {
+        Runnable activation = () -> {
+            feed.goLive(id);
+            withPushCatchupStatus(status -> status.recordLive(id));
+        };
+        if (!deferDomainFeedActivation(feed, id, activation)) {
+            activation.run();
+        }
+    }
+
+    private boolean deferDomainFeedActivation(DomainEventFeed<?> feed, String id, Runnable activation) {
+        return BlockingHandover.deferActivation(feed, () -> {
+            try {
+                activation.run();
+            } catch (Throwable failure) {
+                log.error("The deferred activation of projection {} failed.", id, failure);
+                withPushCatchupStatus(status -> status.recordFailure(id, failure));
+            }
+        });
     }
 
     // Run catch-up work on a virtual thread this registrar owns, recording a failure where the application can see it.
@@ -912,10 +934,7 @@ class ProjectionAnnotationRegistrar {
                 feed.register(id, materializedView, eventFilter);
                 // Nothing to replay, so there is nothing to defer to catchUpCollectedFeeds(). Live once the startup
                 // scan is done, like every other asynchronous start.
-                startupSubscribes.run(() -> {
-                    feed.goLive(id);
-                    withPushCatchupStatus(status -> status.recordLive(id));
-                });
+                startupSubscribes.run(() -> goLive(feed, id));
             }
         } else {
             // register(...) alone puts the feed into buffering mode immediately, so deferring only the catch-up would
@@ -931,26 +950,14 @@ class ProjectionAnnotationRegistrar {
                 }
                 if (!catchesUp) {
                     feed.register(id, materializedView, eventFilter);
-                    feed.goLive(id);
-                    withPushCatchupStatus(status -> status.recordLive(id));
+                    goLive(feed, id);
                     return true;
                 }
                 // Checked again before the registration, see registeredForCatchUp
                 if (!registeredForCatchUp(feed, id, materializedView, eventFilter)) {
                     return false;
                 }
-                if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
-                    // Tracked the same way as catchUpCollectedFeeds, and this path is why it matters, since start(id) can
-                    // be called long after close() has returned.
-                    return runTrackedOnThisThread(recordingProgress(id, () -> feed.catchUp(id)), feed::stopCatchUp);
-                } else {
-                    // Same treatment as auto mode, or startAll() would block for a full replay on a projection that
-                    // asked for BACKGROUND, or for a liveFeedReady() call that may never come. Reported as started once the replay thread is running, which is what
-                    // BACKGROUND asks for, and not reported at all when close() refused that thread.
-                    return runInBackground("occurrent-domain-feed-catchup", id,
-                            recordingProgress(id, retryingAfterInterruptedFailure(id, feed, () -> feed.catchUp(id))),
-                            feed::stopCatchUp, true);
-                }
+                return startDomainFeedCatchUp(feed, id, waitUntilStarted, () -> feed.catchUp(id));
             });
         }
     }

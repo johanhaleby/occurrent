@@ -576,8 +576,8 @@ public final class DomainEventFeed<E> {
      * recorded, so the projection does not reject later events for it and a later call replays the history.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
-     * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
-     * an event a replay delivers again leads to.
+     * waiting for the replay. A call from another blocking catch-up's callback also queues the request.
+     * {@link CatchupProjectionFeed#catchUp()} describes when those requests run.
      * <p>
      * Named for when a feed could carry several projections. It carries one, so this and {@link #catchUp(String)} do
      * the same thing whenever the id matches.
@@ -587,7 +587,7 @@ public final class DomainEventFeed<E> {
      */
     public void catchUpAll() {
         Registered<E> registered = registeredProjection();
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
+        registered.catchupFeed().catchUp(this, () -> catchUpStillWanted(registered));
     }
 
     // False once the Spring Boot starter has withdrawn the registration it made, see CatchUpWanted
@@ -603,8 +603,8 @@ public final class DomainEventFeed<E> {
      * as {@link #catchUpAll()} does.
      * <p>
      * A call the projection makes while this feed is calling it returns once the catch-up has been asked for, without
-     * waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a call for
-     * an event a replay delivers again leads to.
+     * waiting for the replay. A call from another blocking catch-up's callback also queues the request.
+     * {@link CatchupProjectionFeed#catchUp()} describes when those requests run.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */
@@ -614,7 +614,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().catchUp(() -> catchUpStillWanted(registered));
+        registered.catchupFeed().catchUp(this, () -> catchUpStillWanted(registered));
     }
 
     /**
@@ -637,10 +637,8 @@ public final class DomainEventFeed<E> {
      * replay, since that replay cannot end before the call returns. During a replay, a call the view hands to another
      * thread waits for that replay, which cannot end while the view waits for the call.
      * <p>
-     * A call from inside the fold, view or handler of another blocking feed or catch-up subscription waits only when it
-     * comes while the replay runs. One that comes while this feed delivers the events it held returns without waiting,
-     * so {@link #acceptOrDeferCloudEvent(CloudEvent)} can still return {@link RoutingOutcome#DEFERRED} right after it.
-     * {@link CatchupProjectionFeed#goLive()} has the details.
+     * A call from another blocking catch-up's callback queues the request and can return before the feed goes
+     * live. {@link CatchupProjectionFeed#goLive()} describes when the request runs.
      *
      * @throws IllegalArgumentException if no projection with that id is registered on this feed
      */
@@ -650,7 +648,7 @@ public final class DomainEventFeed<E> {
         if (registered == null || !registered.catchupFeed().id().equals(id)) {
             throw new IllegalArgumentException("No projection with id '" + id + "' is registered on this feed.");
         }
-        registered.catchupFeed().goLive();
+        registered.catchupFeed().goLive(this);
     }
 
     /**

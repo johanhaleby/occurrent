@@ -21,6 +21,9 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.annotation.Catchup;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.annotation.StartupMode;
@@ -35,6 +38,8 @@ import org.occurrent.filter.Filter;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.dsl.projection.AppliedAppendStore;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus;
+import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
@@ -50,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The {@code DomainEventFeed} twin of {@code ProjectionPushStartupModeTest}: a domain-push catch-up also replays the
@@ -239,6 +245,44 @@ class DomainEventFeedProjectionPushStartupModeTest {
         assertThat(refreshFinished.await(10, TimeUnit.SECONDS)).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void a_manual_domain_feed_started_from_another_feed_only_reports_live_after_activation(boolean catchesUp) {
+        Class<?> configuration = catchesUp ? DefaultProjectionConfiguration.class : LiveOnlyProjectionConfiguration.class;
+        String id = catchesUp ? "domain-feed-push-default" : "domain-feed-push-live-only";
+        runnerWith(configuration)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withBean(PushCatchupStatusImpl.class, PushCatchupStatusImpl::new)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
+                .run(context -> {
+                    try {
+                        assertThat(context).hasNotFailed();
+                        PushCatchupStatus status = context.getBean(PushCatchupStatus.class);
+                        ManualStartPushSources sources = context.getBean(ManualStartPushSources.class);
+                        @SuppressWarnings("unchecked")
+                        CloudEventConverter<TestEvent> converter = context.getBean(CloudEventConverter.class);
+                        DomainEventFeed<TestEvent> caller = new DomainEventFeed<>(DomainFeedConfiguration.reader(), converter, TestEvent::id);
+                        caller.register("caller", event -> {
+                            assertThat(sources.startAll()).containsExactly(id);
+                            assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.Unknown.class);
+                            assertThat(REPLAY_REACHED[0].getCount()).isOne();
+                        }, Filter.all());
+                        caller.goLive("caller");
+                        caller.acceptAndWait(new TestEvent("start"));
+
+                        if (catchesUp) {
+                            assertThat(REPLAY_REACHED[0].await(5, TimeUnit.SECONDS)).isTrue();
+                            assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.CatchingUp.class);
+                            RELEASE_REPLAY[0].countDown();
+                        }
+                        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                                assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.Live.class));
+                    } finally {
+                        RELEASE_REPLAY[0].countDown();
+                    }
+                });
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties(OccurrentProperties.class)
     static class DomainFeedConfiguration {
@@ -275,7 +319,13 @@ class DomainEventFeedProjectionPushStartupModeTest {
         // without waiting for it.
         @Bean
         DomainEventFeed<TestEvent> domainEventFeed(CloudEventConverter<TestEvent> converter) {
-            PositionOrderedReader reader = new PositionOrderedReader() {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader(), converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        private static PositionOrderedReader reader() {
+            return new PositionOrderedReader() {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     return Stream.of(historyEvent()).peek(ignored -> {
@@ -301,9 +351,6 @@ class DomainEventFeedProjectionPushStartupModeTest {
                     return true;
                 }
             };
-            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
-            feed.liveFeedReady();
-            return feed;
         }
     }
 
@@ -348,6 +395,21 @@ class DomainEventFeedProjectionPushStartupModeTest {
 
     static class DefaultProjection {
         @Projection(id = "domain-feed-push-default", source = Source.PUSH)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return countProjection();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class LiveOnlyProjectionConfiguration {
+        @Bean
+        LiveOnlyProjection liveOnlyProjection() {
+            return new LiveOnlyProjection();
+        }
+    }
+
+    static class LiveOnlyProjection {
+        @Projection(id = "domain-feed-push-live-only", source = Source.PUSH, catchup = Catchup.NONE)
         org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
             return countProjection();
         }

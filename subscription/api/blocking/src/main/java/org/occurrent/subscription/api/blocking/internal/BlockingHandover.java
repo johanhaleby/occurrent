@@ -27,13 +27,16 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
@@ -318,6 +321,7 @@ public final class BlockingHandover<T, K> {
     // Every wait in a handover is for a thread inside some handover's code, so a thread outside all of them waiting
     // for a drain closes no cycle, and a thread inside one that waited could.
     private static final ThreadLocal<Integer> callsIntoAnyHandover = new ThreadLocal<>();
+    private static final ThreadLocal<Callback> activeCallback = new ThreadLocal<>();
     // How many catchUp(Source) calls are running, counted from the first thing each one does. An interrupted call
     // marks the handover stopped only when it is the only one, since every other state where another call owns this
     // handover (a replay running, a replay waiting for its turn, a catch-up with nothing to replay part way through
@@ -788,13 +792,9 @@ public final class BlockingHandover<T, K> {
      * {@link Source} callbacks returns {@code true} without waiting, because the replay cannot end before the call
      * returns.
      * <p>
-     * A catch-up with nothing to replay called from inside the own code of another blocking handover, such as a fold
-     * of another feed, waits only while a replay runs, until that replay's catch-up returns or throws, and throws its
-     * failure the same way. It doesn't wait for a drain or for a catch-up whose replay has ended, since that drain can
-     * be waiting for the code the call comes from. While a drain runs, it returns {@code true} at once and the drain
-     * goes live when it ends, so {@link #acceptIfLive(Object)} can still return {@code false} right after it, and a
-     * failure of that catch-up is not thrown to it. After the drain of a replay and before that catch-up returns, it
-     * delivers the buffer itself and returns {@code true}, while that catch-up can still fail writing its marker.
+     * A call from another handover's callback returns {@code true} as soon as the request is queued.
+     * The marker lookup and activation run on a virtual thread after the outermost callback on the calling thread
+     * returns. Requests to this handover from that callback run in order. The worker logs any failure.
      * <p>
      * A replay also waits for a catch-up that is already replaying, until that catch-up returns or throws, so two
      * replays never fold into the view at once and each drain and marker belongs to the replay before it. Once that
@@ -901,12 +901,16 @@ public final class BlockingHandover<T, K> {
      * wait from a stop. The thread's interrupt flag can't tell them apart, since a fold this handover runs before the
      * call returns can clear the flag or set it.
      *
-     * @return {@link CatchUpOutcome#CAUGHT_UP} where {@link #catchUp(Source)} returns {@code true},
+     * @return {@link CatchUpOutcome#CAUGHT_UP} where {@link #catchUp(Source)} returns {@code true}, including when
+     * an activation was queued from a callback,
      * {@link CatchUpOutcome#INTERRUPTED} when the calling thread was interrupted while it waited for the deliveries or
      * for a replay already running, and {@link CatchUpOutcome#STOPPED} for every other {@code false}.
      */
     public CatchUpOutcome catchUpReportingOutcome(Source<T> source) {
         Objects.requireNonNull(source, "source cannot be null");
+        if (deferForeignActivation(this, () -> catchUpReportingOutcome(source))) {
+            return CatchUpOutcome.CAUGHT_UP;
+        }
         CatchUpOutcome outcome;
         try {
             outcome = catchUpNow(source, null);
@@ -946,8 +950,7 @@ public final class BlockingHandover<T, K> {
      */
     public enum CatchUpOutcome {
         /**
-         * The catch-up finished and the handover is live, or, for a call from code this handover is running, the
-         * catch-up was asked for.
+         * The catch-up finished and the handover is live, or a call from a callback queued the catch-up.
          */
         CAUGHT_UP,
         /**
@@ -973,7 +976,7 @@ public final class BlockingHandover<T, K> {
             // An ended replay's source stays in the field
             running = replayTurnHeld ? source : null;
         }
-        return running != null && running.keepReplaying();
+        return running != null && callUser(running::keepReplaying);
     }
 
     // The asked request is the one this call runs, when this handover's own code asked for it.
@@ -998,7 +1001,7 @@ public final class BlockingHandover<T, K> {
         try {
             enterOwnCall();
             enteredOwnCall = true;
-            if (source.isAlreadyCaughtUp()) {
+            if (callUser(source::isAlreadyCaughtUp)) {
                 Throwable failedWhileWaiting = null;
                 synchronized (lock) {
                     // Not from inside the running replay's or drain's own folds or callbacks, which cannot end while
@@ -1169,7 +1172,7 @@ public final class BlockingHandover<T, K> {
             }
             // Read again under the turn, since the catch-up that held the turn while this call waited can have written
             // the marker
-            if (source.isAlreadyCaughtUp()) {
+            if (callUser(source::isAlreadyCaughtUp)) {
                 synchronized (lock) {
                     // Drains the way a catch-up with nothing to replay does, holding the turn until it returns.
                     replayRunning = false;
@@ -1183,22 +1186,23 @@ public final class BlockingHandover<T, K> {
                 replayedIds.clear();
                 this.source = source;
             }
-            source.replayStarted();
+            runUser(source::replayStarted);
             replayOpen = true;
-            try (Stream<T> history = source.replay()) {
-                Iterator<T> replaying = history.iterator();
-                while (replaying.hasNext()) {
+            Stream<T> history = callUser(source::replay);
+            try (ReplayClose close = () -> runUser(history::close)) {
+                Iterator<T> replaying = callUser(history::iterator);
+                while (callUser(replaying::hasNext)) {
                     // Checked before the fold rather than after, so a stop takes effect on the payload it arrived for
                     // rather than one later.
-                    if (!source.keepReplaying()) {
+                    if (!callUser(source::keepReplaying)) {
                         stoppedMidReplay = true;
                         break;
                     }
-                    T replayed = replaying.next();
+                    T replayed = callUser(replaying::next);
                     // Outside the monitor on purpose: only the cache write needs it, neither the caller's fold nor its
                     // key function.
                     K key = dedupKey(replayed);
-                    deliver.accept(replayed);
+                    runUser(() -> deliver.accept(replayed));
                     synchronized (lock) {
                         replayedIds.add(key);
                         throwIfBufferOverflowedUnderLock();
@@ -1211,7 +1215,7 @@ public final class BlockingHandover<T, K> {
             // history the id's current owner never folded. Reusing keepReplaying() for this, rather than reading
             // it as "only asked before a fold", is deliberate: whatever it means to no longer own the replay, it
             // means the exact same thing whether that is discovered before a fold or right after the last one.
-            if (!stoppedMidReplay && !source.keepReplaying()) {
+            if (!stoppedMidReplay && !callUser(source::keepReplaying)) {
                 stoppedMidReplay = true;
             }
             if (stoppedMidReplay) {
@@ -1240,7 +1244,7 @@ public final class BlockingHandover<T, K> {
             }
             // Ordered before the live buffer drain and before markCaughtUp(), so anything a replay-aware view
             // buffered is durable before either runs (ADR 110).
-            source.replayCompleted();
+            runUser(source::replayCompleted);
             replayOpen = false;
             synchronized (lock) {
                 replayRunning = false;
@@ -1250,7 +1254,7 @@ public final class BlockingHandover<T, K> {
                 // Stopped after the history was read. No marker, so the next catch-up replays the history again.
                 return CatchUpOutcome.STOPPED;
             }
-            source.markCaughtUp();
+            runUser(source::markCaughtUp);
             return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
             // Record the failure so a live payload fed after a failed catch-up fails fast instead of buffering until
@@ -1374,7 +1378,7 @@ public final class BlockingHandover<T, K> {
             this.source = null;
         }
         try {
-            source.replayAbandoned();
+            runUser(source::replayAbandoned);
         } catch (Throwable ignored) {
         }
     }
@@ -1445,7 +1449,7 @@ public final class BlockingHandover<T, K> {
     // a thread of their own, in the same record and order, and that thread runs them the way
     // runCatchUpsAskedByOwnCode(..) does. An ask another thread runs is left to it.
     private void handOffCatchUpsAskedByOwnCode() {
-        if (callDepth.get() != null) {
+        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
             return;
         }
         Thread runner = null;
@@ -1488,7 +1492,7 @@ public final class BlockingHandover<T, K> {
     // when throwFailure is set, since the code that asked was told true and a live payload's caller has its payload
     // applied.
     private void runCatchUpsAskedByOwnCode(boolean throwFailure) {
-        if (callDepth.get() != null) {
+        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
             return;
         }
         while (true) {
@@ -1649,7 +1653,7 @@ public final class BlockingHandover<T, K> {
         try {
             enterOwnCall();
             try {
-                replayedBy.alreadyDeliveredByReplay(payload);
+                runUser(() -> replayedBy.alreadyDeliveredByReplay(payload));
             } catch (PreDispatchRefusalException e) {
                 // The call was answered before the callback ran, so this refused a call the callback made
                 e.leftOwnCode = true;
@@ -1699,7 +1703,7 @@ public final class BlockingHandover<T, K> {
                 // Every drain with a source runs through here, including the one for a source that was already
                 // caught up and ran no replay at all, which is why the signal sits here rather than beside
                 // replayCompleted().
-                source.historyDone();
+                runUser(source::historyDone);
             }
             while (!deliverRound(drain)) {
                 // A payload fed from this handover's own code during the round waits in the buffer for the next one.
@@ -1807,7 +1811,7 @@ public final class BlockingHandover<T, K> {
             if (buffer.isEmpty()) {
                 // Asked under the lock, so no payload can buffer between this answer and going live.
                 Source<T> checked = drain.checked;
-                if (checked != null && !checked.keepReplaying() && stopsDrainUnderLock(drain)) {
+                if (checked != null && !callUser(checked::keepReplaying) && stopsDrainUnderLock(drain)) {
                     stopDrainUnderLock(drain, List.of());
                     return true;
                 }
@@ -1933,7 +1937,7 @@ public final class BlockingHandover<T, K> {
             // before this method stopped holding the lock for the delivery itself.
             for (; delivered < toDeliver.size(); delivered++) {
                 Source<T> checked = drain.checked;
-                if (checked != null && !checked.keepReplaying()) {
+                if (checked != null && !callUser(checked::keepReplaying)) {
                     synchronized (lock) {
                         if (stopsDrainUnderLock(drain)) {
                             // Released here rather than in the finally below, so a drain that starts after this stop
@@ -1972,7 +1976,7 @@ public final class BlockingHandover<T, K> {
     private void reportHeldAlreadyDeliveredByReplay(Source<T> replayedBy, Held<T> held) {
         Throwable failure = null;
         try {
-            replayedBy.alreadyDeliveredByReplay(held.payload);
+            runUser(() -> replayedBy.alreadyDeliveredByReplay(held.payload));
         } catch (Throwable e) {
             if (isInterruption()) {
                 throw e;
@@ -2043,7 +2047,7 @@ public final class BlockingHandover<T, K> {
 
     @SuppressWarnings("ConstantValue") // The function is declared non-null, but it is caller-supplied and unenforced.
     private K dedupKey(T payload) {
-        K key = dedupId.apply(payload);
+        K key = callUser(() -> dedupId.apply(payload));
         if (key == null) {
             throw new PreDispatchRefusalException(this, HandoverMessages.dedupKeyRequired());
         }
@@ -2059,7 +2063,7 @@ public final class BlockingHandover<T, K> {
         try {
             enterOwnCall();
             try {
-                deliver.accept(payload);
+                runUser(() -> deliver.accept(payload));
                 succeeded = true;
             } catch (PreDispatchRefusalException e) {
                 // The handler ran, so this refused a call the handler made, not the call that ran the handler
@@ -2165,6 +2169,117 @@ public final class BlockingHandover<T, K> {
         public void alreadyDeliveredByReplay(T payload) {
             latest.alreadyDeliveredByReplay(payload);
         }
+    }
+
+    /**
+     * Queue activation from a callback of another handover, or from a callback running under a handover monitor.
+     * The target key lets callers of the same feed share a queue even when they use different entry points.
+     */
+    public boolean deferForeignActivation(Object target, Runnable activation) {
+        Callback callback = activeCallback.get();
+        if (callback == null || (callback.owner == this && callback.foreignDepth == 0 && callback.lockedDepth == 0)) {
+            return false;
+        }
+        callback.enqueue(target, activation);
+        return true;
+    }
+
+    /**
+     * Queue an activation and its caller's completion work when invoked from a handover callback. Used by the
+     * Spring starter so it records the result after the activation runs. Returns false outside a callback.
+     */
+    public static boolean deferActivation(Object target, Runnable activation) {
+        Callback callback = activeCallback.get();
+        if (callback == null) {
+            return false;
+        }
+        callback.enqueue(target, activation);
+        return true;
+    }
+
+    private void runUser(Runnable action) {
+        callUser(() -> {
+            action.run();
+            return null;
+        });
+    }
+
+    private <R extends @Nullable Object> R callUser(Supplier<R> action) {
+        Callback callback = activeCallback.get();
+        boolean outermost = callback == null;
+        if (callback == null) {
+            callback = new Callback(this);
+            activeCallback.set(callback);
+        }
+        boolean foreign = callback.owner != this;
+        boolean locked = Thread.holdsLock(lock);
+        if (foreign) {
+            callback.foreignDepth++;
+        }
+        if (locked) {
+            callback.lockedDepth++;
+        }
+        try {
+            return action.get();
+        } finally {
+            if (outermost) {
+                activeCallback.remove();
+                callback.dispatch();
+            } else {
+                if (locked) {
+                    callback.lockedDepth--;
+                }
+                if (foreign) {
+                    callback.foreignDepth--;
+                }
+            }
+        }
+    }
+
+    private static final class Callback {
+        private final BlockingHandover<?, ?> owner;
+        private int foreignDepth;
+        private int lockedDepth;
+        private @Nullable Map<Object, List<Runnable>> requests;
+
+        private Callback(BlockingHandover<?, ?> owner) {
+            this.owner = owner;
+        }
+
+        private void enqueue(Object target, Runnable activation) {
+            if (requests == null) {
+                requests = new IdentityHashMap<>();
+            }
+            requests.computeIfAbsent(target, ignored -> new ArrayList<>()).add(activation);
+        }
+
+        private void dispatch() {
+            if (requests == null) {
+                return;
+            }
+            for (List<Runnable> activations : requests.values()) {
+                try {
+                    Thread.ofVirtual().name("occurrent-feed-activation").inheritInheritableThreadLocals(false)
+                            .start(() -> {
+                                for (Runnable activation : activations) {
+                                    try {
+                                        activation.run();
+                                    } catch (Throwable failure) {
+                                        log.error("An activation requested from a blocking catch-up callback failed.", failure);
+                                    }
+                                }
+                            });
+                } catch (Throwable failure) {
+                    log.error("Could not start activations requested from a blocking catch-up callback.", failure);
+                }
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface ReplayClose extends AutoCloseable {
+        @Override
+        void close();
     }
 
     private void enterOwnCall() {

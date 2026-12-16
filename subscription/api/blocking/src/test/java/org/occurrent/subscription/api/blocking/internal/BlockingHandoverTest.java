@@ -5206,6 +5206,9 @@ class BlockingHandoverTest {
         List<String> liveLog = new CopyOnWriteArrayList<>();
         CountDownLatch drainFolding = new CountDownLatch(1);
         CountDownLatch liveFolding = new CountDownLatch(1);
+        CountDownLatch liveReplayMarked = new CountDownLatch(1);
+        FakeSource liveHistory = source(List.of("H1"), false);
+        liveHistory.onMarkCaughtUp = liveReplayMarked::countDown;
         AtomicReference<BlockingHandover<String, String>> draining = new AtomicReference<>();
         AtomicReference<BlockingHandover<String, String>> live = new AtomicReference<>();
         AtomicReference<Boolean> answeredToLiveFold = new AtomicReference<>();
@@ -5214,7 +5217,7 @@ class BlockingHandoverTest {
             drainingLog.add(payload);
             drainFolding.countDown();
             awaitLatch(liveFolding);
-            answeredToDrainFold.set(live.get().catchUp(source(List.of("H1"), false)));
+            answeredToDrainFold.set(live.get().catchUp(liveHistory));
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN));
         live.set(BlockingHandover.create(payload -> {
             liveLog.add(payload);
@@ -5236,6 +5239,7 @@ class BlockingHandoverTest {
             assertThat(answeredToLiveFold.get()).as("what the catch-up from the live fold returned").isTrue();
             assertThat(answeredToDrainFold.get()).as("what the replay asked for from the drain's fold returned").isTrue();
             assertThat(draining.get().isReadyForLiveDelivery()).isTrue();
+            assertThat(liveReplayMarked.await(5, TimeUnit.SECONDS)).as("the requested live replay completed").isTrue();
             assertThat(live.get().isReadyForLiveDelivery()).isTrue();
             assertThat(drainingLog).containsExactly("X1");
             assertThat(liveLog).containsExactly("L1", "H1");
