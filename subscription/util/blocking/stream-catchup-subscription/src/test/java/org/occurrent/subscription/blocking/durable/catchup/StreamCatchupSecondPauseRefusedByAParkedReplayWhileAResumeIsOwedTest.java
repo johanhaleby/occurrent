@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -61,7 +62,7 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
     }
 
     @Test
-    void a_second_pause_of_x_refused_since_its_replay_is_parked_by_the_first_pause_leaves_the_resume_a_start_owes_x_owed() throws Exception {
+    void a_second_pause_of_x_refused_since_its_replay_is_parked_by_the_first_pause_leaves_the_resume_a_start_owes_x_owed_and_the_resume_runs_so_x_ends_running_without_a_lost_or_repeated_event() throws Exception {
         // Given x is paused, and a resume of it replays from its stored position, stopped while it delivers its first event, so its replay is parked half way
         fixture.model.subscribe(X, null, StartAt.dynamic(() -> fixture.xResumesFromTheBeginning.get() ? StartAtTime.beginningOfTime() : null), this::holdTheReplayInTheAction);
         fixture.model.pauseSubscription(X);
@@ -100,6 +101,19 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
         assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume after the refused pause").isTrue();
         assertThat(secondPauseThrew).as("what the second pause of x threw").isInstanceOf(SubscriptionNotRunningException.class);
         assertThat(start).as("the start while the read of x is held").isNotDone();
+
+        // And once the read answers, the start resumes x, as the serial order pause, refused pause, start(true) leaves it
+        fixture.storage.release.countDown();
+        start.get(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume after it returned").isFalse();
+        assertThat(fixture.model.hasParkedReplay(X)).as("whether x still has a parked replay").isFalse();
+        assertThat(fixture.model.isPaused(X)).as("whether x is paused").isFalse();
+        assertThat(fixture.model.isRunning(X)).as("whether x runs").isTrue();
+        // The two events after the stored position are delivered once each, so the resume replays nothing a replay delivered already
+        List<String> written = fixture.idsWritten;
+        assertThat(fixture.idsDeliveredToX).as("what x was delivered by the replays").containsExactly(written.get(1), written.get(2));
+        String writtenAfterTheResume = fixture.write();
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.idsDeliveredToX).as("what x was delivered live").containsExactly(written.get(1), written.get(2), writtenAfterTheResume));
     }
 
     // The turn of a start lists them after it relaunched the parked replays and before it publishes the resumes it owes
