@@ -26,10 +26,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/**
- * The feed is a mock, so the source's poll can be paused and parked through {@link DomainEventFeed#hasProjection()},
- * which it asks once on every poll.
- */
 class RabbitMqDomainEventSourceCallbackOrderTest extends AbstractRabbitMqSourceCallbackOrderContract {
 
     @Override
@@ -37,7 +33,7 @@ class RabbitMqDomainEventSourceCallbackOrderTest extends AbstractRabbitMqSourceC
         @SuppressWarnings("unchecked")
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
-        when(feed.hasProjection()).thenAnswer(invocation -> probe.poll());
+        when(feed.hasProjection()).thenReturn(true);
         when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(invocation -> {
             CloudEvent cloudEvent = invocation.getArgument(0);
             probe.handle(cloudEvent.getId());

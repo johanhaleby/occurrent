@@ -147,12 +147,11 @@ class RabbitMqDomainEventSourceConsumerRecoveryTest {
             }
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5))
                     .untilAsserted(() -> assertThat(consumerCount()).isOne());
-            String tagAfter = consumerTag(source);
-            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).as("consumers the client records").containsOnlyKeys(tagAfter);
+            // A record left behind would hold this source's callbacks and be registered again by a later recovery
+            assertThat(((AutorecoveringConnection) sourceConnection).getRecordedConsumers()).hasSize(1);
             if (topologyRecovery) {
-                assertThat(tagAfter).as("the consumer after the last recovery").isEqualTo(tagBefore);
-            } else {
-                assertThat(tagAfter).as("the consumer registered after the last recovery").isNotEqualTo(tagBefore);
+                // The client registers the consumer again under the tag it was recorded with
+                assertThat(consumerTag(source)).isEqualTo(tagBefore);
             }
         }
     }

@@ -27,9 +27,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * The domain-source twin of {@code RabbitMqCloudEventSourceDeliveryLimitTest}. A view failing more often than the
- * quorum queue's {@code x-delivery-limit} must not cost the message, because the source never hands it back to the
- * broker.
+ * A projection can retry a delivery locally beyond the quorum queue's delivery limit.
  */
 class RabbitMqDomainEventSourceDeliveryLimitTest extends RabbitMqDomainHeldHeadTestSupport {
 
@@ -37,21 +35,23 @@ class RabbitMqDomainEventSourceDeliveryLimitTest extends RabbitMqDomainHeldHeadT
     void a_view_failing_more_often_than_the_delivery_limit_still_applies_the_message_and_the_broker_never_redelivers_it() throws Exception {
         String queue = declareQueue(QueueType.QUORUM, Map.of("x-delivery-limit", 2));
         publish("d0");
+        publish("d1");
         AtomicInteger attempts = new AtomicInteger();
         List<String> applied = new CopyOnWriteArrayList<>();
         RecordingInboundMapper mapper = new RecordingInboundMapper();
 
         try (RabbitMqDomainEventSource<Placed> source = RabbitMqDomainEventSource.builder(connection(), liveFeed(event -> {
-            if (attempts.incrementAndGet() <= 6) {
+            if (event.id().equals("d0") && attempts.incrementAndGet() <= 6) {
                 throw new IllegalStateException("fails the first six attempts");
             }
             applied.add(event.id());
         }), queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
+                .prefetchCount(2)
                 .inboundMapper(mapper)
                 .build()) {
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d0"));
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d1", "d0"));
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(ready(queue)).isZero());
 
             assertThat(mapper.attemptsFor("d0")).as("six failures and the success").hasSize(7);

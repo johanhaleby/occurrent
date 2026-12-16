@@ -24,6 +24,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.subscription.RoutingOutcome.Disposition;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
@@ -54,9 +55,9 @@ class RabbitMqDomainEventSourceOutcomeRoutingTest {
     void an_outcome_a_caller_may_acknowledge_is_acknowledged_immediately(RoutingOutcome outcome) throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel).route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        Disposition disposition = sourceOver(channel).route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isTrue();
+        assertThat(disposition).isEqualTo(Disposition.ACKNOWLEDGE);
         verify(channel).basicAck(DELIVERY_TAG, false);
     }
 
@@ -76,17 +77,17 @@ class RabbitMqDomainEventSourceOutcomeRoutingTest {
     }
 
     /**
-     * Held unacknowledged at the head for the poll to try again rather than negatively acknowledged, so nothing goes
-     * back to the broker and the delivery keeps its place ahead of every later one.
+     * Held for the poll to release rather than negatively acknowledged on the spot, which is what paces a
+     * redelivery to one per poll interval instead of as fast as the broker can round-trip it.
      */
     @ParameterizedTest
     @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "UNAVAILABLE"})
     void a_held_outcome_is_neither_acknowledged_nor_negatively_acknowledged(RoutingOutcome outcome) throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel).route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        Disposition disposition = sourceOver(channel).route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isFalse();
+        assertThat(disposition).isEqualTo(Disposition.HOLD);
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
@@ -95,12 +96,11 @@ class RabbitMqDomainEventSourceOutcomeRoutingTest {
     void not_deliverable_is_decided_by_the_configured_delivery_failure_policy() throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel)
+        Disposition disposition = sourceOver(channel)
                 .route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isFalse();
+        assertThat(disposition).isEqualTo(Disposition.FAIL);
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
-        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
 
     /**
@@ -111,10 +111,10 @@ class RabbitMqDomainEventSourceOutcomeRoutingTest {
     void refused_stops_the_source_and_closes_its_consume_channel() throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel)
+        Disposition disposition = sourceOver(channel)
                 .route(RoutingOutcome.REFUSED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isFalse();
+        assertThat(disposition).isEqualTo(Disposition.STOP);
         verify(channel).close();
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
     }

@@ -17,6 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import org.jspecify.annotations.Nullable;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 
 import java.time.Duration;
 import java.util.Collections;
@@ -24,9 +25,8 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 
 /**
- * What {@code RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource} share when they close.
- * <p>
- * Internal, not API.
+ * What {@link RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource} share when they close. Public only
+ * because the two sources live in different packages. Not part of the supported API.
  */
 public final class RabbitMqTeardown {
 

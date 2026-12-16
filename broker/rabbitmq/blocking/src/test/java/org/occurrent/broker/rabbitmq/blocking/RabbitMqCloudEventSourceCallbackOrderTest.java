@@ -30,7 +30,6 @@ class RabbitMqCloudEventSourceCallbackOrderTest extends AbstractRabbitMqSourceCa
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
                 .prefetchCount(prefetchCount)
-                .readinessSource(subscriptionId -> probe.poll())
                 .build();
     }
 }

@@ -28,15 +28,14 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannel;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
@@ -169,11 +168,9 @@ class RabbitMqDomainEventSourceStoppedSourceDeliveryFailureTest {
     }
 
     private void handleDeliveryOrStop() throws ReflectiveOperationException {
-        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class, RabbitMqConsumeChannel.Fence.class);
+        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        Field channels = RabbitMqDomainEventSource.class.getDeclaredField("channels");
-        channels.setAccessible(true);
-        method.invoke(source, delivery(), ((RabbitMqConsumeChannel) channels.get(source)).newFence());
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0));
     }
 
     private List<ILoggingEvent> errorsLogged() {

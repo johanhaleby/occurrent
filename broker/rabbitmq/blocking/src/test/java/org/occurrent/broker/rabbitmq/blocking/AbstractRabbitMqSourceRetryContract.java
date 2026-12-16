@@ -873,18 +873,8 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
 
     // A source that dies before it is handed out again
 
-    // The poller of a source may be inside basicConsume on its channel. The client queues a call made after a broken RPC
-    // behind it and never answers it, which these tests must not exercise, so basicConsume waits for the break to be done
-    private static RabbitMqInstrumentedConnection aroundHoldingBackBasicConsume(Connection connection, CountDownLatch brokenChannel) {
-        return RabbitMqInstrumentedConnection.around(connection).onChannelOpened(channel -> channel.holdingBack("basicConsume", brokenChannel));
-    }
-
-    private static RabbitMqInstrumentedConnection.RecordedChannel breakTheChannel(RabbitMqInstrumentedConnection.RecordedChannel channel, CountDownLatch brokenChannel) {
-        try {
-            assertThatThrownBy(() -> channel.delegate().queueDeclarePassive("does-not-exist-" + java.util.UUID.randomUUID())).isInstanceOf(IOException.class);
-        } finally {
-            brokenChannel.countDown();
-        }
+    private static RabbitMqInstrumentedConnection.RecordedChannel breakTheChannel(RabbitMqInstrumentedConnection.RecordedChannel channel) {
+        assertThatThrownBy(() -> channel.delegate().queueDeclarePassive("does-not-exist-" + java.util.UUID.randomUUID())).isInstanceOf(IOException.class);
         return channel;
     }
 
@@ -893,8 +883,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        CountDownLatch brokenChannel = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = aroundHoldingBackBasicConsume(connection(), brokenChannel).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         List<Throwable> errors = new CopyOnWriteArrayList<>();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
@@ -904,7 +893,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         }).onError(error -> {
             errors.add(error);
             if (errors.size() == 2) {
-                breakTheChannel(wrapped.channel(0), brokenChannel);
+                breakTheChannel(wrapped.channel(0));
                 await().atMost(TIMEOUT).until(() -> wrapped.channel(0).allShutdownListenersHaveRun());
             }
         });
@@ -927,11 +916,10 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        CountDownLatch brokenChannel = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = aroundHoldingBackBasicConsume(connection(), brokenChannel);
+        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
         RetryStrategy retry = customStrategy(supplier -> {
             supplier.get();
-            breakTheChannel(wrapped.channel(0), brokenChannel);
+            breakTheChannel(wrapped.channel(0));
             await().atMost(TIMEOUT).until(() -> wrapped.channel(0).allShutdownListenersHaveRun());
             return supplier.get();
         });
@@ -953,11 +941,10 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         owner.startCatchUp();
         String queue = newQueue();
-        CountDownLatch brokenChannel = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = aroundHoldingBackBasicConsume(connection(), brokenChannel);
+        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
         RetryStrategy retry = customStrategy(supplier -> {
             supplier.get();
-            breakTheChannel(wrapped.channel(0), brokenChannel);
+            breakTheChannel(wrapped.channel(0));
             await().atMost(TIMEOUT).until(() -> wrapped.channel(0).allShutdownListenersHaveRun());
             return supplier.get();
         });

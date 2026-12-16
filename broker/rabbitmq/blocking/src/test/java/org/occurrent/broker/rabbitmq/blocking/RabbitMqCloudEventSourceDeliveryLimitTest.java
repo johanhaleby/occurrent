@@ -29,9 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A quorum queue drops, or dead-letters, a message the broker has returned to it more than {@code x-delivery-limit}
- * times. A handler that fails more often than that must not cost the message, so the source keeps the failing delivery
- * and tries it again itself rather than handing it back to the broker.
+ * A local retry can outlast the quorum queue's delivery limit.
  */
 class RabbitMqCloudEventSourceDeliveryLimitTest extends RabbitMqHeldHeadTestSupport {
 
@@ -39,6 +37,7 @@ class RabbitMqCloudEventSourceDeliveryLimitTest extends RabbitMqHeldHeadTestSupp
     void a_handler_failing_more_often_than_the_delivery_limit_still_applies_the_message_and_the_broker_never_redelivers_it() throws Exception {
         String queue = declareQueue(QueueType.QUORUM, Map.of("x-delivery-limit", 2));
         publish("d0");
+        publish("d1");
         AtomicInteger d0Attempts = new AtomicInteger();
         List<String> applied = new CopyOnWriteArrayList<>();
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
@@ -53,9 +52,10 @@ class RabbitMqCloudEventSourceDeliveryLimitTest extends RabbitMqHeldHeadTestSupp
         try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), model, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
+                .prefetchCount(2)
                 .inboundMapper(mapper)
                 .build()) {
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d0"));
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d1", "d0"));
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(ready(queue)).isZero());
 
             assertThat(mapper.attemptsFor("d0")).as("six failures and the success").hasSize(7);

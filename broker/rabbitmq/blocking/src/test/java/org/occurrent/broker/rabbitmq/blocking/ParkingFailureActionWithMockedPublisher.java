@@ -17,6 +17,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.slf4j.LoggerFactory;
 
 import static org.mockito.Mockito.mock;
@@ -31,8 +32,8 @@ public final class ParkingFailureActionWithMockedPublisher {
     private ParkingFailureActionWithMockedPublisher() {
     }
 
-    public static RabbitMqDeliveryFailureAction over(Channel channel) {
+    public static RabbitMqDeliveryFailureAction over(Channel channel, RabbitMqSourceListenerCalls listener) {
         return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK, mock(RabbitMqConfirmPublisher.class),
-                RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class));
+                RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class), listener);
     }
 }

@@ -30,7 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 /**
- * The domain-source side of {@link RabbitMqHeldHeadTestSupport}. The domain event carries the published event's data,
+ * The domain-source side of {@link RabbitMqHeldHeadTestSupport}. The domain event contains the published event's data,
  * which the tests publish as the event id, so a handler can tell the messages apart.
  */
 abstract class RabbitMqDomainHeldHeadTestSupport extends RabbitMqHeldHeadTestSupport {

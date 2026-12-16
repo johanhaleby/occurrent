@@ -36,6 +36,7 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.RoutingOutcome;
 
 import java.io.IOException;
 import java.net.URI;
@@ -49,10 +50,14 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
 
@@ -554,18 +559,28 @@ class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
     }
 
     /**
-     * {@code ChannelN.basicAck} calls the connection's {@code MetricsCollector} after it writes the frame, and one
-     * written in Kotlin can throw a checked {@code IOException} there. The broker already has that ack, and a
-     * second one for the same tag makes it close the channel, so the source stops instead of trying the delivery again.
+     * {@code ChannelN.basicNack} calls the connection's {@code MetricsCollector} after it writes the frame, and one
+     * written in Kotlin can throw a checked {@code IOException} there. A second nack for the same tag makes the broker
+     * close the channel, so the source stops instead of releasing the tag again, and the channel close puts the
+     * delivery back on the queue.
      */
     @Test
-    void an_ack_whose_metrics_collector_throws_after_the_ack_stops_the_source_and_sends_no_second_ack() throws Exception {
+    void a_release_whose_metrics_collector_throws_after_the_nack_stops_the_source_and_sends_no_second_nack() throws Exception {
         String queue = declareAndBindQueue(TestOrderPlaced.class.getName());
-        DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
-        feed.register("proj", event -> {
-        }, Filter.type(TestOrderPlaced.class.getName()));
-        feed.goLive("proj");
-        AckRecorder metricsCollector = new AckRecorder();
+        var failed = new CountDownLatch(1);
+        var ready = new AtomicBoolean(true);
+        @SuppressWarnings("unchecked")
+        DomainEventFeed<TestOrderPlaced> feed = mock(DomainEventFeed.class);
+        when(feed.hasProjection()).thenReturn(true);
+        when(feed.isReadyForLiveDelivery()).thenAnswer(call -> ready.get());
+        when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(call -> {
+            failed.countDown();
+            if (ready.get()) {
+                throw new IllegalStateException("handler failed");
+            }
+            return RoutingOutcome.DEFERRED;
+        });
+        NackRecorder metricsCollector = new NackRecorder();
         ConnectionFactory connectionFactory = new ConnectionFactory();
         connectionFactory.setUri(amqpUrl());
         connectionFactory.setMetricsCollector(metricsCollector);
@@ -577,13 +592,15 @@ class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
                      .build()) {
             publish(TestOrderPlaced.class.getName(), "id-1", "order-1");
 
-            await().atMost(Duration.ofSeconds(5)).until(() -> !metricsCollector.ackedDeliveryTags.isEmpty());
-            long firstAcked = metricsCollector.ackedDeliveryTags.get(0);
-            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isZero());
-            // Ten poll intervals, each of which would acknowledge the tag again had the source tried it again
+            assertThat(failed.await(5, TimeUnit.SECONDS)).isTrue();
+            ready.set(false);
+            await().atMost(Duration.ofSeconds(5)).until(() -> !metricsCollector.nackedDeliveryTags.isEmpty());
+            long firstNacked = metricsCollector.nackedDeliveryTags.get(0);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isEqualTo(1));
+            // Ten poll intervals, each of which would release the tag again had the source put it back
             Thread.sleep(POLL_INTERVAL.multipliedBy(10).toMillis());
 
-            assertThat(metricsCollector.ackedDeliveryTags).filteredOn(tag -> tag == firstAcked).hasSize(1);
+            assertThat(metricsCollector.nackedDeliveryTags).filteredOn(tag -> tag == firstNacked).hasSize(1);
         }
     }
 
@@ -655,18 +672,18 @@ class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
     }
 
     /**
-     * Throws a checked {@code IOException} after the first ack, the way a {@code MetricsCollector} written in Kotlin
+     * Throws a checked {@code IOException} after the first nack, the way a {@code MetricsCollector} written in Kotlin
      * can.
      */
-    private static final class AckRecorder extends NoOpMetricsCollector {
+    private static final class NackRecorder extends NoOpMetricsCollector {
 
-        private final List<Long> ackedDeliveryTags = new CopyOnWriteArrayList<>();
+        private final List<Long> nackedDeliveryTags = new CopyOnWriteArrayList<>();
 
         @Override
-        public void basicAck(Channel channel, long deliveryTag, boolean multiple) {
-            ackedDeliveryTags.add(deliveryTag);
-            if (ackedDeliveryTags.size() == 1) {
-                AckRecorder.<RuntimeException>sneakyThrow(new IOException("thrown by a metrics collector after the ack was written"));
+        public void basicNack(Channel channel, long deliveryTag, boolean requeue) {
+            nackedDeliveryTags.add(deliveryTag);
+            if (nackedDeliveryTags.size() == 1) {
+                NackRecorder.<RuntimeException>sneakyThrow(new IOException("thrown by a metrics collector after the nack was written"));
             }
         }
 

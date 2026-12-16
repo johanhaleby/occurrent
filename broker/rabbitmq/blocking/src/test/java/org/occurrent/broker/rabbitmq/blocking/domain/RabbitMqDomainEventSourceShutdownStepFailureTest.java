@@ -23,9 +23,9 @@ import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceWorker;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 
@@ -46,13 +46,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * Removing a listener is one shutdown step among the others, so its failure must not skip the steps after
+ * Removing a recovery listener is one shutdown step among the others, so its failure must not skip the steps after
  * it. Skipping the consumer cancel and the wait for the worker lets a projection that is still running acknowledge on a
  * channel that is already closed, and RabbitMQ then delivers the message it handled a second time.
  */
 class RabbitMqDomainEventSourceShutdownStepFailureTest {
 
     private static final String CONSUMER_TAG = "consumer-tag-1";
+    private static final long HELD_DELIVERY_TAG = 42L;
     private static final long HANDLED_DELIVERY_TAG = 7L;
 
     private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
@@ -62,11 +63,11 @@ class RabbitMqDomainEventSourceShutdownStepFailureTest {
             Duration.ofSeconds(5));
 
     @Test
-    void close_still_cancels_the_consumer_and_waits_for_a_running_projection_when_removing_the_workers_shutdown_listener_throws() throws Exception {
+    void close_still_cancels_the_consumer_and_waits_for_a_running_projection_when_removing_the_workers_recovery_listener_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("channel closed");
-        RabbitMqSourceWorker worker = field("worker", RabbitMqSourceWorker.class);
-        worker.discardOnShutdown(channel);
-        doThrow(removalFailure).when(channel).removeShutdownListener(any());
+        RabbitMqDeliveryWorker worker = field("worker", RabbitMqDeliveryWorker.class);
+        worker.discardOnRecovery(channel);
+        doThrow(removalFailure).when((Recoverable) channel).removeRecoveryListener(any());
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);
         AtomicBoolean projectionFinished = new AtomicBoolean();
         CountDownLatch projectionStarted = new CountDownLatch(1);
@@ -101,16 +102,18 @@ class RabbitMqDomainEventSourceShutdownStepFailureTest {
     }
 
     @Test
-    void a_permanent_stop_still_cancels_the_consumer_and_closes_the_channel_when_detaching_from_connection_recoveries_throws() throws Exception {
+    void a_permanent_stop_still_cancels_the_consumer_and_releases_a_held_delivery_when_detaching_from_connection_recoveries_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("connection closed");
         attachToConnectionWhoseRemovalThrows(removalFailure);
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);
+        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]));
+        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
         assertThat(thrown).isSameAs(removalFailure);
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
+        inOrder.verify(channel).basicNack(HELD_DELIVERY_TAG, false, true);
         inOrder.verify(channel).close();
     }
 

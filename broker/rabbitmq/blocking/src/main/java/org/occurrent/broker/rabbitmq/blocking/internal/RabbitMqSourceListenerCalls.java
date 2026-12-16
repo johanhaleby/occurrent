@@ -17,6 +17,8 @@
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import org.jspecify.annotations.Nullable;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,10 +27,9 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Calls a {@link RabbitMqSourceListener} for one queue, logging and ignoring whatever it throws apart from a
- * {@link VirtualMachineError}, so a broken listener never fails a delivery. What {@code RabbitMqCloudEventSource} and
- * {@code RabbitMqDomainEventSource} share.
- * <p>
- * Internal, not API.
+ * {@link VirtualMachineError}, so a broken listener never fails a delivery. What {@link RabbitMqCloudEventSource}, {@code RabbitMqDomainEventSource} and
+ * {@link RabbitMqDeliveryFailureAction} share. Public only because the two sources live in different packages. Not
+ * part of the supported API.
  */
 public final class RabbitMqSourceListenerCalls {
 
@@ -79,10 +80,10 @@ public final class RabbitMqSourceListenerCalls {
     }
 
     /**
-     * Calls {@link RabbitMqSourceListener#retained(String)}.
+     * Calls {@link RabbitMqSourceListener#redelivered(String)}.
      */
-    public void retained() {
-        call("retained", () -> listener.retained(queue));
+    public void redelivered() {
+        call("redelivered", () -> listener.redelivered(queue));
     }
 
     // Throwable, since a listener written in Kotlin can throw a checked exception through the Java interface, and a

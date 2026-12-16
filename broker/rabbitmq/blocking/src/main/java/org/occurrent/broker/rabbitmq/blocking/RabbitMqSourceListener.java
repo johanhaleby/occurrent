@@ -31,11 +31,12 @@ import org.occurrent.subscription.RoutingOutcome;
  * returned. That covers an {@link Error} too, such as the {@link LinkageError} a listener throws when it cannot link
  * against its metrics library, but not a {@link VirtualMachineError}, such as an {@link OutOfMemoryError}, which the
  * source does not catch. A listener should still return quickly.
- * The next delivery waits for it, and {@link #parked(String)} is called while the source holds the lock its poll and
- * {@code close()} also take.
+ * The next delivery waits for it, and {@link #parked(String)} and {@link #redelivered(String)} are called while the
+ * source holds the lock its poll and {@code close()} also take.
  * <p>
- * A delivery the source holds back because the subscription is not ready for it, a {@link RoutingOutcome#DEFERRED} or
- * {@link RoutingOutcome#UNAVAILABLE} outcome, is not reported, since nothing failed.
+ * A delivery the source holds back and hands to the broker again because the subscription is not ready for it, a
+ * {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE} outcome, is not reported, since nothing
+ * failed.
  */
 public interface RabbitMqSourceListener {
 
@@ -51,10 +52,10 @@ public interface RabbitMqSourceListener {
 
     /**
      * A delivery went to the source's {@link DeliveryFailurePolicy}. Called before the policy is applied, so
-     * {@link #parked(String)} or {@link #retained(String)} follows. Neither follows for a delivery that fails after
-     * {@code close()} stopped waiting for the source's deliveries, which the broker puts back on the queue once the
-     * channel closes. The source tries a retained delivery again on its next poll, so one delivery that keeps failing
-     * is reported once per attempt.
+     * With {@code REDELIVER}, a local retry can report another failure for the same delivery.
+     * {@link #parked(String)} or {@link #redelivered(String)} reports a delivery sent to the broker. Neither follows for a delivery
+     * that fails after {@code close()} stopped waiting for the source's deliveries, which the broker puts back on the
+     * queue once the channel closes.
      *
      * @param queue   The queue the source consumes from.
      * @param failure What the inbound mapper threw, or what handling the event threw, or {@code null} for a
@@ -74,12 +75,11 @@ public interface RabbitMqSourceListener {
     }
 
     /**
-     * The source kept a failed delivery unacknowledged, to try it again on its next poll, under
-     * {@link DeliveryFailurePolicy#REDELIVER} or after a park that failed. Every delivery after it waits until it is
-     * acknowledged or parked.
+     * The source handed a failed delivery back to the queue, under {@link DeliveryFailurePolicy#REDELIVER} or after a
+     * park that failed.
      *
      * @param queue The queue the source consumes from.
      */
-    default void retained(String queue) {
+    default void redelivered(String queue) {
     }
 }

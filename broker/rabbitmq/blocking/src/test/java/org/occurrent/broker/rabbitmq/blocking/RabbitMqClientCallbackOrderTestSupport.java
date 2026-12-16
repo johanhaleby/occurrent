@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Drives the order in which amqp-client calls a consumer back, against a real broker and the client's own
+ * Drives the order in which amqp-client calls a consumer back, with RabbitMQ and the client's own
  * {@code AutorecoveringConnection} and {@code AutorecoveringChannel}.
  * <p>
  * The client runs every consumer callback of a connection on the executor given to
@@ -77,7 +77,7 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
         exchange = "test-exchange-" + UUID.randomUUID();
         queue = "test-queue-" + UUID.randomUUID();
         try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
-            // Not auto delete, so deleting the queue leaves the exchange to bind the declared queue to again
+            // Not auto delete, so deleting the queue keeps the exchange to bind the declared queue to again
             channel.exchangeDeclare(exchange, "topic", false, false, null);
         }
         declareQueue();
@@ -104,7 +104,7 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
     }
 
     /**
-     * Deleting the queue makes the broker send {@code basic.cancel} to its consumer and leaves the channel open, the
+     * Deleting the queue makes the broker send {@code basic.cancel} to its consumer and keeps the channel open, the
      * same callback RabbitMQ 4.3 sends when a quorum queue consumer outlives {@code consumer_timeout}.
      */
     protected void deleteQueue() throws Exception {
@@ -283,7 +283,7 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
         private void run(Runnable command) {
             entered.countDown();
             try {
-                // Bounded, so a test that never releases it leaves no thread behind for good
+                // The executor stops waiting after the timeout even if the test never releases it
                 release.await(2, TimeUnit.MINUTES);
                 command.run();
             } catch (InterruptedException e) {

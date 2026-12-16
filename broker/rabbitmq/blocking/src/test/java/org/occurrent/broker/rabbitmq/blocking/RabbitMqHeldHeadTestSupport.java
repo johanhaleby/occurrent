@@ -39,9 +39,7 @@ import java.util.stream.Stream;
 import static org.awaitility.Awaitility.await;
 
 /**
- * Setup shared by the tests that hold a failing delivery at the head of a source against a real broker. Everything
- * here goes through the public builders and the broker, so a test built on it reads the same behavior from any
- * revision of the source.
+ * RabbitMQ fixtures for source retry tests.
  */
 public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
 
@@ -156,7 +154,7 @@ public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
     }
 
     /**
-     * Records what the source hands the inbound mapper on every attempt, and delegates to the default mapper.
+     * Records whduring the attempt hands the inbound mapper on every attempt, and delegates to the default mapper.
      */
     public static final class RecordingInboundMapper implements RabbitMqInboundMapper {
 

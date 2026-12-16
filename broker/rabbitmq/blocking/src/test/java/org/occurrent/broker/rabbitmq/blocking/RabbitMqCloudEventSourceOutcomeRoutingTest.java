@@ -26,7 +26,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumeChannel;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
+import org.occurrent.subscription.RoutingOutcome.Disposition;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.LoggerFactory;
@@ -36,6 +37,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Deque;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,8 +45,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -67,10 +67,10 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
     void an_outcome_a_caller_may_acknowledge_is_acknowledged_immediately(RoutingOutcome outcome) throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel, DeliveryFailurePolicy.REDELIVER)
+        Disposition disposition = sourceOver(channel, DeliveryFailurePolicy.REDELIVER)
                 .route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isTrue();
+        assertThat(disposition).isEqualTo(Disposition.ACKNOWLEDGE);
         verify(channel).basicAck(DELIVERY_TAG, false);
     }
 
@@ -105,10 +105,10 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         Channel channel = mock(Channel.class);
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
 
-        boolean settled = sourceOverParking(channel, parkingPublisher)
+        Disposition disposition = sourceOverParking(channel, parkingPublisher)
                 .route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isFalse();
+        assertThat(disposition).isEqualTo(Disposition.HOLD);
         verify(parkingPublisher, never()).publish(anyString(), anyString(), any(), any());
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
@@ -125,42 +125,11 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         BasicProperties properties = new BasicProperties();
 
-        boolean settled = sourceOverParking(channel, parkingPublisher)
+        Disposition disposition = sourceOverParking(channel, parkingPublisher)
                 .route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, properties, new byte[0]);
 
-        assertThat(settled).isTrue();
-        verify(parkingPublisher).publish(eq("exchange"), eq("routingKey"), any(), eq(new byte[0]));
-        verify(channel).basicAck(DELIVERY_TAG, false);
-    }
-
-    /**
-     * A park the broker refuses leaves the delivery unacknowledged, since the queue holds the only copy. Nothing is
-     * sent back to the broker either, since a negative acknowledgement would put it behind every later message.
-     */
-    @Test
-    void not_deliverable_whose_park_fails_is_kept_unacknowledged_and_not_nacked() throws Exception {
-        Channel channel = mock(Channel.class);
-        RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
-        doThrow(new RabbitMqPublishException("refused")).when(parkingPublisher).publish(anyString(), anyString(), any(), any());
-
-        boolean settled = sourceOverParking(channel, parkingPublisher)
-                .route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        assertThat(settled).isFalse();
-        verify(channel, never()).basicAck(anyLong(), anyBoolean());
-        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
-    }
-
-    @Test
-    void not_deliverable_under_REDELIVER_is_kept_unacknowledged_and_not_nacked() throws Exception {
-        Channel channel = mock(Channel.class);
-
-        boolean settled = sourceOver(channel, DeliveryFailurePolicy.REDELIVER)
-                .route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
-
-        assertThat(settled).isFalse();
-        verify(channel, never()).basicAck(anyLong(), anyBoolean());
-        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        assertThat(disposition).isEqualTo(Disposition.FAIL);
+        verify(parkingPublisher).publish("exchange", "routingKey", properties, new byte[0]);
     }
 
     /**
@@ -171,10 +140,10 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
     void refused_stops_the_source_and_closes_its_consume_channel() throws Exception {
         Channel channel = mock(Channel.class);
 
-        boolean settled = sourceOver(channel, DeliveryFailurePolicy.REDELIVER)
+        Disposition disposition = sourceOver(channel, DeliveryFailurePolicy.REDELIVER)
                 .route(RoutingOutcome.REFUSED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
-        assertThat(settled).isFalse();
+        assertThat(disposition).isEqualTo(Disposition.STOP);
         verify(channel).close();
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
     }
@@ -185,9 +154,9 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqCloudEventSource source = parkingSourceOver(modelReturning(RoutingOutcome.DEFERRED), channel, parkingPublisher);
 
-        boolean settled = handleDelivery(source, delivery());
+        handleDelivery(source, delivery());
 
-        assertThat(settled).isFalse();
+        assertThat(heldDeferredDeliveryTags(source)).containsExactly(DELIVERY_TAG);
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(parkingPublisher, never()).publish(anyString(), anyString(), any(), any());
@@ -199,10 +168,10 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqCloudEventSource source = parkingSourceOver(modelReturning(RoutingOutcome.NOT_DELIVERABLE), channel, parkingPublisher);
 
-        boolean settled = handleDelivery(source, delivery());
+        handleDelivery(source, delivery());
 
-        assertThat(settled).isTrue();
         verify(parkingPublisher).publish(anyString(), anyString(), any(), any());
+        assertThat(heldDeferredDeliveryTags(source)).isEmpty();
         verify(channel, never()).close();
     }
 
@@ -227,9 +196,8 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         when(model.acceptOrDefer(any(CloudEvent.class))).thenThrow(new IllegalStateException("handler failed"));
         RabbitMqCloudEventSource source = parkingSourceOver(model, channel, parkingPublisher);
 
-        boolean settled = handleDelivery(source, delivery());
+        handleDelivery(source, delivery());
 
-        assertThat(settled).isTrue();
         verify(parkingPublisher).publish(anyString(), anyString(), any(), any());
         verify(channel, never()).close();
     }
@@ -258,19 +226,24 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         return new Delivery(new Envelope(DELIVERY_TAG, false, "exchange", "routingKey"), properties, RabbitMqCloudEventMapper.toBody(cloudEvent));
     }
 
-    private static boolean handleDelivery(RabbitMqCloudEventSource source, Delivery delivery) throws Exception {
-        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", Delivery.class, RabbitMqConsumeChannel.Fence.class);
+    private static void handleDelivery(RabbitMqCloudEventSource source, Delivery delivery) throws Exception {
+        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", ReceivedDelivery.class);
         method.setAccessible(true);
-        Field channels = RabbitMqCloudEventSource.class.getDeclaredField("channels");
-        channels.setAccessible(true);
         try {
-            return (boolean) method.invoke(source, delivery, ((RabbitMqConsumeChannel) channels.get(source)).newFence());
+            method.invoke(source, new ReceivedDelivery("consumer", delivery, 0));
         } catch (InvocationTargetException e) {
             if (e.getTargetException() instanceof Exception exception) {
                 throw exception;
             }
             throw e;
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Deque<Long> heldDeferredDeliveryTags(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
+        Field field = RabbitMqCloudEventSource.class.getDeclaredField("heldDeferredDeliveryTags");
+        field.setAccessible(true);
+        return (Deque<Long>) field.get(source);
     }
 
     private static RabbitMqCloudEventSource sourceOver(Channel channel, DeliveryFailurePolicy policy) {
