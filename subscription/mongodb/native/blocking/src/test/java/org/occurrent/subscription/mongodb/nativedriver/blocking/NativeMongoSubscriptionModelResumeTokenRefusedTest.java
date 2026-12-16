@@ -461,7 +461,7 @@ class NativeMongoSubscriptionModelResumeTokenRefusedTest {
 
     private static MongoCommandException changeStreamFatalError() {
         BsonDocument response = new BsonDocument("ok", new BsonInt32(0))
-                .append("code", new BsonInt32(MongoCommons.CHANGE_STREAM_FATAL_ERROR_CODE))
+                .append("code", new BsonInt32(280))
                 .append("errmsg", new BsonString("ChangeStreamFatalError thrown by a listener, not by the change stream"));
         return new MongoCommandException(response, new ServerAddress());
     }

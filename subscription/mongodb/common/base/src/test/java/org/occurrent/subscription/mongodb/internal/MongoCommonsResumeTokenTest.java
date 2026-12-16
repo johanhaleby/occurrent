@@ -180,7 +180,6 @@ class MongoCommonsResumeTokenTest {
         OpenedAt openedAt = OpenedAt.of(opened, opened, refused);
 
         assertThat(openedAt.changeStreamPosition()).isSameAs(opened);
-        assertThat(openedAt.refusedTokenTime()).isNull();
         assertThat(openedAt.resumeToken()).isEqualTo(token(withTail("1")));
     }
 
@@ -194,7 +193,6 @@ class MongoCommonsResumeTokenTest {
         OpenedAt openedAt = OpenedAt.of(opened, opened, refused);
 
         assertThat(openedAt.changeStreamPosition()).isInstanceOfSatisfying(StartAtCheckpoint.class, position -> assertThat(position.checkpoint).isEqualTo(new MongoOperationTimeCheckpoint(refusedAt)));
-        assertThat(openedAt.refusedTokenTime()).isEqualTo(refusedAt);
         assertThat(openedAt.openingPosition()).isSameAs(opened);
         assertThat(openedAt.resumeToken()).isEqualTo(token(withTail("1")));
     }

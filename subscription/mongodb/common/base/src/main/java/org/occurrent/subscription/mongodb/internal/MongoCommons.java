@@ -74,7 +74,7 @@ public class MongoCommons {
      * cannot find the resume token a change stream is asked to resume from, such as a token whose event the stream's
      * filter no longer lets through or a token of another collection.
      */
-    public static final int CHANGE_STREAM_FATAL_ERROR_CODE = 280;
+    private static final int CHANGE_STREAM_FATAL_ERROR_CODE = 280;
     /**
      * The field a {@link CheckpointWriteCondition} is evaluated against and recorded into. See ADR 116.
      */
@@ -307,7 +307,7 @@ public class MongoCommons {
      * The resume token {@code resolved} opens a change stream at, or {@code null} when it opens at a time or at the
      * present.
      */
-    public static @Nullable BsonDocument resumeTokenOf(@Nullable StartAt resolved) {
+    private static @Nullable BsonDocument resumeTokenOf(@Nullable StartAt resolved) {
         return applyResolvedStartPosition((BsonDocument) null, (none, resumeToken) -> resumeToken, (none, operationTime) -> null, resolved);
     }
 
@@ -322,7 +322,7 @@ public class MongoCommons {
      * outside its locks.
      */
     public static @Nullable BsonDocument refusedResumeToken(Throwable throwable, @Nullable OpenedAt openedAt, boolean readSinceOpened) {
-        if (openedAt == null || readSinceOpened || openedAt.refusedTokenTime() != null || openedAt.resumeToken() == null) {
+        if (openedAt == null || readSinceOpened || openedAt.refusedTokenTime != null || openedAt.resumeToken() == null) {
             return null;
         }
         return isChangeStreamResumeTokenNotFound(throwable) ? openedAt.resumeToken() : null;
@@ -1188,20 +1188,43 @@ public class MongoCommons {
      * dynamic one. A model keeps one for each opening, so a loss of history can tell whether the
      * position it lost is the one the stream opened at.
      * <p>
-     * {@code atThePresent} is whether the change stream opens at the present, as {@link #opensAtThePresent(StartAt)}
-     * answers. {@code resumeToken} is the resume token of {@code openingPosition}, or {@code null} when it holds none.
-     * {@code refusedTokenTime} is the cluster time inside that token when MongoDB had refused the token for the
-     * subscription by the time the opening selected it, and {@code null} otherwise. The change stream then opens at
-     * that time, see {@link #changeStreamPosition()}, and {@code openingPosition} stays the token, so a loss of history
-     * names the token.
+     * When the subscription remembers that MongoDB refused the token, {@link #changeStreamPosition()} opens the
+     * stream at the token's cluster time. The opening still identifies the token as the position for history loss.
      * <p>
      * Building an {@code OpenedAt} decodes {@code openingPosition}, which for a custom {@link Checkpoint} calls the
      * caller's {@code asString()}. So a model builds it where it prepares the change stream, before it takes the lock
      * that {@link #recordWhereItOpened(OpenedAt, BiPredicate)} runs under.
      */
-    public record OpenedAt(StartAt openingPosition, StartAt tracked, boolean atThePresent, @Nullable BsonDocument resumeToken, @Nullable BsonTimestamp refusedTokenTime) {
+    public static final class OpenedAt {
+        private final StartAt openingPosition;
+        private final StartAt tracked;
+        private final boolean atThePresent;
+        private final @Nullable BsonDocument resumeToken;
+        private final @Nullable BsonTimestamp refusedTokenTime;
+
         public OpenedAt(StartAt openingPosition, StartAt tracked) {
             this(openingPosition, tracked, opensAtThePresent(openingPosition), resumeTokenOf(openingPosition), null);
+        }
+
+        private OpenedAt(StartAt openingPosition, StartAt tracked, boolean atThePresent,
+                         @Nullable BsonDocument resumeToken, @Nullable BsonTimestamp refusedTokenTime) {
+            this.openingPosition = openingPosition;
+            this.tracked = tracked;
+            this.atThePresent = atThePresent;
+            this.resumeToken = resumeToken;
+            this.refusedTokenTime = refusedTokenTime;
+        }
+
+        public StartAt openingPosition() {
+            return openingPosition;
+        }
+
+        public StartAt tracked() {
+            return tracked;
+        }
+
+        public @Nullable BsonDocument resumeToken() {
+            return resumeToken;
         }
 
         /**
@@ -1251,7 +1274,7 @@ public class MongoCommons {
         /**
          * The cluster time remembered for {@code resumeToken}, or {@code null} if the record doesn't contain it.
          */
-        public synchronized @Nullable BsonTimestamp timeOf(@Nullable BsonDocument resumeToken) {
+        synchronized @Nullable BsonTimestamp timeOf(@Nullable BsonDocument resumeToken) {
             return resumeToken == null ? null : times.get(resumeToken);
         }
     }
@@ -1271,7 +1294,7 @@ public class MongoCommons {
      * @return What {@code compareAndSet} answered, or {@code false} when it wasn't asked
      */
     public static boolean recordWhereItOpened(OpenedAt openedAt, BiPredicate<StartAt, StartAt> compareAndSet) {
-        return openedAt.tracked().isDynamic() && !openedAt.atThePresent() && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
+        return openedAt.tracked().isDynamic() && !openedAt.atThePresent && compareAndSet.test(openedAt.tracked(), openedAt.openingPosition());
     }
 
     /**
