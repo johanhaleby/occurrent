@@ -377,8 +377,69 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
         assertThat(liveModel.pauseCalls.get()).as("the pauses the live delegate got after the first pause").isEqualTo(pausesTheLiveDelegateGot);
 
+        // And once storage recovers, the takeover stores where it replays from, and neither replays nor goes live while the first pause holds
+        int savesBeforeRecovery = storage.savedAtTheOriginOfTheReplay().size();
+        storage.failsTheSaveAtTheOriginOfTheReplay = false;
+        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from, once storage recovered").hasSizeGreaterThan(savesBeforeRecovery));
+        assertThat(waitUpTo(2000, () -> received.size() > history.size())).as("whether the paused subscription replayed the lost history, got " + received.size() + " events").isFalse();
+        assertThat(received).as("the events the paused subscription got").containsExactlyElementsOf(history);
+        assertThat(liveModel.openedAt).as("the live starts the live model opened for the paused subscription").isEmpty();
+
         // And the first pause is kept
         assertThat(catchup.isPaused(ID)).as("whether the subscription is still paused").isTrue();
+    }
+
+    /**
+     * The resume a {@code start(true)} owes a subscription, whose pause is pending for the takeover, is not undone by
+     * a second pause that is refused as a pause of a paused subscription is. That refusal changed nothing, so the owed
+     * resume stays for the start to run.
+     */
+    @Test
+    @Timeout(60)
+    void a_second_pause_refused_while_a_start_owes_the_resume_leaves_the_owed_resume_owed() throws Exception {
+        // Given a subscription paused while the takeover is due, and a start(true) of the stopped model that owes it a resume
+        storage.failsTheSaveAtTheOriginOfTheReplay = true;
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
+        awaitTheTakeoverAsked();
+        catchup.pauseSubscription(ID);
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").isNotEmpty());
+        catchup.stop();
+        CountDownLatch readEntered = new CountDownLatch(1);
+        CountDownLatch releaseTheRead = new CountDownLatch(1);
+        AtomicBoolean holdsTheNextRead = new AtomicBoolean(true);
+        storage.beforeEachRead = () -> {
+            if (holdsTheNextRead.compareAndSet(true, false)) {
+                readEntered.countDown();
+                await().atMost(60, TimeUnit.SECONDS).until(() -> releaseTheRead.getCount() == 0);
+            }
+        };
+        try {
+            startOffTheTestThread(true);
+            assertThat(readEntered.await(15, TimeUnit.SECONDS)).as("whether the start read the storage for the subscription").isTrue();
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(theResumeOwedFor(ID)).as("whether the start owes the subscription the resume it left until after its turn").isTrue());
+
+            // When it is paused again
+            Throwable secondPauseThrew = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+            // Then the second pause is refused, and the resume is still owed
+            assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
+            assertThat(theResumeOwedFor(ID)).as("whether the start still owes the subscription the resume after the refused pause").isTrue();
+        } finally {
+            releaseTheRead.countDown();
+        }
+    }
+
+    private boolean theResumeOwedFor(String subscriptionId) throws Exception {
+        java.lang.reflect.Method anyCatchupModel = CatchupSubscriptionModel.class.getDeclaredMethod("anyCatchupModel");
+        anyCatchupModel.setAccessible(true);
+        Object child = anyCatchupModel.invoke(catchup);
+        Class<?> type = child.getClass();
+        while (!type.getSimpleName().equals("AbstractCatchupSubscriptionModel")) {
+            type = type.getSuperclass();
+        }
+        java.lang.reflect.Field owedResumes = type.getDeclaredField("owedResumes");
+        owedResumes.setAccessible(true);
+        return ((java.util.Map<?, ?>) owedResumes.get(child)).containsKey(subscriptionId);
     }
 
     private void pauseOffTheLiveThread(AtomicReference<@Nullable Throwable> pauseThrew) {
