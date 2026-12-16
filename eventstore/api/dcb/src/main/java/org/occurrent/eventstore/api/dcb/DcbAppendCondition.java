@@ -38,19 +38,10 @@ import static java.util.Objects.requireNonNull;
  * and not while a 0.34 node can still append, since 0.34 recreates a deleted marker with no epoch and restarts its
  * version at 1.
  * <p>
- * Through a mongos, outside a transaction or session of the caller's, the MongoDB stores run a read without
- * {@link DcbReadOptions#withVersions()} in a causally consistent session of their own. At the default read concern and
- * read preference, when the read's token holds a marker that a matching event moved, the read waits for that event's
- * commit on the shard that holds the events and returns the event. They don't make a read in a transaction or session of the caller's wait, including one a
- * transaction executor opened. The Spring stores read its markers and its events in that session, and the native
- * {@code MongoEventStore} reads only its events in it and its markers outside it. A read through a mongos with
- * {@link DcbReadOptions#withVersions()} whose stream reports {@link DcbEventStream#markerVersions()} returns such an
- * event too. The append can pass on any deployment when a read preference or a read concern puts a read's events behind its
- * token, and with a token read inside a transaction after that transaction's own append, once the transaction has
- * rolled back (see {@link DcbEventStream#consistencyToken()}). The <a
- * href="https://github.com/johanhaleby/occurrent/blob/main/doc/migration/upgrading-to-0.35.0.md">0.35.0 upgrade
- * guide</a> has the details. A token also doesn't depend on a read's limit, skip or position range,
- * so after such a read the append doesn't fail for a matching event the read left out.
+ * MongoDB DCB decision reads use the same point in time for the markers, position counter and events. A token read in a caller's
+ * transaction is usable only in that transaction. A catch-up replay may use different read settings, in which case
+ * its token cannot be used for a conditional append. The token does not record the read's limit, skip or position range,
+ * so after such a read the append can pass for a matching event that those options excluded.
  * <p>
  * A store can answer from the events as they are when the append runs. A matching event committed after the read that
  * was deleted by then, or changed so that it no longer matches, may not make the append fail. The in-memory store
