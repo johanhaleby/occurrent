@@ -5021,12 +5021,14 @@ model down a second time.
 
 ## A blocking catch-up needs a live model that can start without resuming
 
-`start(..)` on `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and `CatchupSubscriptionModel` now
-starts the live model it wraps with `start(false)`, whichever start it was asked for, and only when that model
-implements the new `StartWithoutResumingSubscriptions`, which says that its `start(false)` resumes nothing. With
-`start(true)` the catch-up then resumes each of its own subscriptions, one thread each, as `resumeSubscription(id)`
-resumes it. So a subscription whose replay is about to hand over is opened by that replay, and the live model no
-longer opens it a second time.
+`start(..)` on `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and `CatchupSubscriptionModel` calls
+the wrapped model's `start(false)`. The wrapped model must implement `StartWithoutResumingSubscriptions` so that
+paused subscriptions stay paused. With `start(true)`, the catch-up then runs its parked replays and resumes
+paused subscriptions on separate threads. A replay that is about to hand over opens its own subscription.
+
+The restart includes subscriptions registered directly on a live model that lists them using
+`IntrospectableSubscriptions`. An already live subscription behind a `DurableSubscriptionModel` continues from its
+paused position unless the catch-up needs to replay it.
 
 `NativeMongoSubscriptionModel`, `SpringMongoSubscriptionModel` and `InMemorySubscriptionModel` implement it, and so
 does a `DurableSubscriptionModel` that wraps one of them. Over any other live model, `start(..)` throws
@@ -5035,14 +5037,8 @@ it would start the model. A `CompetingConsumerSubscriptionModel` under a catch-u
 start can resume a consumer paused for its lease and start a consumer that waited for one. The MongoDB Spring Boot
 starter wraps the catch-up in the competing consumer, which keeps working.
 
-`start(true)` behaves differently in four more ways:
+`start(true)` also changes failure handling and the timing of calls made from a callback.
 
-- A subscription made directly on the live model, or through another model that wraps it, isn't resumed by the
-  catch-up's `start(true)`. In 0.34.0 the live model's own `start(true)` resumed it. Resume it through the model that
-  made it.
-- Over a `DurableSubscriptionModel`, a subscription that was live before is resumed through the durable model's
-  resume, which goes on from the checkpoint it stored. The handler can get an event after that checkpoint again, where
-  in 0.34.0 the durable model's `start(true)` went on from the position it had read to.
 - When the live model's start throws, the catch-up throws what it threw and is left as the start found it. A catch-up
   that was stopped stays stopped, even when the live model runs after its start threw. Its replays stay parked and
   no subscription is resumed. A replay that handed over to the live model while its start ran isn't taken back, so
@@ -5060,27 +5056,22 @@ starter wraps the catch-up in the competing consumer, which keeps working.
 ### Who is affected
 
 - A catch-up over a live model of your own, or over a `CompetingConsumerSubscriptionModel`.
-- An application that subscribes on the live model directly and relies on the catch-up's `start(true)` to resume those
-  subscriptions.
-- A handler behind a `DurableSubscriptionModel` that can't take an event twice.
+- An application that registers directly on a custom live model that does not list its subscriptions.
 - A `StartAt.dynamic(..)` function or a `CatchupListener` that starts or stops the model.
 - An application that counts on a catch-up being started after its `start(..)` threw.
 
 ### What to do
 
 For a live model of your own, implement `StartWithoutResumingSubscriptions`. Its `start(false)` must start the model
-without opening, resuming or calling back any subscription, and `isRunning()` must answer whether it is started. A
-wrapper implements it only when its `start(false)` passes the call straight to a model beneath it that implements it,
+without opening, resuming or calling back any subscription. A wrapper implements it only when its `start(false)`
+passes the call straight to a model beneath it that implements it,
 and answers `capability(StartWithoutResumingSubscriptions.class)` with nothing when that model doesn't. A model that
 resumes anything of its own on start can't implement it. Wrap the catch-up in it instead, as the MongoDB starter does with the
-competing consumer. When the model's own `start(true)` waits for the subscriptions it resumes, as the MongoDB models'
-does, implement `waitAsStartDoes(id, resumed)` too, so the catch-up's `start(true)` waits for them and throws what
-that wait throws.
+competing consumer. If you also register subscriptions directly on a custom live model, implement
+`IntrospectableSubscriptions` so the catch-up can include them in its restart.
 
-Call `resumeSubscription(id)` on the live model for each subscription you made on it directly, after the catch-up's
-`start(true)`. Make a handler behind a `DurableSubscriptionModel` skip an event it already handled. Move a `stop()` out of a
-`StartAt.dynamic(..)` function or a `CatchupListener`, and don't count on a `start(..)` made from one having taken
-effect when it returns.
+Move a `stop()` out of a `StartAt.dynamic(..)` function or a `CatchupListener`. A `start(..)` from either callback can
+return before it takes effect.
 
 Call `start(..)` on the catch-up again after a `start(..)` that threw.
 

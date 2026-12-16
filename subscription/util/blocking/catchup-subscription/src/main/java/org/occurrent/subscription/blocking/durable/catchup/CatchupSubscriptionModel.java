@@ -432,14 +432,14 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // describes. A shutdown under way keeps it from starting the delegate, and one that comes while the delegate starts
     // doesn't wait for it, as startTheLiveDelegate describes. Each child lists the subscriptions it made whose replay is
     // parked, that the delegate holds paused, or that a cancel is under way for, and each of those is resumed after the
-    // turn as resumeSubscription(..) resumes it, as a child's own start does. The children share the count of cancels
-    // started, so each child's list sees a cancel under way while that child reads.
+    // turn, as a child's own start does. The children share the registrations and the cancellations in progress.
     /**
      * Starts the live delegate with its {@code start(false)} and, when {@code resumeSubscriptionsAutomatically} is
      * {@code true}, resumes the
      * subscriptions of every catch-up child this model wired and runs their parked replays again, as
-     * {@link AbstractCatchupSubscriptionModel#start(boolean)} describes for one child. A subscription made directly on
-     * the live delegate isn't resumed. The whole start runs alone against a start, a stop or a shutdown of any child.
+     * {@link AbstractCatchupSubscriptionModel#start(boolean)} describes for one child. This includes paused
+     * subscriptions the live delegate lists that were registered directly on it. The start takes its turn against
+     * a start, stop or shutdown of any child.
      * <p>
      * Called from inside the action of a live call or a replay of these children, it returns at once, before anything
      * is started. It takes effect on another thread once the action has returned, after the calls that action handed
@@ -515,10 +515,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
                 return;
             }
-            if (resumeSubscriptionsAutomatically) {
-                attempts.keySet().forEach(model -> AbstractCatchupSubscriptionModel.oweOnceTheLiveDelegateRuns(startResumes, model));
-            }
-            startResumes.turnEnds(call, shutdownsBegunBefore);
+            startResumes.finishTurn(call, shutdownsBegunBefore, resumeSubscriptionsAutomatically);
         });
         return true;
     }

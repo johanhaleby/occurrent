@@ -53,7 +53,7 @@ class DurableSubscriptionModelStartWithoutResumingTest {
     void has_no_start_without_resuming_over_a_model_without_it() {
         DurableSubscriptionModel durable = new DurableSubscriptionModel(new QuietPositionReportingModel(), new InMemoryCheckpointStorage());
 
-        assertThat(StartWithoutResumingSubscriptions.findIn(durable)).as("the start without resuming of a durable model over a model without it").isEmpty();
+        assertThat(durable.capability(StartWithoutResumingSubscriptions.class)).as("the start without resuming of a durable model over a model without it").isEmpty();
     }
 
     @Test
@@ -66,11 +66,11 @@ class DurableSubscriptionModelStartWithoutResumingTest {
         durable.stop();
 
         // When it is started with start(false)
-        StartWithoutResumingSubscriptions withoutResuming = StartWithoutResumingSubscriptions.findIn(durable).orElseThrow();
+        assertThat(durable.capability(StartWithoutResumingSubscriptions.class)).isPresent();
         durable.start(false);
 
         // Then the model runs, and x stays paused
-        assertThat(withoutResuming.isRunning()).as("whether the model runs after start(false)").isTrue();
+        assertThat(durable.isRunning()).as("whether the model runs after start(false)").isTrue();
         assertThat(durable.isPaused("x")).as("whether x stays paused").isTrue();
     }
 

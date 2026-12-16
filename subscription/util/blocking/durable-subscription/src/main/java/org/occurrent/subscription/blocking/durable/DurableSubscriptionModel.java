@@ -33,6 +33,11 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.*;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
+import org.occurrent.subscription.api.blocking.internal.PrepareResumeFromCheckpointRead;
+import org.occurrent.subscription.api.blocking.internal.PrepareResumeFromCheckpointRead.CheckpointRead;
+import org.occurrent.subscription.api.blocking.internal.PrepareResumeFromCheckpointRead.ReadMark;
+import org.occurrent.subscription.api.blocking.internal.ResumeFromPausedPosition;
+import org.occurrent.subscription.api.blocking.internal.WaitForSubscriptionStart;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1445,15 +1450,6 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically);
     }
 
-    /**
-     * Waits as the wrapped model's own {@code start(true)} waits, since a resume through this model returns the wrapped
-     * model's handle. Waits for nothing when the wrapped model has no {@link StartWithoutResumingSubscriptions}.
-     */
-    @Override
-    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
-        StartWithoutResumingSubscriptions.findIn(subscriptionModel).ifPresent(wrapped -> wrapped.waitAsStartDoes(subscriptionId, resumed));
-    }
-
     @Override
     public boolean isRunning() {
         return getWrappedSubscriptionModel().isRunning();
@@ -1575,29 +1571,6 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         return prepare(subscriptionId, null);
     }
 
-    /**
-     * Marks the last write or delete of {@code subscriptionId}'s checkpoint by this model that has returned, and the
-     * subscription it was for, so {@link #prepareResume(String, CheckpointRead)} can tell whether a read made after
-     * this is still the read it would make.
-     */
-    @Override
-    public ReadMark markRead(String subscriptionId) {
-        return new DurableReadMark(this, subscriptionId, lastStorageWriteOf.get(subscriptionId), registrations.get(subscriptionId));
-    }
-
-    /**
-     * Prepares as {@link #prepareResume(String)} does, from the checkpoint in {@code read} rather than one read again,
-     * when it was read from this model's checkpoint storage after a {@link #markRead(String)} of this model for the
-     * id, and no write or delete of the checkpoint by this model has returned since, and the id has the same
-     * registration. Otherwise it reads again. So a resume through a catch-up model that shares this storage reads it once.
-     * {@link #resumeAsPrepared(String, PreparedResume)} finds a write still under way after the read, as it does for
-     * one under way during {@link #prepareResume(String)}'s own read.
-     */
-    @Override
-    public PreparedResume prepareResume(String subscriptionId, CheckpointRead read) {
-        return prepare(subscriptionId, read);
-    }
-
     private PreparedResume prepare(String subscriptionId, @Nullable CheckpointRead readAfterAMark) {
         waitForAsksOnOtherThreads(subscriptionId);
         return underLockFor(subscriptionId, () -> {
@@ -1695,8 +1668,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                || !registrationsWritingFor(subscriptionId).equals(read.writing) || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed;
     }
 
-    // The checkpoint in readAfterAMark when it is the read prepare would make, see prepareResume(String, CheckpointRead),
-    // and null otherwise, so prepare reads again. Under the id lock, with lastWrite and registration read there
+    // Reuse a checkpoint read only while the matching registration and last write are still current under the id lock.
     private @Nullable ReadBefore readBefore(String subscriptionId, @Nullable CheckpointRead readAfterAMark, @Nullable Long lastWrite,
                                             @Nullable CheckpointRegistration registration) {
         if (readAfterAMark == null || readAfterAMark.storage() != storage || !(readAfterAMark.mark() instanceof DurableReadMark mark)) {
@@ -2332,11 +2304,42 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         if ((type == RepositionableSubscriptions.class || type == RedeliveringSubscriptions.class || type == StartWithoutResumingSubscriptions.class) && !subscriptionModel.hasCapability(type)) {
             return Optional.empty();
         }
+        if (type == WaitForSubscriptionStart.class) {
+            return subscriptionModel.capability(type);
+        }
+        if (type == ResumeFromPausedPosition.class) {
+            return Optional.of(type.cast((ResumeFromPausedPosition) this::resumeFromPausedPosition));
+        }
+        if (type == PrepareResumeFromCheckpointRead.class) {
+            return splitsItsResume ? Optional.of(type.cast(prepareFromCheckpointRead)) : Optional.empty();
+        }
         if (type == PreparedResumeSubscriptions.class && !splitsItsResume) {
             return Optional.empty();
         }
         return CheckpointAwareSubscriptionModel.super.capability(type);
     }
+
+    private Subscription resumeFromPausedPosition(String subscriptionId) {
+        waitForAsksOnOtherThreads(subscriptionId);
+        return underLockFor(subscriptionId, () -> {
+            refuseIfRunning(subscriptionId);
+            return subscriptionModel.capability(ResumeFromPausedPosition.class)
+                    .map(wrapped -> wrapped.resumeFromPausedPosition(subscriptionId))
+                    .orElseGet(() -> subscriptionModel.resumeSubscription(subscriptionId));
+        });
+    }
+
+    private final PrepareResumeFromCheckpointRead prepareFromCheckpointRead = new PrepareResumeFromCheckpointRead() {
+        @Override
+        public ReadMark markRead(String subscriptionId) {
+            return new DurableReadMark(DurableSubscriptionModel.this, subscriptionId, lastStorageWriteOf.get(subscriptionId), registrations.get(subscriptionId));
+        }
+
+        @Override
+        public PreparedResume prepareResume(String subscriptionId, CheckpointRead read) {
+            return prepare(subscriptionId, read);
+        }
+    };
 
     // False for a subclass whose resumeSubscription(String) override a resume from what was prepared would go around,
     // one declared below the class that declares the resumeAsPrepared it inherits

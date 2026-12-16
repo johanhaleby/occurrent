@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -83,6 +84,31 @@ class StreamCatchupStartRaceAndFailedStartTest {
         } finally {
             inMemory.shutdown();
         }
+    }
+
+    @Test
+    @Timeout(40)
+    void cancelling_other_subscriptions_during_the_paused_scan_does_not_repeat_the_scan_before_live_start() {
+        model.subscribe("keep", null, StartAt.now(), event -> {});
+        List<String> toCancel = List.of("cancel-first", "cancel-second", "cancel-third");
+        toCancel.forEach(id -> model.subscribe(id, null, StartAt.now(), event -> {}));
+        model.stop();
+        AtomicInteger probesBeforeStart = new AtomicInteger();
+        AtomicInteger probesAtStart = new AtomicInteger();
+        wrapped.beforeIsPaused = id -> {
+            if (id.equals("keep") && wrapped.starts.get() == 0) {
+                int probe = probesBeforeStart.getAndIncrement();
+                if (probe < toCancel.size()) {
+                    model.cancelSubscription(toCancel.get(probe));
+                }
+            }
+        };
+        wrapped.beforeStart = () -> probesAtStart.set(probesBeforeStart.get());
+
+        model.start(true);
+
+        assertThat(probesAtStart).as("probes of the retained subscription before the live delegate started").hasValue(1);
+        assertThat(model.isRunning("keep")).isTrue();
     }
 
     @Test

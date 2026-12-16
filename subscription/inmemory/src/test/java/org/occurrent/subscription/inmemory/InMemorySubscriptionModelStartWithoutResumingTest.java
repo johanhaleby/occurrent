@@ -46,11 +46,11 @@ class InMemorySubscriptionModelStartWithoutResumingTest {
         model.stop();
 
         // When the model is started with start(false)
-        StartWithoutResumingSubscriptions withoutResuming = StartWithoutResumingSubscriptions.findIn(model).orElseThrow();
+        assertThat(model.capability(StartWithoutResumingSubscriptions.class)).isPresent();
         model.start(false);
 
         // Then the model runs, and both subscriptions stay paused
-        assertThat(withoutResuming.isRunning()).as("whether the model runs after start(false)").isTrue();
+        assertThat(model.isRunning()).as("whether the model runs after start(false)").isTrue();
         assertThat(model.isPaused("paused")).as("whether the subscription paused before the stop stays paused").isTrue();
         assertThat(model.isPaused("running")).as("whether the subscription the stop paused stays paused").isTrue();
     }

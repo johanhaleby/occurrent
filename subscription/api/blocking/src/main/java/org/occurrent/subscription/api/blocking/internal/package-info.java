@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+/**
+ * Shared types for Occurrent modules. This package is outside the public API.
+ */
 @NullMarked
 package org.occurrent.subscription.api.blocking.internal;
 

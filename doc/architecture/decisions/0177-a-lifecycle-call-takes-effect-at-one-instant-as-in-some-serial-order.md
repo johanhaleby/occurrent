@@ -177,11 +177,10 @@ The catch-up starts the wrapped model only with that model's `start(false)`, and
 implements `StartWithoutResumingSubscriptions`, which says that its `start(false)` opens no subscription, resumes none
 and calls no code that belongs to one. A `start(..)` over
 a wrapped model without it, such as a `CompetingConsumerSubscriptionModel`, throws `UnsupportedOperationException`
-before it changes anything, and so does a `resumeSubscription(X)` that would start the model. A subscription made on
-the wrapped model directly, or through another model that wraps it, isn't resumed by the catch-up's `start(true)`, and
-is resumed through the model that made it. Over a `DurableSubscriptionModel`, a subscription that was live is resumed
-through the durable model's resume, which goes on from the checkpoint it stored. So an event after that checkpoint can
-be delivered again, where the durable model's own `start(true)` went on from the position it had read to.
+before it changes anything, and so does a `resumeSubscription(X)` that would start the model. When the wrapped model
+lists its subscriptions using `IntrospectableSubscriptions`, `start(true)` includes paused subscriptions registered
+directly on it. If an already live subscription needs no replay, a durable delegate resumes it from the paused
+position it holds in memory. An explicit resume still uses the stored checkpoint.
 
 A `cancelSubscription(X)` or `stop()` that takes effect while the replay thread retries `canResumeFrom` ends the
 retry, and the replay ends as cancelled or parked. For that the two methods on the blocking
@@ -249,7 +248,9 @@ resume made once the stop had returned would.
 
 A `start(true)` reads nothing before or in its turn. In its turn it starts the wrapped model with `start(false)`,
 which opens and resumes nothing, and lists each subscription that it is to resume, a parked replay or one the wrapped
-model holds paused. That includes a replay a subclass parked through `startCatchupAsync(..)` with no subscribe behind
+model holds paused. It lists the subscriptions once before the live start and once after it. A subscribe can
+reach the delegate while it is still stopped. A cancellation can add an id to resume after the turn, where the claim
+orders the resume against that cancellation. It does not restart either scan. The list includes a replay a subclass parked through `startCatchupAsync(..)` with no subscribe behind
 it, and for that subscription the start runs again only the replay parked as the turn ended. Once its turn is over it resumes each
 of them as `resumeSubscription(X)` does, reading first, without the lock, unless a `stop()` or a `shutdown()` came
 after the turn. It does so also when a resume of another one threw. After a `stopReplay()` since the
@@ -272,9 +273,8 @@ resume of X and no other.
 
 The `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none of their
 reads. When a resume has resumed the subscription in the wrapped model, the `start(true)` then waits for that
-subscription without the lock or the claim, by calling `StartWithoutResumingSubscriptions.waitAsStartDoes(..)`, the same way
-the wrapped model's own `start(true)` waits for a subscription it resumed. It throws what that wait throws. Over a
-MongoDB model it waits until the subscription has started, and throws a start position the MongoDB model refused after
+subscription without the lock or the claim. Over a
+MongoDB model it waits until the subscription has started, as that model's own `start(true)` does, and throws a start position the MongoDB model refused after
 the resume returned. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each of
 them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It
 withdraws none of them, since the start they belong to has taken effect. For each one that hasn't begun by then it logs

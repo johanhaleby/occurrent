@@ -18,12 +18,9 @@ package org.occurrent.subscription.api.blocking;
 
 import org.jspecify.annotations.NullMarked;
 
-import java.util.Optional;
-
 /**
  * A subscription model whose {@code start(false)} touches none of its subscriptions. A catch-up subscription model
- * starts the model it wraps with {@code start(false)} and then resumes each of its own subscriptions one by one, so the
- * model beneath never opens a subscription that a replay is about to hand over.
+ * calls {@code start(false)} so it can decide which subscriptions need replay before they resume live delivery.
  * <p>
  * The model's {@code start(false)} must open no subscription, resume none, and call no code that belongs to one, such
  * as an action, a listener or a {@code StartAt.dynamic(..)} function. A subclass that overrides {@code start(boolean)}
@@ -41,39 +38,8 @@ import java.util.Optional;
  * subscription keeps getting events though the catch-up reports itself stopped.
  * <p>
  * A catch-up subscription model refuses to start, and so does a resume that would start it, when the model it wraps
- * doesn't implement this. Find it with {@link #findIn(SubscriptionModelCapability)}.
+ * doesn't implement this. Look up this capability with {@link #capability(Class)}.
  */
 @NullMarked
 public interface StartWithoutResumingSubscriptions extends SubscriptionModelCapability {
-
-    /**
-     * @return Whether the model is started, which {@code start(false)} makes true unless the model is shut down.
-     */
-    boolean isRunning();
-
-    /**
-     * Waits for {@code resumed}, the handle a resume of {@code subscriptionId} returned after {@code start(false)},
-     * as this model's {@code start(true)} waits for each subscription it resumes, and throws what that wait throws,
-     * such as a start position the model refused once the resume had returned. A catch-up subscription model whose
-     * {@code start(true)} resumes its subscriptions itself calls this without holding any lock, so its start waits and
-     * fails as this model's {@code start(true)} would. The default waits for nothing, as fits a model whose
-     * {@code start(true)} doesn't wait for what it resumes.
-     *
-     * @param subscriptionId The subscription that was resumed.
-     * @param resumed        The handle that resume returned.
-     */
-    default void waitAsStartDoes(String subscriptionId, Subscription resumed) {
-    }
-
-    /**
-     * Whether the model's {@code start(false)} resumes nothing, without looking beneath a
-     * {@link SubscriptionModelWrapper} that doesn't implement it, since such a wrapper's {@code start(false)} may do
-     * more than pass the call down.
-     *
-     * @param subscriptionModel The model to ask.
-     * @return The model as this capability, or empty if its {@code start(false)} may resume a subscription.
-     */
-    static Optional<StartWithoutResumingSubscriptions> findIn(SubscriptionModelCapability subscriptionModel) {
-        return subscriptionModel.capability(StartWithoutResumingSubscriptions.class);
-    }
 }

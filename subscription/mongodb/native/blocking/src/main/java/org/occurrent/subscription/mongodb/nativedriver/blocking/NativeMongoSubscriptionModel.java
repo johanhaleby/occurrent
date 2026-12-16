@@ -43,6 +43,8 @@ import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.StartWithoutResumingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.WaitForSubscriptionStart;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.MongoFilterSpecification;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
@@ -523,12 +525,15 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
         subscriptions.start(resumeSubscriptionsAutomatically);
     }
 
-    /**
-     * Waits for a handle this model returned as {@link #start(boolean) start(true)} waits for each subscription it
-     * resumes, and throws what that wait throws. Waits for nothing for a handle this model didn't return.
-     */
     @Override
-    public void waitAsStartDoes(String subscriptionId, Subscription resumed) {
+    public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+        if (type == WaitForSubscriptionStart.class) {
+            return Optional.of(type.cast((WaitForSubscriptionStart) this::waitAsStartDoes));
+        }
+        return CheckpointAwareSubscriptionModel.super.capability(type);
+    }
+
+    private void waitAsStartDoes(String subscriptionId, Subscription resumed) {
         if (resumed instanceof NativeMongoSubscription handle) {
             subscriptions.waitAsStartDoes(subscriptionId, handle, handle.subscriptionStartedLatch());
         }
