@@ -689,11 +689,8 @@ These are disabled today:
 * [#1256](https://github.com/johanhaleby/occurrent/issues/1256), a pause during a replay that a subscribe started
   returns, and the replay keeps delivering to the action until the handover. S2 with a pause, the mixed serial-order
   property with a pause, and 1 example.
-* [#1516](https://github.com/johanhaleby/occurrent/issues/1516), `resumeSubscription(id)` after `stop()` returns
-  normally and the model stays stopped, when the subscribe it resumes overlapped the stop. The mixed serial-order
-  property without a pause, and 1 example.
-* [#1520](https://github.com/johanhaleby/occurrent/issues/1520), a `start(true)` whose wrapped model throws after it
-  started keeps the parked replays parked. The serial property on scripts that can hold such a call, and 1 example.
+* [#1516](https://github.com/johanhaleby/occurrent/issues/1516), a `resumeSubscription(id)` that overlaps a `stop()`
+  leaves the model running or stopped where no serial order does. The mixed serial-order property without a pause.
 * [#1524](https://github.com/johanhaleby/occurrent/issues/1524), a second `pauseSubscription(X)` during a replay that a
   subscribe started returns normally instead of throwing `SubscriptionNotRunningException`. Both serial-order
   properties with a pause, and 1 example.

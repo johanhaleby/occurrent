@@ -130,7 +130,6 @@ class CatchupLifecycleExamplesTest {
         }
     }
 
-    @Disabled("#1516: the model can end stopped after resume(b) returned ok")
     @Example
     void a_resume_that_follows_a_stop_leaves_the_model_started_when_the_subscribe_it_resumes_overlaps_the_stop() {
         int unexplained = 0;
@@ -144,7 +143,26 @@ class CatchupLifecycleExamplesTest {
         assertThat(unexplained).isZero();
     }
 
-    @Disabled("#1520: a start(true) that throws after the live model started leaves the parked replay parked, where a start(true) that returns runs it again")
+    @Example
+    void a_resume_after_a_stop_that_parked_the_replay_of_its_subscribe_starts_the_model_and_the_replay() throws Exception {
+        Run run = plainRun();
+        try {
+            run.history.gate = new CountDownLatch(1);
+            assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "b"))).isEqualTo("ok");
+            assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).as("whether the replay of b reads the history").isTrue();
+            assertThat(InterleavingRunner.execute(run, call(Kind.STOP, null))).isEqualTo("ok");
+            assertThat(InterleavingRunner.execute(run, call(Kind.RESUME, "b"))).isEqualTo("ok");
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isRunning()).as("whether the model runs after resume(b) returned").isTrue();
+            assertThat(run.model.isRunning("b")).as("whether b runs after resume(b) returned").isTrue();
+            assertThat(run.monitor.currentGeneration("b").received).containsExactly("1", "2");
+        } finally {
+            run.history.gate.countDown();
+            run.model.shutdown();
+        }
+    }
+
     @Example
     void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
         Run run = plainRun();

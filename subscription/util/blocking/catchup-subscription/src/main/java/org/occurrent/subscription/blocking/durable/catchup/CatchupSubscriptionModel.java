@@ -505,33 +505,48 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 anyCatchupModel().startTheLiveDelegate(this, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically && replaysOnResume == null));
             } catch (Throwable e) {
                 undoStart(attempts, e);
+                // A start that undoStart left started resumes what one that returned resumes, and still throws e
+                try {
+                    resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
+                } catch (Throwable resumeFailed) {
+                    AbstractCatchupSubscriptionModel.addSuppressed(e, resumeFailed);
+                }
                 throw e;
             }
-            // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
-            // after it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after
-            // it either. A stopReplay() of a child made there leaves the delegate running, and the resumes go on
-            if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
-                return;
-            }
-            // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
-            List<Runnable> resumes = new ArrayList<>();
-            if (resumeSubscriptionsAutomatically) {
-                resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(), AbstractCatchupSubscriptionModel::relaunchParkedReplays));
-            }
-            if (replaysOnResume != null) {
-                resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(replaysOnResume.subscriptionsTheLiveDelegateHoldsPaused(), id -> {
-                    if (!anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) && !anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
-                        startResumes.resumeAsReadOrAfterTheTurn(id);
-                    }
-                }));
-            }
-            try {
-                AbstractCatchupSubscriptionModel.runEach(resumes, Runnable::run);
-            } finally {
-                startResumes.turnEnds(call, shutdownsBegunBefore);
-            }
+            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
         });
         return true;
+    }
+
+    // In the turn of a start(..), once the live delegate's start(..) has returned or thrown
+    private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, @Nullable AbstractCatchupSubscriptionModel replaysOnResume,
+                                                  AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
+                                                  long shutdownsBegunBefore) {
+        // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after
+        // it. A stop() made from inside this start has stopped the delegate, so nothing is resumed after it either,
+        // and neither is anything after a delegate's start(..) that threw and stopped the children again, which
+        // undoStart turned into such a stop. A stopReplay() of a child made there leaves the delegate running, and the
+        // resumes go on
+        if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
+            return;
+        }
+        // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
+        List<Runnable> resumes = new ArrayList<>();
+        if (resumeSubscriptionsAutomatically) {
+            resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(), AbstractCatchupSubscriptionModel::relaunchParkedReplays));
+        }
+        if (replaysOnResume != null) {
+            resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(replaysOnResume.subscriptionsTheLiveDelegateHoldsPaused(), id -> {
+                if (!anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) && !anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
+                    startResumes.resumeAsReadOrAfterTheTurn(id);
+                }
+            }));
+        }
+        try {
+            AbstractCatchupSubscriptionModel.runEach(resumes, Runnable::run);
+        } finally {
+            startResumes.turnEnds(call, shutdownsBegunBefore);
+        }
     }
 
     // Each child that was stopped stops again, unless the delegate runs or a resume of it came in the meantime

@@ -1107,7 +1107,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * that ran in the meantime, as {@link #stop()} does. Unlike {@link #stop()}, it doesn't wait for a call to the
      * subscriber's action that such a replay let through, though it tells that call its event is no longer wanted, so
      * a competing consumer's wait for its lease in the action ends. It doesn't stop again when the delegate runs
-     * afterwards, or when a resume of the delegate came while the delegate was starting.
+     * afterwards, or when a resume of the delegate came while the delegate was starting. When the model stays started,
+     * {@code start(true)} runs parked replays again and resumes the subscriptions it resumes after a start that returned, and
+     * throws what the delegate threw once those resumes have run, with what they threw added as suppressed.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.
@@ -1222,32 +1224,46 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 startTheLiveDelegate(this, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically && !resumeEachHere));
             } catch (Throwable e) {
                 undoStart(attempt, attempt.wasStopped() && runsAfterFailedStart(getWrappedSubscriptionModel(), e), e);
+                // A start that undoStart left started resumes what one that returned resumes, and still throws e
+                try {
+                    resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
+                } catch (Throwable resumeFailed) {
+                    addSuppressed(e, resumeFailed);
+                }
                 throw e;
             }
-            // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed
-            // after it. A stop() made from inside this start has stopped the live delegate, so nothing is resumed
-            // after it either. A stopReplay() made there leaves the live delegate running, and the resumes go on
-            if (shutDownSince(this, shutdownsBegunBefore) || lastCallSince(call).liveDelegateStopped()) {
-                return;
-            }
-            List<Runnable> resumes = new ArrayList<>();
-            if (resumeSubscriptionsAutomatically) {
-                resumes.add(this::relaunchParkedReplays);
-            }
-            if (resumeEachHere) {
-                resumes.add(() -> resumeEach(subscriptionsTheLiveDelegateHoldsPaused(), id -> {
-                    if (!shutDownSince(this, shutdownsBegunBefore) && !lastCallSince(call).liveDelegateStopped()) {
-                        startResumes.resumeAsReadOrAfterTheTurn(id);
-                    }
-                }));
-            }
-            try {
-                runEach(resumes, Runnable::run);
-            } finally {
-                startResumes.turnEnds(call, shutdownsBegunBefore);
-            }
+            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
         });
         return true;
+    }
+
+    // In the turn of a start(..), once the live delegate's start(..) has returned or thrown
+    private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, boolean resumeEachHere, StartResumes startResumes, LifecycleCall call,
+                                                  long shutdownsBegunBefore) {
+        // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after
+        // it. A stop() made from inside this start has stopped the live delegate, so nothing is resumed after it
+        // either, and neither is anything after a live delegate's start(..) that threw and stopped the model again,
+        // which undoStart turned into such a stop. A stopReplay() made there leaves the live delegate running, and
+        // the resumes go on
+        if (shutDownSince(this, shutdownsBegunBefore) || lastCallSince(call).liveDelegateStopped()) {
+            return;
+        }
+        List<Runnable> resumes = new ArrayList<>();
+        if (resumeSubscriptionsAutomatically) {
+            resumes.add(this::relaunchParkedReplays);
+        }
+        if (resumeEachHere) {
+            resumes.add(() -> resumeEach(subscriptionsTheLiveDelegateHoldsPaused(), id -> {
+                if (!shutDownSince(this, shutdownsBegunBefore) && !lastCallSince(call).liveDelegateStopped()) {
+                    startResumes.resumeAsReadOrAfterTheTurn(id);
+                }
+            }));
+        }
+        try {
+            runEach(resumes, Runnable::run);
+        } finally {
+            startResumes.turnEnds(call, shutdownsBegunBefore);
+        }
     }
 
     /**
