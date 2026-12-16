@@ -61,12 +61,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +103,9 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicInteger FAILING_PROJECTION_FACTORY_CALLS = new AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicBoolean DRAIN_TRIGGERED = new java.util.concurrent.atomic.AtomicBoolean();
     private static final AtomicInteger LATE_FEED_READS = new AtomicInteger();
+    private static final AtomicReference<Thread> TRIGGER_FEED_READ_THREAD = new AtomicReference<>();
+    private static final AtomicReference<Thread> LATE_FEED_READ_THREAD = new AtomicReference<>();
+    private static volatile CountDownLatch holdLateFeedReadsOffTheTriggerThread;
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -541,6 +546,36 @@ class LateBeanAnnotationRegistrationTest {
             assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
             assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up too").hasValueGreaterThan(0);
         });
+    }
+
+    // A feed registered from inside a catch-up must be caught up on the startup thread before startup returns.
+    // Handing it to another thread lets the context report started while the projection is still empty, and the
+    // application can read the projection before that thread runs. A read off the startup thread is held
+    // back here until the assertions are done, so only a catch-up that finished on the startup thread passes.
+    @Test
+    @Timeout(60)
+    void a_feed_registered_from_inside_a_catch_up_is_caught_up_before_startup_returns() {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        TRIGGER_FEED_READ_THREAD.set(null);
+        LATE_FEED_READ_THREAD.set(null);
+        CountDownLatch release = new CountDownLatch(1);
+        holdLateFeedReadsOffTheTriggerThread = release;
+        try {
+            runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up before startup returned").hasValue(1);
+                assertThat(LATE_FEED_READ_THREAD.get()).describedAs("the feed added during the drain was caught up on the startup thread").isSameAs(TRIGGER_FEED_READ_THREAD.get());
+                release.countDown();
+            });
+        } finally {
+            release.countDown();
+            holdLateFeedReadsOffTheTriggerThread = null;
+            TRIGGER_FEED_READ_THREAD.set(null);
+            LATE_FEED_READ_THREAD.set(null);
+        }
     }
 
     // A registration refused because its id belongs to something else must not hand that id away on its way out.
@@ -1618,6 +1653,7 @@ class LateBeanAnnotationRegistrationTest {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     if (DRAIN_TRIGGERED.compareAndSet(false, true)) {
+                        TRIGGER_FEED_READ_THREAD.set(Thread.currentThread());
                         context.getBean("drainAddedProjectionHolder");
                     }
                     return Stream.empty();
@@ -1643,6 +1679,15 @@ class LateBeanAnnotationRegistrationTest {
             PositionOrderedReader reader = new PositionOrderedReader() {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    CountDownLatch hold = holdLateFeedReadsOffTheTriggerThread;
+                    if (hold != null && Thread.currentThread() != TRIGGER_FEED_READ_THREAD.get()) {
+                        try {
+                            hold.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    LATE_FEED_READ_THREAD.set(Thread.currentThread());
                     LATE_FEED_READS.incrementAndGet();
                     return Stream.empty();
                 }

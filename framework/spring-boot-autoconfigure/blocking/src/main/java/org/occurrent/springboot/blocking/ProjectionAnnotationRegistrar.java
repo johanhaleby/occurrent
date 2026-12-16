@@ -121,6 +121,8 @@ class ProjectionAnnotationRegistrar {
     // feed that never catches up. Iterate-then-clear drops one just as surely, since an entry added between the
     // two is cleared without being processed.
     private final Queue<DomainFeedCatchUp> domainFeedsToCatchUp = new ConcurrentLinkedQueue<>();
+    // Set while catchUpCollectedFeeds polls on this thread, see there
+    private final ThreadLocal<Boolean> drainingOnThisThread = new ThreadLocal<>();
     // Push catch-up models created here, kept so the context can stop their replay threads on the way down.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
     // Catch-ups this registrar started on a thread of its own, plus how to stop each one. Concurrent because under
@@ -371,10 +373,21 @@ class ProjectionAnnotationRegistrar {
 
     // Catch up each domain-push feed once, after every projection is registered.
     void catchUpCollectedFeeds() {
-        DomainFeedCatchUp polled;
-        // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
-        while ((polled = domainFeedsToCatchUp.poll()) != null) {
-            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
+        // A bean built from inside a catch-up registers its feed and drains again on the same thread, inside that
+        // catch-up's callback. Draining there would defer the new feed to another thread and startup would return
+        // before it is caught up. The loop below polls it once the catch-up in progress returns.
+        if (drainingOnThisThread.get() != null) {
+            return;
+        }
+        drainingOnThisThread.set(Boolean.TRUE);
+        try {
+            DomainFeedCatchUp polled;
+            // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
+            while ((polled = domainFeedsToCatchUp.poll()) != null) {
+                startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
+            }
+        } finally {
+            drainingOnThisThread.remove();
         }
     }
 
