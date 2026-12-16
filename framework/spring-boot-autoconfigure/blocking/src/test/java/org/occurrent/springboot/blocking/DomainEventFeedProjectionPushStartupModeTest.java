@@ -21,35 +21,47 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.annotation.Catchup;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.annotation.StartupMode;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
+import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.dsl.view.ViewStateRepository;
 import org.occurrent.eventstore.api.AppendId;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.dsl.projection.AppliedAppendStore;
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.springboot.common.PushCatchupStatus;
+import org.occurrent.springboot.common.internal.PushCatchupStatusImpl;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.net.URI;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The {@code DomainEventFeed} twin of {@code ProjectionPushStartupModeTest}: a domain-push catch-up also replays the
@@ -61,6 +73,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class DomainEventFeedProjectionPushStartupModeTest {
+    private static final String LIVE_ONLY_ID = "domain-feed-push-live-only";
 
     // Held by the feed bean so the test can park a replay and release it. Static because the Spring context builds
     // the beans, and reset per test.
@@ -239,6 +252,176 @@ class DomainEventFeedProjectionPushStartupModeTest {
         assertThat(refreshFinished.await(10, TimeUnit.SECONDS)).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void a_manual_domain_feed_started_from_another_feed_only_reports_live_after_activation(boolean catchesUp) {
+        Class<?> configuration = catchesUp ? DefaultProjectionConfiguration.class : LiveOnlyProjectionConfiguration.class;
+        String id = catchesUp ? "domain-feed-push-default" : LIVE_ONLY_ID;
+        manualRunnerWith(configuration)
+                .run(context -> {
+                    try {
+                        assertThat(context).hasNotFailed();
+                        PushCatchupStatus status = context.getBean(PushCatchupStatus.class);
+                        ManualStartPushSources sources = context.getBean(ManualStartPushSources.class);
+                        @SuppressWarnings("unchecked")
+                        CloudEventConverter<TestEvent> converter = context.getBean(CloudEventConverter.class);
+                        DomainEventFeed<TestEvent> caller = new DomainEventFeed<>(DomainFeedConfiguration.reader(), converter, TestEvent::id);
+                        caller.register("caller", event -> {
+                            assertThat(sources.startAll()).containsExactly(id);
+                            assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.Unknown.class);
+                            assertThat(REPLAY_REACHED[0].getCount()).isOne();
+                        }, Filter.all());
+                        caller.goLive("caller");
+                        caller.acceptAndWait(new TestEvent("start"));
+
+                        if (catchesUp) {
+                            assertThat(REPLAY_REACHED[0].await(5, TimeUnit.SECONDS)).isTrue();
+                            assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.CatchingUp.class);
+                            RELEASE_REPLAY[0].countDown();
+                        }
+                        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                                assertThat(status.of(id)).isInstanceOf(PushCatchupStatus.Live.class));
+                    } finally {
+                        RELEASE_REPLAY[0].countDown();
+                    }
+                });
+    }
+
+    @Test
+    void closing_while_live_only_start_is_queued_refuses_buffered_events_and_never_activates() {
+        manualRunnerWith(LiveOnlyProjectionConfiguration.class).run(context -> {
+            DomainEventFeed<TestEvent> target = domainFeed(context.getBean(DomainEventFeed.class));
+            ViewStateRepository<?, String> view = viewRepository(context.getBean(ViewStateRepository.class));
+            PushCatchupStatus status = context.getBean(PushCatchupStatus.class);
+            CountDownLatch startQueued = new CountDownLatch(1);
+            CountDownLatch releaseCallback = new CountDownLatch(1);
+            CountDownLatch queueDrained = new CountDownLatch(1);
+            DomainEventFeed<TestEvent> caller = caller(context.getBean(DomainFeedConfiguration.class).cloudEventConverter(), () -> {
+                context.getBean(ManualStartPushSources.class).start(LIVE_ONLY_ID);
+                assertThat(BlockingHandover.deferActivation(target, queueDrained::countDown)).isTrue();
+                startQueued.countDown();
+                awaitLatch(releaseCallback);
+            });
+            FutureTask<Void> calling = start(() -> caller.acceptAndWait(new TestEvent("start")));
+            try {
+                awaitLatch(startQueued);
+                FutureTask<Void> buffered = buffer(target, "waiting");
+                context.close();
+                assertThatThrownBy(() -> buffered.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                        .hasCauseInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
+                releaseCallback.countDown();
+                calling.get(5, TimeUnit.SECONDS);
+                awaitLatch(queueDrained);
+
+                assertThat(view.findById("k")).isEmpty();
+                assertThat(target.isReadyForLiveDelivery()).isFalse();
+                assertThat(status.of(LIVE_ONLY_ID)).isInstanceOf(PushCatchupStatus.Unknown.class);
+            } finally {
+                releaseCallback.countDown();
+            }
+        });
+    }
+
+    @Test
+    void closing_during_live_only_activation_joins_the_running_fold_and_refuses_the_next_buffered_event() {
+        CountDownLatch enteredFold = new CountDownLatch(1);
+        CountDownLatch releaseFold = new CountDownLatch(1);
+        AtomicInteger applied = new AtomicInteger();
+        MaterializedView<TestEvent> holdingView = event -> {
+            enteredFold.countDown();
+            awaitLatch(releaseFold);
+            applied.incrementAndGet();
+        };
+        manualRunnerWith(LiveOnlyProjectionConfiguration.class)
+                .withBean(MaterializedView.class, () -> holdingView)
+                .run(context -> {
+                    DomainEventFeed<TestEvent> target = domainFeed(context.getBean(DomainEventFeed.class));
+                    PushCatchupStatus status = context.getBean(PushCatchupStatus.class);
+                    CountDownLatch startQueued = new CountDownLatch(1);
+                    CountDownLatch releaseCallback = new CountDownLatch(1);
+                    CountDownLatch queueDrained = new CountDownLatch(1);
+                    DomainEventFeed<TestEvent> caller = caller(context.getBean(DomainFeedConfiguration.class).cloudEventConverter(), () -> {
+                        context.getBean(ManualStartPushSources.class).start(LIVE_ONLY_ID);
+                        assertThat(BlockingHandover.deferActivation(target, queueDrained::countDown)).isTrue();
+                        startQueued.countDown();
+                        awaitLatch(releaseCallback);
+                    });
+                    FutureTask<Void> calling = start(() -> caller.acceptAndWait(new TestEvent("start")));
+                    try {
+                        awaitLatch(startQueued);
+                        FutureTask<Void> first = buffer(target, "first");
+                        FutureTask<Void> second = buffer(target, "second");
+                        releaseCallback.countDown();
+                        calling.get(5, TimeUnit.SECONDS);
+                        awaitLatch(enteredFold);
+                        FutureTask<Void> closed = new FutureTask<>(context::close, null);
+                        Thread closer = Thread.ofVirtual().start(closed);
+                        await().atMost(5, TimeUnit.SECONDS).until(() -> Arrays.stream(closer.getStackTrace())
+                                .anyMatch(frame -> frame.getClassName().equals(FutureTask.class.getName()) && frame.getMethodName().equals("get")));
+                        assertThat(closed.isDone()).isFalse();
+                        releaseFold.countDown();
+
+                        first.get(5, TimeUnit.SECONDS);
+                        assertThatThrownBy(() -> second.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                                .hasCauseInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
+                        closed.get(5, TimeUnit.SECONDS);
+                        awaitLatch(queueDrained);
+                        assertThat(applied).hasValue(1);
+                        assertThat(target.isReadyForLiveDelivery()).isFalse();
+                        assertThat(status.of(LIVE_ONLY_ID)).isInstanceOf(PushCatchupStatus.Unknown.class);
+                    } finally {
+                        releaseCallback.countDown();
+                        releaseFold.countDown();
+                    }
+                });
+    }
+
+    private ApplicationContextRunner manualRunnerWith(Class<?> configuration) {
+        return runnerWith(configuration)
+                .withPropertyValues("occurrent.subscription.mode=manual")
+                .withBean(PushCatchupStatusImpl.class, PushCatchupStatusImpl::new)
+                .withBean(ManualStartPushSources.class, ManualStartPushSources::new);
+    }
+
+    private static DomainEventFeed<TestEvent> caller(CloudEventConverter<TestEvent> converter, Runnable callback) {
+        DomainEventFeed<TestEvent> caller = new DomainEventFeed<>(DomainFeedConfiguration.reader(), converter, TestEvent::id);
+        caller.register("caller", event -> callback.run(), Filter.all());
+        caller.goLive("caller");
+        return caller;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static DomainEventFeed<TestEvent> domainFeed(DomainEventFeed<?> feed) {
+        return (DomainEventFeed<TestEvent>) feed;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ViewStateRepository<?, String> viewRepository(ViewStateRepository<?, ?> view) {
+        return (ViewStateRepository<?, String>) view;
+    }
+
+    private static FutureTask<Void> start(Runnable task) {
+        FutureTask<Void> result = new FutureTask<>(task, null);
+        Thread.ofVirtual().start(result);
+        return result;
+    }
+
+    private static FutureTask<Void> buffer(DomainEventFeed<TestEvent> target, String id) {
+        FutureTask<Void> result = new FutureTask<>(() -> target.acceptAndWait(new TestEvent(id)), null);
+        Thread waiter = Thread.ofVirtual().start(result);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> waiter.getState() == Thread.State.WAITING);
+        return result;
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties(OccurrentProperties.class)
     static class DomainFeedConfiguration {
@@ -275,7 +458,13 @@ class DomainEventFeedProjectionPushStartupModeTest {
         // without waiting for it.
         @Bean
         DomainEventFeed<TestEvent> domainEventFeed(CloudEventConverter<TestEvent> converter) {
-            PositionOrderedReader reader = new PositionOrderedReader() {
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader(), converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        private static PositionOrderedReader reader() {
+            return new PositionOrderedReader() {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     return Stream.of(historyEvent()).peek(ignored -> {
@@ -301,9 +490,6 @@ class DomainEventFeedProjectionPushStartupModeTest {
                     return true;
                 }
             };
-            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
-            feed.liveFeedReady();
-            return feed;
         }
     }
 
@@ -348,6 +534,21 @@ class DomainEventFeedProjectionPushStartupModeTest {
 
     static class DefaultProjection {
         @Projection(id = "domain-feed-push-default", source = Source.PUSH)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return countProjection();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class LiveOnlyProjectionConfiguration {
+        @Bean
+        LiveOnlyProjection liveOnlyProjection() {
+            return new LiveOnlyProjection();
+        }
+    }
+
+    static class LiveOnlyProjection {
+        @Projection(id = LIVE_ONLY_ID, source = Source.PUSH, catchup = Catchup.NONE)
         org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
             return countProjection();
         }
