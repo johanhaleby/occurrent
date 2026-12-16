@@ -31,6 +31,11 @@ import java.util.Objects;
  * the event write and any synchronous subscription handlers commit atomically within the single transaction the
  * executor controls.
  * <p>
+ * A DCB read while a session without a transaction is bound runs in a snapshot transaction of the store's own. That
+ * snapshot starts after the bound session's operation time, so it shows what was written through the session. A write
+ * that a majority hasn't acknowledged holds each snapshot attempt back for up to {@code markerVersionsCommitTimeout},
+ * and the read then fails.
+ * <p>
  * The holder lives in the native event-store module (not in the executor module) so that the store can consult it
  * without depending on the executor, avoiding a module dependency cycle. When no session is bound, the store behaves
  * exactly as before, managing its own session per write/append.

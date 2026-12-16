@@ -21,6 +21,7 @@ import com.mongodb.client.*;
 import com.mongodb.client.model.*;
 import com.mongodb.client.result.UpdateResult;
 import io.cloudevents.CloudEvent;
+import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.bson.conversions.Bson;
@@ -409,7 +410,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         requireDcbCapability();
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        // A session bound without a transaction is outside the caller's transaction, so the read takes a snapshot of the store's own
+        // A session bound without a transaction is outside the caller's transaction, so the read takes a snapshot of the store's own after it
         ClientSession ambient = activeTransactionSession(ClientSessionHolder.get());
         DcbTokenProvenance.Generation before = null;
         if (ambient != null) {
@@ -438,6 +439,25 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return session != null && session.hasActiveTransaction() ? session : null;
     }
 
+    // A session bound without a transaction may have written at w:1. The store's snapshot starts after that session's
+    // operation time, so the read waits for the majority commit point to reach those writes, for at most the
+    // transaction timeout of markerVersionsCommitTimeout.
+    private ClientSession startDecisionReadSession() {
+        ClientSession session = mongoClient.startSession(ClientSessionOptions.builder().causallyConsistent(true).build());
+        ClientSession bound = ClientSessionHolder.get();
+        if (bound != null && !bound.hasActiveTransaction()) {
+            BsonDocument clusterTime = bound.getClusterTime();
+            if (clusterTime != null) {
+                session.advanceClusterTime(clusterTime);
+            }
+            BsonTimestamp operationTime = bound.getOperationTime();
+            if (operationTime != null) {
+                session.advanceOperationTime(operationTime);
+            }
+        }
+        return session;
+    }
+
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, @Nullable ClientSession ambient) {
         if (ambient != null) {
             return readInSnapshot(ambient, criteria, options, false, false);
@@ -450,7 +470,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             }
             return readPositionWindow(criteria, options, null, this::currentPosition, eventCollection::find);
         }
-        try (ClientSession session = mongoClient.startSession()) {
+        try (ClientSession session = startDecisionReadSession()) {
             session.startTransaction(markerVersionsTransactionOptions);
             DcbEventStream stream = readInSnapshot(session, criteria, options, true, false);
             session.commitTransaction();
@@ -531,7 +551,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         final ClientSession clientSession;
         try {
-            clientSession = mongoClient.startSession();
+            clientSession = startDecisionReadSession();
         } catch (RuntimeException e) {
             return markerVersionsReadFailed(criteria, options, "start session", e, ambientSession);
         }
