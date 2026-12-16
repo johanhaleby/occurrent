@@ -35,7 +35,7 @@ import java.util.Objects;
  * snapshot transaction of the store's own. That snapshot starts after the bound session's operation time. A write that
  * a majority hasn't acknowledged holds each snapshot attempt back for up to {@code markerVersionsCommitTimeout}. A read
  * without an upper position bound always runs in such a snapshot. A read with an upper position bound runs in one only
- * when it asks for marker versions on criteria other than match-all, and the answer doesn't show whether it did. The
+ * when it asks for marker versions on criteria other than match-all. The
  * position bound stops the snapshot from reporting marker versions, and if the snapshot fails the store falls back to
  * a replay that doesn't wait. Any other read with an upper position bound is that replay, which reads in a new session
  * of its own through a mongos and without a session on a replica set.
