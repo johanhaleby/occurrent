@@ -1109,8 +1109,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * a competing consumer's wait for its lease in the action ends. It doesn't stop again when the delegate runs
      * afterwards, or when a resume of the delegate came while the delegate was starting. When the model stays started,
      * {@code start(true)} runs parked replays again and resumes the subscriptions it resumes after a start that returned, and
-     * throws what the delegate threw once those resumes have run, with what they threw added as suppressed. A
-     * subscription the delegate's own {@code start(true)} resumes stays as that start left it.
+     * throws what the delegate threw once those resumes have run, with what they threw added as suppressed. It resumes
+     * nothing when a {@link #stop()} made from inside the start, or a {@code shutdown()} begun since the start began,
+     * stopped the model. A subscription the delegate's own {@code start(true)} resumes stays as that start left it.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.

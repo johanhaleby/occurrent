@@ -58,6 +58,10 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     // Runs at the start of shutdown(), before it is counted as done, so a test can hold a shutdown in the live model
     volatile Runnable beforeShutdown = () -> {
     };
+    // Runs in isRunning() once it has read whether the model runs and before it answers, so a test can change the model
+    // between that read and the caller's use of the answer
+    volatile Runnable afterIsRunningReads = () -> {
+    };
     final Map<String, FakeSubscription> subscriptions = new ConcurrentHashMap<>();
     final AtomicInteger shutdowns = new AtomicInteger();
 
@@ -126,7 +130,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public boolean isRunning() {
-        return running;
+        boolean answer = running;
+        afterIsRunningReads.run();
+        return answer;
     }
 
     @Override
@@ -137,7 +143,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     }
 
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+    public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         return resumeSubscription(subscriptionId);
     }
 
