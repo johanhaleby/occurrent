@@ -25,6 +25,8 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.BsonDocument;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -137,6 +139,9 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
         // Then the listener is asked with the resume token, and takes the subscription over
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(asked).containsExactly(SUBSCRIPTION_ID + "@" + ofAnotherCollection.asString()));
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.isPaused(SUBSCRIPTION_ID)).isTrue());
+        // And the history was lost at the reopen that began at the time inside the token, not at one that sent the refused token again
+        assertThat(commands.refusals()).containsSubsequence("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + CHANGE_STREAM_HISTORY_LOST);
+        assertReopenedAtTheTimeInsideTheRefusedToken(commands.changeStreamsOpened(), ofAnotherCollection);
     }
 
     @Test
@@ -161,6 +166,9 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
                 () -> assertThat(refused.startAt()).as("the position refused").isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class,
                         position -> assertThat(position.checkpoint.asString()).isEqualTo(ofAnotherCollection.asString())),
                 () -> assertThat(refused).as("the refusal").hasMessageContaining("from " + ofAnotherCollection.asString())));
+        // And the history was lost at the reopen that began at the time inside the token, not at one that sent the refused token again
+        assertThat(commands.refusals()).containsSubsequence("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + CHANGE_STREAM_HISTORY_LOST);
+        assertReopenedAtTheTimeInsideTheRefusedToken(commands.changeStreamsOpened(), ofAnotherCollection);
     }
 
     @Test
@@ -176,8 +184,10 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
         eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).containsSubsequence("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
+        List<BsonDocument> openedBeforeThePause = commands.changeStreamsOpened();
         subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        assertReopenedAtTheTimeInsideTheRefusedToken(openedBeforeThePause, ofAnotherCollection);
         // The history stays lost for every reopen from now on, since the paused run can still send a reopen it began before the pause
         FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, CHANGE_STREAM_HISTORY_LOST);
         subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
@@ -203,8 +213,10 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
 
         // When an event is written so the server cannot find the token, and the subscription is paused after a reopen at the time inside it failed
         eventStore.write("stream-" + UUID.randomUUID(), List.of(event("refused")));
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).contains("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(commands.refusals()).containsSubsequence("getMore error " + CHANGE_STREAM_RESUME_TOKEN_NOT_FOUND, "aggregate error " + TRANSIENT_ERROR));
+        List<BsonDocument> openedBeforeThePause = commands.changeStreamsOpened();
         subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        assertReopenedAtTheTimeInsideTheRefusedToken(openedBeforeThePause, ofAnotherCollection);
         // The history stays lost for every reopen from now on, since the paused run can still send a reopen it began before the pause
         FailPoint.failing(mongoClient, "aggregate", FailPoint.ALWAYS_ON, CHANGE_STREAM_HISTORY_LOST);
         subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.checkpoint(timeAsString));
@@ -290,6 +302,23 @@ class NativeMongoSubscriptionModelResumeTokenRefusedHistoryLossTest {
             }
             return time;
         }
+    }
+
+    // The first stream the subscription opened sent the token. Each one it opened after that, which the server refused, started at the time inside the token and sent no token.
+    private static void assertReopenedAtTheTimeInsideTheRefusedToken(List<BsonDocument> changeStreamsOpened, Checkpoint refusedToken) {
+        BsonTimestamp timeInsideTheToken = requireNonNull(MongoCommons.clusterTimeOf(refusedToken));
+        int openedAtTheToken = -1;
+        for (int i = 0; i < changeStreamsOpened.size() && openedAtTheToken < 0; i++) {
+            if (changeStreamsOpened.get(i).containsKey("startAfter")) {
+                openedAtTheToken = i;
+            }
+        }
+        assertThat(openedAtTheToken).as("the stream that opened at the token").isGreaterThanOrEqualTo(0);
+        List<BsonDocument> reopened = changeStreamsOpened.subList(openedAtTheToken + 1, changeStreamsOpened.size());
+        assertThat(reopened).as("the streams opened after the token was refused").isNotEmpty().allSatisfy(stage -> assertAll(
+                () -> assertThat(stage).as("startAfter").doesNotContainKey("startAfter"),
+                () -> assertThat(stage).as("resumeAfter").doesNotContainKey("resumeAfter"),
+                () -> assertThat(stage).as("startAtOperationTime").containsEntry("startAtOperationTime", timeInsideTheToken)));
     }
 
     private static HistoryLossListener takingOver(List<String> asked) {
