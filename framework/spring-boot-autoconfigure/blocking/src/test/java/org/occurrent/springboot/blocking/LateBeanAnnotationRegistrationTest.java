@@ -529,9 +529,9 @@ class LateBeanAnnotationRegistrationTest {
         });
     }
 
-    // A feed registered from inside another feed's catch-up during startup is still caught up, after that
-    // catch-up's callback returns (#1605). Since #1605 a late registration starts its own drain, so a drain that
-    // drops entries is not what this test exercises.
+    // A feed registered from inside another feed's catch-up during startup still gets its history read, and since
+    // #1605 that read can happen after startup returns, so the test waits for it. Since #1605 a late registration
+    // starts its own drain, so a drain that drops entries is not what this test exercises.
     @Test
     @Timeout(60)
     void a_feed_registered_while_the_catch_up_drain_runs_is_still_caught_up() {
