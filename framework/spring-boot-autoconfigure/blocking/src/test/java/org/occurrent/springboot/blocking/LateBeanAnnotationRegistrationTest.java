@@ -61,12 +61,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +105,12 @@ class LateBeanAnnotationRegistrationTest {
     private static final AtomicInteger FAILING_PROJECTION_FACTORY_CALLS = new AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicBoolean DRAIN_TRIGGERED = new java.util.concurrent.atomic.AtomicBoolean();
     private static final AtomicInteger LATE_FEED_READS = new AtomicInteger();
+    private static final AtomicReference<Thread> TRIGGER_FEED_READ_THREAD = new AtomicReference<>();
+    private static final AtomicReference<Thread> LATE_FEED_READ_THREAD = new AtomicReference<>();
+    private static volatile CountDownLatch holdLateFeedReadsOffTheTriggerThread;
+    private static final AtomicInteger NESTED_FEED_READS = new AtomicInteger();
+    private static final List<String> NESTED_FEED_ORDER = new CopyOnWriteArrayList<>();
+    private static volatile Runnable afterTheNestedFeedIsRegistered;
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new);
@@ -541,6 +551,92 @@ class LateBeanAnnotationRegistrationTest {
             assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
             assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up too").hasValueGreaterThan(0);
         });
+    }
+
+    // A feed registered from inside a catch-up must be caught up on the startup thread before startup returns.
+    // Handing it to another thread lets the context report started while the projection is still empty, and the
+    // application can read the projection before that thread runs. A read off the startup thread is held
+    // back here until the assertions are done, so only a catch-up that finished on the startup thread passes.
+    @Test
+    @Timeout(60)
+    void a_feed_registered_from_inside_a_catch_up_is_caught_up_before_startup_returns() {
+        DRAIN_TRIGGERED.set(false);
+        LATE_FEED_READS.set(0);
+        TRIGGER_FEED_READ_THREAD.set(null);
+        LATE_FEED_READ_THREAD.set(null);
+        CountDownLatch release = new CountDownLatch(1);
+        holdLateFeedReadsOffTheTriggerThread = release;
+        try {
+            runner.withUserConfiguration(DrainDuringCatchUpConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                assertThat(DRAIN_TRIGGERED).describedAs("the first feed's catch-up built the lazy projection").isTrue();
+                assertThat(LATE_FEED_READS).describedAs("the feed added during the drain was caught up before startup returned").hasValue(1);
+                assertThat(LATE_FEED_READ_THREAD.get()).describedAs("the feed added during the drain was caught up on the startup thread").isSameAs(TRIGGER_FEED_READ_THREAD.get());
+                release.countDown();
+            });
+        } finally {
+            release.countDown();
+            holdLateFeedReadsOffTheTriggerThread = null;
+            TRIGGER_FEED_READ_THREAD.set(null);
+            LATE_FEED_READ_THREAD.set(null);
+        }
+    }
+
+    // A replay that fails after a bean it built registered another feed must still leave that feed caught up.
+    // Otherwise a healthy projection never replays its history and nothing reports it.
+    @Test
+    @Timeout(60)
+    void a_failed_replay_does_not_strand_a_healthy_feed_registered_from_inside_it() {
+        NESTED_FEED_READS.set(0);
+        NESTED_FEED_ORDER.clear();
+        afterTheNestedFeedIsRegistered = () -> {
+            throw new IllegalStateException("the replay of the first feed failed");
+        };
+        try {
+            runner.withUserConfiguration(NestedFeedsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+
+                assertThatThrownBy(() -> context.getBean("lazyOuterProjectionHolder")).hasStackTraceContaining("the replay of the first feed failed");
+
+                waitUpTo(5_000, () -> NESTED_FEED_READS.get() > 0);
+                assertThat(NESTED_FEED_READS).describedAs("the healthy feed registered from inside the failed replay was still caught up").hasValue(1);
+            });
+        } finally {
+            afterTheNestedFeedIsRegistered = null;
+            NESTED_FEED_READS.set(0);
+            NESTED_FEED_ORDER.clear();
+        }
+    }
+
+    // A goLive from inside a callback skips the catch-up if it runs before the feed has been caught up. The feed is
+    // then live without its history, and the projection answers from a partial state.
+    @Test
+    @Timeout(60)
+    void a_go_live_from_inside_a_catch_up_does_not_overtake_the_catch_up_of_that_feed() {
+        NESTED_FEED_READS.set(0);
+        NESTED_FEED_ORDER.clear();
+        try {
+            runner.withUserConfiguration(NestedFeedsConfiguration.class).run(context -> {
+                assertThat(context).hasNotFailed();
+                DomainEventFeed<?> nestedFeed = context.getBean("nestedFeed", DomainEventFeed.class);
+                afterTheNestedFeedIsRegistered = () -> {
+                    nestedFeed.goLive("nested-projection");
+                    NESTED_FEED_ORDER.add("go live returned, feed live=" + nestedFeed.isReadyForLiveDelivery());
+                };
+
+                context.getBean("lazyOuterProjectionHolder");
+
+                waitUpTo(5_000, () -> NESTED_FEED_READS.get() > 0 && nestedFeed.isReadyForLiveDelivery());
+                assertThat(NESTED_FEED_ORDER).describedAs("the feed was caught up before it went live")
+                        .containsExactly("go live returned, feed live=false", "replay read");
+                assertThat(nestedFeed.isReadyForLiveDelivery()).describedAs("the go live was still honored after the catch-up").isTrue();
+            });
+        } finally {
+            afterTheNestedFeedIsRegistered = null;
+            NESTED_FEED_READS.set(0);
+            NESTED_FEED_ORDER.clear();
+        }
     }
 
     // A registration refused because its id belongs to something else must not hand that id away on its way out.
@@ -1618,6 +1714,7 @@ class LateBeanAnnotationRegistrationTest {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                     if (DRAIN_TRIGGERED.compareAndSet(false, true)) {
+                        TRIGGER_FEED_READ_THREAD.set(Thread.currentThread());
                         context.getBean("drainAddedProjectionHolder");
                     }
                     return Stream.empty();
@@ -1643,6 +1740,15 @@ class LateBeanAnnotationRegistrationTest {
             PositionOrderedReader reader = new PositionOrderedReader() {
                 @Override
                 public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    CountDownLatch hold = holdLateFeedReadsOffTheTriggerThread;
+                    if (hold != null && Thread.currentThread() != TRIGGER_FEED_READ_THREAD.get()) {
+                        try {
+                            hold.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    LATE_FEED_READ_THREAD.set(Thread.currentThread());
                     LATE_FEED_READS.incrementAndGet();
                     return Stream.empty();
                 }
@@ -1671,6 +1777,113 @@ class LateBeanAnnotationRegistrationTest {
         @Lazy
         Marker drainAddedProjectionHolder() {
             return new DrainAddedProjectionHolder();
+        }
+    }
+
+    static class LazyOuterProjectionHolder implements Marker {
+        @Projection(id = "outer-projection", source = Source.PUSH, subscriptionModelName = "outerFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> state + 1)
+                    .build();
+        }
+    }
+
+    static class LazyNestedProjectionHolder implements Marker {
+        @Projection(id = "nested-projection", source = Source.PUSH, subscriptionModelName = "nestedFeed")
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return org.occurrent.dsl.projection.Projection.<Integer, TestEvent, String>builder(0)
+                    .id(event -> "k")
+                    .on(TestEvent.class, (state, event) -> state + 1)
+                    .build();
+        }
+    }
+
+    // Reading outerFeed builds the lazy nested holder, which registers nestedFeed and drains again from inside that
+    // read, and then runs whatever the test set as afterTheNestedFeedIsRegistered. Neither holder exists until the
+    // test asks for the outer one, so the catch-up runs in that getBean, after the context has started.
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(OccurrentProperties.class)
+    static class NestedFeedsConfiguration {
+        @Bean
+        CloudEventConverter<TestEvent> testEventCloudEventConverter() {
+            return new NoopCloudEventConverter();
+        }
+
+        @Bean
+        ViewStateRepository<Integer, String> viewStateRepository() {
+            Map<String, Integer> store = new ConcurrentHashMap<>();
+            return ViewStateRepository.create(store::get, store::put);
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> outerFeed(CloudEventConverter<TestEvent> converter, ApplicationContext context) {
+            PositionOrderedReader reader = new PositionOrderedReader() {
+                @Override
+                public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    context.getBean("lazyNestedProjectionHolder");
+                    afterTheNestedFeedIsRegistered.run();
+                    return Stream.empty();
+                }
+
+                @Override
+                public long currentPosition() {
+                    return 0;
+                }
+
+                @Override
+                public boolean writesPosition() {
+                    return true;
+                }
+            };
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        DomainEventFeed<TestEvent> nestedFeed(CloudEventConverter<TestEvent> converter) {
+            PositionOrderedReader reader = new PositionOrderedReader() {
+                @Override
+                public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    NESTED_FEED_ORDER.add("replay read");
+                    NESTED_FEED_READS.incrementAndGet();
+                    return Stream.empty();
+                }
+
+                @Override
+                public long currentPosition() {
+                    return 0;
+                }
+
+                @Override
+                public boolean writesPosition() {
+                    return true;
+                }
+            };
+            DomainEventFeed<TestEvent> feed = new DomainEventFeed<>(reader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
+        }
+
+        @Bean
+        @Lazy
+        Marker lazyOuterProjectionHolder() {
+            return new LazyOuterProjectionHolder();
+        }
+
+        @Bean
+        @Lazy
+        Marker lazyNestedProjectionHolder() {
+            return new LazyNestedProjectionHolder();
+        }
+    }
+
+    private static void waitUpTo(long millis, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
         }
     }
 

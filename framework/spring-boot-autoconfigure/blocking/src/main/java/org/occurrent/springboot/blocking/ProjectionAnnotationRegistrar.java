@@ -121,6 +121,8 @@ class ProjectionAnnotationRegistrar {
     // feed that never catches up. Iterate-then-clear drops one just as surely, since an entry added between the
     // two is cleared without being processed.
     private final Queue<DomainFeedCatchUp> domainFeedsToCatchUp = new ConcurrentLinkedQueue<>();
+    // Catch-ups that the drain on this thread runs before it returns, see startDomainFeedCatchUp
+    private final ThreadLocal<List<HeldCatchUp>> heldByTheDrainOnThisThread = new ThreadLocal<>();
     // Push catch-up models created here, kept so the context can stop their replay threads on the way down.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
     // Catch-ups this registrar started on a thread of its own, plus how to stop each one. Concurrent because under
@@ -371,16 +373,114 @@ class ProjectionAnnotationRegistrar {
 
     // Catch up each domain-push feed once, after every projection is registered.
     void catchUpCollectedFeeds() {
+        List<HeldCatchUp> outerHeld = heldByTheDrainOnThisThread.get();
+        if (outerHeld != null) {
+            drainCollectedFeeds(outerHeld);
+            return;
+        }
+        // Inside a callback every catch-up is queued anyway, and running one here could block that callback's feed
+        List<HeldCatchUp> held = BlockingHandover.isInCallback() ? null : new ArrayList<>();
+        if (held == null) {
+            drainCollectedFeeds(null);
+            return;
+        }
+        heldByTheDrainOnThisThread.set(held);
+        try {
+            drainCollectedFeeds(held);
+        } finally {
+            heldByTheDrainOnThisThread.remove();
+            // Reached with entries left only when a catch-up threw. Their activation threads run them instead.
+            held.forEach(HeldCatchUp::release);
+        }
+    }
+
+    private void drainCollectedFeeds(@Nullable List<HeldCatchUp> held) {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
-            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
+            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll, held);
+            // Held by a drain nested in the catch-up above, run here where no callback is active
+            while (held != null && !held.isEmpty() && !BlockingHandover.isInCallback()) {
+                held.removeFirst().runHere();
+            }
+        }
+    }
+
+    // A catch-up queued under its feed. The drain that queued it either runs it on its own thread or releases it.
+    // The feed's activation thread waits for that choice, so the feed's later requests stay behind it.
+    private static final class HeldCatchUp {
+        private final Runnable inline;
+        private final Runnable queued;
+        private boolean decided;
+        private boolean ranInline;
+
+        private HeldCatchUp(Runnable inline, Runnable queued) {
+            this.inline = inline;
+            this.queued = queued;
+        }
+
+        private void runHere() {
+            try {
+                inline.run();
+            } finally {
+                decide(true);
+            }
+        }
+
+        private void release() {
+            decide(false);
+        }
+
+        private synchronized void decide(boolean inline) {
+            if (!decided) {
+                decided = true;
+                ranInline = inline;
+                notifyAll();
+            }
+        }
+
+        private void runWhenReleased() {
+            boolean interrupted = false;
+            boolean runHere;
+            synchronized (this) {
+                while (!decided) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                runHere = !ranInline;
+            }
+            if (runHere) {
+                queued.run();
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
     private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp) {
+        return startDomainFeedCatchUp(feed, id, waitUntilStarted, catchUp, null);
+    }
+
+    // With held, a catch-up queued from a callback of the drain on this thread stays queued under the feed, so
+    // the feed's later requests wait behind it, and that drain runs it before it returns.
+    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp,
+                                           @Nullable List<HeldCatchUp> held) {
         Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
-        if (deferDomainFeedActivation(feed, id, () -> runTrackedOnThisThread(backgroundReplay, feed::stopCatchUp))) {
+        Runnable queuedReplay = () -> runTrackedOnThisThread(backgroundReplay, feed::stopCatchUp);
+        if (held != null && waitUntilStarted && BlockingHandover.isInCallback()
+                && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
+            HeldCatchUp heldCatchUp = new HeldCatchUp(
+                    () -> runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp), queuedReplay);
+            if (deferDomainFeedActivation(feed, id, heldCatchUp::runWhenReleased)) {
+                held.add(heldCatchUp);
+                return true;
+            }
+        }
+        if (deferDomainFeedActivation(feed, id, queuedReplay)) {
             return true;
         }
         if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {

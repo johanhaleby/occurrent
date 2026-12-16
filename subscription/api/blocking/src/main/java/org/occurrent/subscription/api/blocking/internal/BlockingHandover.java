@@ -2313,6 +2313,14 @@ public final class BlockingHandover<T, K> {
         return true;
     }
 
+    /**
+     * Whether the calling thread is inside a handover callback, where {@link #deferActivation(Object, Runnable)}
+     * queues instead of returning false.
+     */
+    public static boolean isInCallback() {
+        return activeCallback.get() != null;
+    }
+
     private void runUser(Runnable action) {
         callUser(() -> {
             action.run();
