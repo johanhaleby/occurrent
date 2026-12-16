@@ -312,7 +312,7 @@ class CatchupLostLiveStartDurableMongoTest {
                         startingThread.set(Thread.currentThread());
                         catchup.start(true);
                     }));
-                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread));
+                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread, startOfTheCatchupModel));
                 }
             });
             CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(sharedStorage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
@@ -324,7 +324,7 @@ class CatchupLostLiveStartDurableMongoTest {
 
             Subscription started = catchup.subscribe(SUBSCRIPTION_ID, replay == Replay.TIME ? StartAtTime.beginningOfTime() : StartAt.checkpoint(GlobalCheckpoint.of(0)), toDomainEvents(received));
 
-            assertThat(started.waitUntilStarted(Duration.ofSeconds(20))).as("started").isTrue();
+            assertThat(started.waitUntilStarted(Duration.ofSeconds(45))).as("started").isTrue();
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertAll(
                     () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(2),
                     () -> assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("running").isTrue(),
@@ -332,7 +332,7 @@ class CatchupLostLiveStartDurableMongoTest {
                     () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart)));
             if (start == Start.CATCHUP_MODEL) {
                 Future<?> startMade = requireNonNull(startOfTheCatchupModel.get(), "the start was made while the takeover resumed the subscription");
-                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting inside CatchupSubscriptionModel.start when the takeover resumed the subscription, so it ran in the window rather than before or after it").isTrue();
+                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting on the handover lock inside CatchupSubscriptionModel.start when the takeover resumed the subscription. If it had returned or never got there, it ran outside the takeover, for example because its read of the resume state missed the lifecycle deadline and the resume was deferred until after its turn").isTrue();
                 assertThat(catchThrowable(() -> startMade.get(30, TimeUnit.SECONDS))).as("what the start of the catch-up model threw").isNull();
             }
             NameDefined afterHandOver = nameDefined("afterHandOver");
@@ -381,14 +381,21 @@ class CatchupLostLiveStartDurableMongoTest {
         return Math.floorDiv(requireNonNull(localTime, "hello answered no localTime").getTime(), 1000L);
     }
 
-    // Answers whether the thread the start runs on got to wait for the model's lifecycle turn, which it does for the lock
-    // the thread that called this holds. Gives up after ten seconds, since a start that never gets there ran outside the window
-    private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread) {
-        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    // Answers whether the thread the start runs on got to wait for the lock the thread that called this holds. The start
+    // first reads the resume state of its subscriptions from the checkpoint storage, which production lets take up to
+    // LIFECYCLE_WAIT (ten seconds), and a read that misses that makes the start defer the resume until after its turn,
+    // where no such wait exists. The deadline is therefore that read deadline plus the time the wait takes to show, and
+    // a start that has already returned stops the wait at once, since it ran outside the takeover
+    private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread, AtomicReference<@Nullable Future<?>> start) {
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10 + 20);
         while (System.nanoTime() < giveUpAt) {
             Thread startThread = thread.get();
             if (startThread != null && startWaitsForTheTurn(startThread.getState(), startThread.getStackTrace())) {
                 return true;
+            }
+            Future<?> submitted = start.get();
+            if (submitted != null && submitted.isDone()) {
+                return false;
             }
             try {
                 Thread.sleep(10);
