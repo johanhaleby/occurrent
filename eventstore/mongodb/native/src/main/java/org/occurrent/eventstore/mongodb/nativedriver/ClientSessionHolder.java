@@ -31,12 +31,14 @@ import java.util.Objects;
  * the event write and any synchronous subscription handlers commit atomically within the single transaction the
  * executor controls.
  * <p>
- * A DCB decision read while a session without a transaction is bound runs in a snapshot transaction of the store's own.
- * That snapshot starts after the bound session's operation time, so it shows what was written through the session. A
- * write that a majority hasn't acknowledged holds each snapshot attempt back for up to
- * {@code markerVersionsCommitTimeout}, and the read then fails. A read with an upper position bound that the store
- * answers without marker versions is a replay, and it doesn't wait for the bound session's writes. Through a mongos it
- * reads in a new session of its own, and on a replica set it reads without a session.
+ * A DCB read while a session without a transaction is bound waits for that session's writes when it runs in a
+ * snapshot transaction of the store's own. That snapshot starts after the bound session's operation time. A write that
+ * a majority hasn't acknowledged holds each snapshot attempt back for up to {@code markerVersionsCommitTimeout}. A read
+ * without an upper position bound always runs in such a snapshot. A read with an upper position bound runs in one only
+ * when it asks for marker versions on criteria other than match-all, and the answer doesn't show whether it did. The
+ * position bound stops the snapshot from reporting marker versions, and if the snapshot fails the store falls back to
+ * a replay that doesn't wait. Any other read with an upper position bound is that replay, which reads in a new session
+ * of its own through a mongos and without a session on a replica set.
  * <p>
  * The holder lives in the native event-store module (not in the executor module) so that the store can consult it
  * without depending on the executor, avoiding a module dependency cycle. When no session is bound, the store behaves
