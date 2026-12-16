@@ -39,10 +39,8 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    default, and reusing the checkpoint sends MongoDB the same token again.
 5. Each opening reads the record when it picks its position. When the position is a refused token, the opening sends
    MongoDB `startAtOperationTime` at the token's time, and its `OpenedAt` keeps the token as the position it opened at.
-   Every run of the subscription shares the record, so a pause and a resume, a stop and a start of the model, and the
-   next opening of the same run all open at the time. A resume at a position of its own opens at that position. A
-   dynamic position is called again on each opening until the change stream has opened, as in 0.34.0. When it answers
-   the refused token the opening opens at its time, and any other answer is used as it is.
+   All runs of a subscription share the record across pauses, resumes, stops and starts. A dynamic start supplies
+   the position on each attempt until the stream has opened. A token still in the record opens at its time.
 6. `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, and still throws when it can't read one.
 7. A 280 writes no position. Adding the token to the record is the only change it makes, so a run that a pause closed,
    or that a resume replaced, while its 280 was on its way can't overwrite the position the next run opens at, and a
@@ -63,18 +61,17 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    Decoding a caller's `Checkpoint` calls its `asString()`, which is application code that can wait on a lock a pausing
    thread holds, so the model decodes the opening position when it prepares the change stream, before it takes a lock.
    A pause or a cancel from that thread therefore returns.
-10. A blocking model can reopen at a refused token's time even when its `RetryStrategy` rules out another attempt.
-    Otherwise a subscription with `RetryStrategy.none()` would stop reading even though MongoDB could open the stream
-    at that time.
+10. If the blocking model already tracks the refused token as its checkpoint, it can reopen once at the token's
+    time even with `RetryStrategy.none()`.
 
-    If a dynamic start returns a fresh token, the model gives the original 280 to the `RetryStrategy` before sending
-    that token. It keeps the answer for the retry so it doesn't call the function twice for the same opening.
-    The reactor model applies its configured backoff to both kinds of reopening.
+    If the start is still dynamic, the blocking model gives the 280 to the `RetryStrategy` before calling the
+    supplier again. A retry callback can update the stored checkpoint and the next attempt reads that update.
+    The reactor model applies its configured backoff to retries.
 
 ## Consequences
 
-- A subscription whose filter changed, or whose stored token belongs to another collection, delivers the events its
-  filter matches at or after the token's time instead of nothing, apart from the order described in the next item.
+- When a change stream reopens at a refused token's time, it can read matching events at or after that time.
+  This can recover events when a filter changed or the token belongs to another collection.
 - A 280 that comes after empty batches can still lose a matching event, as it did on `main` before this change. One
   transaction writes a matching event and then the event of the token, and the filter excludes the token's event.
   MongoDB can pass over the matching event while it looks for the token, return empty batches with a later resume token,
@@ -87,9 +84,7 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
   against the `getClusterTime()` of an event read from MongoDB 8.0 in a test.
 - Nothing before the token's time is replayed. A caller that needs those events subscribes with a start position from
   before them, or reads them from the event store.
-- A pause, a resume, or a stop and a start of the model doesn't change where the next opening reads from, since that
-  opening reads the same record. On the reactor, a pause that disposes the change stream before the 280 arrives adds no
-  token, and the next opening sends MongoDB the token once more and gets a 280 of its own.
-- The model remembers each refused token for as long as it keeps the subscription. When a dynamic start returns a
-  fresh token each time, a blocking model can add at most 1 token per attempt. A strategy with no attempt limit
-  and the reactor model's unbounded retries can still accumulate tokens as long as MongoDB keeps refusing them.
+- On the reactor, if a pause disposes the change stream before the 280 arrives, the next opening can send the
+  token again and get a 280 of its own.
+- The record keeps the last 64 distinct tokens added per subscription. If an opening later selects an evicted token,
+  it sends the token to MongoDB again. Another 280 for that token can add it back.

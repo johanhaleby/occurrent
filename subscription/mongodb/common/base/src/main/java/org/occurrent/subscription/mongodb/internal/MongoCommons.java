@@ -40,11 +40,11 @@ import java.time.Duration;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
@@ -329,14 +329,14 @@ public class MongoCommons {
     }
 
     /**
-     * What a subscription logs once, as a warning, when MongoDB refused its resume token with
-     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE} and it opens at the cluster time inside the token instead.
+     * The warning a model logs when it adds a token refused with {@link #CHANGE_STREAM_FATAL_ERROR_CODE}
+     * to the subscription's record.
      */
     public static String resumeTokenRefusedFallbackMessage(@Nullable String subscriptionId, BsonDocument resumeToken, BsonTimestamp fallBackTo) {
         return "MongoDB refused to resume " + describe(subscriptionId) + " from its resume token " + resumeToken.toJson() + " with error " + CHANGE_STREAM_FATAL_ERROR_CODE
                 + " (ChangeStreamFatalError, NonResumableChangeStreamError). The likely cause is that the filter of the subscription changed so that it no longer matches the event of the token, or that the token belongs to another collection. "
-                + "From now on an opening of the change stream that would resume from this token opens at the cluster time inside it, " + fallBackTo.getTime() + "." + fallBackTo.getInc()
-                + ", instead. The events written at that exact time are read again, and the subscription's action may see them twice.";
+                + "If the subscription selects the token again while it remembers the refusal, it opens at the cluster time inside the token, " + fallBackTo.getTime() + "." + fallBackTo.getInc()
+                + ". Its action may then see events at that time twice.";
     }
 
     /**
@@ -1223,31 +1223,35 @@ public class MongoCommons {
     }
 
     /**
-     * The resume tokens MongoDB refused for one subscription with {@link #CHANGE_STREAM_FATAL_ERROR_CODE}, each with
-     * the cluster time inside it. A model keeps one for each subscription and gives it to every run of the
-     * subscription, so a pause, a resume and a restart keep it. It only grows. A run adds the token its change stream
-     * was refused for, see {@link #refusedResumeToken(Throwable, OpenedAt, boolean)}, and only an opening reads it, see
-     * {@link OpenedAt#of(StartAt, StartAt, RefusedResumeTokens)}. It moves no position. A dynamic start position is
-     * still called on each opening until the change stream has opened, and only an answer that is a token in this
-     * record opens at the token's time.
+     * The last 64 distinct resume tokens added for one subscription after MongoDB refused them with
+     * {@link #CHANGE_STREAM_FATAL_ERROR_CODE}, each with its cluster time. All runs of the subscription share the
+     * record across a pause, resume or restart. {@link OpenedAt#of(StartAt, StartAt, RefusedResumeTokens)} reads
+     * the record when choosing where to open. An evicted token can be sent to MongoDB again.
      */
     public static final class RefusedResumeTokens {
-        private final Map<BsonDocument, BsonTimestamp> times = new ConcurrentHashMap<>();
+        private static final int MAX_TOKENS = 64;
+        private final LinkedHashMap<BsonDocument, BsonTimestamp> times = new LinkedHashMap<>();
 
         /**
-         * Records that MongoDB refused {@code resumeToken}, whose cluster time is {@code time}.
+         * Records a refused {@code resumeToken} and the cluster time it contains.
          *
-         * @return {@code true} when the token wasn't recorded before
+         * @return {@code true} when the token was added to the record
          */
-        public boolean add(BsonDocument resumeToken, BsonTimestamp time) {
-            return times.putIfAbsent(resumeToken.clone(), time) == null;
+        public synchronized boolean add(BsonDocument resumeToken, BsonTimestamp time) {
+            if (times.containsKey(resumeToken)) {
+                return false;
+            }
+            if (times.size() == MAX_TOKENS) {
+                times.pollFirstEntry();
+            }
+            times.put(resumeToken.clone(), time);
+            return true;
         }
 
         /**
-         * The cluster time of {@code resumeToken} when MongoDB refused it, or {@code null} when it didn't or when
-         * {@code resumeToken} is {@code null}.
+         * The cluster time remembered for {@code resumeToken}, or {@code null} if the record doesn't contain it.
          */
-        public @Nullable BsonTimestamp timeOf(@Nullable BsonDocument resumeToken) {
+        public synchronized @Nullable BsonTimestamp timeOf(@Nullable BsonDocument resumeToken) {
             return resumeToken == null ? null : times.get(resumeToken);
         }
     }

@@ -3392,9 +3392,8 @@ event. A reactor subscription that counts the first document takes the position 
 was subscribed to. It gives that position back to the function only when the change stream fails before it reads a
 document with error code 9, 280 or 286, the codes the server rejects a start position with. That holds also when a
 pause or another failure opened the change stream again at that position first. After a 9 or a 280 the model opens the
-change stream again, and that opening calls the function again. When the function answers a resume token that MongoDB
-refused with 280 for that subscription, the change stream opens at the time inside the token, as described under
-[a resume token MongoDB can't find](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time). After a 286 a subscription with an id first asks the
+change stream again, and that opening calls the function again. When the function returns a resume token and the model still remembers
+the refusal, the stream opens at the time inside the token. See [a resume token MongoDB can't find](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time). After a 286 a subscription with an id first asks the
 listeners added with `addHistoryLossListener`, with the checkpoint the change stream opened at. One of them can take the
 subscription over. When one throws, the model logs it and opens the change stream again after its backoff, which calls
 the function again and asks the listeners again if the history is still lost. Otherwise, with
@@ -3487,17 +3486,17 @@ belongs to another collection. In 0.34.0 the three MongoDB subscription models r
 token on every attempt and delivered nothing.
 
 When the change stream opened at a resume token and MongoDB answers 280 before the change stream has returned an event
-or a later position, the model now records the token as refused for that subscription and logs one warning that names
-the subscription, the token and the time inside it.
+or a later position, the model records the token as refused and logs a warning with the subscription, the token and
+the time inside it.
 
-Whenever the subscription would use that token again, it opens the change stream at the token's time. Events written
-at exactly that time can reach the action twice. The model remembers the token across a pause and resume and across
-a stop and start.
+While the model remembers the refused token, it opens at that time whenever the subscription would use that token
+again. Events written at exactly that time can reach the action twice. The model keeps the last 64 distinct tokens
+it added per subscription, including across pauses and restarts of the model.
 
-A blocking model can reopen at the token's time even with `RetryStrategy.none()`. If you use `StartAt.dynamic(..)`
-and MongoDB refused the token before the stream opened, the model asks your function for the next position.
-If it returns a fresh token, your `RetryStrategy` decides whether and when to send it, so `RetryStrategy.none()`
-stops after the first refusal.
+If a blocking model already tracks the refused token as its checkpoint, it can reopen at the token's time even
+with `RetryStrategy.none()`. If the start is still dynamic when the stream fails to open, the model calls the
+`RetryStrategy` first and reads the start position on the next attempt. This lets a retry callback change the
+checkpoint the next attempt uses.
 
 A failure at the token's time and a 280 after the stream returned an event or a later position follow the usual
 retry strategy. The reactor model uses its configured backoff for retries, including the one at the token's time.

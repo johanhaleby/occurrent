@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -61,12 +63,55 @@ class SpringMongoSubscriptionModelDynamicTokenRetryTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void the_retry_opens_at_the_checkpoint_rewound_by_the_error_callback() {
+        ExecutorService executor = mock(ExecutorService.class);
+        ChangeStreamIterable<Document> stream = mock(ChangeStreamIterable.class, RETURNS_SELF);
+        when(stream.cursor()).thenThrow(commandError(280), commandError(9));
+        BsonTimestamp later = new BsonTimestamp(50, 1);
+        BsonTimestamp rewound = new BsonTimestamp(10, 1);
+        AtomicReference<StartAt> checkpoint = new AtomicReference<>(StartAt.checkpoint(new MongoOperationTimeCheckpoint(later)));
+        RetryStrategy strategy = RetryStrategy.retry().maxAttempts(2).onError(error -> {
+            if (error instanceof MongoCommandException command && command.getErrorCode() == 280) {
+                checkpoint.set(StartAt.checkpoint(new MongoOperationTimeCheckpoint(rewound)));
+            }
+        });
+        var model = newModel(executor, stream, strategy);
+        AtomicInteger reads = new AtomicInteger();
+        model.subscribe("orders", null, StartAt.dynamic(context -> reads.getAndIncrement() == 0 ? atToken(1) : checkpoint.get()), event -> {});
+
+        runSubscription(executor);
+
+        ArgumentCaptor<BsonTimestamp> openedAt = ArgumentCaptor.forClass(BsonTimestamp.class);
+        verify(stream).startAtOperationTime(openedAt.capture());
+        assertThat(openedAt.getValue()).isEqualTo(rewound);
+    }
+
     @SuppressWarnings("unchecked")
     private List<Long> openingsWithFreshTokens(RetryStrategy strategy) {
         ExecutorService executor = mock(ExecutorService.class);
+        ChangeStreamIterable<Document> stream = mock(ChangeStreamIterable.class, RETURNS_SELF);
+        var model = newModel(executor, stream, strategy);
+
+        List<Long> openings = new ArrayList<>();
+        when(stream.cursor()).thenAnswer(call -> {
+            openings.add(System.nanoTime());
+            // A different error after 4 refusals ends the test even if the model ignores the retry limit for 280.
+            int code = openings.size() <= 4 ? 280 : 9;
+            throw commandError(code);
+        });
+        AtomicInteger calls = new AtomicInteger();
+        StartAt start = StartAt.dynamic(context -> atToken(calls.incrementAndGet()));
+        model.subscribe("orders", null, start, event -> {});
+        runSubscription(executor);
+        return openings;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static SpringMongoSubscriptionModel newModel(ExecutorService executor, ChangeStreamIterable<Document> stream, RetryStrategy strategy) {
         MongoDatabase database = mock(MongoDatabase.class);
         MongoCollection<Document> collection = mock(MongoCollection.class);
-        ChangeStreamIterable<Document> stream = mock(ChangeStreamIterable.class, RETURNS_SELF);
         Document present = new Document("operationTime", new BsonTimestamp(100, 1));
         MongoTemplate template = mock(MongoTemplate.class);
         when(template.executeCommand(any(Document.class))).thenReturn(present);
@@ -74,25 +119,22 @@ class SpringMongoSubscriptionModelDynamicTokenRetryTest {
         when(database.getCollection("events")).thenReturn(collection);
         when(collection.watch(Document.class)).thenReturn(stream);
         var config = SpringMongoSubscriptionModelConfig.withConfig("events", RFC_3339_STRING).executor(executor).retryStrategy(strategy);
-        var model = new SpringMongoSubscriptionModel(template, config);
+        return new SpringMongoSubscriptionModel(template, config);
+    }
 
-        List<Long> openings = new ArrayList<>();
-        when(stream.cursor()).thenAnswer(call -> {
-            openings.add(System.nanoTime());
-            // A different error after 4 refusals ends the test even if the model ignores the retry limit for 280.
-            int code = openings.size() <= 4 ? 280 : 9;
-            throw new MongoCommandException(new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(code))
-                    .append("errmsg", new BsonString("error " + code)), new ServerAddress());
-        });
-        AtomicInteger calls = new AtomicInteger();
-        StartAt start = StartAt.dynamic(context -> {
-            String data = "8200000001%08X".formatted(calls.incrementAndGet());
-            return StartAt.checkpoint(new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString(data))));
-        });
-        model.subscribe("orders", null, start, event -> {});
+    private static void runSubscription(ExecutorService executor) {
         ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
         verify(executor).execute(task.capture());
         task.getValue().run();
-        return openings;
+    }
+
+    private static StartAt atToken(int suffix) {
+        String data = "8200000001%08X".formatted(suffix);
+        return StartAt.checkpoint(new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString(data))));
+    }
+
+    private static MongoCommandException commandError(int code) {
+        return new MongoCommandException(new BsonDocument("ok", new BsonInt32(0)).append("code", new BsonInt32(code))
+                .append("errmsg", new BsonString("error " + code)), new ServerAddress());
     }
 }

@@ -232,6 +232,21 @@ class MongoCommonsResumeTokenTest {
     }
 
     @Test
+    void the_refused_token_record_keeps_only_the_last_64_distinct_tokens() {
+        RefusedResumeTokens refused = new RefusedResumeTokens();
+        int attempts = 256;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            refused.add(token(withTail("%04X".formatted(attempt))), READABLE_TIME);
+        }
+
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            BsonTimestamp remembered = refused.timeOf(token(withTail("%04X".formatted(attempt))));
+            assertThat(remembered).as("cluster time remembered for token %d", attempt)
+                    .isEqualTo(attempt >= attempts - 64 ? READABLE_TIME : null);
+        }
+    }
+
+    @Test
     void a_token_never_refused_and_no_token_have_no_refused_time() {
         RefusedResumeTokens refused = new RefusedResumeTokens();
         refused.add(token(withTail("1")), READABLE_TIME);
