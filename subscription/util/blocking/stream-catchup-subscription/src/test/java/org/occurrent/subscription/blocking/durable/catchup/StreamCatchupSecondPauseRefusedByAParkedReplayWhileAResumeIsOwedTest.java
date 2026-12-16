@@ -112,6 +112,11 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
         // The two events after the stored position are delivered once each, so the resume replays nothing a replay delivered already
         List<String> written = fixture.idsWritten;
         assertThat(fixture.idsDeliveredToX).as("what x was delivered by the replays").containsExactly(written.get(1), written.get(2));
+        // The live delegate holds x paused until the replay hands over, so the event is written once it runs and only it can deliver the event
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(fixture.inMemory.isRunning(X)).as("whether the live delegate runs x once the replay handed over").isTrue();
+            assertThat(fixture.model.isCatchingUp(X)).as("whether x is still catching up once the replay handed over").isFalse();
+        });
         String writtenAfterTheResume = fixture.write();
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.idsDeliveredToX).as("what x was delivered live").containsExactly(written.get(1), written.get(2), writtenAfterTheResume));
     }
