@@ -454,7 +454,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeForTheStart);
+        AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeAlone);
         anyCatchupModel().runInTurn(this, "start(..)", () -> {
             if (resumeSubscriptionsAutomatically) {
                 startResumes.readBeforeTheTurn();
@@ -466,7 +466,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // start and the start count a shutdown() as begun from the same moment. Answers whether the start marked the
     // children started, which it doesn't once a shutdown() has begun since
     private boolean startForTheResume(long shutdownsBegunBefore) {
-        AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeForTheStart);
+        AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeAlone);
         AtomicBoolean began = new AtomicBoolean();
         anyCatchupModel().runInTurn(this, "start(..)", () -> {
         }, () -> began.set(startInTurn(false, startResumes, shutdownsBegunBefore, true)), startResumes::resumeAfterTheTurn);
@@ -519,7 +519,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(), AbstractCatchupSubscriptionModel::relaunchParkedReplays));
             }
             if (replaysOnResume != null) {
-                resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(replaysOnResume.subscriptionsTheLiveDelegateHoldsPaused(), id -> {
+                resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(startResumes.subscriptionsTheLiveDelegateHoldsPaused(replaysOnResume), id -> {
                     if (!anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) && !anyCatchupModel().lastCallSince(call).liveDelegateStopped()) {
                         startResumes.resumeAsReadOrAfterTheTurn(id);
                     }
@@ -682,21 +682,16 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // Reads no storage, see AbstractCatchupSubscriptionModel.ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read) {
         anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, false);
+        return resumeAlone(subscriptionId, read, true, null, null);
     }
 
-    // AbstractCatchupSubscriptionModel.ResumeAlone, the resume a start(..) makes for one subscription
-    private @Nullable Subscription resumeForTheStart(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                                     AbstractCatchupSubscriptionModel.@Nullable OwedResume owed) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, true);
-    }
-
-    // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed set or ofAStart
-    // true, see AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
+    // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed or listed set,
+    // see AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
     // under way or has begun since this resume began, since the wait for the claim counts as a wait for one subscription,
     // and a shutdown() can shut the delegate down meanwhile without the lock
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed, boolean ofAStart) {
+                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                               AbstractCatchupSubscriptionModel.@Nullable ResumesAtAHandover listed) {
         if (owed != null && !owed.stillOwed(anyCatchupModel())) {
             return null;
         }
@@ -782,7 +777,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore)) {
                     return null;
                 }
-                if (ofAStart && anyCatchupModel().runsInTheLiveDelegate(subscriptionId)) {
+                if (anyCatchupModel().resumedAtAHandoverSince(subscriptionId, listed)) {
                     return null;
                 }
                 Subscription resumed = anyCatchupModel().resumeTheLiveDelegateAsRead(read);

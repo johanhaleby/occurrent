@@ -35,6 +35,7 @@ import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
 import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -43,6 +44,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -66,13 +68,14 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
     private static final long BOUND_SECONDS = 20;
 
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
-    private final HookedSubscriptionModel live = new RepositionableHookedSubscriptionModel(inMemory);
+    private final RepositionableHookedSubscriptionModel live = new RepositionableHookedSubscriptionModel(inMemory);
     private final InMemoryEventStore eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
     private final InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
     private final List<String> deliveredToX = new CopyOnWriteArrayList<>();
     private final AtomicBoolean holdTheHandover = new AtomicBoolean();
     private final CountDownLatch inTheHandover = new CountDownLatch(1);
     private final CountDownLatch releaseTheHandover = new CountDownLatch(1);
+    private final CountDownLatch startListedXAsPaused = new CountDownLatch(1);
     private SubscriptionModel model;
 
     @AfterEach
@@ -100,14 +103,14 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
         CompletableFuture<Void> resume = CompletableFuture.runAsync(() -> model.resumeSubscription(X), daemonExecutor("resume-of-x"));
         assertThat(inTheHandover.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the replay of the resume of x reached its handover").isTrue();
 
-        // When a start(true) is made while the handover is held, and the handover is then released
-        CompletableFuture<Thread> startingThread = new CompletableFuture<>();
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-            startingThread.complete(Thread.currentThread());
-            model.start(true);
-        }, daemonExecutor("start-of-the-model"));
-        await("the start(true) returned or waits on the held handover").atMost(BOUND_SECONDS, TimeUnit.SECONDS)
-                .until(() -> start.isDone() || waits(startingThread.getNow(null)));
+        // When a start(true) is made while the handover is held, and the handover is released once the start has listed x as paused in the live delegate
+        live.afterAnsweringPaused = id -> {
+            if (X.equals(id) && madeBy("subscriptionsTheLiveDelegateHoldsPaused")) {
+                startListedXAsPaused.countDown();
+            }
+        };
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(startListedXAsPaused.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) listed x as paused in the live delegate while the handover was held").isTrue();
         releaseTheHandover.countDown();
 
         // Then the start and the resume return without throwing, x runs in the live delegate, which was asked to resume it once, by the handover, and x gets what is written next once
@@ -143,8 +146,8 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
         }
     }
 
-    private static boolean waits(Thread thread) {
-        return thread != null && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING || thread.getState() == Thread.State.BLOCKED);
+    private static boolean madeBy(String method) {
+        return Arrays.stream(Thread.currentThread().getStackTrace()).anyMatch(frame -> frame.getMethodName().equals(method));
     }
 
     private List<String> writeEvents(int count) {
@@ -157,10 +160,23 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
         return ids;
     }
 
-    // A replay that hands over resumes the subscription in the live delegate through its repositioned resume, so the live delegate has to offer one
+    // A replay that hands over resumes the subscription in the live delegate through its repositioned resume, so the live delegate has to offer one.
+    // It runs a hook after each isPaused(id) that answers true
     private static final class RepositionableHookedSubscriptionModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        volatile Consumer<String> afterAnsweringPaused = id -> {
+        };
+
         RepositionableHookedSubscriptionModel(InMemorySubscriptionModel delegate) {
             super(delegate);
+        }
+
+        @Override
+        public boolean isPaused(String subscriptionId) {
+            boolean paused = super.isPaused(subscriptionId);
+            if (paused) {
+                afterAnsweringPaused.accept(subscriptionId);
+            }
+            return paused;
         }
 
         @Override
