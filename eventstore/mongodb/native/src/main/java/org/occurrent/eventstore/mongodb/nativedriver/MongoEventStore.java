@@ -107,8 +107,14 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * An explicit upper position bound without a request for marker versions can use the configured query settings for
  * replay. To make an append decision after such a replay, read again without the bound.
  * <p>
- * A session bound with {@link ClientSessionHolder} must have an active transaction with {@code ReadConcern.SNAPSHOT}. The read sees that
- * transaction's own appends. Its consistency token can only be used in that transaction.
+ * A DCB read in the active transaction of a session bound with {@link ClientSessionHolder} needs {@code ReadConcern.SNAPSHOT}. The read sees that
+ * transaction's own appends. Its consistency token can only be used in that transaction. A DCB read in a bound session with no active
+ * transaction does not run in that session.
+ * <p>
+ * A write or DCB append in a bound session with an active transaction joins that transaction, and the caller commits or aborts it. When
+ * the bound session has no active transaction, the store starts one on that session for the call, with the configured transaction
+ * options and the retry it uses when no session is bound. Either all of the call's events and marker updates are stored, or none are and
+ * the call throws. When MongoDB cannot confirm whether the commit succeeded, the call throws and its events may have been stored.
  * <p>
  * A read in a caller's transaction can report marker versions only if the caller identifies it as the first operation.
  * In that case the store uses the caller's transaction on a replica set and opens its own read-only transaction through
@@ -345,7 +351,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
         ClientSession ambientSession = ClientSessionHolder.get();
-        if (ambientSession != null) {
+        if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
             // starting a transaction, or retrying here.
@@ -353,10 +359,17 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
+        // A bound session with no transaction gets one of its own, so a failed batch stores none of its events
+        Function<ClientSession, WriteResult> writeInTransaction = clientSession -> {
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
+            return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
+        };
         Supplier<WriteResult> writeEvents = () -> {
+            if (ambientSession != null) {
+                return writeInTransaction.apply(ambientSession);
+            }
             try (ClientSession clientSession = mongoClient.startSession()) {
-                StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
-                return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
+                return writeInTransaction.apply(clientSession);
             }
         };
 
@@ -734,14 +747,18 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // is minted unconditionally, unlike the stream write path.
         AppendId appendId = AppendId.mint();
 
-        if (ambientSession != null) {
+        if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the append body once directly on the ambient session, without opening a session,
             // starting a transaction, or retrying here.
             return appendInSession(ambientSession, streamId, eventsToAppend, condition, firstPosition, lastPosition, appendId);
         }
 
+        // A bound session with no transaction gets one of its own, so a failed insert stores none of its marker updates
         return executeWithTransientRetry(() -> {
+            if (ambientSession != null) {
+                return ambientSession.withTransaction(() -> appendInSession(ambientSession, streamId, eventsToAppend, condition, firstPosition, lastPosition, appendId), transactionOptions);
+            }
             try (ClientSession clientSession = mongoClient.startSession()) {
                 return clientSession.withTransaction(() -> appendInSession(clientSession, streamId, eventsToAppend, condition, firstPosition, lastPosition, appendId), transactionOptions);
             }

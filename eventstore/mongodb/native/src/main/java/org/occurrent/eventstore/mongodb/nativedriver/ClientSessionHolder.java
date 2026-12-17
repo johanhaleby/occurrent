@@ -27,9 +27,13 @@ import java.util.Objects;
  * <p>
  * A native (non-Spring) transaction executor binds the {@link ClientSession} whose transaction it opened to the
  * current thread here, before running the unit of work, and {@link #remove() unbinds} it afterwards. While a session
- * is bound, {@link MongoEventStore}'s write and DCB append join that session instead of opening one of their own, so
- * the event write and any synchronous subscription handlers commit atomically within the single transaction the
- * executor controls.
+ * with an active transaction is bound, {@link MongoEventStore}'s write and DCB append join that transaction instead of
+ * opening a session of their own, so the event write and any synchronous subscription handlers commit atomically within
+ * the single transaction the executor controls.
+ * <p>
+ * A bound session with no active transaction is allowed. A write or DCB append then runs in a transaction the store
+ * starts on that session and commits before it returns, so the call stores all of its events or none of them, unless
+ * MongoDB cannot confirm whether the commit succeeded. Then the call throws and its events may have been stored.
  * <p>
  * The holder lives in the native event-store module (not in the executor module) so that the store can consult it
  * without depending on the executor, avoiding a module dependency cycle. When no session is bound, the store behaves
@@ -51,8 +55,9 @@ public final class ClientSessionHolder {
     }
 
     /**
-     * Bind a {@link ClientSession} to the current thread. Its active transaction is joined by subsequent
-     * {@link MongoEventStore} writes/appends on this thread until {@link #remove()} is called.
+     * Bind a {@link ClientSession} to the current thread. Subsequent {@link MongoEventStore} writes/appends on this thread
+     * join its active transaction, or run in a transaction of their own on it when it has none, until {@link #remove()} is
+     * called.
      *
      * @param clientSession The session to bind. Must not be {@code null}.
      */
