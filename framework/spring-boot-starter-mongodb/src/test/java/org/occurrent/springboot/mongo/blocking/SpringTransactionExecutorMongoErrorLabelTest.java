@@ -99,6 +99,8 @@ class SpringTransactionExecutorMongoErrorLabelTest {
     @AfterEach
     void switch_off_fail_point_and_close_client() {
         configureFailPoint(new Document("mode", "off"));
+        // A commit the fail point refuses leaves its transaction open on the server, and the next test's dropCollection would wait for it until transactionLifetimeLimitSeconds
+        mongoClient.getDatabase("admin").runCommand(new Document("killAllSessions", List.of()));
         mongoClient.close();
     }
 
