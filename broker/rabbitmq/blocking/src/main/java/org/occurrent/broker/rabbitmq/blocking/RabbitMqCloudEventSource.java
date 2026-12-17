@@ -28,6 +28,7 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.api.blocking.DestinationResolver;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveredBytes;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
@@ -719,7 +720,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         long deliveryTag = delivery.getEnvelope().getDeliveryTag();
         CloudEvent cloudEvent;
         try {
-            cloudEvent = inboundMapper.toCloudEvent(delivery.getProperties(), delivery.getBody());
+            cloudEvent = inboundMapper.toCloudEvent(RabbitMqDeliveredBytes.copyOf(delivery.getProperties()), RabbitMqDeliveredBytes.copyOf(delivery.getBody()));
             if (cloudEvent == null) {
                 throw new IllegalStateException("The " + RabbitMqInboundMapper.class.getSimpleName() + " returned null");
             }
