@@ -5834,7 +5834,7 @@ This changes the following for a subscription that reads the store:
 | `deleteAll`, `deleteEventStream`, `deleteEvent`, `delete` and `updateEvent` on the store | Change the store | Throw `IllegalStateException` before they change anything |
 | `accept` or `acceptOrDefer` on the push feed | Routes the event | Throws `IllegalStateException` |
 | A catch-up-complete marker for the subscription id | Skips the replay | The replay reads the whole history |
-| A `PushObserver` on the push feed | Told about each event the write routes | Told `DELIVERED` once the handler has handled an event the subscription reads after its catch-up. Can be told `DEFERRED`, or nothing, at the write when a running subscription is replaced and its filter matches an event written meanwhile. |
+| A `PushObserver` on the push feed | Told about each event the write routes | Told `DELIVERED` once the handler has handled an event the subscription reads after its catch-up. Can be told `DEFERRED`, or nothing, at the write when a running subscription is replaced and its filter matches an event written meanwhile. It isn't told when the handler gets such an event during the catch-up. |
 
 Building the model calls the store's listener once with an empty list. A listener that does more than call the push feed sees that call too.
 
