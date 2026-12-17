@@ -30,9 +30,12 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -119,6 +122,57 @@ class LiveHandleTest {
 
         assertThat(started).isFalse();
         assertThat(elapsed).isLessThan(Duration.ofSeconds(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waiting_with_a_timeout_answers_false_well_before_it_when_the_handle_wont_start_while_the_live_subscription_never_arrives(boolean takeoversFollow) {
+        // Given
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, turnsTrueAfter(Duration.ofMillis(200)));
+        setLive(handle, new CompletableFuture<>());
+
+        // When
+        long startedAt = System.nanoTime();
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(10));
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        // Then
+        assertAll(
+                () -> assertThat(started).as("whether the handle of a subscription that won't start answers started").isFalse(),
+                () -> assertThat(elapsed).as("how long the wait took").isLessThan(Duration.ofSeconds(2))
+        );
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waiting_without_a_timeout_returns_when_the_handle_wont_start_while_the_live_subscription_never_arrives(boolean takeoversFollow) {
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, turnsTrueAfter(Duration.ofMillis(200)));
+        setLive(handle, new CompletableFuture<>());
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> handle.waitUntilStarted());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_live_subscription_that_arrives_started_after_more_than_one_slice_answers_true(boolean takeoversFollow) {
+        // Given
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, () -> false);
+        CompletableFuture<Subscription> live = new CompletableFuture<>();
+        setLive(handle, live);
+        CompletableFuture.delayedExecutor(3 * CatchupSubscription.LONGEST_ASK_NANOS, TimeUnit.NANOSECONDS).execute(() -> live.complete(new AlwaysStarted()));
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(10));
+
+        // Then
+        assertThat(started).as("whether a slow subscription that can still start answers started once it arrives").isTrue();
+    }
+
+    // Stands for wontStart of a subscription a cancel forgets after delay
+    private static BooleanSupplier turnsTrueAfter(Duration delay) {
+        AtomicBoolean wontStart = new AtomicBoolean();
+        CompletableFuture.delayedExecutor(delay.toNanos(), TimeUnit.NANOSECONDS).execute(() -> wontStart.set(true));
+        return wontStart::get;
     }
 
     private static void setLive(LiveHandle handle, CompletableFuture<Subscription> live) {

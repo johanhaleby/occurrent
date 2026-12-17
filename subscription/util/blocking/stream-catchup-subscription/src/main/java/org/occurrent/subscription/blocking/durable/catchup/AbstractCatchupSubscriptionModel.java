@@ -2114,7 +2114,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 logHandedCallThrew(model, "resumeSubscription(" + subscriptionId + ")", e);
             }
         }));
-        return new CatchupSubscription(subscriptionId, resumed, forgotten(subscriptionId, null));
+        return handleOfACallToCome(subscriptionId, resumed);
     }
 
     // The takeover a resume left until the model lock is free, run once the call that made the resume has returned. Runs
@@ -3809,7 +3809,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         return false;
                     }
                 } catch (TimeoutException e) {
-                    // Asked again in the next slice
+                    // Asked again in the next slice, unless a cancel returned while the replay is still in the action
+                    if (wontStart.getAsBoolean()) {
+                        return false;
+                    }
                 } catch (CancellationException e) {
                     if (following == live) {
                         return false;
@@ -6121,7 +6124,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 resumed.complete(resume.get());
             }
         }, whenThrows), whenThrows);
-        return new CatchupSubscription(subscriptionId, resumed, forgotten(subscriptionId, null));
+        return handleOfACallToCome(subscriptionId, resumed);
+    }
+
+    // The handle of the subscription a call that hasn't run yet completes made with. It judges whether that
+    // subscription won't start once the call has made it, and not by the record there now, which a cancel run before
+    // the call forgets. Until then the call can still make it
+    private CatchupSubscription handleOfACallToCome(String subscriptionId, CompletableFuture<Subscription> made) {
+        // Run by the thread that completes made, so a record it reads is the one there when the call returned
+        CompletableFuture<BooleanSupplier> judged = made.thenApply(subscription -> switch (subscription) {
+            case CatchupSubscription catchup -> catchup.wontStart();
+            case LiveHandle live -> live.wontStart;
+            default -> forgotten(subscriptionId, null);
+        });
+        return new CatchupSubscription(subscriptionId, made, () -> judged.isDone() && !judged.isCompletedExceptionally() && judged.join().getAsBoolean());
     }
 
     // Runs body on the lifecycle thread once the action has returned, after the calls handed over before it, under the

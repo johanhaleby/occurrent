@@ -27,9 +27,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -199,12 +201,57 @@ class CatchupSubscriptionTest {
     }
 
     @Test
+    void waiting_with_a_timeout_answers_false_well_before_it_when_the_handle_wont_start_while_the_replay_never_returns() {
+        // Given
+        CatchupSubscription handle = new CatchupSubscription("sub", new CompletableFuture<>(), turnsTrueAfter(Duration.ofMillis(200)));
+
+        // When
+        long startedAt = System.nanoTime();
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(10));
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        // Then
+        assertAll(
+                () -> assertThat(started).as("whether the handle of a replay that won't start answers started").isFalse(),
+                () -> assertThat(elapsed).as("how long the wait took").isLessThan(Duration.ofSeconds(2))
+        );
+    }
+
+    @Test
+    void waiting_without_a_timeout_returns_when_the_handle_wont_start_while_the_replay_never_returns() {
+        CatchupSubscription handle = new CatchupSubscription("sub", new CompletableFuture<>(), turnsTrueAfter(Duration.ofMillis(200)));
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> handle.waitUntilStarted());
+    }
+
+    @Test
+    void a_replay_that_returns_a_started_subscription_after_more_than_one_slice_answers_true() {
+        // Given
+        CompletableFuture<Subscription> future = new CompletableFuture<>();
+        CompletableFuture.delayedExecutor(3 * CatchupSubscription.LONGEST_ASK_NANOS, TimeUnit.NANOSECONDS)
+                .execute(() -> future.complete(new FixedAnswerSubscription("delegated", true)));
+
+        // When
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(10));
+
+        // Then
+        assertThat(started).as("whether a slow replay that can still start answers started once it returns").isTrue();
+    }
+
+    @Test
     void a_cancelled_subscription_asked_with_under_the_shortest_trusted_wait_left_answers_wont_start_rather_than_spinning_to_the_deadline() {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2);
 
         CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(new CancelledSubscription("sub"), deadline, () -> false);
 
         assertThat(answer).isEqualTo(CatchupSubscription.StartAnswer.WONT_START);
+    }
+
+    // Stands for wontStart of a subscription a cancel forgets after delay
+    private static BooleanSupplier turnsTrueAfter(Duration delay) {
+        AtomicBoolean wontStart = new AtomicBoolean();
+        CompletableFuture.delayedExecutor(delay.toNanos(), TimeUnit.NANOSECONDS).execute(() -> wontStart.set(true));
+        return wontStart::get;
     }
 
     // Answers false only after sleeping the whole wait it was given

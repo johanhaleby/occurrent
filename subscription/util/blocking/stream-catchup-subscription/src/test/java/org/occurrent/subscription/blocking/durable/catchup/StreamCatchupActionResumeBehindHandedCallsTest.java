@@ -187,6 +187,40 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
     }
 
     @Test
+    void a_resume_a_cancel_and_then_a_subscribe_of_the_same_subscription_from_a_live_action_leave_the_handle_of_the_subscribe_started_once_its_slow_replay_returns() throws Exception {
+        // Given a running model where x is paused, and the action of y is a live action that resumes x, cancels it and
+        // subscribes it again from the beginning of time, with an action that holds the replay of the new x
+        givenXPaused();
+        CountDownLatch inTheReplayOfTheNewX = new CountDownLatch(1);
+        CountDownLatch releaseTheReplayOfTheNewX = new CountDownLatch(1);
+        AtomicReference<@Nullable Subscription> handleOfTheSubscribe = new AtomicReference<>();
+        model.subscribe(Y, null, StartAt.now(), actionOf(() -> {
+            model.resumeSubscription(X);
+            model.cancelSubscription(X);
+            handleOfTheSubscribe.set(model.subscribe(X, null, StartAtTime.beginningOfTime(), event -> {
+                inTheReplayOfTheNewX.countDown();
+                HookedSubscriptionModel.awaitLatch(releaseTheReplayOfTheNewX);
+            }));
+        }));
+        try {
+            // When y receives an event, the calls the action handed over have run, and the replay of the new x is held past several slices of the wait
+            eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
+            assertThat(actionReturned.await(10, TimeUnit.SECONDS)).as("whether the action of y returned").isTrue();
+            assertThat(thrownByTheAction.get()).as("what the action threw").isNull();
+            CompletableFuture<Boolean> started = CompletableFuture.supplyAsync(() -> handleOfTheSubscribe.get().waitUntilStarted(WAIT));
+            assertThat(inTheReplayOfTheNewX.await(10, TimeUnit.SECONDS)).as("whether the replay of the new x reached its action").isTrue();
+            pauseFor(Duration.ofSeconds(1));
+            releaseTheReplayOfTheNewX.countDown();
+
+            // Then the handle of the subscribe stands for the new x, which can still start, and answers started once its replay returns
+            assertThat(started).as("the wait for the handle of the subscribe the action handed over").succeedsWithin(WAIT.plusSeconds(5))
+                    .as("whether the handle of the subscribe the action handed over answers started").isEqualTo(true);
+        } finally {
+            releaseTheReplayOfTheNewX.countDown();
+        }
+    }
+
+    @Test
     void a_start_and_then_a_subscribe_from_the_action_of_a_replay_on_a_stopped_model_start_the_model_and_replay_the_new_subscription() throws Exception {
         // Given a replay of x whose action is held, and a model that a stop from the test thread parked it on
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));

@@ -35,7 +35,7 @@ import java.util.function.BooleanSupplier;
  * DCB catch-up models can hand back the same kind of handle while the replay runs on a background thread.
  * {@code wontStart} turns true once a cancel, a shutdown or another subscribe of the id means the subscription won't
  * start, so a wait answers {@code false} after the next answer of the subscription it waits for, however long that
- * subscription took to answer.
+ * subscription took to answer, and within {@link #LONGEST_ASK_NANOS} while the replay hasn't returned it yet.
  */
 @NullMarked
 record CatchupSubscription(String id, Future<Subscription> delegatedSubscription, BooleanSupplier wontStart) implements Subscription {
@@ -62,7 +62,7 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
         final long timeoutNanos = nanosOf(timeout);
         final Subscription subscription;
         try {
-            subscription = delegatedSubscription.get(timeoutNanos, TimeUnit.NANOSECONDS);
+            subscription = replayed(timeStarted + timeoutNanos, timeoutNanos < FOREVER_NANOS);
         } catch (TimeoutException e) {
             return false;
         } catch (CancellationException e) {
@@ -91,6 +91,21 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
             answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS, wontStart);
         } while (answer == StartAnswer.NOT_STARTED_BY_DEADLINE);
         return answer == StartAnswer.STARTED;
+    }
+
+    // Waits for the replay a slice at a time, since a cancel can return while the replay is still in the action, and
+    // throws TimeoutException by the deadline, when it has one, or once wontStart is true
+    private Subscription replayed(long deadline, boolean hasDeadline) throws InterruptedException, ExecutionException, TimeoutException {
+        while (true) {
+            long left = hasDeadline ? Math.max(0, deadline - System.nanoTime()) : LONGEST_ASK_NANOS;
+            try {
+                return delegatedSubscription.get(Math.min(LONGEST_ASK_NANOS, left), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                if (wontStart.getAsBoolean() || hasDeadline && deadline - System.nanoTime() <= 0) {
+                    throw e;
+                }
+            }
+        }
     }
 
     // Asks the subscription at least once, so one that started answers true to a deadline that has passed, and again
