@@ -36,12 +36,16 @@ import org.occurrent.springboot.mongo.reactor.ApplicationRestart.RecordingSubscr
 import org.occurrent.springboot.mongo.reactor.ApplicationRestart.TestEvent;
 import org.occurrent.subscription.CatchupTimeCheckpoint;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.SubscriptionModelLifeCycle;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.BeanFactoryAware;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -54,6 +58,8 @@ import reactor.core.publisher.Mono;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -104,17 +110,40 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
     }
 
     // Pausing and resuming is not a restart. The subscription is NOW with SAME_AS_START_AT and a catch-up checkpoint is
-    // planted while it is paused. A resume does not start over from storage, so historic-2 is not replayed from the
-    // planted checkpoint before live-2.
+    // planted while it is paused. A resume does not start over from storage, so neither historic event is replayed from
+    // the planted checkpoint. live-1 may reach the handler again, since delivery across a pause is at least once.
     @Test
     void now_with_same_as_start_at_does_not_replay_from_a_catch_up_checkpoint_planted_while_paused_when_it_is_resumed() {
-        try (ConfigurableApplicationContext context = ApplicationRestart.bootWritingHistoryFirst(RestartApplication.class,
-                bootArgs("reactive-now-left-over-paused", "now-same-as-start-at", "historic-1,historic-2", "live-1"))) {
+        List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused", false);
+
+        assertResumedWithoutReplayingFromTheCheckpoint(handled);
+    }
+
+    // A pause that cancels the save of live-1's position makes the resume hand live-1 to the handler again.
+    @Test
+    void now_with_same_as_start_at_does_not_replay_from_a_catch_up_checkpoint_planted_while_paused_when_the_pause_cancels_the_save_of_live_1() {
+        List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused-save", true);
+
+        assertThat(handled).containsExactly("live-1", "live-1", "live-2");
+    }
+
+    private static void assertResumedWithoutReplayingFromTheCheckpoint(List<String> handled) {
+        assertThat(handled).doesNotContain("historic-1", "historic-2");
+        assertThat(handled.stream().distinct()).containsExactly("live-1", "live-2");
+    }
+
+    private static List<String> pauseAndResumeWithCatchUpCheckpointPlanted(String databaseName, boolean holdTheSaveOfLive1) {
+        String[] args = Stream.concat(Stream.of(bootArgs(databaseName, "now-same-as-start-at", "historic-1,historic-2", "live-1")),
+                Stream.of("--test.hold-the-save-of-live-1=" + holdTheSaveOfLive1)).toArray(String[]::new);
+        try (ConfigurableApplicationContext context = ApplicationRestart.bootWritingHistoryFirst(RestartApplication.class, args)) {
             LeftOverNowSameAsStartAt handler = context.getBean(LeftOverNowSameAsStartAt.class);
             awaitDelivered(handler, "live-1");
             Checkpoint live = new StringBasedCheckpoint(handler.checkpointOf("live-1"));
             CheckpointStorage storage = context.getBean(CheckpointStorage.class);
             SubscriptionModelLifeCycle subscriptionModel = context.getBean(SubscriptionModelLifeCycle.class);
+            if (holdTheSaveOfLive1) {
+                context.getBean(HoldTheSaveOfLive1.class).awaitHeld();
+            }
 
             subscriptionModel.pauseSubscription(LEFT_OVER_ID);
             await().atMost(ofSeconds(10)).pollInterval(ofMillis(50)).until(() -> subscriptionModel.isPaused(LEFT_OVER_ID));
@@ -125,8 +154,7 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
             ApplicationService<TestEvent> applicationService = context.getBean(ApplicationService.class);
             applicationService.execute("live-2", __ -> List.of(new TestEvent("live-2"))).block();
             awaitDelivered(handler, "live-2");
-
-            assertThat(handler.names()).containsExactly("live-1", "live-2");
+            return handler.names();
         }
     }
 
@@ -201,6 +229,12 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
         }
 
         @Bean
+        @ConditionalOnProperty(name = "test.hold-the-save-of-live-1", havingValue = "true")
+        static HoldTheSaveOfLive1 holdTheSaveOfLive1() {
+            return new HoldTheSaveOfLive1();
+        }
+
+        @Bean
         @ConditionalOnProperty(name = "test.left-over", havingValue = "beginning")
         LeftOverBeginning leftOverBeginning() {
             return new LeftOverBeginning();
@@ -222,6 +256,85 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
         @ConditionalOnProperty(name = "test.left-over", havingValue = "default")
         LeftOverDefault leftOverDefault() {
             return new LeftOverDefault();
+        }
+    }
+
+    // Wraps the checkpoint storage so that the first save of live-1's position never completes, as when a pause cancels it
+    // while it is in flight. The save is recognised by the checkpoint the handler was given for live-1.
+    static class HoldTheSaveOfLive1 implements BeanPostProcessor, BeanFactoryAware {
+        private final CountDownLatch held = new CountDownLatch(1);
+        private final AtomicBoolean holding = new AtomicBoolean(true);
+        private BeanFactory beanFactory;
+
+        @Override
+        public void setBeanFactory(BeanFactory beanFactory) {
+            this.beanFactory = beanFactory;
+        }
+
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String beanName) {
+            return bean instanceof CheckpointStorage storage ? new HoldingCheckpointStorage(storage) : bean;
+        }
+
+        void awaitHeld() {
+            await().atMost(ofSeconds(10)).pollInterval(ofMillis(10)).until(() -> held.getCount() == 0);
+        }
+
+        private class HoldingCheckpointStorage implements CheckpointStorage {
+            private final CheckpointStorage delegate;
+
+            HoldingCheckpointStorage(CheckpointStorage delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override
+            public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+                String live1 = beanFactory.getBean(LeftOverNowSameAsStartAt.class).checkpointOf("live-1");
+                if (checkpoint.asString().equals(live1) && holding.compareAndSet(true, false)) {
+                    return Mono.fromRunnable(held::countDown).then(Mono.never());
+                }
+                return delegate.save(subscriptionId, checkpoint, condition);
+            }
+
+            @Override
+            public Mono<Checkpoint> read(String subscriptionId) {
+                return delegate.read(subscriptionId);
+            }
+
+            @Override
+            public boolean evaluatesWriteConditions() {
+                return delegate.evaluatesWriteConditions();
+            }
+
+            @Override
+            public boolean evaluatesWriteConditionsFor(String subscriptionId) {
+                return delegate.evaluatesWriteConditionsFor(subscriptionId);
+            }
+
+            @Override
+            public Mono<Long> writeVersion(String subscriptionId) {
+                return delegate.writeVersion(subscriptionId);
+            }
+
+            @Override
+            public Mono<Void> delete(String subscriptionId) {
+                return delegate.delete(subscriptionId);
+            }
+
+            @Override
+            public Mono<Void> delete(String subscriptionId, CheckpointWriteCondition condition) {
+                return delegate.delete(subscriptionId, condition);
+            }
+
+            @Override
+            public boolean evaluatesDeleteConditions() {
+                return delegate.evaluatesDeleteConditions();
+            }
+
+            @Override
+            public Mono<Checkpoint> resolveFirstCheckpointRace(String subscriptionId, Checkpoint candidate) {
+                return delegate.resolveFirstCheckpointRace(subscriptionId, candidate);
+            }
         }
     }
 
