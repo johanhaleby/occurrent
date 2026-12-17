@@ -28,7 +28,10 @@ import org.occurrent.eventstore.api.AppendId;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -655,7 +658,7 @@ class AppliedAppendRecordingTest {
     }
 
     @Test
-    void an_append_delivered_while_an_earlier_write_keeps_failing_waits_too_and_both_are_written_oldest_first_on_recovery() {
+    void an_append_delivered_while_an_earlier_write_keeps_failing_waits_too_and_both_are_written_on_recovery() {
         AtomicBoolean failing = new AtomicBoolean(true);
         List<AppendId> written = new ArrayList<>();
         AppliedAppendStore store = writeFailingStore(failing, written);
@@ -670,7 +673,7 @@ class AppliedAppendRecordingTest {
 
         assertThat(thrownForA).isInstanceOf(RuntimeException.class);
         assertThat(thrownForB).isInstanceOf(RuntimeException.class);
-        assertThat(written).containsExactly(a, b);
+        assertThat(written).containsExactlyInAnyOrder(a, b);
     }
 
     @Test
@@ -758,10 +761,10 @@ class AppliedAppendRecordingTest {
         assertThat(stillOwed).isTrue();
     }
 
-    // A full set makes room by dropping its oldest append. That append gets one write attempt first, because the
-    // failure that stopped the head of the set says nothing about the one behind it.
+    // A full set makes room only by dropping an append the store refused in that same call. The one behind it was not
+    // refused, so it is not lost and a later poll writes it.
     @Test
-    void the_oldest_waiting_append_is_written_rather_than_dropped_when_a_failed_delivery_finds_the_set_full() {
+    void a_full_set_drops_only_the_append_the_store_refused_and_keeps_the_one_behind_it_waiting() {
         AtomicBoolean filling = new AtomicBoolean(true);
         AtomicBoolean recovered = new AtomicBoolean(false);
         AtomicReference<AppendId> head = new AtomicReference<>();
@@ -792,19 +795,293 @@ class AppliedAppendRecordingTest {
             }
         };
         AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        List<AppendId> waiting = new ArrayList<>();
         for (int i = 0; i < 1000; i++) {
-            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())));
+            AppendId appendId = AppendId.mint();
+            waiting.add(appendId);
+            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(appendId)));
         }
         filling.set(false);
 
         Throwable thrownForX = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(x)));
-        List<AppendId> writtenByTheDelivery = List.copyOf(written);
         recovered.set(true);
         recording.pollForClear();
 
-        assertThat(writtenByTheDelivery).hasSize(1);
+        List<AppendId> expected = new ArrayList<>(waiting);
+        expected.remove(head.get());
+        expected.add(x);
         assertThat(thrownForX).isInstanceOf(RuntimeException.class);
-        assertThat(written).hasSize(1001).doesNotHaveDuplicates().contains(head.get(), x);
+        assertThat(written).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    // A seeded model of what a waiting append is owed, against a store whose every call randomly returns, throws an
+    // Exception or throws an Error. The seed is in the failure message. Sequences are long enough to fill the set
+    // to its real bound, since the bound is not configurable.
+    @Test
+    void random_call_sequences_against_a_store_that_returns_throws_and_errors_never_lose_a_waiting_append() {
+        List<String> failures = new ArrayList<>();
+        for (long seed = 1; seed <= 20; seed++) {
+            try {
+                new WaitingSetModelRun(seed).run();
+            } catch (AssertionError e) {
+                failures.add(e.getMessage());
+            }
+        }
+        assertThat(failures).isEmpty();
+    }
+
+    // P1 an append delivered after the history was read is written or waiting, except for the two drops the cap allows.
+    // P2 a delivery throws exactly its own append's failure, and an Error from the store propagates unchanged.
+    // P3 and P4 are read at a drain, which recovers the store and polls, since what waits is only observable by
+    // what a recovered store is then asked to write. The drain writes at most the bound, one more only after an Error.
+    private static final class WaitingSetModelRun {
+        private static final int MAX_WAITING = 1000;
+        private static final int CALLS = 6000;
+
+        private record StoreEvent(boolean write, AppendId appendId, Throwable failure) {
+        }
+
+        private final long seed;
+        private final Random random;
+        private final List<StoreEvent> events = new ArrayList<>();
+        private final List<String> trace = new ArrayList<>();
+        private final Map<String, String> violations = new java.util.LinkedHashMap<>();
+        private final Set<AppendId> unresolved = new LinkedHashSet<>();
+        private final Set<AppendId> excused = new HashSet<>();
+        private final List<AppendId> recent = new ArrayList<>();
+        private double pReturn = 1;
+        private double pException = 0;
+        private AppendId lastReturned;
+        private boolean ready = true;
+        private boolean lastCallEndedWithError = false;
+        private int calls = 0;
+        private final AppliedAppendRecording recording;
+
+        private WaitingSetModelRun(long seed) {
+            this.seed = seed;
+            this.random = new Random(seed);
+            this.recording = new AppliedAppendRecording(PROJECTION_ID, new AppliedAppendStore() {
+                @Override
+                public void recordApplied(String projectionId, AppendId appendId) {
+                    Throwable failure = outcome();
+                    events.add(new StoreEvent(true, appendId, failure));
+                    if (failure == null) {
+                        lastReturned = appendId;
+                        return;
+                    }
+                    sneakyThrow(failure);
+                }
+
+                @Override
+                public boolean hasApplied(String projectionId, AppendId appendId) {
+                    return false;
+                }
+
+                @Override
+                public void clear(String projectionId) {
+                    Throwable failure = outcome();
+                    events.add(new StoreEvent(false, null, failure));
+                    if (failure == null) {
+                        lastReturned = null;
+                        return;
+                    }
+                    sneakyThrow(failure);
+                }
+            });
+        }
+
+        private Throwable outcome() {
+            double r = random.nextDouble();
+            if (r < pReturn) {
+                return null;
+            }
+            if (r < pReturn + pException) {
+                return new RuntimeException("store refused");
+            }
+            return new Error("store error");
+        }
+
+        private void run() {
+            while (calls < CALLS) {
+                segment();
+                drain();
+            }
+            if (!violations.isEmpty()) {
+                throw new AssertionError("seed=" + seed + " " + violations);
+            }
+        }
+
+        private void segment() {
+            boolean down = random.nextDouble() < 0.35;
+            int length;
+            if (down) {
+                pReturn = 0.05;
+                pException = 0.93;
+                length = 1500 + random.nextInt(700);
+            } else {
+                switch (random.nextInt(3)) {
+                    case 0 -> {
+                        pReturn = 0.5;
+                        pException = 0.45;
+                    }
+                    case 1 -> {
+                        pReturn = 0.97;
+                        pException = 0.02;
+                    }
+                    default -> {
+                        pReturn = 0.3;
+                        pException = 0.3;
+                    }
+                }
+                length = 20 + random.nextInt(280);
+            }
+            for (int i = 0; i < length && calls < CALLS; i++) {
+                step(down);
+            }
+        }
+
+        private void step(boolean down) {
+            calls++;
+            if (!down && random.nextDouble() < 0.01) {
+                startCatchup();
+            } else if (!ready && random.nextDouble() < 0.3) {
+                recording.historyRead(episode);
+                ready = true;
+                trace.add("historyRead");
+            } else if (random.nextDouble() < (down ? 0.03 : 0.15)) {
+                poll();
+            } else if (!down && random.nextDouble() < 0.003) {
+                drain();
+            } else {
+                deliver(down);
+            }
+        }
+
+        private Object episode;
+
+        private void startCatchup() {
+            episode = new Object();
+            recording.catchupStarted(episode);
+            ready = false;
+            unresolved.clear();
+            excused.clear();
+            trace.add("catchupStarted");
+        }
+
+        private void deliver(boolean down) {
+            double k = random.nextDouble();
+            EventMetadata metadata;
+            AppendId own = null;
+            if (k < 0.02) {
+                metadata = EventMetadata.empty();
+            } else if (k < 0.04) {
+                metadata = new EventMetadata(Map.of(OccurrentCloudEventExtension.APPEND_ID, "not-a-uuid"));
+            } else {
+                AppendId appendId;
+                if (k < 0.08 && lastReturned != null) {
+                    appendId = lastReturned;
+                } else if (k < (down ? 0.1 : 0.25) && !recent.isEmpty()) {
+                    appendId = recent.get(random.nextInt(recent.size()));
+                } else {
+                    appendId = AppendId.mint();
+                }
+                recent.add(appendId);
+                if (recent.size() > 20) {
+                    recent.remove(0);
+                }
+                metadata = metadataWithAppendId(appendId);
+                own = appendId;
+            }
+            boolean owed = own != null && ready && !own.equals(lastReturned);
+            if (owed) {
+                unresolved.add(own);
+                excused.remove(own);
+            }
+            AppendId ownForCall = owed ? own : null;
+            boolean mayHaveDropped = unresolved.size() > MAX_WAITING;
+            events.clear();
+            EventMetadata delivered = metadata;
+            Throwable thrown = catchThrowable(() -> recording.recordIfReady(delivered));
+            trace.add("recordIfReady(" + (own == null ? "none" : own.toString().substring(0, 8)) + (owed ? ",owed" : "") + ") thrown=" + thrown);
+            settle(ownForCall, mayHaveDropped, thrown);
+        }
+
+        private void poll() {
+            boolean mayHaveDropped = unresolved.size() > MAX_WAITING;
+            events.clear();
+            Throwable thrown = catchThrowable(recording::pollForClear);
+            trace.add("pollForClear thrown=" + thrown);
+            settle(null, mayHaveDropped, thrown);
+        }
+
+        private void settle(AppendId own, boolean mayHaveDropped, Throwable thrown) {
+            Throwable firstError = null;
+            Throwable ownFailure = null;
+            boolean clearRefused = false;
+            for (StoreEvent event : events) {
+                if (event.failure() instanceof Error) {
+                    if (firstError == null) {
+                        firstError = event.failure();
+                    }
+                } else if (event.failure() != null && !event.write()) {
+                    clearRefused = true;
+                } else if (event.failure() != null && event.appendId().equals(own)) {
+                    ownFailure = event.failure();
+                } else if (event.failure() != null) {
+                    if (mayHaveDropped) {
+                        excused.add(event.appendId());
+                    }
+                } else if (event.write()) {
+                    unresolved.remove(event.appendId());
+                }
+            }
+            if (clearRefused && mayHaveDropped) {
+                for (AppendId appendId : unresolved) {
+                    if (!appendId.equals(own)) {
+                        excused.add(appendId);
+                    }
+                }
+            }
+            Throwable expected = firstError != null ? firstError : ownFailure;
+            check("P2", thrown == expected, "blame: expected " + expected + " but the call threw " + thrown + ", after " + trace.subList(Math.max(0, trace.size() - 3), trace.size()));
+            lastCallEndedWithError = firstError != null;
+        }
+
+        private void drain() {
+            double savedReturn = pReturn;
+            double savedException = pException;
+            pReturn = 1;
+            pException = 0;
+            events.clear();
+            boolean[] stillOwed = new boolean[1];
+            Throwable thrown = catchThrowable(() -> stillOwed[0] = recording.pollForClear());
+            pReturn = savedReturn;
+            pException = savedException;
+            int writes = 0;
+            for (StoreEvent event : events) {
+                if (event.write()) {
+                    writes++;
+                    unresolved.remove(event.appendId());
+                }
+            }
+            trace.add("drain wrote " + writes);
+            check("drain", thrown == null, "a recovered store made pollForClear throw " + thrown);
+            check("drain", !stillOwed[0], "pollForClear still reports an append waiting after a recovered store took everything");
+            check("P4", writes <= MAX_WAITING + (lastCallEndedWithError ? 1 : 0), "bound: the set held " + writes + " appends");
+            for (AppendId appendId : unresolved) {
+                check("P1", excused.contains(appendId), "no loss: " + appendId + " was handed in after the history was read and is neither written nor waiting, last calls " + trace.subList(Math.max(0, trace.size() - 6), trace.size()));
+            }
+            unresolved.clear();
+            excused.clear();
+            lastCallEndedWithError = false;
+        }
+
+        // Keeps the first violation of each property and carries on, so one broken property cannot hide another.
+        private void check(String property, boolean holds, String message) {
+            if (!holds) {
+                violations.putIfAbsent(property, "call=" + calls + " " + message);
+            }
+        }
     }
 
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
