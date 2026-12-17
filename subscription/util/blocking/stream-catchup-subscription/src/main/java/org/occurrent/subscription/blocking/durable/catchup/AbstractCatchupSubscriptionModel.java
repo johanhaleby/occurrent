@@ -1148,8 +1148,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * runs after a {@code shutdown()} that returned normally as it did in 0.34.0, and calls the live delegate's
      * {@code start(..)}, as {@link #runInTurn} describes. A {@code shutdown()} that comes while the live delegate's
      * {@code start(..)} runs shuts the live delegate down without waiting for this start, as {@link #shutDownInTurn} describes, and keeps it from resuming
-     * anything once the live delegate's {@code start(..)} has returned. One under way when this start begins keeps it
-     * from starting the live delegate.
+     * anything once the live delegate's {@code start(..)} has returned. One under way when this start is called, or one
+     * that begins while this start waits for its turn, keeps it from starting the live delegate, also when that
+     * shutdown has returned by the time this start's turn comes.
      * <p>
      * A {@code shutdown()} made on the thread of this start, from code it runs such as a {@code StartAt.dynamic} function
      * or the live delegate's {@code start(..)}, returns without waiting for this start, which can't return before it. When
@@ -1182,12 +1183,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        // Read before the wait for the lock, so a shutdown() that begins while this start waits for its turn counts as
+        // begun since, also when it has returned by the time this start gets the lock
+        long shutdownsBegunBefore = shutdownsBegun(this);
         StartResumes startResumes = new StartResumes(this, List.of(this), this::resumeAlone);
         runInTurn(this, "start(..)", () -> {
             if (resumeSubscriptionsAutomatically) {
                 startResumes.readBeforeTheTurn();
             }
-        }, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegun(this), false), startResumes::resumeAfterTheTurn);
+        }, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegunBefore, false), startResumes::resumeAfterTheTurn);
     }
 
     // start(false) for a resume, from the count of shutdowns the resume read as it began, so the resume's decision to
@@ -6739,9 +6743,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@code shutdown()} of {@code model} is under way, or one has begun since that start read
      * {@code shutdownsBegunBefore} from {@link #shutdownsBegun}. A shutdown under way forgets the catch-ups and shuts
      * the live delegate down once this start has returned, so not starting it ends in the same state. One that
-     * began since and is no longer under way was made on this thread, from code the start ran before this, such as a
-     * {@code StartAt.dynamic} function, since every other shutdown waits for the model lock the start holds. It has shut
-     * the live delegate down, and starting it now would leave it running once the start has returned. A shutdown that
+     * began since and is no longer under way either ran while the start waited for the model lock, or was made on this
+     * thread, from code the start ran before this, such as a {@code StartAt.dynamic} function, since every other
+     * shutdown waits for the model lock the start holds. Either way it has shut the live delegate down, and starting it
+     * now would leave it running once the shutdown has returned. A shutdown that
      * comes while {@code start} runs shuts the live delegate down without waiting for it, as {@link #shutDownInTurn}
      * describes, since a live delegate can hold its start until it is shut down. The next {@code shutdown()} of
      * {@code model} shuts the live delegate down again, also after a start that threw and may have left it running.
