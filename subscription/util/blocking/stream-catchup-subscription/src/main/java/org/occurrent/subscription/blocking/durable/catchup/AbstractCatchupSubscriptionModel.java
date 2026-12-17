@@ -278,7 +278,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // whose calls have all returned.
     //
     // Lock order: the claim, then the handover lock, then lifecycleLock. A lifecycle call takes the handover lock while
-    // it holds the claim, never the reverse. A replay thread takes the handover lock for its registration, its handover
+    // it holds the claim, never the reverse. The store lock of a HandedOver record comes after the handover lock and
+    // is taken last, so no thread takes the claim, a handover lock or lifecycleLock while it holds one. Its holder
+    // waits only for the checkpoint storage, so the live delegate's thread can wait for it while it reports a loss or
+    // resolves a start. A replay thread takes the handover lock for its registration, its handover
     // and its failure decisions without the claim, and takes the claim only to run again after a backoff, before it
     // takes the handover lock. So no thread waits for a claim while it holds a handover lock.
     //
@@ -2508,7 +2511,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         replaced.putBack(e);
                     }
                     if (dropped != null) {
-                        handedOver.putIfAbsent(subscriptionId, dropped);
+                        dropped.storeLock().lock();
+                        try {
+                            handedOver.putIfAbsent(subscriptionId, dropped);
+                        } finally {
+                            dropped.storeLock().unlock();
+                        }
                     }
                     putBack(inTheWay, e);
                     throw e;
@@ -2871,7 +2879,31 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return replay.replayFrom(lastStored);
             };
             CompletableFuture<Void> endedReplayDone = CompletableFuture.allOf(running == null ? CompletableFuture.completedFuture(null) : running.done, resumeReplay.cancelledReplayReturned());
+            replaceTheTakeover(subscriptionId);
             return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, refusingWithoutLiveStart, parked, true, endedReplayDone, null, null, owed, since));
+        }
+    }
+
+    // Takes away the record of the live start the last replay handed over for the replay a plain resume starts, which
+    // goes live from a live start of its own. Decided under the record's store lock, as takeOverIfAsked decides, so a
+    // loss reported meanwhile has either not begun its store, and then stores nothing, or has stored and asked for the
+    // takeover, which this resume then starts when it reads again
+    private void replaceTheTakeover(String subscriptionId) {
+        HandedOver made = handedOver.get(subscriptionId);
+        if (made == null || made.owner() != this) {
+            return;
+        }
+        made.storeLock().lock();
+        try {
+            if (handedOver.get(subscriptionId) != made) {
+                return;
+            }
+            if (made.takeOverAsked().get() || made.takingOver().get()) {
+                throw ReadAgain.MOVED;
+            }
+            takeAwayForAReplay(subscriptionId, made);
+        } finally {
+            made.storeLock().unlock();
         }
     }
 
@@ -3142,7 +3174,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
             if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
                     && subscribed.get(subscriptionId) == made) {
-                handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive, new ReentrantLock()));
+                underTheStoreLockOfTheRecord(subscriptionId, () -> handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive, new ReentrantLock())));
             }
             return StartAt.checkpoint(position);
         };
@@ -3150,7 +3182,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return StartAt.dynamic(context -> SubscriptionModelWrapper.class.isAssignableFrom(context.subscriptionModelType()) ? startAt.get(context) : goLiveFrom.apply(liveStart));
         }
         return StartAt.dynamic(this.<Supplier<StartAt>, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class,
-                        cfg -> () -> {
+                        // Under the store lock of the record the last replay handed over, so a store of where its
+                        // takeover replays from ends before this reads, or finds the record replaced and stores nothing
+                        cfg -> () -> underTheStoreLockOfTheRecord(subscriptionId, () -> {
                             Checkpoint position = cfg.storage().read(subscriptionId);
                             if (position == null || isCatchupCheckpoint(position) || keptInTheStart(startAt, liveStart)) {
                                 try {
@@ -3160,8 +3194,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                                 }
                             }
                             return goLiveFrom.apply(position);
-                        })
+                        }))
                 .orElse(() -> goLiveFrom.apply(liveStart)));
+    }
+
+    // Runs resolve under the store lock of the record subscriptionId has, when it has one
+    private <T> T underTheStoreLockOfTheRecord(String subscriptionId, Supplier<T> resolve) {
+        HandedOver last = handedOver.get(subscriptionId);
+        if (last == null) {
+            return resolve.get();
+        }
+        last.storeLock().lock();
+        try {
+            return resolve.get();
+        } finally {
+            last.storeLock().unlock();
+        }
     }
 
     // The start the live delegate gets when the start resolved to firstStartAt and no replay runs. A wrapper startAt
@@ -3214,12 +3262,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         HandedOver made = handedOver.get(subscriptionId);
         if (made != null && made.owner() == this && !shuttingDown && samePosition(lostFrom, made.liveStart()) && subscribed.get(subscriptionId) == made.subscribed()) {
             if (!storedWhereTheTakeoverReplaysFrom(subscriptionId, made)) {
-                // A cancel or a resume at a given position came first, so the answer is the one for what it left
+                // A cancel, a resume or a takeover came first, so the answer is the one for what it left
                 return takeOverIfHandedOverAt(subscriptionId, lostFrom);
             }
-            // Before the live delegate pauses the subscription, so a resume that finds it paused before the takeover has
-            // started replays instead of resuming the live delegate where it lost the history
-            made.takeOverAsked().set(true);
             return HistoryLossHandling.takeOver(() -> {
                 if (made.takingOver().compareAndSet(false, true)) {
                     startTakeOver(subscriptionId, made);
@@ -3239,31 +3284,41 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         });
     }
 
-    // Stores where the takeover of made replays from before the live delegate is answered, so a shutdown, a pause or a
-    // crash after the answer leaves that stored and not the lost live start, which the next start refuses. False when
-    // made is no longer the record. Under the store lock of made and not the claim, so a pause, a resume or a cancel
-    // under way never makes this throw, and the live delegate needn't ask again. A cancel and a resume at a given
-    // position take made away under that lock before they delete or store a checkpoint, see withdraw, so neither has
-    // its checkpoint replaced or a deleted one stored again. Also when this thread holds the model lock, since the live
-    // delegate then has its answer before any other thread could store. A failed store throws
+    // Stores where the takeover of made replays from before the live delegate is answered, so after a shutdown, a pause
+    // or a crash that follows the answer the storage holds that and not the lost live start, which the next start
+    // refuses, and then sets takeOverAsked. False when made is no longer the record. Under the store lock of made and not the claim, so a
+    // pause, a resume or a cancel under way never makes this throw, and the live delegate needn't ask again. Every call
+    // that takes made away does so under that lock, see withdraw and takeAwayForAReplay, so a store that comes after
+    // finds it gone and stores nothing, and a resume or a takeover that decides under the lock finds the store either
+    // not begun or done and asked for. Also when this thread holds the model lock, since the live delegate then has
+    // its answer before any other thread could store. A failed store throws
     private boolean storedWhereTheTakeoverReplaysFrom(String subscriptionId, HandedOver made) {
-        if (made.noLive() || !(config.subscriptionStorageConfig instanceof UseCheckpointInStorage cfg)) {
-            return true;
-        }
         made.storeLock().lock();
         try {
             if (handedOver.get(subscriptionId) != made || subscribed.get(subscriptionId) != made.subscribed()) {
                 return false;
             }
-            try {
-                cfg.storage().save(subscriptionId, made.replayAgainFrom(), writeConditionFor(cfg, subscriptionId));
-            } finally {
-                positionMayHaveMoved(subscriptionId);
+            if (!made.noLive() && config.subscriptionStorageConfig instanceof UseCheckpointInStorage cfg) {
+                try {
+                    cfg.storage().save(subscriptionId, made.replayAgainFrom(), writeConditionFor(cfg, subscriptionId));
+                } finally {
+                    positionMayHaveMoved(subscriptionId);
+                }
             }
+            // Before the live delegate pauses the subscription, so a resume that finds it paused before the takeover
+            // has started replays instead of resuming the live delegate where it lost the history
+            made.takeOverAsked().set(true);
             return true;
         } finally {
             made.storeLock().unlock();
         }
+    }
+
+    // Takes made away for a replay that resumes the subscription in its place, called with the store lock of made held.
+    // Its live start is kept first, so a loss of it reported again is answered as one a replay of this model takes over
+    private void takeAwayForAReplay(String subscriptionId, HandedOver made) {
+        made.subscribed().lostLiveStart().set(made.liveStart());
+        handedOver.remove(subscriptionId, made);
     }
 
     // Takes the record of subscriptionId away when drop says so, under its store lock, so a store before the answer
@@ -3419,35 +3474,52 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private @Nullable Subscription takeOverIfAsked(String subscriptionId, @Nullable ShutdownSnapshot since) {
         try (HandoverLock ignored = lockHandover(subscriptionId)) {
             HandedOver made = handedOver.get(subscriptionId);
-            if (made == null || made.owner() != this || !takeOverIsDue(subscriptionId, made)) {
+            if (made == null || made.owner() != this) {
                 return null;
             }
             Subscribed subscription = made.subscribed();
-            // A resume asks since again once the live delegate has answered, since a shutdown() goes on past it
-            if (shuttingDown || shutDownSince(since) || subscribed.get(subscriptionId) != subscription) {
-                handedOver.remove(subscriptionId, made);
-                return null;
-            }
             // Kept in memory when the live delegate must not run, since the subscription keeps no position once live
             boolean stores = !made.noLive() && returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> true).orElse(false);
-            // The takeover runs outside the model lock first, under the claim, as its own thread runs it, and the
-            // resume's next turn returns that replay's handle. Decided after the live delegate was asked above whether
-            // it holds the subscription paused, since it can pause it at any moment
-            if (stores && modelLock.isHeldByCurrentThread()) {
-                throw new ReadAgain(() -> {
-                    try (Claim alsoIgnored = claim(subscriptionId)) {
-                        return takeOverIfAsked(subscriptionId, since);
-                    }
-                });
+            // Decided and taken away under the store lock, as a plain resume decides, so a loss reported again either
+            // stores before this or finds the record gone and stores nothing, and a cancel or a resume at a given
+            // position since then finds nothing to withdraw. Stored already, since takeOverAsked is set only once
+            // storedWhereTheTakeoverReplaysFrom has stored it
+            // Asked before the store lock, so its holder never waits for the live delegate, which can resolve a start
+            // under that lock
+            boolean paused = liveDelegateIsPaused(subscriptionId);
+            made.storeLock().lock();
+            try {
+                if (handedOver.get(subscriptionId) != made || !(made.takingOver().get() || made.takeOverAsked().get() && paused)) {
+                    return null;
+                }
+                // A resume asks since again once the live delegate has answered, since a shutdown() goes on past it
+                if (shuttingDown || shutDownSince(since) || subscribed.get(subscriptionId) != subscription) {
+                    handedOver.remove(subscriptionId, made);
+                    return null;
+                }
+                // A replay that runs already resumes the subscription at a live start it reads, and keeps a pause made
+                // for the takeover, so the takeover starts no second one
+                CatchupAttempt running = currentAttempt.get(subscriptionId);
+                if (running != null && !running.abandoned()) {
+                    takeAwayForAReplay(subscriptionId, made);
+                    return null;
+                }
+                // The takeover runs outside the model lock first, under the claim, as its own thread runs it, and the
+                // resume's next turn returns that replay's handle. Decided after the live delegate was asked above
+                // whether it holds the subscription paused, since it can pause it at any moment
+                if (stores && modelLock.isHeldByCurrentThread()) {
+                    throw new ReadAgain(() -> {
+                        try (Claim alsoIgnored = claim(subscriptionId)) {
+                            return takeOverIfAsked(subscriptionId, since);
+                        }
+                    });
+                }
+                takeAwayForAReplay(subscriptionId, made);
+            } finally {
+                made.storeLock().unlock();
             }
-            // Stored before the answer, as takeOverAsked and takingOver are set only once storedWhereTheTakeoverReplaysFrom
-            // has stored it
-            boolean stored = stores;
-            // Before the record goes, so a loss of the live start reported again is claimed at every moment
-            subscription.lostLiveStart().set(made.liveStart());
-            handedOver.remove(subscriptionId, made);
             boolean pauseAsked = pauseRequestedDuringCatchup.remove(subscriptionId) != null;
-            if (pauseAsked && stored) {
+            if (pauseAsked && stores) {
                 log.warn("The subscription model lost the history from the live start that catch-up subscription {} went live from, and it was paused meanwhile, so it replays again from \"{}\" once it is resumed. {} Live start: {}",
                         subscriptionId, made.replayAgainFrom().asString(), whileTakenOver(subscriptionId), made.liveStart().asString());
                 return null;
