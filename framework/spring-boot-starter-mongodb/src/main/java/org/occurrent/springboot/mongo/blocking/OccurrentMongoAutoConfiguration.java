@@ -18,6 +18,8 @@
 package org.occurrent.springboot.mongo.blocking;
 
 import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
 import org.jspecify.annotations.NonNull;
@@ -163,7 +165,12 @@ public class OccurrentMongoAutoConfiguration<E> {
     @ConditionalOnMissingBean(MongoTransactionManager.class)
     @ConditionalOnProperty(name = "occurrent.event-store.enabled", havingValue = "true", matchIfMissing = true)
     public MongoTransactionManager mongoTransactionManager(MongoDatabaseFactory dbFactory) {
-        return new CommitRetryingMongoTransactionManager(dbFactory, TransactionOptions.builder().readConcern(ReadConcern.MAJORITY).writeConcern(WriteConcern.MAJORITY).build());
+        TransactionOptions options = TransactionOptions.builder()
+                .readPreference(ReadPreference.primary())
+                .readConcern(ReadConcern.SNAPSHOT)
+                .writeConcern(WriteConcern.MAJORITY)
+                .build();
+        return new CommitRetryingMongoTransactionManager(dbFactory, options);
     }
 
     @Bean

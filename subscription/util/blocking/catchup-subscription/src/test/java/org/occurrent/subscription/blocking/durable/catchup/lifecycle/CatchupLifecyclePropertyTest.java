@@ -175,7 +175,6 @@ class CatchupLifecyclePropertyTest {
         assertThat(CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)).as(run.toString()).isTrue();
     }
 
-    @Disabled("#1524: a second pause(a) during a subscribe-started replay returns ok, where the pause contract throws SubscriptionNotRunningException. Shrunk plain [[subscribe(a)], [subscribe(a), pause(a), pause(a)]], seed -8472353142428832504")
     @Property(tries = 200)
     void per_id_calls_end_equal_to_some_serial_order(@ForAll("perIdScenarios") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);
@@ -190,7 +189,7 @@ class CatchupLifecyclePropertyTest {
         assertThat(CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)).as(run.toString()).isTrue();
     }
 
-    @Disabled("#1524: same cause as the per-id property. Shrunk plain [[subscribe(a)], [subscribe(a), pause(a), pause(a)]], seed -8546245661977250639. Also #1256: a pause during a replay takes effect at the handover, so a start(true) after it finds nothing to run again and a stays paused. Shrunk plain [[subscribe(a)], [pause(a), start(true)]], seed 1398733071185951526")
+    @Disabled("#1256: a pause during a replay takes effect at the handover, so a start(true) after it finds nothing to run again and a stays paused. Shrunk plain [[subscribe(a)], [pause(a), start(true)]], seed 1398733071185951526")
     @Property(tries = 200)
     void mixed_calls_end_equal_to_some_serial_order(@ForAll("mixedScenarios") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);

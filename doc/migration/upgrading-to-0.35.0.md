@@ -115,6 +115,9 @@ other sections compile fine and behave differently, so read them first.
   token value saved under 0.34.0 isn't valid. **Breaks the build** if you create a token, call
   `new DcbEventStream(events, head)` or `new DcbDomainEventStream(events, head)`, or call `value()`, which a
   `DcbEventStore` of your own usually does.
+- [MongoDB transaction and read settings](#mongodb-transaction-and-read-settings). Use the token in the transaction
+  that returned it. Set snapshot read concern on your MongoDB transaction manager, and run a direct reactive append
+  outside a Spring synchronization-only scope or in an open MongoDB transaction.
 - [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). On MongoDB, sharing a type
   with a criteria item that has tags is no longer a reason for a condition to refuse.
 - [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
@@ -2305,15 +2308,15 @@ What changes on MongoDB without you doing anything:
 - Every DCB append counts its marker increments in a new field `s`, gives each marker document an `epoch`, and writes an
   `mv` field into each event with the epoch and version of each of its markers. A read never returns `mv` as part of a
   CloudEvent. The store creates an index on `mv` at start, together with the other DCB indexes.
-- A read that asks for versions runs in a short read-only transaction of its own on the primary. Its commit waits at
-  most `markerVersionsCommitTimeout`, 5 seconds by default, a new setting in each MongoDB `EventStoreConfig`. When the commit fails,
-  `withVersions()` returns the events without versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`.
+- A read that asks for versions outside your transaction opens a read-only transaction on the primary. Its commit
+  waits at most `markerVersionsCommitTimeout`, 5 seconds by default. If that read fails, `afterVersions(..)` throws
+  `DcbSnapshotInvalidException`. A `withVersions()` read can return events without versions if the store can still
+  read them with a token from the same point in time.
 - `resumeFromMarkerVersions(false)` turns resuming off. No read or append reports versions, `afterVersions(..)` throws,
   and the store logs a warning at start. `s`, `epoch` and `mv` are still written, so turning it back on is safe.
-- Inside a session or transaction of yours, such as Spring's `@Transactional` or a native ambient session, a read
-  reports no versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`. Your transaction may still abort,
-  and versions that counted its increments would skip the append that takes those versions next. Read the boundary in
-  full there.
+- Inside your transaction a read reports no versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`,
+  unless you set `asFirstOperationOfTransaction()`. Only set it before writing to the boundary in that transaction.
+  If the transaction rolls back, a later append can reuse its marker versions.
 
 The upgrade needs no manual step, provided nothing replaces the document of an event a 0.35 node wrote. That rules out
 a 0.34 node's `updateEvent`, a 0.34 tool, or your own code replacing event documents, during a rolling upgrade, after a
@@ -2458,36 +2461,28 @@ as `maxPoolSize` reach the query at once, each one waits for a connection that n
 then fails after about `markerVersionsCommitTimeout`, and its append is refused. On a load-balanced deployment, set
 `maxPoolSize` above the number of conditional appends you run at the same time.
 
-A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
-On any deployment, a read whose events are behind its token can do this, for
-example when a read preference or a read concern sends the events read to a lagging secondary or to an older snapshot. A
-token also doesn't depend on a read's limit, skip or position range, so after such a read a condition doesn't fail for a
-matching event the read left out. 0.34.0 has the gap this paragraph describes too, except that it refused the append
-when the read caught only some of the event's markers, or when a later event moved a marker of the criteria, even one
-that didn't match. On 0.34.0 a failover can cause it as well, when it loses a position reservation made below majority.
-So can a rollback of your transaction on the Spring and reactor stores, when the store's own transaction manager uses
-the same database factory as yours and its transaction is set to `REQUIRES_NEW` or `NOT_SUPPORTED`. The event then
-commits above the last reserved position. 0.35.0 reserves positions outside every transaction and waits for majority on
-the reservation, as [the next section](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
+### MongoDB transaction and read settings
 
-Through a mongos, a read without `withVersions()` reads the markers and the events in separate operations, which can
-reach different shards. Outside a transaction or session of yours, the store reads the markers, the position counter
-and the events in a causally consistent session of its own. When the markers read sees a marker that a matching event
-moved, the events read waits for that event's commit on the shard that holds the events, and returns the event. I tested
-that only with no read concern or read preference set, so that the reads go to the primary. With one set on the client,
-the database, the template or in a Spring store's query options, the read may still miss the event.
+A decision read uses one MongoDB snapshot to see the markers, counter and events at the same point in time. Outside your transaction the store opens
+a read-only transaction on the primary. Inside your MongoDB transaction the read sees its own appends and uses the
+counter as of its snapshot. The store rejects a token from that transaction before reserving a position if you try
+to use it after the transaction ends or in another transaction. Run the read, decision and append again together.
 
-Such a read can take as long as that commit. A marker in its token that's on the shard holding the events can still be
-from before the event.
+- Start caller-owned transactions with primary read preference and snapshot read concern. Through mongos, use
+  majority write concern as well. The native transaction executor and both Spring Boot starters supply these
+  defaults. Set them on any transaction manager you supply for this path.
+- Keep the Spring DCB event query on the primary. Remove any read concern other than snapshot and turn off partial
+  results in its query options. The store fails the read when settings prevent it from supplying a decision snapshot.
+- Call a direct reactive DCB append outside a synchronization-only Spring scope, or open a MongoDB transaction on
+  the event store's database factory before calling it. A scope opened with `SUPPORTS` can have synchronization
+  active without a transaction. The store refuses the append before reserving a position in that scope.
+- Build the Spring store on a template whose database factory can join the transaction managed by Spring. A template
+  made with `withSession(..)` can hide the session from the store. A decision read with an unverifiable session fails.
+- Use a decision read for an append. A catch-up replay can still use its own read settings and position bounds.
+  The store refuses its token if those settings cannot provide a decision snapshot.
 
-The store doesn't make a read in a transaction or session of yours wait, as before. On the Spring stores it reads the markers, the
-counter and the events in that session, and so does one in a transaction that `SpringTransactionExecutor` or
-`SpringReactiveTransactionExecutor` opened. That includes a read while transaction synchronization is active, since the
-template then reads in the session bound there, or binds one. On `MongoEventStore`, a read with a session bound in
-`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers and the counter outside that
-session and only the events in it, as 0.34.0 did. No test checks whether such a read can miss the event. A read with `withVersions()`
-doesn't miss it when its stream reports `markerVersions()`, because it read the markers and the events in one snapshot
-transaction. On a replica set the read is the same as before.
+The token does not record a read's limit, skip or position range. A condition can pass for an event those options
+excluded.
 
 If you delete marker documents from the `_dcb_checkpoints` collection, delete one only in a transaction that also
 finds no event with its tag or type, and not during a rolling upgrade. On a sharded cluster, run that transaction at
@@ -2538,12 +2533,8 @@ committed with it. It now commits on its own, before the append writes its event
 - In a Spring scope of yours with no transaction, a read through the store's template can bind a MongoDB session to
   that scope. A stream `write` or a DCB append in that session no longer retries a conflict, since the conflict aborted
   the session's transaction. It fails at once, as in your transaction.
-- On a replica set, with transaction synchronization active, as it is by default, a read in your transaction reports, in
-  `lastSequencePosition()`, the head as of the first operation in your transaction's MongoDB session on the store's
-  database factory. It also returns your transaction's own appends, and those it started after that operation are at
-  positions above that head. If you keep that position and read after it later, you get those events again. On a sharded
-  cluster, unless your transaction reads at read concern snapshot, the shards aren't guaranteed to be read from one
-  snapshot, so the head and the events can come from different points in time.
+- A DCB read in your transaction can return your own appends at positions above `lastSequencePosition()`, which
+  reports the counter as of its snapshot. A later read after that position can return those events again.
 - An append joins your transaction when that's a Spring-managed MongoDB transaction on the template's database
   factory, and the `TransactionTemplate` or `TransactionalOperator` you give the store, if any, keeps the default
   propagation, `REQUIRED`.
