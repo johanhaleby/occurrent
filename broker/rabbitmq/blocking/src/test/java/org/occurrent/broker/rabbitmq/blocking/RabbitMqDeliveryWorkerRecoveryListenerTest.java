@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;

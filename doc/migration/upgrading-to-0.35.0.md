@@ -352,6 +352,9 @@ other sections compile fine and behave differently, so read them first.
   and `PolledCatchupSignals` move to `org.occurrent.springboot.common.internal`, and `UpgradeToOccurrent_0_35` rewrites
   the references. Code that calls `invokeDescriptorFactory`, `runsImplementationOf` or `resolveTypeFilter` directly
   sees the changes the starters make to find inherited handlers. **Breaks the build** if you refer to one of the five.
+- [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
+  `RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move to `org.occurrent.broker.rabbitmq.blocking.internal`,
+  and `UpgradeToOccurrent_0_35` rewrites the references. **Breaks the build** if you import either.
 - [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
   `occurrent.saga.quarantine-after` defaults to 5 minutes, so a `@Saga` quarantines unless you set
   `occurrent.saga.quarantine-enabled=false`. A blank value fails startup and names `quarantine-enabled=false`. The
@@ -422,7 +425,7 @@ other sections compile fine and behave differently, so read them first.
 ### The rewrite recipe
 
 Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and then move the dependency to 0.35.0.
-`MoveAttemptNotMade_0_35` and `MoveSpringBootCommonTypesToInternal_0_35` look for each type at its old name, and once
+`MoveAttemptNotMade_0_35`, `MoveSpringBootCommonTypesToInternal_0_35` and `MoveRabbitMqInternalTypes_0_35` look for each type at its old name, and once
 the dependency is 0.35.0 no type has that name, so they change nothing.
 
 - `org.occurrent.MigrateDcbDeciderConstructor_0_35` changes `new DcbDecider<>(decider, criteria, tags)` to
@@ -441,6 +444,9 @@ the dependency is 0.35.0 no type has that name, so they change nothing.
   nested types, `PushCatchupStatusImpl`, `AsynchronousSubscribables`, `AppliedAppendRecordingRegistry` and
   `PolledCatchupSignals` to the package `org.occurrent.springboot.common.internal`. See
   [Five types the Spring Boot starters share move to an internal package](#five-types-the-spring-boot-starters-share-move-to-an-internal-package).
+- `org.occurrent.MoveRabbitMqInternalTypes_0_35` changes each reference to `RabbitMqDeliveryWorker` and
+  `RabbitMqDeliveryFailureAction` to the package `org.occurrent.broker.rabbitmq.blocking.internal`. See
+  [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
 - No recipe rewrites a `DcbConsistencyToken` or the streams that create one. See
   [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
 - No recipe rewrites a record pattern over `SagaFailure` or `SagaEnvelope`, and none changes
@@ -6025,6 +6031,25 @@ the read model can't take an event twice, delete its data first, as the rebuild 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't change the order in which an
 application builds its sources. See
 [ADR 191](../architecture/decisions/0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md).
+
+## Two RabbitMQ helpers that only the sources use move to an internal package
+
+`RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move from `org.occurrent.broker.rabbitmq.blocking` to
+`org.occurrent.broker.rabbitmq.blocking.internal`. Only the RabbitMQ sources and the sink use them, and a type that only
+the module's own code calls belongs in an internal package. That package isn't part of the public API, so these types
+can change in any release. Four more helpers the sources share, `RabbitMqTeardown`, `RabbitMqConsumerRecovery`,
+`RabbitMqSourceListenerCalls` and `RabbitMqConfirmPublisher`, live there too, and none of them was public in 0.34.0.
+
+### Who is affected
+
+Code that imports `RabbitMqDeliveryWorker` or `RabbitMqDeliveryFailureAction` stops compiling. Code that builds a source
+or a sink through its builder is unaffected.
+
+### What to do
+
+Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0. It changes each import and each fully
+qualified reference. Without the recipe, change the import to the `internal` package, and better, stop depending on
+the type.
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 
