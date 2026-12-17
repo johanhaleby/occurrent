@@ -43,6 +43,7 @@ import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -134,7 +135,10 @@ public final class LaggingSecondaryReplicaSet implements AutoCloseable {
     private void startMember(int member, DockerImageName image) {
         for (int attempt = 1; ; attempt++) {
             int port = freePort();
+            // Testcontainers removes a container that failed to start before the exception reaches us, so its output has to be captured as it is written
+            StringBuffer logs = new StringBuffer();
             GenericContainer<?> container = new GenericContainer<>(image)
+                    .withLogConsumer(frame -> logs.append(frame.getUtf8String()))
                     .withNetwork(network)
                     .withNetworkAliases(alias(member))
                     .withEnv("GLIBC_TUNABLES", "glibc.pthread.rseq=1")
@@ -149,7 +153,7 @@ public final class LaggingSecondaryReplicaSet implements AutoCloseable {
                 container.start();
             } catch (ContainerLaunchException e) {
                 container.stop();
-                if (attempt == 5 || !portWasTaken(e)) {
+                if (attempt == 5 || !portWasTaken(e, logs.toString())) {
                     throw e;
                 }
                 continue;
@@ -160,9 +164,14 @@ public final class LaggingSecondaryReplicaSet implements AutoCloseable {
         }
     }
 
-    private static boolean portWasTaken(Throwable throwable) {
+    // The launch exception never carries mongod's output, only that the container exited, and mongod exits with 48 when it can't listen
+    static boolean portWasTaken(Throwable throwable, String containerLogs) {
+        if (containerLogs != null && containerLogs.toLowerCase(Locale.ROOT).contains("address already in use")) {
+            return true;
+        }
         for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
-            if (cause.getMessage() != null && cause.getMessage().contains("address already in use")) {
+            String message = cause.getMessage();
+            if (message != null && (message.contains("exited with code 48") || message.toLowerCase(Locale.ROOT).contains("address already in use"))) {
                 return true;
             }
         }
