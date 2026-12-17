@@ -299,7 +299,7 @@ class CatchupSubscriptionTest {
     void a_cancelled_subscription_asked_with_under_the_shortest_trusted_wait_left_answers_wont_start_rather_than_spinning_to_the_deadline() {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2);
 
-        CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(new CancelledSubscription("sub"), deadline, () -> false);
+        CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(new CancelledSubscription("sub"), deadline, () -> false).answer();
 
         assertThat(answer).isEqualTo(CatchupSubscription.StartAnswer.WONT_START);
     }

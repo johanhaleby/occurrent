@@ -263,6 +263,23 @@ class LiveHandleTest {
         );
     }
 
+    @Test
+    void a_wait_that_a_takeover_which_is_cancelled_overtakes_answers_true_when_another_wait_with_an_earlier_deadline_saw_the_start_though_its_answer_came_after_both_deadlines() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> true);
+        SeenStartedByAnEarlierDeadlineWaitAnsweringLate subscription = new SeenStartedByAnEarlierDeadlineWaitAnsweringLate(handle);
+        handle.live().complete(subscription);
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofMillis(500));
+
+        // Then
+        assertAll(
+                () -> assertThat(subscription.otherWaitAnswer).as("whether the other wait, whose deadline is earlier, saw the subscription start").isTrue(),
+                () -> assertThat(started).as("whether a wait answers started when another wait made its successful call by an earlier deadline but got the answer after this wait's deadline").isTrue()
+        );
+    }
+
     // Stands for wontStart of a subscription a shutdown forgot, read for the first time just as a takeover that started follows the handle
     private static BooleanSupplier takenOverWhenFirstAsked(AtomicReference<LiveHandle> handle, Subscription takeover) {
         AtomicBoolean asked = new AtomicBoolean();
@@ -392,6 +409,42 @@ class LiveHandleTest {
                 Thread.onSpinWait();
             }
             otherWaitAnswer = handle.waitUntilStarted(Duration.ofSeconds(1));
+            return false;
+        }
+    }
+
+    // Asked first by a wait of half a second, it lets another wait of a tenth of a second ask it again and answers that call
+    // true only once the first wait's deadline has passed, then lets a takeover follow the handle and be cancelled, and
+    // answers false itself
+    private static final class SeenStartedByAnEarlierDeadlineWaitAnsweringLate implements Subscription {
+        private static final long FIRST_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+        private final LiveHandle handle;
+        private final AtomicReference<Long> firstAskedAt = new AtomicReference<>();
+        private volatile boolean otherWaitAnswer;
+
+        private SeenStartedByAnEarlierDeadlineWaitAnsweringLate(LiveHandle handle) {
+            this.handle = handle;
+        }
+
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            Long askedAt = firstAskedAt.get();
+            if (askedAt != null) {
+                while (System.nanoTime() - (askedAt + FIRST_WAIT_NANOS) <= 0) {
+                    Thread.onSpinWait();
+                }
+                return true;
+            }
+            firstAskedAt.set(System.nanoTime());
+            otherWaitAnswer = handle.waitUntilStarted(Duration.ofMillis(100));
+            CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
+            handle.follow(takeoverResult);
+            takeoverResult.cancel(false);
             return false;
         }
     }

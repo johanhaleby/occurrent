@@ -3786,8 +3786,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final BooleanSupplier wontStart;
         // Completed with the subscription the live delegate got, or with what ended the takeover's replay
         private volatile CompletableFuture<Subscription> live = new CompletableFuture<>();
-        // The earliest System.nanoTime at which a wait saw the subscription start, and null until one has, so a
-        // takeover that follows and ends without starting doesn't turn that start into false
+        // The earliest System.nanoTime at which a wait's call counts as having seen the subscription start, and null
+        // until one has, so a takeover that follows and ends without starting doesn't turn that start into false
         private final AtomicReference<@Nullable Long> startSeenAt = new AtomicReference<>();
 
         LiveHandle(String id, boolean takeoversFollow, BooleanSupplier wontStart) {
@@ -3852,11 +3852,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 long slice = forever ? FOLLOW_SLICE.toNanos() : Math.max(0, Math.min(FOLLOW_SLICE.toNanos(), deadline - sliceStarted));
                 try {
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
-                    CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
+                    CatchupSubscription.Asked asked = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
+                    CatchupSubscription.StartAnswer answer = asked.answer();
                     if (answer == CatchupSubscription.StartAnswer.STARTED) {
-                        // Kept at the earliest, since two waits that see the start together can record it in either
-                        // order
-                        startSeenAt.accumulateAndGet(System.nanoTime(), LiveHandle::earlier);
+                        // Recorded when the call counts as answered rather than when it returned, so another wait whose
+                        // deadline lies between the two answers true as this wait does. Kept at the earliest, since two
+                        // waits that see the start together can record it in either order
+                        startSeenAt.accumulateAndGet(asked.answeredAt(), LiveHandle::earlier);
                         return true;
                     }
                     // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
