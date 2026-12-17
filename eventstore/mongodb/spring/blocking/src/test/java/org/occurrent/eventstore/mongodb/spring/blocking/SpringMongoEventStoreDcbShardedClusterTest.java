@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandListener;
@@ -118,7 +121,8 @@ class SpringMongoEventStoreDcbShardedClusterTest {
                 .addCommandListener(commandRecorder)
                 .build());
         databaseFactory = new SimpleMongoClientDatabaseFactory(transactionalClient, database);
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        transactionManager = new MongoTransactionManager(databaseFactory,
+                TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
         transactionalStore = new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(transactionManager)
@@ -197,7 +201,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
             transactionalStore.append(List.of(taggedEventWithId("own", TICKET_SOLD, CONCERT_K1)));
         });
 
-        assertThat(read.get().markerVersions()).as("a mongos reads the versions in a snapshot transaction of the store's own").isPresent();
+        assertThat(read.get().markerVersions()).as("the caller transaction supplies the marker versions").isPresent();
         assertThat(transactionalStore.read(TICKETS_OF_K1).events()).as("the append ran in the transaction, which rolled back").extracting(CloudEvent::getId).containsExactly("before");
         transactionalStore.append(List.of(taggedEventWithId("later", TICKET_SOLD, CONCERT_K1)));
         assertThat(transactionalStore.read(TICKETS_OF_K1, DcbReadOptions.afterVersions(read.get().markerVersions().orElseThrow())).events())
@@ -205,7 +209,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     }
 
     @Test
-    void reads_the_versions_for_a_read_that_is_the_first_operation_of_a_transaction_in_a_session_beside_the_one_of_the_transaction() {
+    void reads_the_versions_in_the_snapshot_transaction_the_caller_opened() {
         transactionalStore.append(List.of(taggedEventWithId("before", TICKET_SOLD, CONCERT_K1)));
 
         recordingCommands.set(true);
@@ -220,9 +224,9 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
-                .as("the snapshot transaction of the read runs in a session of its own")
+                .as("the read uses the caller transaction that later aborts")
                 .isNotEmpty()
-                .doesNotContain(sessionOfTheTransaction);
+                .containsOnly(sessionOfTheTransaction);
     }
 
     @Test
@@ -245,7 +249,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
     }
 
     @Test
-    void reads_the_versions_for_a_read_that_confirms_an_append_before_saving_in_a_transaction_beside_the_one_it_binds() {
+    void reads_the_versions_in_the_snapshot_transaction_it_binds_and_sends_only_one_abort() {
         transactionalStore.append(List.of(taggedEventWithId("before", TICKET_SOLD, CONCERT_K1)));
 
         recordingCommands.set(true);
@@ -256,15 +260,16 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         }));
         recordingCommands.set(false);
 
-        // The driver pools server sessions, so the bound session can reuse the lsid of the read's closed one
-        List<BsonValue> boundTransaction = commands.stream().filter(command -> command.containsKey("abortTransaction"))
-                .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))).findFirst().orElseThrow();
+        List<BsonDocument> aborts = commands.stream().filter(command -> command.containsKey("abortTransaction")).toList();
+        assertThat(aborts).hasSize(1);
+        BsonDocument abort = aborts.getFirst();
+        List<BsonValue> boundTransaction = List.of(abort.getDocument("lsid"), abort.get("txnNumber"));
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> List.<BsonValue>of(command.getDocument("lsid"), command.get("txnNumber"))))
-                .as("the read runs in a snapshot transaction beside the one it binds")
+                .as("the read runs in the snapshot transaction that Spring rolls back")
                 .isNotEmpty()
-                .doesNotContain(boundTransaction);
+                .containsOnly(boundTransaction);
     }
 
     @Test
@@ -277,7 +282,7 @@ class SpringMongoEventStoreDcbShardedClusterTest {
         Throwable failure = catchThrowable(() -> inTransactionThatRollsBack(() -> read.set(transactionalStore.read(TICKETS_OF_K1, DcbReadOptions.afterVersions(saved).asFirstOperationOfTransaction()))));
 
         assertThat(failure).as("the store refuses no read after saved versions that is the first operation of the transaction").isNull();
-        assertThat(read.get().events()).as("a mongos resumes after the saved versions in a snapshot transaction of the store's own").extracting(CloudEvent::getId).containsExactly("later");
+        assertThat(read.get().events()).as("the caller transaction resumes after the saved versions").extracting(CloudEvent::getId).containsExactly("later");
         assertThat(read.get().markerVersions()).isPresent();
     }
 
