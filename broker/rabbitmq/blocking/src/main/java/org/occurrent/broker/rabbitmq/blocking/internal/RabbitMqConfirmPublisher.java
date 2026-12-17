@@ -14,8 +14,13 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSink;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishException;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishTimeoutException;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
@@ -65,7 +70,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link Channel} this publisher created, not the {@link Connection} it was given, since the connection may be
  * shared with other channels the caller still owns.
  */
-final class RabbitMqConfirmPublisher implements AutoCloseable {
+public final class RabbitMqConfirmPublisher implements AutoCloseable {
 
     /**
      * Caps {@link #returnedTokens}. A publish that never removes its own token, one whose acknowledgement timed out
@@ -96,7 +101,7 @@ final class RabbitMqConfirmPublisher implements AutoCloseable {
                 }
             }));
 
-    RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
+    public RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
         this.connection = connection;
         this.acknowledgementTimeout = acknowledgementTimeout;
         Channel opened = openConfirmChannel(connection);
@@ -165,7 +170,7 @@ final class RabbitMqConfirmPublisher implements AutoCloseable {
      * {@code basic.return} for it is never confused with one for a different publish. Every other property,
      * including a caller-supplied {@code correlationId}, passes through unchanged.
      */
-    void publish(String exchange, String routingKey, BasicProperties properties, byte[] body) {
+    public void publish(String exchange, String routingKey, BasicProperties properties, byte[] body) {
         // basic.return carries no delivery tag, so this internal token is the only way to tell which publish a
         // return belongs to. Kept out of the correlationId property so a caller-supplied one, republished unchanged
         // by the parking path in RabbitMqDeliveryFailureAction, is never overwritten by it.
@@ -296,7 +301,7 @@ final class RabbitMqConfirmPublisher implements AutoCloseable {
     /**
      * Whether the {@link Connection} this publisher was given is open. Reads no lock and opens no channel.
      */
-    boolean isConnectionOpen() {
+    public boolean isConnectionOpen() {
         return connection.isOpen();
     }
 

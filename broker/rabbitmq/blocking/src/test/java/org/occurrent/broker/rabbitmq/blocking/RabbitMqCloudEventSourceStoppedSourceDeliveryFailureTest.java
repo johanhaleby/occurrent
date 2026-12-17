@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;

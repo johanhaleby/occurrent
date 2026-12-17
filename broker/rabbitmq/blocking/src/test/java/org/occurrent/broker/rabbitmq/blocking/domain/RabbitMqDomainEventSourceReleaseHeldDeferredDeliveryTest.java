@@ -16,6 +16,8 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
@@ -28,8 +30,6 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;

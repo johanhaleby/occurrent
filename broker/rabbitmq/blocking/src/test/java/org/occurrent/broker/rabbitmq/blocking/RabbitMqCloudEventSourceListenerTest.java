@@ -15,6 +15,8 @@
  */
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import com.rabbitmq.client.Channel;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;

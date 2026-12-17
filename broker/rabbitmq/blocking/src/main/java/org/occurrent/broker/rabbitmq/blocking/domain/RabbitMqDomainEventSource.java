@@ -16,6 +16,11 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
@@ -30,15 +35,10 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqBuildFailureClassifier;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqTeardown;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;

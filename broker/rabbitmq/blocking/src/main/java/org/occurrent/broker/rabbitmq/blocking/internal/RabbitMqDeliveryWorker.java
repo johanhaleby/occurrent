@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;

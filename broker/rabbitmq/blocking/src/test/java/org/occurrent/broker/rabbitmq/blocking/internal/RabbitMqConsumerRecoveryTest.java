@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -54,7 +54,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
-import static org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery.UNFINISHED_RECOVERY_WARNING_NANOS;
+import static org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery.UNFINISHED_RECOVERY_WARNING_NANOS;
 
 /**
  * Unit tests for {@link RabbitMqConsumerRecovery} against a mocked {@link AutorecoveringConnection}, driving the two

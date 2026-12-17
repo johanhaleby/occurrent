@@ -42,8 +42,8 @@ import static org.openrewrite.java.Assertions.java;
 /**
  * Verifies the {@code UpgradeToOccurrent_0_35} recipe resolves its sub-recipes through a classpath-scanning
  * Environment, which is what proves the cross-file recipe references actually link. What each sub-recipe does is
- * covered in {@link MigrateDcbMarkerVersionsRecordPatternTest}, {@link MigrateNativeMongoSubscriptionRecordPatternTest}
- * and {@link MoveSpringBootCommonTypesToInternal_0_35Test},
+ * covered in {@link MigrateDcbMarkerVersionsRecordPatternTest}, {@link MigrateNativeMongoSubscriptionRecordPatternTest},
+ * {@link MoveSpringBootCommonTypesToInternal_0_35Test} and {@link MoveRabbitMqInternalTypes_0_35Test},
  * so one case per sub-recipe is enough here. Add a case per sub-recipe as they are added.
  * <p>
  * Identifier type validation is off for the same reason as in {@link MigrateDcbMarkerVersionsRecordPatternTest}.
@@ -54,6 +54,7 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
     private static final String DCB_MARKER_VERSIONS_RECORD_PATTERN ="org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35";
     private static final String NATIVE_MONGO_SUBSCRIPTION_RECORD_PATTERN = "org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35";
     private static final String SPRING_BOOT_COMMON_TO_INTERNAL = "org.occurrent.MoveSpringBootCommonTypesToInternal_0_35";
+    private static final String RABBITMQ_INTERNAL_TYPES = "org.occurrent.MoveRabbitMqInternalTypes_0_35";
 
     @Override
     public void defaults(RecipeSpec spec) {
@@ -302,6 +303,48 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
                             boolean wait(boolean replaysHistory) {
                                 return SubscriptionAnnotations.shouldWaitUntilStarted(replaysHistory);
                             }
+                        }
+                        """
+                )
+        );
+    }
+
+    @Test
+    void theRecipeListsTheRabbitMqInternalTypesSubRecipe() {
+        Recipe recipe = activate("org.occurrent.UpgradeToOccurrent_0_35");
+
+        assertThat(recipe.getRecipeList()).extracting(Recipe::getName).contains(RABBITMQ_INTERNAL_TYPES);
+    }
+
+    @Test
+    void movesTheRabbitMqDeliveryWorkerImportToTheInternalPackage() {
+        rewriteRun(
+                spec -> spec.recipe(activate("org.occurrent.UpgradeToOccurrent_0_35")),
+                java(
+                        """
+                        package org.occurrent.broker.rabbitmq.blocking;
+
+                        public class RabbitMqDeliveryWorker {
+                        }
+                        """
+                ),
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
+
+                        class Foo {
+                            RabbitMqDeliveryWorker worker;
+                        }
+                        """,
+                        """
+                        package com.example;
+
+                        import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+
+                        class Foo {
+                            RabbitMqDeliveryWorker worker;
                         }
                         """
                 )

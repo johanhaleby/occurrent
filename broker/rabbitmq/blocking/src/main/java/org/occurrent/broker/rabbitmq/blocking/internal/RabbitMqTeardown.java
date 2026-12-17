@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
