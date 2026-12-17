@@ -2,8 +2,8 @@ name: Java CI with Maven
 
 on:
   # No path filter, because one filter would apply to main too, and a push to main has to run the
-  # full matrix whatever it changed. The plan job below decides what a branch push needs, and
-  # skips the build and test jobs when every changed file is one that no test reads.
+  # full matrix whatever it changed. The plan job below decides which test shards a branch push needs.
+  # The build always runs, so only test shards are ever skipped.
   push:
   # So the image mirror can be refreshed by hand instead of waiting for a push to notice a gap.
   workflow_dispatch:
@@ -33,10 +33,12 @@ jobs:
   # to any other branch takes the shards that hold a changed module or a module that depends on one,
   # asked of Maven's own reactor, and every shard when the change touches a pom.xml, anything under
   # .github/, a file outside a module or a module no shard claims, or when the merge base with
-  # origin/main or the list of changed files cannot be computed. Only the files in
-  # .github/unread-by-tests.txt are skipped, and a push that changes only those runs no build or
-  # test job. The previous tip of the branch is passed in as well, so a push that reverts part of
-  # an earlier one is judged by what it changed too. See .github/scripts/select-ci-shards.sh.
+  # origin/main or the list of changed files cannot be computed. A shard is also taken when a changed
+  # path is listed as one of its inputs in .github/shards.json, for a test that reads another
+  # module's files. Only the files in .github/unread-by-tests.txt are skipped, and a push that
+  # changes only those runs the build and no test shard. The previous tip of the branch is passed in
+  # as well, so a push that reverts part of an earlier one is judged by what it changed too. See
+  # .github/scripts/select-ci-shards.sh.
   plan:
     name: select test shards
     runs-on: ubuntu-latest
@@ -70,8 +72,8 @@ jobs:
   # single-job build (measured: tests dominate), so this stage is cheap.
   build:
     name: build (java-${{ matrix.java }})
-    needs: plan
-    if: needs.plan.outputs.has_shards == 'true'
+    # No dependency on plan. A branch push always compiles, whatever the plan selects, so only test
+    # shards can be skipped.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -208,6 +210,10 @@ jobs:
             exit 1
           fi
           echo "All test modules are covered by a shard."
+      # A test that reads another module's files from the checkout depends on it without saying so to
+      # Maven, so the shard map has to list that module as an input of the shard that runs the test.
+      - name: Check every cross-module read in a test is listed as a shard input
+        run: bash .github/scripts/check-shard-inputs.sh
 
   # Stage 2: run each subtree's tests against the pre-built local repo, one shard per runner
   # (isolated Docker daemon). Within a shard, modules stay sequential (no -T). Nothing pins a host

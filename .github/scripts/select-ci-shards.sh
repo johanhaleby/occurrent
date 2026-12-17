@@ -20,7 +20,7 @@ base_ref="${BASE_REF:-origin/main}"
 
 emit() {
   local json
-  json="$(jq -c 'map(del(.note))' <<<"$1")"
+  json="$(jq -c 'map(del(.note, .inputs))' <<<"$1")"
   echo "shards=$json" >>"$out"
   if [[ "$(jq 'length' <<<"$json")" -gt 0 ]]; then
     echo "has_shards=true" >>"$out"
@@ -54,16 +54,16 @@ add_module() {
 }
 
 # A path is skipped only when it is known that no test reads it. The files listed here are that
-# knowledge, and each entry is checked against the test sources on every run, so a test that starts
-# reading one of them selects every shard. Markdown anywhere else maps to its module, or selects every
-# shard when it sits outside one (AGENTS.md and doc/ are read by tests).
+# knowledge, and each entry is checked against the test and main sources of every module on every run,
+# so a test that starts reading one of them selects every shard. Markdown anywhere else maps to its
+# module, or selects every shard when it sits outside one (AGENTS.md and doc/ are read by tests).
 unread_file="${UNREAD_FILE:-.github/unread-by-tests.txt}"
 unread=()
 while IFS= read -r entry; do
   [[ -z "$entry" || "$entry" == '#'* ]] && continue
   rc=0
-  git grep -qF -e "$entry" -- ':(glob)**/src/test/**' || rc=$?
-  [[ $rc -eq 0 ]] && all_shards "a test source mentions $entry, listed in $unread_file as read by no test."
+  git grep -qF -e "$entry" -- ':(glob)**/src/test/**' ':(glob)**/src/main/**' || rc=$?
+  [[ $rc -eq 0 ]] && all_shards "a source mentions $entry, listed in $unread_file as read by no test."
   [[ $rc -ne 1 ]] && all_shards "git grep failed while checking $entry from $unread_file."
   unread+=("$entry")
 done <"$unread_file" || all_shards "$unread_file could not be read."
@@ -82,10 +82,18 @@ if [[ -n "$before" && "$before" != "0000000000000000000000000000000000000000" ]]
 fi
 [[ -s "$changed_files" ]] || all_shards "git diff against $base listed no file, which a push that started CI cannot be."
 
+# The names of the shards whose tests read a file or a directory above it from the checkout without
+# depending on its module, the "inputs" of a shard in the map, one per line.
+inputs_of() {
+  jq -r --arg f "$1" '.[] | select((.inputs // "") | split(" ") | any(. as $p | $p != "" and ($f == $p or ($f | startswith($p + "/"))))) | .name' "$shards_file"
+}
+
+input_names=""
 while IFS= read -r -d '' file; do
   skip=""
   for entry in ${unread[@]+"${unread[@]}"}; do [[ "$file" == "$entry" ]] && skip=1; done
   [[ -n "$skip" ]] && continue
+  input_names+="$(inputs_of "$file")"$'\n'
   [[ "$file" == .github/* ]] && all_shards "$file is under .github/."
   [[ "$(basename "$file")" == "pom.xml" ]] && all_shards "$file is a pom.xml."
   dir="$(dirname "$file")"
@@ -96,7 +104,7 @@ while IFS= read -r -d '' file; do
 done <"$changed_files"
 
 if [[ ${#changed_modules[@]} -eq 0 ]]; then
-  summary "Only files that no test reads changed since $base, so no shard runs."
+  summary "Only files that no test reads changed since $base, so no test shard runs."
   emit '[]'
   exit 0
 fi
@@ -166,6 +174,7 @@ for dir in ${outside_reactor[@]+"${outside_reactor[@]}"}; do
   shard_names+="$found"$'\n'
 done
 
+shard_names+="$input_names"
 names_json="$(printf '%s' "$shard_names" | jq -R . | jq -sc 'map(select(. != ""))')"
 selected="$(jq -c --argjson names "$names_json" '[.[] | select(.name as $n | $names | index($n))]' "$shards_file")"
 summary "Selected shards: $(jq -r 'map(.name) | join(", ")' <<<"$selected")"
