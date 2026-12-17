@@ -124,7 +124,7 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
     void now_with_same_as_start_at_does_not_replay_from_a_catch_up_checkpoint_planted_while_paused_when_the_pause_cancels_the_save_of_live_1() {
         List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused-save", true);
 
-        assertResumedWithoutReplayingFromTheCheckpoint(handled);
+        assertThat(handled).containsExactly("live-1", "live-1", "live-2");
     }
 
     private static void assertResumedWithoutReplayingFromTheCheckpoint(List<String> handled) {
