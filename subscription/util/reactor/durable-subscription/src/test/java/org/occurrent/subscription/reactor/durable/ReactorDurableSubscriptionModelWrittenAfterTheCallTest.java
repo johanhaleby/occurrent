@@ -20,6 +20,7 @@ import ch.qos.logback.classic.Level;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
@@ -87,6 +88,29 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                                                                     + NamedFeed.class.getName() + " answered nothing when asked where its feed was when subscribe(..) was called.";
     private static final String DELETE_FAILED = "The storage cannot delete right now";
     private static final String SAVE_FAILED = "The storage cannot save right now";
+    // The holds of the storage that nothing released within the timeout, which the test then fails on
+    private static final List<String> HOLDS_TIMED_OUT = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void no_hold_released_itself() {
+        List<String> timedOut = List.copyOf(HOLDS_TIMED_OUT);
+        HOLDS_TIMED_OUT.clear();
+        assertThat(timedOut).as("holds of the storage that nothing released before they timed out").isEmpty();
+    }
+
+    // Waits for the test to release a hold. A hold that times out is not released by that, so what it held back is never
+    // applied, the timeout is recorded for no_hold_released_itself(), and the held call fails
+    private static boolean heldUntilReleased(CountDownLatch release, String held) throws InterruptedException {
+        return heldUntilReleased(release, held, TIMEOUT);
+    }
+
+    private static boolean heldUntilReleased(CountDownLatch release, String held, Duration limit) throws InterruptedException {
+        if (!release.await(limit.toMillis(), TimeUnit.MILLISECONDS)) {
+            HOLDS_TIMED_OUT.add(held);
+            throw new IllegalStateException("The " + held + " was never released within " + limit);
+        }
+        return true;
+    }
 
     /**
      * The model is stopped when the subscribe comes, and a cancel of the same id is still deleting its position. The
@@ -740,6 +764,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
     void the_read_of_where_the_feed_was_and_its_warnings_end_with_the_subscription_that_waits_for_it_when_it_is_cancelled_or_the_model_is_shut_down(boolean handsOver, String end) {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
+        // The held delete outlasts the 11 seconds the test lets pass, and the finally releases it
+        storage.deleteHoldLimit = Duration.ofSeconds(60);
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
         feed.readHangs = true;
         storage.stored.save(SUBSCRIPTION_ID, checkpoint(0)).block();
@@ -2398,6 +2424,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         final InMemoryCheckpointStorage stored;
         volatile CountDownLatch releaseDelete = new CountDownLatch(1);
         volatile boolean deleteFails;
+        // How long a delete waits for releaseDelete before it fails, longer where a test keeps it held on purpose
+        volatile Duration deleteHoldLimit = TIMEOUT;
         final AtomicInteger deleteAttempts = new AtomicInteger();
         final AtomicInteger saves = new AtomicInteger();
         // How many of the next saves fail, as during a short outage
@@ -2453,7 +2481,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                 releaseNextRead = null;
                 return Mono.fromCallable(() -> {
                             nextReadEntered.countDown();
-                            return release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                            return heldUntilReleased(release, "read");
                         })
                         .subscribeOn(Schedulers.boundedElastic())
                         .then(Mono.defer(() -> processEnded ? Mono.never() : stored.read(subscriptionId)));
@@ -2485,7 +2513,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                 CountDownLatch release = releaseFirstVersionedSave;
                 if ((firstVersionedSaveNeverArrives || release != null) && writeCondition instanceof CheckpointWriteCondition.NotOlderThan
                     && versionedSaveHeld.compareAndSet(false, true)) {
-                    return release == null ? Mono.never() : Mono.fromCallable(() -> release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    return release == null ? Mono.never() : Mono.fromCallable(() -> heldUntilReleased(release, "versioned save"))
                             .subscribeOn(Schedulers.boundedElastic())
                             .then(Mono.defer(() -> processEnded ? Mono.never() : stored.save(subscriptionId, checkpoint, writeCondition)));
                 }
@@ -2533,7 +2561,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             }
             return Mono.fromCallable(() -> {
                         deleteHeld.countDown();
-                        return releaseDelete.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                        return heldUntilReleased(releaseDelete, "delete", deleteHoldLimit);
                     })
                     .subscribeOn(Schedulers.boundedElastic())
                     // Before the model hears that the delete ended, so nothing it starts then reaches the store
