@@ -5515,7 +5515,9 @@ A blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `Domai
 applied, so a recording projection can write down the append the event came from. In 0.34.0 a throw from that call for
 an event held during the catch-up failed the whole catch-up, so it wrote no marker and refused every later event. Now
 the throw fails that event alone. A feed's `acceptAndWait(..)` for it throws, and a subscription logs a warning. The
-catch-up delivers the rest, goes live and writes its marker.
+catch-up delivers the rest, goes live and writes its marker. A recording projection keeps the append the event came
+from and records it on its next delivery or `pollForClear()` call, so a `waitUntilApplied(..)` for it answers `true`
+once that write succeeds.
 
 There is no code to change, unless an application relied on a recording failure to fail the catch-up. A projection
 that has to stop on such a failure now sees it through the `acceptAndWait(..)` that throws, or through the warning
