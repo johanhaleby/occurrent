@@ -92,8 +92,10 @@ input_names=""
 while IFS= read -r -d '' file; do
   skip=""
   for entry in ${unread[@]+"${unread[@]}"}; do [[ "$file" == "$entry" ]] && skip=1; done
+  declared="$(inputs_of "$file")"
+  [[ -n "$skip" && -n "$declared" ]] && all_shards "$file is listed in $unread_file as read by no test and as an input of a shard in $shards_file."
   [[ -n "$skip" ]] && continue
-  input_names+="$(inputs_of "$file")"$'\n'
+  input_names+="$declared"$'\n'
   [[ "$file" == .github/* ]] && all_shards "$file is under .github/."
   [[ "$(basename "$file")" == "pom.xml" ]] && all_shards "$file is a pom.xml."
   dir="$(dirname "$file")"

@@ -9,8 +9,11 @@
 #
 # This finds the reads by what a test source spells out. That is a module directory that is not the
 # test's own module, not a parent or a child of it, and not preceded by a character that makes it part
-# of a longer path or a URL. A line that is a comment is skipped, since a javadoc that points at another module reads
-# nothing. A path assembled from pieces is not found, so a test that does that has to be listed by hand.
+# of a longer path or a URL, with a leading ../ allowed. A line that is a comment is skipped, since a javadoc that
+# points at another module reads nothing. A module split between shards by class needs the input on each
+# of them, because the check cannot tell which half runs the test. A path assembled from pieces is not
+# found by name, so a test that walks up to the repository root has to be listed in
+# .github/root-readers.txt, and the check fails on one that is not.
 #
 #   SHARDS_FILE the shard map, default .github/shards.json
 set -euo pipefail
@@ -37,7 +40,7 @@ in_list() {
   return 1
 }
 
-pattern="(^|[^A-Za-z0-9_./-])($alternatives)/"
+pattern="(^|[^A-Za-z0-9_./-]|\.\./)($alternatives)/"
 status=0
 reads=0
 seen=""
@@ -56,8 +59,17 @@ while IFS= read -r line; do
   text="${rest#*:}"
   [[ "$text" =~ ^[[:space:]]*(\*|//|/\*) ]] && continue
   m="${file%%/src/test/*}"
+  matches=""
+  mrc=0
+  matches="$(grep -oE "$pattern" <<<"$text")" || mrc=$?
+  if [[ $mrc -ne 0 ]]; then
+    echo "::error::$file has a line that git grep matched and grep could not extract a module directory from, so the scan cannot be trusted."
+    status=1
+    continue
+  fi
   while IFS= read -r match; do
     d="${match%/}"
+    d="${d##*../}"
     in_list "$d" "${dirs[@]}" || d="${d:1}"
     # The test's own module, and the modules above and below it, are not another module's files.
     [[ "$d" == "$m" || "$d" == "$m"/* || "$m" == "$d"/* ]] && continue
@@ -65,19 +77,40 @@ while IFS= read -r line; do
     [[ "$seen" == *$'\n'"$key"$'\n'* ]] && continue
     seen+=$'\n'"$key"$'\n'
     reads=$((reads + 1))
-    mapped="$(jq -r --arg m "$m" --arg d "$d" '
+    # Every shard that runs the module has to list it, since a module split by class runs the test in only one of them.
+    unmapped="$(jq -r --arg m "$m" --arg d "$d" '
       [.[]
        | select(.paths | split(" ") | any(. as $p | $m == $p or ($m | startswith($p + "/"))))
-       | select((.inputs // "") | split(" ") | any(. as $p | $p != "" and ($d == $p or ($d | startswith($p + "/")))))
-      ] | length' "$shards_file")"
-    if [[ "$mapped" -eq 0 ]]; then
-      echo "::error::$file names $d, which is outside its module $m, and no shard that runs $m lists $d under \"inputs\" in .github/shards.json, so a change to $d would not select it."
+       | select(((.inputs // "") | split(" ") | any(. as $p | $p != "" and ($d == $p or ($d | startswith($p + "/"))))) | not)
+       | .name
+      ] | join(" ")' "$shards_file")"
+    owners="$(jq -r --arg m "$m" '[.[] | select(.paths | split(" ") | any(. as $p | $m == $p or ($m | startswith($p + "/"))))] | length' "$shards_file")"
+    if [[ -n "$unmapped" || "$owners" -eq 0 ]]; then
+      echo "::error::$file names $d, which is outside its module $m, and these shards that run $m do not list $d under \"inputs\" in .github/shards.json: ${unmapped:-none own $m}. A change to $d would not select every shard that could run the test."
       status=1
     else
       echo "$m reads $d: listed under inputs"
     fi
-  done < <(grep -oE "$pattern" <<<"$text")
+  done <<<"$matches"
 done <<<"$found"
+
+# A test that walks up to the repository root builds its paths at run time, so the scan above cannot
+# see what it reads. Each such file is listed, with what it reads, in .github/root-readers.txt, and a new
+# one is a decision to take there.
+walkers_file="${ROOT_READERS_FILE:-.github/root-readers.txt}"
+wrc=0
+walkers="$(git grep -lE 'user\.dir|Path\.of\(""\)|Paths\.get\(""\)|repositoryRoot\(\)' -- ':(glob)**/src/test/**')" || wrc=$?
+if [[ $wrc -gt 1 ]]; then
+  echo "::error::git grep failed while looking for tests that walk up to the repository root."
+  exit 1
+fi
+while IFS= read -r walker; do
+  [[ -z "$walker" ]] && continue
+  if ! grep -qxF "$walker" "$walkers_file"; then
+    echo "::error::$walker walks up to the repository root, so what it reads cannot be found by name, and it is not listed in $walkers_file. Add it there with what it reads, and list every module it reads as an input in .github/shards.json."
+    status=1
+  fi
+done <<<"$walkers"
 
 if [[ "$status" -eq 0 ]]; then
   echo "Every module directory that a test names outside its own module is listed as an input of the shard that runs the test ($reads read(s) checked)."
