@@ -246,6 +246,23 @@ class LiveHandleTest {
         );
     }
 
+    @Test
+    void a_wait_that_runs_out_its_deadline_answers_false_when_another_wait_saw_the_subscription_start_after_the_deadline() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> false);
+        SeenStartedByAnotherWaitAfterTheDeadline subscription = new SeenStartedByAnotherWaitAfterTheDeadline(handle);
+        handle.live().complete(subscription);
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ZERO);
+
+        // Then
+        assertAll(
+                () -> assertThat(subscription.otherWaitAnswer).as("whether the other wait saw the subscription start").isTrue(),
+                () -> assertThat(started).as("whether a wait whose deadline passed before another wait saw the start answers started").isFalse()
+        );
+    }
+
     // Stands for wontStart of a subscription a shutdown forgot, read for the first time just as a takeover that started follows the handle
     private static BooleanSupplier takenOverWhenFirstAsked(AtomicReference<LiveHandle> handle, Subscription takeover) {
         AtomicBoolean asked = new AtomicBoolean();
@@ -345,6 +362,36 @@ class LiveHandleTest {
             CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
             handle.follow(takeoverResult);
             takeoverResult.cancel(false);
+            return false;
+        }
+    }
+
+    // Asked first, it lets the clock move past the moment it was asked, which is at or after the deadline of a wait that gave it no
+    // time, then lets another wait of the handle ask it again and see it start, and answers false itself
+    private static final class SeenStartedByAnotherWaitAfterTheDeadline implements Subscription {
+        private final LiveHandle handle;
+        private final AtomicBoolean asked = new AtomicBoolean();
+        private volatile boolean otherWaitAnswer;
+
+        private SeenStartedByAnotherWaitAfterTheDeadline(LiveHandle handle) {
+            this.handle = handle;
+        }
+
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            if (asked.getAndSet(true)) {
+                return true;
+            }
+            long askedAt = System.nanoTime();
+            while (System.nanoTime() - askedAt <= 0) {
+                Thread.onSpinWait();
+            }
+            otherWaitAnswer = handle.waitUntilStarted(Duration.ofSeconds(1));
             return false;
         }
     }

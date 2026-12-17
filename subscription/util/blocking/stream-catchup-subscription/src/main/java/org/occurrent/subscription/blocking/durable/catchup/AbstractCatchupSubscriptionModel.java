@@ -3758,6 +3758,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Set once a wait has seen the subscription start, so a takeover that follows and ends without starting doesn't
         // turn that start into false
         private volatile boolean startSeen;
+        // When a wait first saw the subscription start, by System.nanoTime, written before startSeen
+        private volatile long startSeenAt;
 
         LiveHandle(String id, boolean takeoversFollow, BooleanSupplier wontStart) {
             this.id = id;
@@ -3799,13 +3801,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (!takeoversFollow) {
                 return new CatchupSubscription(id, live, wontStart).waitUntilStarted(timeout);
             }
-            // Read again, since another wait can have seen the start before a takeover that follows it ended
-            return followUntilStarted(timeout) || startSeen;
-        }
-
-        private boolean followUntilStarted(Duration timeout) {
             boolean forever = timeout.compareTo(FOREVER) >= 0;
             long deadline = forever ? 0 : System.nanoTime() + timeout.toNanos();
+            // Read again, since another wait can have seen the start before a takeover that follows it ended, and
+            // taken only when that wait saw it by this wait's deadline
+            return followUntilStarted(forever, deadline) || startSeen && (forever || startSeenAt - deadline <= 0);
+        }
+
+        private boolean followUntilStarted(boolean forever, long deadline) {
             while (true) {
                 CompletableFuture<Subscription> following = live;
                 long sliceStarted = System.nanoTime();
@@ -3814,7 +3817,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
                     CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
                     if (answer == CatchupSubscription.StartAnswer.STARTED) {
-                        startSeen = true;
+                        if (!startSeen) {
+                            startSeenAt = System.nanoTime();
+                            startSeen = true;
+                        }
                         return true;
                     }
                     // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
