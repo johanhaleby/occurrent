@@ -31,8 +31,9 @@ jobs:
   # Stage 1: compile and install every module artifact into the local repo, skipping tests.
   # -DskipTests (not -Dmaven.test.skip) still test-compiles, so test-scoped dependencies
   # (Testcontainers, JUnit, Awaitility) are resolved and cached for the test shards. Runs on
-  # both JDKs to preserve the "compiles on 21 and 25" signal. Compilation is a small fraction of
-  # the old ~13 min single-job build (measured: tests dominate), so this stage is cheap.
+  # both JDKs on main and on a manual run, to preserve the "compiles on 21 and 25" signal, and on
+  # Java 25 alone for a push to any other branch. Compilation is a small fraction of the old ~13 min
+  # single-job build (measured: tests dominate), so this stage is cheap.
   build:
     name: build (java-${{ matrix.java }})
     runs-on: ubuntu-latest
@@ -40,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [ 21, 25 ]
+        java: ${{ fromJSON(github.event_name == 'push' && github.ref != 'refs/heads/main' && '[25]' || '[21, 25]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK ${{ matrix.java }}
@@ -225,7 +226,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [ 21, 25 ]
+        java: ${{ fromJSON(github.event_name == 'push' && github.ref != 'refs/heads/main' && '[25]' || '[21, 25]') }}
         shard:
           # A shard's name says what dominates it, not everything in it: filling the shards evenly
           # means some carry a lodger from a subtree that had nowhere cheaper to go. That costs
