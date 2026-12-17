@@ -257,6 +257,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // model lock on that thread. Exists for the same reason
     private volatile Runnable betweenTheHandedCallsAndTheLock = () -> {
     };
+    // Runs on the thread of a shutdown() that ran in turn, once it has released the model lock and before it returns.
+    // Exists for the same reason
+    private volatile Runnable afterAShutdownReleasesTheLock = () -> {
+    };
     // Runs on the replay thread once hold has moved its attempt from currentAttempt to parkedReplays, before
     // parkIfStillCurrent asks whether the replay runs again itself, with the handover lock held. Exists for the same reason
     private volatile Runnable betweenTheParkAndTheCheck = () -> {
@@ -4337,6 +4341,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runAfterAShutdownReleasesTheLock(Runnable hook) {
+        this.afterAShutdownReleasesTheLock = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
     void runBetweenTheParkAndTheCheck(Runnable hook) {
         this.betweenTheParkAndTheCheck = Objects.requireNonNull(hook, "hook cannot be null");
     }
@@ -6978,6 +6987,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             aStartIsInTheLiveDelegate = calls.starts > 0;
         }
         boolean handedOver = false;
+        boolean countGivenBack = false;
         try {
             boolean shutDownWithoutTheLock = aStartIsInTheLiveDelegate;
             if (aStartIsInTheLiveDelegate) {
@@ -7012,10 +7022,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     shutDownUnlessShutDown(calls, shutDownTheLiveDelegate);
                 }
             } finally {
-                unlockTheModel();
+                // Given back before the lock is released, so a start that takes the lock next doesn't count this
+                // shutdown as under way and skip the live delegate's start(..)
+                try {
+                    if (!handedOver) {
+                        synchronized (calls) {
+                            calls.shutdowns--;
+                        }
+                        countGivenBack = true;
+                    }
+                } finally {
+                    unlockTheModel();
+                }
             }
+            afterAShutdownReleasesTheLock.run();
         } finally {
-            if (!handedOver) {
+            if (!handedOver && !countGivenBack) {
                 synchronized (calls) {
                     calls.shutdowns--;
                 }
