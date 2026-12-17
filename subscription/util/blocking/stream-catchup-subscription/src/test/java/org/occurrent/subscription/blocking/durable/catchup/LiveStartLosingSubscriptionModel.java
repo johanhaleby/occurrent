@@ -64,7 +64,8 @@ import java.util.function.Supplier;
  * reports nothing, and the next open at that live start loses it. A listener that takes the subscription over gets it
  * paused, otherwise it restarts from the present or is forgotten. A listener that throws fails that attempt, and the
  * listeners are asked again after a short backoff while the open is still current, as a MongoDB subscription model
- * tries again as its retry strategy says. A pause while it restarts holds it paused at the
+ * tries again as its retry strategy says, unless the test asks it not to, as with {@code RetryStrategy.none()}, when the
+ * subscription is forgotten. A pause while it restarts holds it paused at the
  * present, and the restart stays current until a resume or a cancel, as a MongoDB subscription model's run does. A stop
  * pauses every subscription the delegate runs.
  * <p>
@@ -148,6 +149,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     final List<Throwable> listenerFailures = new CopyOnWriteArrayList<>();
 
     private static final long LISTENER_RETRY_BACKOFF_MILLIS = 10;
+    private volatile boolean asksAgainWhenAListenerThrows = true;
 
     LiveStartLosingSubscriptionModel(InMemorySubscriptionModel delegate, boolean restartSubscriptionsOnHistoryLost, boolean opensOnTheCallingThread, Runnable writtenInTheGap) {
         this.delegate = delegate;
@@ -185,6 +187,13 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     // From now on an open at a live start it has not lost already keeps it, as once the history reaches back far enough
     LiveStartLosingSubscriptionModel keepingEveryOpen() {
         losesEveryOpen = false;
+        return this;
+    }
+
+    // A listener that throws fails the attempt for good, as a MongoDB subscription model with RetryStrategy.none() gives
+    // up, and the subscription is forgotten
+    LiveStartLosingSubscriptionModel notAskingAgainWhenAListenerThrows() {
+        asksAgainWhenAListenerThrows = false;
         return this;
     }
 
@@ -650,7 +659,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // A listener that throws fails the attempt, which is made again after a short backoff, asking every listener again
-    // unless the open is no longer current, as a MongoDB subscription model tries again as its retry strategy says
+    // unless the open is no longer current, as a MongoDB subscription model tries again as its retry strategy says. Not
+    // made again once notAskingAgainWhenAListenerThrows, and the subscription is then forgotten
     private void historyLost(String subscriptionId, Opening open, Checkpoint lostFrom) {
         while (true) {
             try {
@@ -658,6 +668,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 return;
             } catch (ListenerFailed failed) {
                 listenerFailures.add(failed.getCause());
+                if (!asksAgainWhenAListenerThrows) {
+                    return;
+                }
                 try {
                     Thread.sleep(LISTENER_RETRY_BACKOFF_MILLIS);
                 } catch (InterruptedException e) {

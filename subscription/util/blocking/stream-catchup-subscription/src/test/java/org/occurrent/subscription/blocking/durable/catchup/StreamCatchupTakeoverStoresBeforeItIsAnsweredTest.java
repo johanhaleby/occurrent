@@ -16,8 +16,12 @@
 
 package org.occurrent.subscription.blocking.durable.catchup;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.core.ConditionTimeoutException;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,7 +29,10 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
@@ -35,10 +42,13 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
 import org.occurrent.subscription.internal.CatchupCheckpoints.Position;
+import org.occurrent.subscription.internal.CatchupCheckpoints.Time;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -46,6 +56,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -80,9 +91,14 @@ class StreamCatchupTakeoverStoresBeforeItIsAnsweredTest {
     private final CountDownLatch letTheTakeoverRun = new CountDownLatch(1);
     private final CountDownLatch aPauseHoldsTheSubscription = new CountDownLatch(1);
     private final CountDownLatch letThePauseGo = new CountDownLatch(1);
+    private final Logger catchupLogger = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
+    private final LoggedEvents logged = new LoggedEvents();
+    private Thread pauseThread;
 
     @BeforeEach
     void create_a_catch_up_whose_live_model_loses_its_live_start_after_a_write_in_the_gap() {
+        logged.start();
+        catchupLogger.addAppender(logged);
         eventFeed = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(eventFeed);
         storage = new TakeoverStoreFailingStorage();
@@ -119,6 +135,7 @@ class StreamCatchupTakeoverStoresBeforeItIsAnsweredTest {
             secondDelegate.shutdown();
         }
         eventFeed.shutdown();
+        catchupLogger.detachAppender(logged);
     }
 
     @Test
@@ -191,6 +208,180 @@ class StreamCatchupTakeoverStoresBeforeItIsAnsweredTest {
                 assertThat(received).as("the events received, the one written in the gap included").containsAll(writtenIds));
     }
 
+    @ParameterizedTest(name = "refusingAPauseOfAHeldSubscription={0}")
+    @ValueSource(booleans = {false, true})
+    void a_pause_whose_wrapped_pause_lands_once_the_live_model_holds_the_subscription_paused_for_the_takeover_keeps_it_paused_through_the_takeover_and_a_resume_then_delivers_what_was_written_in_the_gap(boolean refusesAPauseOfAHeldSubscription) throws Exception {
+        // Given a pause that holds the subscription before the live model opens it at the live start handed over, and a live model that asks no listener again once one throws
+        CountDownLatch heldPausedForTheTakeover = new CountDownLatch(1);
+        firstLiveModel.betweenTheFirstTakeOverPauseAndWhatFollows(heldPausedForTheTakeover::countDown);
+        if (refusesAPauseOfAHeldSubscription) {
+            firstLiveModel.refusingAPauseOfAHeldSubscription();
+        }
+        letTheTakeoverRun.countDown();
+        List<String> received = new CopyOnWriteArrayList<>();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        CountDownLatch letTheOpenGo = aPauseHoldsTheSubscriptionBeforeTheOpen(received, pauseFailure);
+        Thread pause = pauseThread;
+
+        // When the live model loses that live start, is answered with a takeover and holds the subscription paused for it, and only then does the wrapped pause go on
+        letTheOpenGo.countDown();
+        await().atMost(15, TimeUnit.SECONDS).until(() -> heldPausedForTheTakeover.getCount() == 0 || !firstLiveModel.listenerFailures.isEmpty());
+        assertTheTakeoverWasAnsweredWithWhereItReplaysFromStored();
+        letThePauseGo.countDown();
+        pause.join(Duration.ofSeconds(15));
+        boolean decided = waitUpTo(Duration.ofSeconds(15), () -> logged.events.stream().anyMatch(StreamCatchupTakeoverStoresBeforeItIsAnsweredTest::decidesTheTakeover));
+
+        // Then the pause returns, and the takeover finds it and keeps the subscription paused
+        assertAll(
+                () -> assertThat(pause.isAlive()).as("whether the pause is still waiting").isFalse(),
+                () -> assertThat(pauseFailure.get()).as("thrown by the pause").isNull(),
+                () -> assertThat(decided).as("whether the takeover decided what to do").isTrue(),
+                () -> assertThat(logged.events).as("what the takeover decided").filteredOn(StreamCatchupTakeoverStoresBeforeItIsAnsweredTest::decidesTheTakeover)
+                        .singleElement().extracting(ILoggingEvent::getFormattedMessage).asString().contains("it was paused meanwhile, so it replays again from"),
+                () -> assertThat(firstLiveModel.resumeCalls).as("resumes of the live model").hasValue(0),
+                () -> assertThat(firstCatchup.isPaused(ID)).as("whether the subscription reads paused once the pause returned").isTrue()
+        );
+        // And a resume then delivers what was written in the gap
+        resumeAndAwaitEveryWrittenEventIn(received);
+    }
+
+    @Test
+    void a_pause_whose_wrapped_pause_lands_after_the_answer_and_before_the_live_model_holds_the_subscription_paused_for_the_takeover_keeps_it_paused_and_a_resume_then_delivers_what_was_written_in_the_gap() throws Exception {
+        // Given a pause that holds the subscription before the live model opens it at the live start handed over, and a live model that asks no listener again once one throws
+        List<String> received = new CopyOnWriteArrayList<>();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        CountDownLatch letTheOpenGo = aPauseHoldsTheSubscriptionBeforeTheOpen(received, pauseFailure);
+        Thread pause = pauseThread;
+
+        // When the live model loses that live start and is answered with a takeover, and the wrapped pause then goes on before the live model holds the subscription paused for it
+        letTheOpenGo.countDown();
+        await().atMost(15, TimeUnit.SECONDS).until(() -> answered.getCount() == 0 || !firstLiveModel.listenerFailures.isEmpty());
+        assertTheTakeoverWasAnsweredWithWhereItReplaysFromStored();
+        letThePauseGo.countDown();
+        pause.join(Duration.ofSeconds(15));
+        letTheTakeoverRun.countDown();
+        await().atMost(15, TimeUnit.SECONDS).until(() -> firstLiveModel.takeOversAsked.get() == 1);
+
+        // Then the pause returns, the live model dropped the takeover, and the subscription stays paused
+        assertAll(
+                () -> assertThat(pause.isAlive()).as("whether the pause is still waiting").isFalse(),
+                () -> assertThat(pauseFailure.get()).as("thrown by the pause").isNull(),
+                () -> assertThat(firstLiveModel.resumeCalls).as("resumes of the live model").hasValue(0),
+                () -> assertThat(firstCatchup.isPaused(ID)).as("whether the subscription reads paused once the pause returned").isTrue()
+        );
+        // And a resume then delivers what was written in the gap
+        resumeAndAwaitEveryWrittenEventIn(received);
+    }
+
+    @Test
+    void a_pause_whose_wrapped_pause_lands_before_the_live_model_loses_the_live_start_keeps_the_subscription_paused_and_a_resume_then_loses_it_and_delivers_what_was_written_in_the_gap() throws Exception {
+        // Given a pause that the live model takes before its open at the live start handed over goes on
+        letThePauseGo.countDown();
+        letTheTakeoverRun.countDown();
+        List<String> received = new CopyOnWriteArrayList<>();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        CountDownLatch letTheOpenGo = aPauseHoldsTheSubscriptionBeforeTheOpen(received, pauseFailure);
+        Thread pause = pauseThread;
+        pause.join(Duration.ofSeconds(15));
+
+        // When the open goes on, and the pause took its place
+        CountDownLatch openEnded = new CountDownLatch(1);
+        firstLiveModel.afterTheNextOpenEnds(openEnded::countDown);
+        letTheOpenGo.countDown();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
+
+        // Then the pause returns, no loss is reported, and the subscription stays paused
+        assertAll(
+                () -> assertThat(pause.isAlive()).as("whether the pause is still waiting").isFalse(),
+                () -> assertThat(pauseFailure.get()).as("thrown by the pause").isNull(),
+                () -> assertThat(firstLiveModel.lostLiveStarts).as("the live starts the live model lost").isEmpty(),
+                () -> assertThat(firstLiveModel.takeOversAsked).as("takeovers the live model was answered with").hasValue(0),
+                () -> assertThat(firstCatchup.isPaused(ID)).as("whether the subscription reads paused once the pause returned").isTrue()
+        );
+        // And a resume then opens at that live start, loses it, and the takeover delivers what was written in the gap
+        resumeAndAwaitEveryWrittenEventIn(received);
+    }
+
+    // Subscribes, and has a pause on a thread of its own hold the subscription inside the live model's pause, before the
+    // open at the live start handed over goes on. The pause goes on once letThePauseGo is counted down, and the open
+    // once the returned latch is
+    private CountDownLatch aPauseHoldsTheSubscriptionBeforeTheOpen(List<String> received, AtomicReference<@Nullable Throwable> pauseFailure) throws InterruptedException {
+        CountDownLatch openBegan = new CountDownLatch(1);
+        CountDownLatch letTheOpenGo = new CountDownLatch(1);
+        firstLiveModel.notAskingAgainWhenAListenerThrows().beforeTheFirstOpen(() -> {
+            openBegan.countDown();
+            awaitUpTo30Seconds(letTheOpenGo);
+        });
+        firstCatchup.subscribe(ID, fromTheBeginning(), event -> received.add(event.getId()));
+        assertThat(openBegan.await(15, TimeUnit.SECONDS)).as("whether the live model began to open the subscription at the live start handed over").isTrue();
+        await().atMost(15, TimeUnit.SECONDS).until(() -> !firstCatchup.isCatchingUp(ID));
+        pauseThread = onItsOwnThread("pause", () -> {
+            try {
+                firstCatchup.pauseSubscription(ID);
+            } catch (Throwable t) {
+                pauseFailure.set(t);
+            }
+        });
+        assertThat(aPauseHoldsTheSubscription.await(15, TimeUnit.SECONDS)).as("whether a pause holds the subscription").isTrue();
+        return letTheOpenGo;
+    }
+
+    // The catch-up answered with a takeover without throwing, and storage held where it replays from once answered
+    private void assertTheTakeoverWasAnsweredWithWhereItReplaysFromStored() {
+        Checkpoint lostLiveStart = firstLiveModel.lostLiveStarts.getFirst();
+        assertAll(
+                () -> assertThat(firstLiveModel.listenerFailures).as("what the catch-up threw when asked while the pause held the subscription").isEmpty(),
+                () -> assertThat(answered.getCount()).as("whether the catch-up answered with a takeover").isZero(),
+                () -> assertThat(storedWhenAnswered.get()).as("the checkpoint stored when the catch-up answered").isNotNull().satisfies(stored -> {
+                    assertThat(CatchupCheckpoints.isPosition(stored)).as("whether %s is a catch-up checkpoint and not the lost live start %s", stored.asString(), lostLiveStart.asString()).isTrue();
+                    Position replaysFrom = (Position) CatchupCheckpoints.parse(stored);
+                    assertAll(
+                            () -> assertThat(replaysFrom.position()).as("the position the stored checkpoint replays from").isLessThanOrEqualTo(REPLAY_ORIGIN),
+                            () -> assertThat(replaysFrom.liveFrom()).as("the live start the stored checkpoint goes live from").isEqualTo(lostLiveStart)
+                    );
+                })
+        );
+    }
+
+    private void resumeAndAwaitEveryWrittenEventIn(List<String> received) {
+        Throwable thrown = catchThrowable(() -> firstCatchup.resumeSubscription(ID));
+        assertThat(thrown).as("thrown by the resume").isNull();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(received).as("the events received, the one written in the gap included").containsAll(writtenIds));
+    }
+
+    private static boolean decidesTheTakeover(ILoggingEvent logged) {
+        return logged.getFormattedMessage().contains("lost the history from the live start that catch-up subscription");
+    }
+
+    @Test
+    void a_crash_after_the_answer_of_a_replay_from_a_time_after_the_beginning_leaves_where_it_replays_from_stored_and_a_catch_up_made_after_it_refuses_to_resume() throws Exception {
+        // Given a takeover the catch-up answered for a replay from a time after the beginning of time, held before it runs
+        TimeBasedCheckpoint laterOrigin = TimeBasedCheckpoint.from(OffsetDateTime.of(2000, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC));
+        firstCatchup.subscribe(ID, StartAt.checkpoint(laterOrigin), event -> {
+        });
+        assertThat(answered.await(15, TimeUnit.SECONDS)).as("whether the live model lost the live start and was answered with a takeover").isTrue();
+        Checkpoint lostLiveStart = firstLiveModel.lostLiveStarts.getFirst();
+
+        // When a catch-up is made over the same storage without the first one shutting down, as after a crash
+        List<String> received = new CopyOnWriteArrayList<>();
+        Throwable thrown = subscribeAfterARestart(received);
+
+        // Then it refuses to resume, since a replay from that time with a live start read now could skip events, and storage still holds where the takeover replays from
+        Checkpoint stored = storage.read(ID);
+        assertAll(
+                () -> assertThat(thrown).as("thrown by the subscribe of the catch-up made after the crash").isInstanceOf(CatchupCannotResumeException.class)
+                        .hasMessageContaining("Cannot replay catch-up subscription " + ID + " again from time " + laterOrigin.asString()),
+                () -> assertThat(stored).as("the checkpoint stored").isNotNull().satisfies(checkpoint ->
+                        assertThat(CatchupCheckpoints.parse(checkpoint)).as("the stored checkpoint %s", checkpoint.asString()).isInstanceOfSatisfying(Time.class, time -> {
+                            assertThat(time.time()).as("the time the stored checkpoint replays from").isEqualTo(laterOrigin.asString());
+                            assertThat(time.replayOrigin()).as("the origin of the stored checkpoint").isEqualTo(laterOrigin.asString());
+                            assertThat(time.liveFrom()).as("the live start the stored checkpoint goes live from").isEqualTo(lostLiveStart);
+                        })),
+                () -> assertThat(received).as("the events the catch-up made after the crash received").isEmpty()
+        );
+    }
+
     private Throwable subscribeAfterARestart(List<String> received) {
         secondDelegate = new InMemorySubscriptionModel();
         LiveStartLosingSubscriptionModel secondLiveModel = new LiveStartLosingSubscriptionModel(secondDelegate, true, false, () -> {
@@ -222,8 +413,27 @@ class StreamCatchupTakeoverStoresBeforeItIsAnsweredTest {
         return thread;
     }
 
+    // False once timeout passes without condition holding, for what must not happen
+    private static boolean waitUpTo(Duration timeout, BooleanSupplier condition) {
+        try {
+            await().atMost(timeout).until(condition::getAsBoolean);
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
+    }
+
     private static void awaitUpTo30Seconds(CountDownLatch latch) {
         await().atMost(30, TimeUnit.SECONDS).until(() -> latch.getCount() == 0);
+    }
+
+    private static final class LoggedEvents extends AppenderBase<ILoggingEvent> {
+        private final List<ILoggingEvent> events = new CopyOnWriteArrayList<>();
+
+        @Override
+        protected void append(ILoggingEvent event) {
+            events.add(event);
+        }
     }
 
     // Once armed, the next store of where a takeover replays from throws, a catch-up position that goes live from a

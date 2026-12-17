@@ -23,7 +23,6 @@ import ch.qos.logback.classic.spi.IThrowableProxy;
 import ch.qos.logback.core.AppenderBase;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.cloudevents.CloudEvent;
-import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -689,7 +688,7 @@ class StreamCatchupTakeoverLifecycleTest {
 
     @Test
     @Timeout(60)
-    void a_loss_reported_while_a_pause_holds_the_subscription_is_not_taken_over_until_the_pause_returns_and_a_resume_then_delivers_what_was_written_in_the_gap() throws InterruptedException {
+    void a_loss_reported_while_a_pause_holds_the_subscription_is_answered_with_a_takeover_without_throwing_and_a_resume_once_the_pauses_return_delivers_what_was_written_in_the_gap() throws InterruptedException {
         // Given a loss of the live start reported while a pause holds the subscription and another pause waits for it
         ACallGetsTheSubscriptionBeforeTheTakeover theLoss = new ACallGetsTheSubscriptionBeforeTheTakeover(true, () -> catchup.pauseSubscription(ID));
         theLoss.isReportedWhileACallIsQueued();
@@ -706,9 +705,8 @@ class StreamCatchupTakeoverLifecycleTest {
 
         // Then
         assertAll(
-                () -> assertThat(takeOversAskedWhileThePauseHeldIt).as("takeovers the live model was answered with while the pause held the subscription").isZero(),
-                () -> assertThat(liveModel.listenerFailures).as("what the catch-up threw when asked while the pause held the subscription").first(InstanceOfAssertFactories.THROWABLE)
-                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("since another call for the subscription is under way"),
+                () -> assertThat(takeOversAskedWhileThePauseHeldIt).as("takeovers the live model was answered with while the pause held the subscription").isOne(),
+                () -> assertThat(liveModel.listenerFailures).as("what the catch-up threw when asked while the pause held the subscription").isEmpty(),
                 () -> assertThat(failedOnTheirOwnThreads).as("failures").isEmpty(),
                 () -> assertThat(pausedOnceThePausesReturned).as("paused once the pauses returned").isTrue(),
                 () -> assertThat(delivered).as("the event written in the gap, delivered once resumed").isTrue(),
