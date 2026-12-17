@@ -3799,6 +3799,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (!takeoversFollow) {
                 return new CatchupSubscription(id, live, wontStart).waitUntilStarted(timeout);
             }
+            // Read again, since another wait can have seen the start before a takeover that follows it ended
+            return followUntilStarted(timeout) || startSeen;
+        }
+
+        private boolean followUntilStarted(Duration timeout) {
             boolean forever = timeout.compareTo(FOREVER) >= 0;
             long deadline = forever ? 0 : System.nanoTime() + timeout.toNanos();
             while (true) {

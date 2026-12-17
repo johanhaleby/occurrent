@@ -229,6 +229,23 @@ class LiveHandleTest {
         assertThat(started).as("whether the subscription of a takeover that followed as a slice ran out answers started although the handle won't start").isTrue();
     }
 
+    @Test
+    void a_wait_that_a_takeover_which_is_cancelled_overtakes_answers_true_when_another_wait_saw_the_subscription_start() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> true);
+        SeenStartedByAnotherWaitThenTakenOverAndCancelled subscription = new SeenStartedByAnotherWaitThenTakenOverAndCancelled(handle);
+        handle.live().complete(subscription);
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertAll(
+                () -> assertThat(subscription.otherWaitAnswer).as("whether the other wait saw the subscription start").isTrue(),
+                () -> assertThat(started).as("whether a wait that a cancelled takeover overtakes answers started once another wait saw the start").isTrue()
+        );
+    }
+
     // Stands for wontStart of a subscription a shutdown forgot, read for the first time just as a takeover that started follows the handle
     private static BooleanSupplier takenOverWhenFirstAsked(AtomicReference<LiveHandle> handle, Subscription takeover) {
         AtomicBoolean asked = new AtomicBoolean();
@@ -300,6 +317,35 @@ class LiveHandleTest {
                 timeline.event();
             }
             return !firstAsk;
+        }
+    }
+
+    // Asked first, it lets another wait of the handle ask it again and see it start, then a takeover follow the handle and be
+    // cancelled, and answers false itself, as a wait that read it before the start was seen would
+    private static final class SeenStartedByAnotherWaitThenTakenOverAndCancelled implements Subscription {
+        private final LiveHandle handle;
+        private final AtomicBoolean asked = new AtomicBoolean();
+        private volatile boolean otherWaitAnswer;
+
+        private SeenStartedByAnotherWaitThenTakenOverAndCancelled(LiveHandle handle) {
+            this.handle = handle;
+        }
+
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            if (asked.getAndSet(true)) {
+                return true;
+            }
+            otherWaitAnswer = handle.waitUntilStarted(Duration.ofSeconds(1));
+            CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
+            handle.follow(takeoverResult);
+            takeoverResult.cancel(false);
+            return false;
         }
     }
 
