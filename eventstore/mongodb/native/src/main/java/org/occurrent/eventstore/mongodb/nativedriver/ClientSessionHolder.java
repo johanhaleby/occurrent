@@ -32,7 +32,8 @@ import java.util.Objects;
  * the single transaction the executor controls.
  * <p>
  * A bound session with no active transaction is allowed. A write or DCB append then runs in a transaction the store
- * starts on that session and commits before it returns, so the call stores all of its events or none of them.
+ * starts on that session and commits before it returns, so the call stores all of its events or none of them, unless
+ * MongoDB cannot confirm whether the commit succeeded. Then the call throws and its events may have been stored.
  * <p>
  * The holder lives in the native event-store module (not in the executor module) so that the store can consult it
  * without depending on the executor, avoiding a module dependency cycle. When no session is bound, the store behaves

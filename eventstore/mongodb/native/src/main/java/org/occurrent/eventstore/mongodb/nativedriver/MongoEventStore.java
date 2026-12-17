@@ -114,7 +114,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * A write or DCB append in a bound session with an active transaction joins that transaction, and the caller commits or aborts it. When
  * the bound session has no active transaction, the store starts one on that session for the call, with the configured transaction
  * options and the retry it uses when no session is bound. Either all of the call's events and marker updates are stored, or none are and
- * the call throws.
+ * the call throws. When MongoDB cannot confirm whether the commit succeeded, the call throws and its events may have been stored.
  * <p>
  * A read in a caller's transaction can report marker versions only if the caller identifies it as the first operation.
  * In that case the store uses the caller's transaction on a replica set and opens its own read-only transaction through
