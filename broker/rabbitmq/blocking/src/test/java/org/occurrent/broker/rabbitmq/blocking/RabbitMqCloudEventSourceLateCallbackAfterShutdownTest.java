@@ -27,6 +27,7 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.testcontainers.containers.Container.ExecResult;
