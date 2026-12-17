@@ -140,6 +140,37 @@ class StreamCatchupStoreForAHandedOverLiveStartAfterACancelOrAResumeAtAPositionT
     }
 
     @Test
+    void a_loss_reported_after_a_resume_at_a_position_waited_for_a_resolve_that_found_its_epoch_current_returns_and_takes_nothing_over() {
+        // Given a subscription handed over at a kept live start, paused, and a resolve of the start held after it found its epoch current, as it makes the record of where a takeover replays from
+        Checkpoint liveStart = handedOver(ID, fromAKeptCheckpointAbovePositionZero());
+        StartAt handedOverStart = liveModel.startOf(ID);
+        catchup.pauseSubscription(ID);
+        Object record = recordOfTheLiveStartHandedOver(ID);
+        storage.holdTheStringOfTheNextSaveReadIn((subscriptionId, checkpoint) -> subscriptionId.equals(ID) && checkpoint.asString().equals(liveStart.asString()), "replayAgainFrom");
+        CallOnAThread resolve = new CallOnAThread(() -> resolved(handedOverStart));
+        assertThat(awaitUpTo15Seconds(storage.aCallIsHeld)).as("whether the resolve is held as it makes the record").isTrue();
+        CallOnAThread resume = new CallOnAThread(() -> catchup.resumeSubscription(ID, StartAt.checkpoint(TOKEN)));
+        await().atMost(15, TimeUnit.SECONDS).until(() -> resume.hasReturned() || aThreadWaitsForTheStoreLockOf(record));
+        storage.letTheHeldCallGo.countDown();
+        resolve.awaitEnded();
+        resume.awaitEnded();
+        Object recordOnceResumed = recordOfTheLiveStartHandedOver(ID);
+        Checkpoint storedOnceResumed = storage.read(ID);
+        int replaysBefore = reads.scopesOpened.get();
+
+        // When the live model reports the loss of that live start late
+        Throwable reportThrew = catchThrowable(() -> liveModel.losesTheHistoryOf(ID, liveStart));
+
+        // Then the report returns, no record is left for the subscription, and no replay takes the loss over
+        assertAll(
+                () -> assertThat(reportThrew).as("thrown by the report of the loss").isNull(),
+                () -> assertThat(recordOnceResumed).as("the record of the live start handed over once the resume returned").isNull(),
+                () -> assertThat(reads.scopesOpened.get()).as("the replays opened once the loss was reported").isEqualTo(replaysBefore),
+                () -> assertThat(storage.read(ID)).as("the checkpoint stored once the loss was reported").isEqualTo(storedOnceResumed)
+        );
+    }
+
+    @Test
     void a_resolve_of_the_start_after_a_cancel_returned_stores_nothing() {
         // Given a subscription handed over, the start the live model got, and a cancel that returned
         Checkpoint liveStart = handedOver(ID, fromTheBeginning());
@@ -307,6 +338,11 @@ class StreamCatchupStoreForAHandedOverLiveStartAfterACancelOrAResumeAtAPositionT
     // A catch-up checkpoint at the replay origin that goes live from KEPT_LIVE_START, as one the application stored with its state
     private StartAt fromAKeptCheckpoint() {
         return StartAt.checkpoint(new StringBasedCheckpoint(CatchupCheckpoints.format(REPLAY_ORIGIN, REPLAY_ORIGIN, writtenIds.size(), KEPT_LIVE_START)));
+    }
+
+    // As fromAKeptCheckpoint, from position 1, so the record of where a takeover replays from reads the live start as a string
+    private StartAt fromAKeptCheckpointAbovePositionZero() {
+        return StartAt.checkpoint(new StringBasedCheckpoint(CatchupCheckpoints.format(1, 1, writtenIds.size(), KEPT_LIVE_START)));
     }
 
     private static StartAt fromTheBeginning() {

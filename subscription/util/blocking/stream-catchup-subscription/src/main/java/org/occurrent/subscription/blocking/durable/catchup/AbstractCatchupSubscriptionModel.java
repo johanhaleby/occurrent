@@ -547,7 +547,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *                        for the record checks it under the lock
      * @param storeLeftUntilTheLockIsFree Set when the live delegate lost the history on a thread that holds the model
      *                        lock, so {@code replayAgainFrom} is stored once that thread has released it. Completed
-     *                        once that store has returned, and the takeover's replay starts only after that
+     *                        once that store has returned, with its failure when it threw, and the takeover's
+     *                        replay starts only after that, and after a failure only once it is stored again
      */
     private record HandedOver(AbstractCatchupSubscriptionModel owner, Subscribed subscribed, Checkpoint liveStart, Checkpoint replayAgainFrom, ReplayState replay,
                               AtomicBoolean takeOverAsked, AtomicBoolean takingOver, boolean noLive, StoreFence fence, long epoch,
@@ -560,15 +561,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             CompletableFuture<Void> left = storeLeftUntilTheLockIsFree.get();
             return left == null || left.isDone();
         }
+
+        private boolean storeLeftUntilTheLockIsFreeFailed() {
+            CompletableFuture<Void> left = storeLeftUntilTheLockIsFree.get();
+            return left != null && left.isCompletedExceptionally();
+        }
     }
 
     /**
      * Fences the stores for a handed over live start of one id. A store takes {@link #lock} and stores only while
      * {@link #epoch} is still the one its resolver or record was made at. A cancel and a resume at a given position
-     * move the epoch before they take anything away and then take the lock once, so every store that can still find
-     * its epoch current has returned before they delete or store a checkpoint. A takeover moves it too, so a resolver
-     * of the replay that handed over stores nothing once the replay that took over runs. A shutdown doesn't move
-     * it, so a store under way or left until the model lock is free still stores where a takeover replays from.
+     * move the epoch under the lock before they take anything away, so every store that found its epoch current has
+     * returned, and the record it put is there to take away, before they delete or store a checkpoint. A takeover
+     * moves it too, so a resolver of the replay that handed over stores nothing once the replay that took over runs. A
+     * shutdown doesn't move it, so a store under way or left until the model lock is free still stores where a takeover
+     * replays from.
      */
     private static final class StoreFence {
         private final ReentrantLock lock = new ReentrantLock();
@@ -3200,8 +3207,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // has every store and record of this resolver skipped, however late the live delegate calls it
         StoreFence fence = fenceOf(subscriptionId);
         long epoch = fence.epoch.get();
-        // Called with the fence's lock held. Checked again, since a cancel or a resume at a given position moves the
-        // epoch without the lock while a store of the live start runs
+        // Called with the fence's lock held, which a cancel or a resume at a given position takes to move the epoch, so
+        // a record put here is in place before they look for it
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
             if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart) && fence.isAt(epoch)) {
                 handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
@@ -3357,20 +3364,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Under the model lock, which the live delegate holds when it lost the history in a call this model made under it.
     // The store runs on this thread once it has released the lock, before the call that took it returns, and a
-    // shutdown in between still has it stored. A store that fails is logged, since the answer has gone, and the
-    // takeover's replay starts from replayAgainFrom held in memory
+    // shutdown in between still has it stored. A store that fails is logged, since the answer has gone, and completes
+    // the future with its failure. The takeover's replay then starts only once takeOverIfAsked has stored it again, and
+    // the live delegate holds the subscription paused until then
     private void leaveTheStoreUntilTheModelLockIsFree(String subscriptionId, HandedOver made) {
         CompletableFuture<Void> left = new CompletableFuture<>();
         made.storeLeftUntilTheLockIsFree().set(left);
         leftUntilTheModelLockIsFree.add(() -> {
             try {
                 storedWhereTheTakeoverReplaysFrom(subscriptionId, made);
+                left.complete(null);
             } catch (Throwable e) {
                 // Every Throwable, since the call that released the lock returns past it
-                log.error("The catch-up couldn't store where it replays subscription {} from after the subscription model lost the history from live start {}. A restart before the replay stores a position refuses the subscription.",
+                log.error("The catch-up couldn't store where it replays subscription {} from after the subscription model lost the history from live start {}, so it doesn't replay yet and the subscription model holds the subscription paused. The catch-up tries the store again before it replays, and a resume of the subscription stores it and replays.",
                         subscriptionId, made.liveStart().asString(), e);
-            } finally {
-                left.complete(null);
+                left.completeExceptionally(e);
             }
         });
     }
@@ -3384,13 +3392,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         handedOver.remove(subscriptionId, made);
     }
 
-    // Moves the epoch of subscriptionId, and then takes its record away when drop says so, without waiting for a store
-    // under way. Returns the record or null. The caller waits with awaitTheStoresOf before it stores or deletes a
-    // checkpoint, and every store that begins after the move stores nothing
+    // Moves the epoch of subscriptionId under the lock of its fence, and then takes its record away when drop says so.
+    // Waits for a store under way, so a record that store puts is in place before this looks for it. Returns the
+    // record or null. Every store that takes the lock after the move stores nothing
     private @Nullable HandedOver withdraw(String subscriptionId, Predicate<HandedOver> drop) {
-        fenceOf(subscriptionId).epoch.incrementAndGet();
-        HandedOver made = handedOver.get(subscriptionId);
-        return made != null && drop.test(made) && handedOver.remove(subscriptionId, made) ? made : null;
+        StoreFence fence = fenceOf(subscriptionId);
+        fence.lock.lock();
+        try {
+            fence.epoch.incrementAndGet();
+            HandedOver made = handedOver.get(subscriptionId);
+            return made != null && drop.test(made) && handedOver.remove(subscriptionId, made) ? made : null;
+        } finally {
+            fence.lock.unlock();
+        }
     }
 
     // Returns once every store of subscriptionId that may still find its epoch current has returned
@@ -3405,7 +3419,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             made.fence().awaitTheStores();
             CompletableFuture<Void> left = made.storeLeftUntilTheLockIsFree().get();
             if (left != null) {
-                left.join();
+                // A failed store returns too, and takeOverIfAsked stores again
+                left.exceptionally(failed -> null).join();
             }
         }
     }
@@ -3555,7 +3570,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * The replay runs as one a resume starts. It replays from the position or time the replay that handed over started
      * from, and the live delegate resumes the subscription it holds paused at a live start read again. The checkpoint the
      * replay starts from is stored before this model answers the live delegate, or, when the live delegate asks on a
-     * thread that holds the model lock, once that thread has released it and before this replay starts. A restart
+     * thread that holds the model lock, once that thread has released it and before this replay starts. When that
+     * store fails, this stores the checkpoint before the replay starts and throws when that fails too, so the
+     * live delegate holds the subscription paused and a later resume or try stores it again. A restart
      * after that store replays as well, unless the live delegate must not run, when it is kept in memory only. A call holding the model lock gets
      * {@link ReadAgain} in place of the takeover, which runs this again outside the lock, on a thread of its own once
      * the lock is free when the thread still holds it for another call, see {@link #resumeReadingFirst}. That thread
@@ -3610,6 +3627,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             return takeOverIfAsked(subscriptionId, since);
                         }
                     });
+                }
+                // Stored again when the store left until the model lock was free failed. A store that fails here throws,
+                // which keeps the record and the pause
+                if (stores && made.storeLeftUntilTheLockIsFreeFailed() && !storedWhereTheTakeoverReplaysFrom(subscriptionId, made)) {
+                    return null;
                 }
                 takeAwayForAReplay(subscriptionId, made);
             } finally {

@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
@@ -173,6 +174,29 @@ class StreamCatchupTakeoverAnsweredUnderTheModelLockStoresBeforeTheCallReturnsTe
                 () -> assertThat(received.subList(receivedBefore, received.size())).as("the events delivered once the start was made").containsExactlyElementsOf(writtenIds),
                 () -> assertThat(stored).as("the checkpoint stored once the takeover's replay handed over").isNotNull().satisfies(checkpoint ->
                         assertThat(CatchupCheckpoints.isMarked(checkpoint)).as("whether %s is a catch-up checkpoint and not the live start the replay handed over at", checkpoint.asString()).isFalse())
+        );
+    }
+
+    @Test
+    void a_store_of_where_the_takeover_replays_from_that_fails_each_time_it_is_tried_leaves_the_subscription_paused_and_replays_nothing() {
+        // Given a stopped model whose live model has lost the history from the live start a replay handed over at, and a storage that refuses every save of where the takeover replays from
+        Checkpoint liveStart = handedOverAndStoppedWithTheHistoryLost();
+        storage.failEverySave((subscriptionId, checkpoint) -> subscriptionId.equals(ID) && isWhereTheTakeoverReplaysFrom(checkpoint, liveStart));
+        int receivedBefore = received.size();
+        int replaysBefore = reads.scopesOpened.get();
+
+        // When the model is started, the live model's start resumes the subscription at that live start under the model lock, and the takeover tries the store again after a wait
+        Throwable startThrew = catchThrowable(() -> catchup.start(true));
+        boolean triedAgainAfterAWait = waitUpTo(Duration.ofSeconds(10), () -> storage.failedSaves.get() >= 3);
+
+        // Then the start returned, no replay ran or delivered anything, and the live model holds the subscription paused
+        assertAll(
+                () -> assertThat(startThrew).as("thrown by the start").isNull(),
+                () -> assertThat(liveModel.lossesReported).as("the losses the live model reported").containsExactly(liveStart),
+                () -> assertThat(triedAgainAfterAWait).as("whether the store was tried once the start left it, once before the replay and once after a wait").isTrue(),
+                () -> assertThat(reads.scopesOpened.get()).as("the replays opened once the model was started").isEqualTo(replaysBefore),
+                () -> assertThat(received.subList(receivedBefore, received.size())).as("the events delivered once the model was started").isEmpty(),
+                () -> assertThat(liveModel.isPaused(ID)).as("whether the live model holds the subscription paused").isTrue()
         );
     }
 
