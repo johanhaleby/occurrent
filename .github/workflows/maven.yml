@@ -175,9 +175,9 @@ jobs:
   # need a per-class axis on top of that. Do not read this as licence to add -T.
   #
   # This account's GitHub plan allows 20 concurrent jobs, so 10 shards x 2 JDKs fill one wave. The
-  # matrix has 12, because stream-catchup-subscription's tests alone ran until the timeout cancelled
-  # the job, and each half of it needs a shard of its own (see the matrix below). The 4 jobs past the
-  # first 20 wait for a runner and start as the first jobs finish. Rebalance by moving paths between shards before
+  # matrix has 13, because stream-catchup-subscription and catchup-subscription each ran until the
+  # timeout cancelled the job, and each half of them needs a shard of its own (see the matrix below).
+  # The 6 jobs past the first 20 wait for a runner and start as the first jobs finish. Rebalance by moving paths between shards before
   # adding one. Shards run roughly slowest first so that if runners are scarce, the cheap shards are
   # the ones that wait.
   #
@@ -190,11 +190,13 @@ jobs:
   #
   #   gh run view <run-id> --log | grep shard-timing
   #
-  # stream-catchup-subscription is the one module split by class, because its tests alone ran until
-  # the timeout cancelled the job. stream-catchup-blocking runs its classes from StreamCatchupA to
-  # StreamCatchupR with -Dtest, and subscription-util-blocking runs the
-  # rest through the excludes file .github/surefire/stream-catchup-a-to-r.txt. The two patterns have to
-  # name the same classes, or a class runs twice or not at all. Before splitting another module, look
+  # stream-catchup-subscription and catchup-subscription are the two modules split by class, because
+  # their tests alone ran until the timeout cancelled the job. stream-catchup-blocking runs the classes
+  # from StreamCatchupA to StreamCatchupR with -Dtest, and subscription-util-blocking runs the rest
+  # through the excludes file .github/surefire/stream-catchup-a-to-r.txt. catchup-lifecycle-blocking
+  # runs the classes in the lifecycle package and the ones named Dcb* with -Dtest, and catchup-blocking
+  # runs the rest through .github/surefire/catchup-lifecycle-and-dcb.txt. In each pair the two patterns
+  # have to name the same classes, or a class runs twice or not at all. Before splitting another module, look
   # for a subtree in a slow shard that could be listed as its own paths instead.
   #
   # Note that moving a subtree between shards can change what it costs: several of these boot a
@@ -276,7 +278,14 @@ jobs:
           # (run 44464061054). Once both gained the handover-lock tests of #1559, stream-catchup-subscription took
           # 654 seconds and both jobs were cancelled at the 20 minute shard timeout with catchup-subscription still
           # running. No rerun argument here, since a retry would hide a race these tests exist to catch.
-          - { name: catchup-blocking,            paths: "subscription/util/blocking/catchup-subscription" }
+          #
+          # In run 49902054391 catchup-subscription took 1,103 seconds of test time and the java-25 job was
+          # cancelled at the 20 minute shard timeout, so its classes are split in two. By that run's logs
+          # the classes in the lifecycle package and the ones named Dcb* took about 518 seconds and the rest
+          # about 579. Each half should stay under about 720 seconds of test time, so the slower one has 140 seconds to grow.
+          # No rerun argument in either half, for the same reason as above.
+          - { name: catchup-lifecycle-blocking,  paths: "subscription/util/blocking/catchup-subscription", args: "'-Dtest=%regex[.*/(lifecycle/[^/$]*|Dcb[^/$]*)]'" }
+          - { name: catchup-blocking,            paths: "subscription/util/blocking/catchup-subscription", args: "-Dsurefire.excludesFile=$GITHUB_WORKSPACE/.github/surefire/catchup-lifecycle-and-dcb.txt" }
           # `subscription/util/blocking/durable-subscription` runs next to the competing consumer. In the shard above it
           # took about 2 minutes, the shard took 19m47s and 19m54s on main, and once the catch-up module gained its
           # lifecycle tests both jobs were cancelled at the 20 minute shard timeout.

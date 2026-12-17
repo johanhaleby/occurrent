@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+/**
+ * Internal helpers shared by the MongoDB event stores. They are not part of the public API.
+ */
 @NullMarked
 package org.occurrent.eventstore.mongodb.dcb.internal;
 
