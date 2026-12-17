@@ -178,6 +178,11 @@ import java.util.stream.Stream;
  *       throws an {@link IllegalStateException}.</li>
  *   <li>The replay of a subscription always reads its whole history. A catch-up-complete marker doesn't skip it,
  *       since the marker doesn't say how far the subscription read.</li>
+ *   <li>A {@link PushObserver} on the push feed is told {@link org.occurrent.subscription.RoutingOutcome#DELIVERED}
+ *       once the handler has handled an event the subscription reads after its catch-up. An event written while the
+ *       subscription is being registered is told {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the
+ *       write. The catch-up reads it from the store, unless the subscription is cancelled or the model shut down
+ *       first, and the observer isn't told when the handler gets it, as for every event the catch-up hands over.</li>
  *   <li>While the subscription is registered, the store throws an {@link IllegalStateException} from
  *       {@code deleteAll}, {@code deleteEventStream}, {@code deleteEvent}, {@code delete} and {@code updateEvent}
  *       before it changes anything, and the push feed throws one from {@code accept} and {@code acceptOrDefer}. A
@@ -410,14 +415,14 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 };
         // Hands nothing to the handover, since the replay and then the reader read every stored event from the store.
         // Only a commit from before the reader is attached is routed here. Anything else was fed some other way and is
-        // refused.
+        // refused. False reports the commit DEFERRED, since the replay delivers it later, or never after a cancel
         RoutingSubscribeAction pairedRoutingAction = (cloudEvent, bufferIfNotLive) -> {
             try {
-                liveFeed.refuseUnlessRoutingPairedCommit();
+                liveFeed.refuseUnlessRoutingPairedCommit(cloudEvent);
             } catch (IllegalStateException e) {
                 throw new RegisteringSubscribable.RoutingAction.Refusal(e, false);
             }
-            return true;
+            return false;
         };
 
         // Kept rather than launched once, so a replay a stop interrupts can be launched again over the same handover.
@@ -1192,8 +1197,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // dropping the map would not release it, it would only hand the next caller for that id a different lock
         // and lose the exclusion the write is relying on.
         liveFeed.shutdown();
-        pairedReaders.values().forEach(PairedReader::close);
-        pairedReaders.clear();
+        // Under the monitor, which a cancel holds while it removes and closes a reader, so a reader a cancel has
+        // removed is closed before this returns
+        synchronized (this) {
+            pairedReaders.values().forEach(PairedReader::close);
+            pairedReaders.clear();
+        }
     }
 
     private void awaitReplays(Duration timeout) {

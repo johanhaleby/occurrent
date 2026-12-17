@@ -46,6 +46,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -55,6 +56,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 import static java.lang.Thread.State.BLOCKED;
 import static java.lang.Thread.State.TERMINATED;
@@ -702,9 +704,137 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
         assertThatCode(store::deleteAll).as("a delete once both have returned").doesNotThrowAnyException();
     }
 
+    @Test
+    void an_observer_told_about_a_commit_in_the_registration_gap_cannot_feed_the_push_feed() {
+        // Given
+        AtomicReference<PushSubscriptionModel> feedRef = new AtomicReference<>();
+        AtomicBoolean inTheGap = new AtomicBoolean();
+        AtomicReference<RoutingOutcome> fedFromObserver = new AtomicReference<>();
+        AtomicReference<Throwable> thrownFromObserver = new AtomicReference<>();
+        FeedWithAGapAfterRegistering feed = new FeedWithAGapAfterRegistering((event, outcome) -> {
+            // Once, for the gap commit, since the refused feed below tells the observer too
+            if (inTheGap.compareAndSet(true, false)) {
+                thrownFromObserver.set(catchThrowable(() -> fedFromObserver.set(feedRef.get().acceptOrDefer(cloudEvent("fed", "Created")))));
+            }
+        });
+        feedRef.set(feed);
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        feed.inTheGap = () -> {
+            inTheGap.set(true);
+            store.write("s1", List.of(cloudEvent("gap", "Created")));
+        };
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        // When
+        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+        // Then
+        assertThat(thrownFromObserver.get()).as("what feeding the push feed from the observer threw").isNull();
+        assertThat(fedFromObserver.get()).as("the outcome of feeding the push feed from the observer").isEqualTo(RoutingOutcome.NOT_DELIVERABLE);
+        assertThat(subscription.waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
+        await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled from the store").containsExactly("gap"));
+        await().during(LONGER_THAN_A_TICK).atMost(LONGER_THAN_A_TICK.plusSeconds(1)).untilAsserted(() ->
+                assertThat(handled).as("handled after the observer fed the push feed").containsExactly("gap"));
+    }
+
+    @Test
+    void a_commit_in_the_registration_gap_is_reported_deferred_and_handled_by_the_catchup() {
+        // Given
+        List<String> observed = new CopyOnWriteArrayList<>();
+        FeedWithAGapAfterRegistering feed = new FeedWithAGapAfterRegistering((event, outcome) -> observed.add(event.getId() + ":" + outcome));
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        feed.inTheGap = () -> store.write("s1", List.of(cloudEvent("gap", "Created")));
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        // When
+        Subscription subscription = model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
+
+        // Then
+        assertThat(observed).as("what the observer was told").containsExactly("gap:" + RoutingOutcome.DEFERRED);
+        assertThat(subscription.waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
+        await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled from the store").containsExactly("gap"));
+    }
+
+    @Test
+    void shutdown_returns_only_once_a_cancel_that_took_the_reader_while_it_waited_for_a_replay_has_released_its_claim() throws Exception {
+        // Given
+        CountDownLatch releasing = new CountDownLatch(1);
+        CountDownLatch proceed = latchReleasedOnTeardown();
+        CountDownLatch inHandler = new CountDownLatch(1);
+        CountDownLatch releaseHandler = latchReleasedOnTeardown();
+        PushSubscriptionModel feed = readyFeed();
+        InMemoryEventStore store = new StoreWrappingItsRelease(feed::accept, release -> () -> {
+            releasing.countDown();
+            awaitLatch(proceed);
+            release.run();
+        });
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        store.write("s1", List.of(cloudEvent("e1", "Created")));
+        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
+            inHandler.countDown();
+            awaitLatch(releaseHandler);
+        });
+        assertThat(inHandler.await(5, TimeUnit.SECONDS)).as("the catch-up is inside the handler").isTrue();
+        FutureTask<Throwable> shutdown = new FutureTask<>(() -> {
+            model.shutdown();
+            return catchThrowable(store::deleteAll);
+        });
+        Thread shutter = new Thread(shutdown);
+        shutter.start();
+        // The shutdown has left the model monitor and waits for the replay in flight
+        await().atMost(DELIVERY).until(() -> shutter.getState() == Thread.State.TIMED_WAITING);
+        Thread canceller = new Thread(() -> model.cancelSubscription("proj"));
+        canceller.start();
+        assertThat(releasing.await(5, TimeUnit.SECONDS)).as("the cancel is closing its reader").isTrue();
+
+        // When
+        releaseHandler.countDown();
+        await().atMost(Duration.ofSeconds(10)).until(() -> shutter.getState() == TERMINATED || isBlockedOn(shutter, canceller));
+        proceed.countDown();
+        Throwable deleteRightAfterShutdown = shutdown.get(10, TimeUnit.SECONDS);
+        canceller.join(5000);
+
+        // Then
+        assertThat(deleteRightAfterShutdown).as("a delete right after shutdown returned").isNull();
+    }
+
+    @Test
+    void shutdown_removes_the_live_feed_registration_before_it_closes_the_paired_reader() {
+        // Given
+        AtomicReference<Set<String>> registeredWhenClosing = new AtomicReference<>();
+        AtomicReference<Throwable> fedWhenClosing = new AtomicReference<>();
+        PushSubscriptionModel feed = readyFeed();
+        InMemoryEventStore store = new StoreWrappingItsRelease(feed::accept, release -> () -> {
+            registeredWhenClosing.set(feed.subscriptionIds());
+            fedWhenClosing.set(catchThrowable(() -> feed.acceptOrDefer(cloudEvent("late", "Created"))));
+            release.run();
+        });
+        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
+        assertThat(model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
+        }).waitUntilStarted(DELIVERY)).isTrue();
+
+        // When
+        model.shutdown();
+
+        // Then
+        assertThat(registeredWhenClosing.get()).as("the live feed registrations when the reader was closed").isEmpty();
+        assertThat(fedWhenClosing.get()).as("what feeding the push feed when the reader was closed threw").isInstanceOf(IllegalStateException.class);
+    }
+
     private static final class FeedWithAGapAfterRegistering extends PushSubscriptionModel {
         volatile Runnable inTheGap = () -> {
         };
+
+        FeedWithAGapAfterRegistering() {
+        }
+
+        FeedWithAGapAfterRegistering(PushObserver observer) {
+            super(DataFieldReader.refusing(), observer);
+        }
 
         @Override
         Subscription subscribeCatchupThenPush(String subscriptionId, SubscriptionFilter filter, StartAt startAt, RegisteringSubscribable.RoutingAction action, boolean holdPaused) {
@@ -730,6 +860,20 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
             claimed.countDown();
             awaitLatch(proceed);
             return release;
+        }
+    }
+
+    private static final class StoreWrappingItsRelease extends InMemoryEventStore {
+        private final UnaryOperator<Runnable> wrap;
+
+        StoreWrappingItsRelease(Consumer<List<CloudEvent>> listener, UnaryOperator<Runnable> wrap) {
+            super(listener);
+            this.wrap = wrap;
+        }
+
+        @Override
+        public Runnable claimAppendOnly(String owner) {
+            return wrap.apply(super.claimAppendOnly(owner));
         }
     }
 
