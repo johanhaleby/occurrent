@@ -930,6 +930,124 @@ class AppliedAppendRecordingTest {
         assertThat(thrown.get()).isNull();
     }
 
+    // Own's Exception ended up hidden by a later Error. With the set one over the cap after an Error, a retry of the
+    // oldest waiting append was written first, its Exception was kept, and the drain went on because the set was still
+    // over the cap, so an Error from the next write escaped instead of it.
+    @Test
+    void an_exception_from_the_delivered_append_is_not_hidden_by_an_error_from_another_waiting_append() {
+        AtomicInteger mode = new AtomicInteger(REFUSE);
+        AtomicReference<AppendId> firstAttempted = new AtomicReference<>();
+        AtomicReference<AppendId> retried = new AtomicReference<>();
+        AtomicBoolean retriedAttempted = new AtomicBoolean(false);
+        RuntimeException retriedFailure = new RuntimeException("the retried append was refused");
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                firstAttempted.compareAndSet(null, appendId);
+                int current = mode.get();
+                if (current == REFUSE) {
+                    throw new RuntimeException("recordApplied failed");
+                }
+                if (current == ERROR) {
+                    throw new Error("recordApplied errored");
+                }
+                if (appendId.equals(retried.get())) {
+                    retriedAttempted.set(true);
+                    throw retriedFailure;
+                }
+                if (retriedAttempted.get()) {
+                    throw new Error("a write after the retried append");
+                }
+                delegate.recordApplied(projectionId, appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        for (int i = 0; i < 1000; i++) {
+            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())));
+        }
+        mode.set(ERROR);
+        firstAttempted.set(null);
+        Throwable leftOverTheCap = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())));
+        AppendId oldest = firstAttempted.get();
+        mode.set(OK);
+        retried.set(oldest);
+
+        Throwable thrown = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(oldest)));
+
+        assertThat(leftOverTheCap).isInstanceOf(Error.class);
+        assertThat(thrown).isSameAs(retriedFailure);
+    }
+
+    // A catch-up that starts while the write is in flight deletes what that write would have recorded, so the delivery
+    // has nothing left to retry and does not fail.
+    @Test
+    void a_write_that_fails_after_a_catch_up_started_while_it_was_in_flight_does_not_fail_the_delivery() throws InterruptedException {
+        Throwable thrown = deliverWhileTheWriteIsBlocked(true);
+
+        assertThat(thrown).isNull();
+    }
+
+    @Test
+    void a_write_that_fails_with_no_catch_up_started_meanwhile_fails_the_delivery() throws InterruptedException {
+        Throwable thrown = deliverWhileTheWriteIsBlocked(false);
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class).hasMessage("the write failed");
+    }
+
+    private static Throwable deliverWhileTheWriteIsBlocked(boolean catchupStartsMeanwhile) throws InterruptedException {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("never released");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                throw new RuntimeException("the write failed");
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return false;
+            }
+
+            @Override
+            public void clear(String projectionId) {
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread delivery = new Thread(() -> thrown.set(catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())))));
+        delivery.start();
+        assertThat(entered.await(10, TimeUnit.SECONDS)).as("the delivery reached the blocked write").isTrue();
+
+        if (catchupStartsMeanwhile) {
+            recording.catchupStarted(new Object());
+        }
+        release.countDown();
+        delivery.join(10_000);
+
+        assertThat(delivery.isAlive()).isFalse();
+        return thrown.get();
+    }
+
     private static final int OK = 0;
     private static final int REFUSE = 1;
     private static final int ERROR = 2;

@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.Optional;
@@ -256,6 +257,12 @@ public final class AppliedAppendRecording {
             }
             Exception ownFailure = writeAwaiting(own, seen);
             if (ownFailure != null) {
+                if (catchup.get() != seen) {
+                    // A catch-up started while the write was in flight, and its clear deletes what this append
+                    // would have recorded, so its caller has nothing left to retry
+                    log.debug("Projection '{}' could not record an append while a catch-up started, and that catch-up rebuilds it.", projectionId, ownFailure);
+                    return;
+                }
                 throw AppliedAppendRecording.<RuntimeException>sneakyThrow(ownFailure);
             }
         } finally {
@@ -271,17 +278,23 @@ public final class AppliedAppendRecording {
      * the clear and these writes.
      * <p>
      * {@link #catchupStarted(Object)} takes no lock, so a catch-up can start while a write here is in flight. Before
-     * each store call this checks that the catch-up is still the one {@code seen}, and stops when it is not, so no write
-     * starts during the history read of a catch-up that began meanwhile. What it did not write is dropped by the next
-     * locked call, which reacts to that catch-up.
+     * each store call this checks that the catch-up is still the one {@code seen}, and stops when it is not. What it did
+     * not write is dropped by the next locked call, which reacts to that catch-up. The one write already past that
+     * check when the catch-up starts still runs, during the new history read. When it returns, the store holds a
+     * receipt for the read model the catch-up is rebuilding until the clear that catch-up owes deletes it, so a
+     * {@code waitUntilApplied} in between can answer {@code true} before the rebuilt read model has applied that append.
+     * Any single write in flight when a catch-up starts does the same, since {@link #catchupStarted(Object)} waits for
+     * none, and that was already so before this buffer existed. Nothing in Occurrent reads receipts to decide what a
+     * replay applies, so a replay never skips an append because of one.
      * <p>
      * This is the only place that writes an append or drops one for the cap, and it removes an append only after the
      * store call about it has finished. A write that returned removes it. A write that threw an Exception moves it to
      * the back, or drops it while the buffer is over the cap, so only an append the store refused in this call is ever
      * dropped. An Error propagates from the store call that threw it, and nothing changes after that call.
      * <p>
-     * After the first refusal only {@code own} and, while the buffer is over the cap, the appends needed to bring it
-     * back under are tried, so a store that is down costs at most two failed writes per call. {@code own} is never
+     * {@code own} is tried last, and its Exception ends the call. Before it, after the first refusal, only the appends
+     * needed to bring the buffer back under the cap are tried, so a store that is down costs at most two failed writes
+     * per call when the buffer is not over the cap. {@code own} is never
      * dropped, because a caller that gets its failure thrown is owed the chance to see it written later. While a clear
      * is owed nothing is written, since the clear would delete it, and the clear this call just attempted and the
      * store refused stands in for the refusal, so the oldest appends other than {@code own} are dropped to the cap.
@@ -300,7 +313,13 @@ public final class AppliedAppendRecording {
         }
         Exception ownFailure = null;
         Exception otherFailure = null;
-        for (AppendId appendId : new ArrayList<>(awaitingWrite)) {
+        // own last, so the work that brings the buffer back under the cap is done before it, and its Exception ends
+        // the drain rather than being followed by a store call whose Error would hide it
+        List<AppendId> order = new ArrayList<>(awaitingWrite);
+        if (own != null && order.remove(own)) {
+            order.add(own);
+        }
+        for (AppendId appendId : order) {
             if (catchup.get() != seen) {
                 // That catch-up drops what waits anyway, so this only keeps the bound
                 dropOverCap(own);
@@ -317,7 +336,7 @@ public final class AppliedAppendRecording {
                 // Exception rather than RuntimeException for the reason attemptClear gives
                 if (appendId.equals(own)) {
                     ownFailure = e;
-                    continue;
+                    break;
                 }
                 if (otherFailure == null) {
                     otherFailure = e;
