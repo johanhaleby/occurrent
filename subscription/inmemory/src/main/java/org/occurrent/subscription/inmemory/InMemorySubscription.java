@@ -58,7 +58,13 @@ public class InMemorySubscription implements Subscription, Runnable {
 
     private volatile boolean shutdown;
 
-    private final CountDownLatch started = new CountDownLatch(1);
+    private final Object startLock = new Object();
+
+    /** Counted down once, by whichever of {@link #run()} and {@link #shutdown()} comes first. */
+    private final CountDownLatch startSettled = new CountDownLatch(1);
+
+    /** Whether {@link #run()} began before {@link #shutdown()}. Written under {@link #startLock} before {@link #startSettled} is counted down. */
+    private volatile boolean started;
 
     /** Events queued but not yet handled, including the one currently in the handler. */
     private final AtomicInteger outstanding = new AtomicInteger();
@@ -81,7 +87,7 @@ public class InMemorySubscription implements Subscription, Runnable {
     public boolean waitUntilStarted(Duration timeout) {
         Timeout safeTimeout = DurationToTimeoutConverter.convertDurationToTimeout(timeout);
         try {
-            return started.await(safeTimeout.timeout(), safeTimeout.timeUnit());
+            return startSettled.await(safeTimeout.timeout(), safeTimeout.timeUnit()) && started;
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
         }
@@ -130,7 +136,11 @@ public class InMemorySubscription implements Subscription, Runnable {
     }
 
     void shutdown() {
-        shutdown = true;
+        synchronized (startLock) {
+            shutdown = true;
+            // A subscription that never ran has now settled as not started. One that ran already settled, and this is a no-op.
+            startSettled.countDown();
+        }
     }
 
     boolean matches(CloudEvent cloudEvent) {
@@ -139,7 +149,15 @@ public class InMemorySubscription implements Subscription, Runnable {
 
     @Override
     public void run() {
-        started.countDown();
+        // Start and shutdown() are decided under one lock, so exactly one of them wins. A subscription cancelled before
+        // it ran never reports started, and one that started keeps reporting it after a later cancel.
+        synchronized (startLock) {
+            if (shutdown) {
+                return;
+            }
+            started = true;
+            startSettled.countDown();
+        }
         while (!shutdown) {
             CloudEvent cloudEvent;
             try {
