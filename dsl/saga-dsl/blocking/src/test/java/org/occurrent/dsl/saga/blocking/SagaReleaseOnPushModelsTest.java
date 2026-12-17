@@ -242,15 +242,17 @@ class SagaReleaseOnPushModelsTest {
             SagaSubscription subscription = run(model, CONFIG);
             assertThat(instance().state()).as("control: the replay started the instance").isEqualTo(new Order(ORDER, List.of()));
             failing.add("poison");
-            writeFailing(() -> write(added("poison")));
-            CloudEvent k = eventStore.read(ORDER).eventList().getLast();
-            redeliverUntilQuarantined(k, liveFeed::accept);
+            // The store is paired with the model, so the write returns and the subscription reads the failing event
+            // again by itself until the instance is quarantined on it
+            assertThat(catchThrowable(() -> write(added("poison")))).as("control: the write returns although the reaction throws").isNull();
+            await().atMost(Duration.ofSeconds(10)).until(() -> instance().status() == SagaStatus.QUARANTINED);
 
             write(added("a"));
             write(added("b"));
             write(added("c"));
 
-            assertThat(held()).as("control: K and the three skipped inputs are held").extracting(SkippedInput::key).hasSize(4);
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(held()).as("control: K and the three skipped inputs are held").extracting(SkippedInput::key).hasSize(4));
             releaseAndExpectEveryInputApplied(subscription, "poison", "a", "b", "c");
         }
     }
