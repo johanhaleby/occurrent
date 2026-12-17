@@ -590,8 +590,151 @@ class AppliedAppendRecordingTest {
                 .as("the questions about the other appends did not make this one the oldest").isTrue();
     }
 
+    // The defect behind #1603. An append whose write threw was forgotten, so when it was the last event of its append
+    // and nobody offered that event again, no receipt was ever written.
+    @Test
+    void an_append_whose_write_threw_is_written_by_a_poll_tick_once_the_store_recovers_with_no_catch_up() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId a = AppendId.mint();
+
+        Throwable thrown = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+        failing.set(false);
+        boolean stillOwed = recording.pollForClear();
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class).hasMessage("recordApplied failed");
+        assertThat(written).containsExactly(a);
+        assertThat(stillOwed).isFalse();
+    }
+
+    @Test
+    void an_append_whose_write_threw_after_the_history_was_read_is_written_by_a_poll_tick_once_the_store_recovers() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.pollForClear();
+        recording.historyRead(episode);
+        AppendId a = AppendId.mint();
+
+        Throwable thrown = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+        failing.set(false);
+        boolean stillOwed = recording.pollForClear();
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(written).containsExactly(a);
+        assertThat(stillOwed).isFalse();
+    }
+
+    @Test
+    void a_poll_tick_that_cannot_write_what_waits_does_not_throw_and_says_it_is_still_owed_until_the_store_recovers() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId a = AppendId.mint();
+        catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+
+        boolean[] stillOwedWhileFailing = new boolean[1];
+        Throwable thrownByPoll = catchThrowable(() -> stillOwedWhileFailing[0] = recording.pollForClear());
+        List<AppendId> writtenWhileFailing = List.copyOf(written);
+        failing.set(false);
+        boolean stillOwedAfterRecovery = recording.pollForClear();
+
+        assertThat(thrownByPoll).isNull();
+        assertThat(stillOwedWhileFailing[0]).isTrue();
+        assertThat(writtenWhileFailing).isEmpty();
+        assertThat(written).containsExactly(a);
+        assertThat(stillOwedAfterRecovery).isFalse();
+    }
+
+    @Test
+    void an_append_delivered_while_an_earlier_write_keeps_failing_waits_too_and_both_are_written_oldest_first_on_recovery() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId a = AppendId.mint();
+        AppendId b = AppendId.mint();
+
+        Throwable thrownForA = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+        Throwable thrownForB = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(b)));
+        failing.set(false);
+        recording.pollForClear();
+
+        assertThat(thrownForA).isInstanceOf(RuntimeException.class);
+        assertThat(thrownForB).isInstanceOf(RuntimeException.class);
+        assertThat(written).containsExactly(a, b);
+    }
+
+    @Test
+    void the_next_delivery_writes_what_waits_ahead_of_its_own_append() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId a = AppendId.mint();
+        AppendId b = AppendId.mint();
+        catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+
+        failing.set(false);
+        recording.recordIfReady(metadataWithAppendId(b));
+
+        assertThat(written).containsExactly(a, b);
+    }
+
+    // A catch-up rebuilds the read model, so what a previous run was holding describes a model that is gone.
+    @Test
+    void a_catch_up_that_starts_after_a_write_threw_drops_the_append_that_waited() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        AppendId a = AppendId.mint();
+        catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+        failing.set(false);
+        Object episode = new Object();
+
+        recording.catchupStarted(episode);
+        recording.pollForClear();
+        recording.historyRead(episode);
+        boolean stillOwed = recording.pollForClear();
+
+        assertThat(written).isEmpty();
+        assertThat(stillOwed).isFalse();
+    }
+
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
         return new EventMetadata(Map.of(OccurrentCloudEventExtension.APPEND_ID, appendId.toString()));
+    }
+
+    // Fails recordApplied(..) while failing is true, and lists each append it did write in order.
+    private static AppliedAppendStore writeFailingStore(AtomicBoolean failing, List<AppendId> written) {
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        return new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                if (failing.get()) {
+                    throw new RuntimeException("recordApplied failed");
+                }
+                delegate.recordApplied(projectionId, appendId);
+                written.add(appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
     }
 
     // Records every clear(..) call in order, failing them while shouldFail is true.

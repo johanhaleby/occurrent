@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class RecordingMaterializedViewTest {
@@ -283,8 +284,55 @@ class RecordingMaterializedViewTest {
         assertThat(store.hasApplied(PROJECTION_ID, appendId)).isFalse();
     }
 
+    // The defect behind #1603. A blocking catch-up holds a live payload for a writer that did not wait and records its
+    // append through the replay's suppression. When that write threw, the append was forgotten and nothing offered the
+    // event again, so no receipt was ever written.
+    @Test
+    void an_append_whose_receipt_write_threw_while_its_live_copy_was_suppressed_is_written_by_the_next_poll_tick() {
+        WriteFailingOnceStore store = new WriteFailingOnceStore();
+        AppendId appendId = AppendId.mint();
+        RecordingMaterializedView<String> recording = new RecordingMaterializedView<>(noopDelegate(), PROJECTION_ID, store);
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.update(metadataWithAppendId(appendId), "event");
+        recording.historyRead(episode);
+
+        Throwable thrown = catchThrowable(() -> recording.alreadyDeliveredByReplay(cloudEventWithAppendId(appendId)));
+        boolean appliedBeforeThePoll = store.hasApplied(PROJECTION_ID, appendId);
+        boolean stillOwed = recording.pollForClear();
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class).hasMessage("recordApplied failed");
+        assertThat(appliedBeforeThePoll).isFalse();
+        assertThat(store.hasApplied(PROJECTION_ID, appendId)).isTrue();
+        assertThat(stillOwed).isFalse();
+    }
+
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
         return new EventMetadata(Map.of(OccurrentCloudEventExtension.APPEND_ID, appendId.toString()));
+    }
+
+    // Fails the first recordApplied(..) and delegates every one after it.
+    private static final class WriteFailingOnceStore implements AppliedAppendStore {
+        private final AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        private final AtomicBoolean failed = new AtomicBoolean(false);
+
+        @Override
+        public void recordApplied(String projectionId, AppendId appendId) {
+            if (failed.compareAndSet(false, true)) {
+                throw new RuntimeException("recordApplied failed");
+            }
+            delegate.recordApplied(projectionId, appendId);
+        }
+
+        @Override
+        public boolean hasApplied(String projectionId, AppendId appendId) {
+            return delegate.hasApplied(projectionId, appendId);
+        }
+
+        @Override
+        public void clear(String projectionId) {
+            delegate.clear(projectionId);
+        }
     }
 
     private static CloudEvent cloudEventWithAppendId(AppendId appendId) {
