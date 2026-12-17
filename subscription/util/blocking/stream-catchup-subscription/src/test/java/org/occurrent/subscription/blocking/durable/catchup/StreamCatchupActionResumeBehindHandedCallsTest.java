@@ -50,6 +50,8 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * A call the action of a live call or a replay makes for a subscription of the model takes effect once the action has
@@ -187,6 +189,71 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
     }
 
     @Test
+    void a_resume_a_cancel_and_then_a_subscribe_of_the_same_subscription_from_a_live_action_leave_the_handle_of_the_subscribe_started_once_its_slow_replay_returns() throws Exception {
+        // Given a running model where x is paused, and the action of y is a live action that resumes x, cancels it and
+        // subscribes it again from the beginning of time, with an action that holds the replay of the new x
+        givenXPaused();
+        CountDownLatch inTheReplayOfTheNewX = new CountDownLatch(1);
+        CountDownLatch releaseTheReplayOfTheNewX = new CountDownLatch(1);
+        AtomicReference<@Nullable Subscription> handleOfTheSubscribe = new AtomicReference<>();
+        model.subscribe(Y, null, StartAt.now(), actionOf(() -> {
+            model.resumeSubscription(X);
+            model.cancelSubscription(X);
+            handleOfTheSubscribe.set(model.subscribe(X, null, StartAtTime.beginningOfTime(), event -> {
+                inTheReplayOfTheNewX.countDown();
+                HookedSubscriptionModel.awaitLatch(releaseTheReplayOfTheNewX);
+            }));
+        }));
+        try {
+            // When y receives an event, the calls the action handed over have run, and the replay of the new x is held past several slices of the wait
+            eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
+            assertThat(actionReturned.await(10, TimeUnit.SECONDS)).as("whether the action of y returned").isTrue();
+            assertThat(thrownByTheAction.get()).as("what the action threw").isNull();
+            CompletableFuture<Boolean> started = CompletableFuture.supplyAsync(() -> handleOfTheSubscribe.get().waitUntilStarted(WAIT));
+            assertThat(inTheReplayOfTheNewX.await(10, TimeUnit.SECONDS)).as("whether the replay of the new x reached its action").isTrue();
+            pauseFor(Duration.ofSeconds(1));
+            releaseTheReplayOfTheNewX.countDown();
+
+            // Then the handle of the subscribe stands for the new x, which can still start, and answers started once its replay returns
+            assertThat(started).as("the wait for the handle of the subscribe the action handed over").succeedsWithin(WAIT.plusSeconds(5))
+                    .as("whether the handle of the subscribe the action handed over answers started").isEqualTo(true);
+        } finally {
+            releaseTheReplayOfTheNewX.countDown();
+        }
+    }
+
+    @Test
+    void the_handle_of_a_resume_from_a_live_action_that_then_shuts_the_model_down_and_blocks_answers_false_well_before_the_timeout() throws Exception {
+        // Given the action of y resumes x, shuts the model down and blocks, so the resume it handed over never runs meanwhile
+        CountDownLatch releaseY = givenAResumeHandedOverByAnActionThatShutsTheModelDownAndBlocks();
+        try {
+            // When
+            long startedAt = System.nanoTime();
+            boolean started = handleOfTheResume.get().waitUntilStarted(WAIT);
+            Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+            // Then
+            assertAll(
+                    () -> assertThat(started).as("whether the handle of the resume handed over before the shutdown answers started").isFalse(),
+                    () -> assertThat(elapsed).as("how long the wait took").isLessThan(Duration.ofSeconds(2))
+            );
+        } finally {
+            releaseY.countDown();
+        }
+    }
+
+    @Test
+    void the_handle_of_a_resume_from_a_live_action_that_then_shuts_the_model_down_and_blocks_returns_from_a_wait_without_a_timeout() throws Exception {
+        // Given the action of y resumes x, shuts the model down and blocks, so the resume it handed over never runs meanwhile
+        CountDownLatch releaseY = givenAResumeHandedOverByAnActionThatShutsTheModelDownAndBlocks();
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> handleOfTheResume.get().waitUntilStarted());
+        } finally {
+            releaseY.countDown();
+        }
+    }
+
+    @Test
     void a_start_and_then_a_subscribe_from_the_action_of_a_replay_on_a_stopped_model_start_the_model_and_replay_the_new_subscription() throws Exception {
         // Given a replay of x whose action is held, and a model that a stop from the test thread parked it on
         eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
@@ -234,6 +301,24 @@ class StreamCatchupActionResumeBehindHandedCallsTest {
                 handle.waitUntilStarted(WAIT);
             }
         })).as("what a call for the subscription the handed calls concern threw").isInstanceOf(expected);
+    }
+
+    // Returns the latch that releases the action of y, which has published the handle of its resume of x and shut the
+    // model down by then
+    private CountDownLatch givenAResumeHandedOverByAnActionThatShutsTheModelDownAndBlocks() throws InterruptedException {
+        givenXPaused();
+        CountDownLatch shutDown = new CountDownLatch(1);
+        CountDownLatch releaseY = new CountDownLatch(1);
+        model.subscribe(Y, null, StartAt.now(), actionOf(() -> {
+            handleOfTheResume.set(model.resumeSubscription(X));
+            model.shutdown();
+            shutDown.countDown();
+            HookedSubscriptionModel.awaitLatch(releaseY);
+        }));
+        eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
+        assertThat(shutDown.await(10, TimeUnit.SECONDS)).as("whether the action of y shut the model down").isTrue();
+        assertThat(thrownByTheAction.get()).as("what the action threw before it blocked").isNull();
+        return releaseY;
     }
 
     private void givenXPaused() {
