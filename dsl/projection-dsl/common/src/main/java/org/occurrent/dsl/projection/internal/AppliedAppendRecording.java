@@ -221,7 +221,10 @@ public final class AppliedAppendRecording {
      * call is dropped with a warning. While a clear is owed, which means the store refused the clear this call
      * attempted, the oldest appends other than this call's own are dropped instead, since the clear would delete them
      * if they were written. A store call that throws an {@link Error} propagates it and can leave a thousand and one
-     * appends waiting, and the next delivery then drops the oldest before it adds its own. This call throws an
+     * appends waiting, and the next delivery then drops the oldest before it adds its own. So at most a thousand wait
+     * after every drain or admission that ends without an Error. {@link #cannotPossiblyRecord(EventMetadata)} and
+     * {@link #retryPendingClear()} neither drain nor admit, so they can return with the thousand and first still waiting
+     * until the next drain or admission. This call throws an
      * Exception only when its own append's write threw, so it does not throw while a clear
      * is owed or while the history is being read. An append with no identifier (it
      * predates this feature, or arrived through a push feed whose producer supplied none), a malformed one, or a repeat
