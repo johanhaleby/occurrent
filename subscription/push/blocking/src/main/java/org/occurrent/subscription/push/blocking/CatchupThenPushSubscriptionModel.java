@@ -101,7 +101,10 @@ import java.util.stream.Stream;
  *       400 ms. After 3 such retries in a row that read no further into the history than an earlier attempt, it gives
  *       up, and the handle {@code subscribe} returned throws the failure. The catch-up is then left for
  *       {@link #resumeSubscription(String)} or {@code start(true)}, like a catch-up that {@link #stop()} interrupted,
- *       and they count the retries from zero again.
+ *       and they count the retries from zero again. Unless the store is paired, a write to the in-memory event store
+ *       that reaches the subscription during those waits, after it gives up, or after
+ *       {@link #resumeSubscription(String)} or {@code start(true)} before the new replay starts, throws once the store
+ *       has committed the event. The next replay delivers that event, so the writer must not write it again.
  *       <p>
  *       The history here ends at the head of the store as the first attempt that reaches the replay reads it, so
  *       events written since do not count as getting further. When an attempt fails before the replay, while it
@@ -650,7 +653,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                         }
                         // The failure came on an interrupted thread, so the handover recorded none and refuses
                         // nothing. Only a replay applies the history for this id, including the live events the
-                        // stopped handover drops meanwhile, so it is retried here, where the handle subscribe returned
+                        // stopped handover refuses meanwhile, so it is retried here, where the handle subscribe returned
                         // still waits for it. An attempt that read further into the history than every one before it
                         // starts the count again. The history ends at a head read once, so that happens a bounded
                         // number of times.
@@ -1342,8 +1345,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 return false;
             }
             try {
-                // Live by the time this runs, so the handover folds the event on this thread, or answers false when
-                // it is stopped or the same event is being folded elsewhere
+                // Live by the time this runs, so the handover folds the event on this thread, answers false when the
+                // same event is being folded elsewhere, or refuses when a catch-up stopped it in between
                 boolean folded = handover.acceptReportingDelivery(event);
                 if (folded) {
                     failuresInARow = 0;
@@ -1351,6 +1354,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 }
                 return folded;
             } catch (Throwable e) {
+                if (e instanceof BlockingHandover.PreDispatchRefusalException refusal && refusal.refusedCallTo(handover)
+                        && !handover.isReadyForLiveDelivery()) {
+                    // Stopped since mayFold, so the event stays at the cursor for the catch-up that takes over
+                    return false;
+                }
                 if (handover.refusesPermanently()) {
                     // The catch-up failed for good and logged why, and nothing folds from now on
                     return false;
