@@ -51,7 +51,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -210,7 +209,9 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
      * A subscribe on a thread where Reactor does not allow blocking comes while the delete of an earlier cancel of the
      * same id runs, with a dynamic start position that answers the model default, and is handed to a wrapped model that
      * manages named subscriptions. The model default is read once the subscribe has returned, so nothing blocks the
-     * subscribing thread, and the subscription is handed to the wrapped model and starts once the delete has ended.
+     * subscribing thread. The hand-over may reach the wrapped model while the delete runs, and the model does not promise
+     * when. What it promises is that the subscription has not started, no position is saved and no event is delivered
+     * until the delete has ended, and that the subscription starts once it has.
      */
     @Test
     void a_dynamic_start_position_answering_the_model_default_subscribed_on_a_thread_that_may_not_block_while_a_delete_runs_starts_once_the_delete_ends_when_handed_over() {
@@ -219,19 +220,34 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         NamedFeed feed = new NamedFeed(true);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
+        List<String> deliveredWhileTheDeleteRuns = new CopyOnWriteArrayList<>();
+        Function<CloudEvent, Mono<Void>> action = event -> Mono.fromRunnable(() -> {
+            if (storage.releaseDelete.getCount() > 0) {
+                deliveredWhileTheDeleteRuns.add(event.getId());
+            }
+        });
 
         try {
             // When
-            Subscription subscription = requireNonNull(Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::subscriptionModelDefault), __ -> Mono.empty()))
+            Subscription subscription = requireNonNull(Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::subscriptionModelDefault), action))
                     .subscribeOn(Schedulers.parallel())
                     .block(TIMEOUT));
-            Set<String> handedOverWhileTheDeleteRuns = Set.copyOf(feed.subscriptions.keySet());
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            // The write waits for the delete in the wrapped model once the hand-over has reached it, so it runs off this thread
+            CompletableFuture<Long> written = Mono.fromCallable(feed::write).subscribeOn(Schedulers.boundedElastic()).toFuture();
+            await().atMost(TIMEOUT).until(() -> feed.present.get() == 1);
+            boolean startedWhileTheDeleteRuns = started.isDone();
+            int savedWhileTheDeleteRuns = storage.saves.get();
             storage.releaseDelete.countDown();
-            Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
+            Throwable thrown = catchThrowable(() -> started.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            Throwable writeFailed = catchThrowable(() -> written.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
 
             // Then
-            assertThat(handedOverWhileTheDeleteRuns).as("subscriptions handed to the wrapped model while the delete runs").isEmpty();
+            assertThat(startedWhileTheDeleteRuns).as("whether waiting for the start of the subscription had ended while the delete runs").isFalse();
+            assertThat(savedWhileTheDeleteRuns).as("positions saved while the delete runs").isZero();
             assertThat(thrown).as("how waiting for the start of the subscription ended").isNull();
+            assertThat(writeFailed).as("how the write of an event ended").isNull();
+            assertThat(deliveredWhileTheDeleteRuns).as("events delivered to the subscription while the delete runs").isEmpty();
             assertThat(feed.subscriptions).as("subscriptions handed to the wrapped model").containsOnlyKeys(SUBSCRIPTION_ID);
         } finally {
             storage.releaseDelete.countDown();
