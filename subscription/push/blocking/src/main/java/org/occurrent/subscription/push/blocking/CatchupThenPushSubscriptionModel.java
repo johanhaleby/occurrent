@@ -44,6 +44,7 @@ import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
@@ -179,10 +180,11 @@ import java.util.stream.Stream;
  *   <li>The replay of a subscription always reads its whole history. A catch-up-complete marker doesn't skip it,
  *       since the marker doesn't say how far the subscription read.</li>
  *   <li>A {@link PushObserver} on the push feed is told {@link org.occurrent.subscription.RoutingOutcome#DELIVERED}
- *       once the handler has handled an event the subscription reads after its catch-up. An event written while the
- *       subscription is being registered is told {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the
- *       write. The catch-up reads it from the store, unless the subscription is cancelled or the model shut down
- *       first, and the observer isn't told when the handler gets it, as for every event the catch-up hands over.</li>
+ *       once the handler has handled an event the subscription reads after its catch-up. When a running subscription
+ *       is being registered and its filter matches an event written meanwhile, the observer is told
+ *       {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the write. The catch-up reads that event from
+ *       the store, unless the subscription is cancelled or the model shut down first, and the observer isn't told when
+ *       the handler gets it, as for every event the catch-up hands over.</li>
  *   <li>While the subscription is registered, the store throws an {@link IllegalStateException} from
  *       {@code deleteAll}, {@code deleteEventStream}, {@code deleteEvent}, {@code delete} and {@code updateEvent}
  *       before it changes anything, and the push feed throws one from {@code accept} and {@code acceptOrDefer}. A
@@ -240,6 +242,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     private final @Nullable PairableEventStore pairedStore;
     // The cursor reader of each subscription id while the store is paired, see PairedReader
     private final ConcurrentMap<String, PairedReader> pairedReaders = new ConcurrentHashMap<>();
+    // Readers a cancel took out of pairedReaders under the monitor and closes after it, so a shutdown can wait for them.
+    // The lock order is the store's lock first and this model's monitor second. The store holds its lock while a
+    // DataFieldReader runs, and that reader can cancel here, so a reader releases its claim with no monitor held. A
+    // subscribe still claims the store under the monitor
+    private final Set<PairedReader> closingReaders = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean tickStarted = new AtomicBoolean();
 
     // Set by stop(), cleared by start(...). Read by the replay so stopping the model interrupts a replay in flight, not
@@ -1139,8 +1146,21 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     }
 
     @Override
-    public synchronized void cancelSubscription(String subscriptionId) {
+    public void cancelSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        PairedReader pairedReader = cancelUnderMonitor(subscriptionId);
+        if (pairedReader != null) {
+            try {
+                pairedReader.close();
+            } finally {
+                closingReaders.remove(pairedReader);
+            }
+        }
+    }
+
+    // Hands back the reader it took, for the caller to close once it has left the monitor
+    private synchronized @Nullable PairedReader cancelUnderMonitor(String subscriptionId) {
+        AtomicReference<@Nullable PairedReader> taken = new AtomicReference<>();
         // On this id's marker lock as well as the monitor, so a cancel arriving while that id's marker write is
         // running waits for the write rather than taking the id from under it. Monitor first and the lock second,
         // the one order every caller uses.
@@ -1164,9 +1184,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             liveFeed.cancelSubscription(subscriptionId);
             PairedReader pairedReader = pairedReaders.remove(subscriptionId);
             if (pairedReader != null) {
-                pairedReader.close();
+                pairedReader.stopFolding();
+                closingReaders.add(pairedReader);
+                taken.set(pairedReader);
             }
         });
+        return taken.get();
     }
 
     /**
@@ -1197,12 +1220,16 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // dropping the map would not release it, it would only hand the next caller for that id a different lock
         // and lose the exclusion the write is relying on.
         liveFeed.shutdown();
-        // Under the monitor, which a cancel holds while it removes and closes a reader, so a reader a cancel has
-        // removed is closed before this returns
+        // Taken under the monitor a cancel takes a reader under, and closed after it, see closingReaders. A reader a
+        // cancel is still closing is closed again here, which waits for that close to end
+        List<PairedReader> readers = new ArrayList<>();
         synchronized (this) {
-            pairedReaders.values().forEach(PairedReader::close);
+            readers.addAll(pairedReaders.values());
+            readers.addAll(closingReaders);
             pairedReaders.clear();
+            readers.forEach(PairedReader::stopFolding);
         }
+        readers.forEach(PairedReader::close);
     }
 
     private void awaitReplays(Duration timeout) {
@@ -1267,6 +1294,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         private int failuresInARow;
         private long retryAtNanos;
         private volatile boolean closed;
+        private final AtomicBoolean closeStarted = new AtomicBoolean();
+        private final CountDownLatch closeEnded = new CountDownLatch(1);
 
         PairedReader(String subscriptionId, BlockingHandover<CloudEvent, Object> handover, Filter filter, Runnable releaseClaim) {
             this.subscriptionId = subscriptionId;
@@ -1379,11 +1408,40 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     && liveFeed.isRunning(subscriptionId) && handover.isReadyForLiveDelivery();
         }
 
-        // A handler call already past mayFold still runs, as a live delivery already routed does
+        // A handler call already past mayFold still runs, as a live delivery already routed does. Call with no model
+        // monitor held, see closingReaders. A second call waits for the first to end
         void close() {
+            stopFolding();
+            if (!closeStarted.compareAndSet(false, true)) {
+                awaitCloseEnded();
+                return;
+            }
+            try {
+                releaseClaim.run();
+                liveFeed.detachPairedReader(wake);
+            } finally {
+                closeEnded.countDown();
+            }
+        }
+
+        // Folds nothing from now on, apart from a handler call already past mayFold
+        void stopFolding() {
             closed = true;
-            releaseClaim.run();
-            liveFeed.detachPairedReader(wake);
+        }
+
+        private void awaitCloseEnded() {
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    closeEnded.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
