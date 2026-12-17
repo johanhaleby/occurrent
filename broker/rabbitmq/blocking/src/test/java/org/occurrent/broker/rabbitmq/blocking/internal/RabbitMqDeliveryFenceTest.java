@@ -31,8 +31,12 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.params.provider.Arguments.argumentSet;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.then;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 
 @DisplayName("RabbitMqDeliveryFence")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -132,10 +136,69 @@ class RabbitMqDeliveryFenceTest {
         }
     }
 
+    @Nested
+    class The_channel_being_closed {
+
+        @ParameterizedTest
+        @MethodSource("org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFenceTest#clientChannelTypes")
+        void refuses_a_delivery_on_the_clients_own_channel_with_nothing_reported(Class<? extends Channel> channelType) {
+            // Given
+            Channel channel = clientChannel(channelType, false);
+
+            // When
+            RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
+
+            // Then
+            assertThat(fence.isFenced(1, fence.shutdownsSoFar())).isTrue();
+        }
+
+        @ParameterizedTest
+        @MethodSource("org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFenceTest#clientChannelTypes")
+        void admits_a_delivery_on_the_clients_own_channel_while_it_is_open(Class<? extends Channel> channelType) {
+            // Given
+            Channel channel = clientChannel(channelType, true);
+
+            // When
+            RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
+
+            // Then
+            assertThat(fence.isFenced(1, fence.shutdownsSoFar())).isFalse();
+        }
+
+        // A wrapper's open state says nothing about the channel a delivery came on, so it must not refuse anything
+        @Test
+        void is_not_asked_of_a_wrapper_channel() {
+            // Given
+            Channel wrapper = mock(Channel.class);
+            given(wrapper.isOpen()).willReturn(false);
+            RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(wrapper);
+
+            // When
+            boolean fenced = fence.isFenced(1, fence.shutdownsSoFar());
+
+            // Then
+            assertAll(
+                    () -> assertThat(fenced).isFalse(),
+                    () -> then(wrapper).should(never()).isOpen());
+        }
+    }
+
     static Stream<Arguments> fencesThatDoNotCountShutdowns() {
         return Stream.of(
-                argumentSet("the client's own recovering channel", RabbitMqDeliveryFence.forChannel(mock(AutorecoveringChannel.class))),
-                argumentSet("the client's own channel without recovery", RabbitMqDeliveryFence.forChannel(mock(ChannelN.class))),
+                argumentSet("the client's own recovering channel", RabbitMqDeliveryFence.forChannel(clientChannel(AutorecoveringChannel.class, true))),
+                argumentSet("the client's own channel without recovery", RabbitMqDeliveryFence.forChannel(clientChannel(ChannelN.class, true))),
                 argumentSet("a worker built without a source's channel", RabbitMqDeliveryFence.withoutShutdownCount()));
+    }
+
+    static Stream<Arguments> clientChannelTypes() {
+        return Stream.of(
+                argumentSet("the client's own recovering channel", AutorecoveringChannel.class),
+                argumentSet("the client's own channel without recovery", ChannelN.class));
+    }
+
+    private static Channel clientChannel(Class<? extends Channel> type, boolean open) {
+        Channel channel = mock(type);
+        given(channel.isOpen()).willReturn(open);
+        return channel;
     }
 }

@@ -20,6 +20,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Recoverable;
+import com.rabbitmq.client.RecoveryDelayHandler;
 import com.rabbitmq.client.RecoveryListener;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -58,8 +59,10 @@ import static org.awaitility.Awaitility.await;
  * The client runs every consumer callback of a connection on the executor given to
  * {@link ConnectionFactory#setSharedExecutor}, as a task that takes the next callbacks of one channel. The test holds
  * that task until the connection's shutdown listeners have run, and with a shutdown timeout of zero the client waits
- * for a held callback of a closed channel instead of discarding it. A long recovery interval keeps the recovery from
- * starting before the held callback has reached the source.
+ * for a held callback of a closed channel instead of discarding it. The recovery waits in the connection's
+ * {@link RecoveryDelayHandler}, which the client asks before it tells the recovery listeners a recovery started, until
+ * the test has checked that the held callback started no attempt. Only the checks made at shutdown can refuse it then,
+ * since the cutoff a recovery start raises is not there yet.
  * <p>
  * Its own container, since {@code rabbitmqctl close_all_connections} closes every connection on the broker. The queue
  * is a quorum queue, the kind production uses.
@@ -69,12 +72,12 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
 
     private static final String TYPE = "org.occurrent.test.LateCallback";
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
-    private static final Duration RECOVERY_DELAY = Duration.ofSeconds(5);
 
     @Container
     private static final RabbitMQContainer rabbitMQContainer = new RabbitMQContainer("rabbitmq:" + rabbitMqVersion());
 
     private final GatedConsumerExecutor consumerExecutor = new GatedConsumerExecutor();
+    private final RecoveryGate recoveryGate = new RecoveryGate();
     private final List<String> attempted = new CopyOnWriteArrayList<>();
     private String exchange;
     private String queue;
@@ -92,6 +95,7 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
 
     @AfterEach
     void releaseConsumerExecutorAndDeleteQueue() throws Exception {
+        recoveryGate.open();
         consumerExecutor.releaseAll();
         consumerExecutor.shutdownNow();
         try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
@@ -123,19 +127,24 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
             Gate lateDelivery = consumerExecutor.holdNext();
             publish("d0");
             try {
-                assertThat(lateDelivery.awaitEntered()).isTrue();
-                forceCloseAllConnections();
-                // The client runs the shutdown listeners of every channel before the connection's own
-                assertThat(shutDown.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
-            } finally {
-                lateDelivery.release();
-            }
-            assertThat(lateDelivery.awaitRan()).isTrue();
-            // Idle once the handed over delivery was dropped or its attempt finished
-            await().atMost(TIMEOUT).until(() -> worker(source).isIdle());
+                try {
+                    assertThat(lateDelivery.awaitEntered()).isTrue();
+                    forceCloseAllConnections();
+                    // The client runs the shutdown listeners of every channel before the connection's own
+                    assertThat(shutDown.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+                } finally {
+                    lateDelivery.release();
+                }
+                assertThat(lateDelivery.awaitRan()).isTrue();
+                // Idle once the handed over delivery was dropped or its attempt finished
+                await().atMost(TIMEOUT).until(() -> worker(source).isIdle());
 
-            assertThat(recoveryStarts.get()).as("recoveries started while the late callback ran").isZero();
-            assertThat(attempted).as("attempts before the recovery").containsExactly("warm-up");
+                assertThat(recoveryGate.awaitWaiting()).as("the recovery is waiting for the test").isTrue();
+                assertThat(recoveryStarts.get()).as("recoveries started while the late callback ran").isZero();
+                assertThat(attempted).as("attempts before the recovery").containsExactly("warm-up");
+            } finally {
+                recoveryGate.open();
+            }
 
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("warm-up", "d0"));
             publish("d1");
@@ -151,7 +160,7 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
         ConnectionFactory connectionFactory = plainConnectionFactory();
         connectionFactory.setAutomaticRecoveryEnabled(true);
         connectionFactory.setTopologyRecoveryEnabled(true);
-        connectionFactory.setNetworkRecoveryInterval(RECOVERY_DELAY.toMillis());
+        connectionFactory.setRecoveryDelayHandler(recoveryGate);
         connectionFactory.setSharedExecutor(consumerExecutor);
         connectionFactory.setShutdownTimeout(0);
         return connectionFactory;
@@ -282,6 +291,37 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
                 unfinished.decrementAndGet();
                 throw e;
             }
+        }
+    }
+
+    /**
+     * Holds a recovery until the test opens it. The client asks for the delay before it tells the recovery listeners a
+     * recovery started.
+     */
+    private static final class RecoveryGate implements RecoveryDelayHandler {
+        private static final long DELAY_BETWEEN_FAILED_ATTEMPTS_MILLIS = 100;
+
+        private final CountDownLatch waiting = new CountDownLatch(1);
+        private final CountDownLatch open = new CountDownLatch(1);
+
+        @Override
+        public long getDelay(int recoveryAttempts) {
+            waiting.countDown();
+            try {
+                // Stops waiting after the timeout even if the test never opens it, so no client thread stays blocked
+                open.await(2, TimeUnit.MINUTES);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return recoveryAttempts == 0 ? 0 : DELAY_BETWEEN_FAILED_ATTEMPTS_MILLIS;
+        }
+
+        private boolean awaitWaiting() throws InterruptedException {
+            return waiting.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        }
+
+        private void open() {
+            open.countDown();
         }
     }
 

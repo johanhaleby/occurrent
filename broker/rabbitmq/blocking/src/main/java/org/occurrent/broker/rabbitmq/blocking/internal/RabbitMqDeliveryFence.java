@@ -19,6 +19,7 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.impl.ChannelN;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import org.jspecify.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -41,26 +42,42 @@ import java.util.concurrent.atomic.AtomicLong;
  *     again.</li>
  * </ul>
  * <p>
+ * The client marks a channel closed before it calls the shutdown listeners that report the shutdown here, so on the
+ * client's own two channel types this also asks the channel whether it is still open. The client's
+ * {@code AutorecoveringChannel} answers for the channel it currently delegates to, which is the one the delivery came
+ * on or one that replaced it, so a closed answer always means the delivery's own channel closed. A wrapper's answer
+ * says nothing about the channel a delivery came on, so a wrapper is not asked, and a delivery that reaches the worker
+ * between the close and the listeners can still start there.
+ * <p>
+ * This is the last check before an attempt starts. A source runs its inbound mapper and then the handler after it,
+ * and a shutdown while either is running does not stop them. RabbitMQ put the message back on the queue when the
+ * channel closed, so it delivers it again and the handler can see it twice. That is the at-least-once delivery a
+ * RabbitMQ source gives, and no check before the attempt can rule it out.
+ * <p>
  * Internal, not API.
  */
 public final class RabbitMqDeliveryFence {
 
     private final boolean countsShutdowns;
+    // Null for a wrapper, whose open state says nothing about the channel a delivery came on
+    private final @Nullable Channel clientChannel;
     private final AtomicLong shutdowns = new AtomicLong();
     private final AtomicLong cutoff = new AtomicLong();
     private volatile boolean stopped;
     private volatile boolean closedForGood;
 
-    private RabbitMqDeliveryFence(boolean countsShutdowns) {
+    private RabbitMqDeliveryFence(boolean countsShutdowns, @Nullable Channel clientChannel) {
         this.countsShutdowns = countsShutdowns;
+        this.clientChannel = clientChannel;
     }
 
     /**
-     * A fence for deliveries on {@code channel}. It counts shutdowns only when {@code channel} is neither the client's
-     * own {@link AutorecoveringChannel} nor its own {@link ChannelN}.
+     * A fence for deliveries on {@code channel}. When {@code channel} is the client's own {@link AutorecoveringChannel}
+     * or {@link ChannelN}, it also refuses every delivery while the channel is closed. Otherwise it counts shutdowns.
      */
     public static RabbitMqDeliveryFence forChannel(Channel channel) {
-        return new RabbitMqDeliveryFence(!(channel instanceof AutorecoveringChannel) && !(channel instanceof ChannelN));
+        boolean clientsOwn = channel instanceof AutorecoveringChannel || channel instanceof ChannelN;
+        return new RabbitMqDeliveryFence(!clientsOwn, clientsOwn ? channel : null);
     }
 
     /**
@@ -68,7 +85,7 @@ public final class RabbitMqDeliveryFence {
      * worker built without a source's channel.
      */
     public static RabbitMqDeliveryFence withoutShutdownCount() {
-        return new RabbitMqDeliveryFence(false);
+        return new RabbitMqDeliveryFence(false, null);
     }
 
     /**
@@ -116,6 +133,7 @@ public final class RabbitMqDeliveryFence {
         return stopped
                 || closedForGood
                 || deliveryTag <= cutoff.get()
-                || (countsShutdowns && shutdowns.get() > shutdownsAtArrival);
+                || (countsShutdowns && shutdowns.get() > shutdownsAtArrival)
+                || (clientChannel != null && !clientChannel.isOpen());
     }
 }

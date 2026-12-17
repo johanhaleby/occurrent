@@ -23,10 +23,13 @@ import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.ChannelN;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
@@ -46,14 +49,19 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * No attempt starts on a delivery whose channel shut down, since RabbitMQ has already put that message back on the
  * queue and its acknowledgement can no longer reach the broker. Driven against a mocked {@link Channel}, with the
- * shutdown reported to the source's own shutdown listener the way the client reports it.
+ * shutdown reported to the source's own shutdown listener the way the client reports it, or with the channel only
+ * marked closed, the way the client marks it before it calls that listener.
  */
 class RabbitMqCloudEventSourceShutChannelDeliveryTest {
 
@@ -76,11 +84,13 @@ class RabbitMqCloudEventSourceShutChannelDeliveryTest {
 
     /**
      * A plain {@link ChannelN} belongs to a connection without automatic recovery, so nothing reopens it and the
-     * message goes to the next consumer. Handling it here as well would apply it twice.
+     * message goes to the next consumer. Handling it here as well would apply it twice. The channel keeps answering
+     * open, so only the reported close for good can refuse the second delivery.
      */
     @Test
     void a_delivery_the_client_hands_over_after_its_own_channel_closed_for_good_starts_no_attempt() throws Exception {
         ChannelN channel = mock(ChannelN.class);
+        when(channel.isOpen()).thenReturn(true);
         firstAttemptMayFinish.countDown();
         source = sourceOn(channel);
         deliver(1L);
@@ -111,6 +121,29 @@ class RabbitMqCloudEventSourceShutChannelDeliveryTest {
         await().atMost(FIVE_SECONDS).until(() -> worker().isIdle());
 
         assertThat(attempted).containsExactly("id-1");
+    }
+
+    /**
+     * The client marks its channel closed before it calls the shutdown listeners, so the source has heard nothing yet
+     * when the worker reaches the second delivery. RabbitMQ has put that message back on the queue all the same.
+     */
+    @ParameterizedTest
+    @ValueSource(classes = {AutorecoveringChannel.class, ChannelN.class})
+    void a_delivery_waiting_for_the_worker_when_the_clients_own_channel_is_marked_closed_starts_no_attempt_and_is_not_acked(
+            Class<? extends Channel> channelType) throws Exception {
+        Channel channel = mock(channelType);
+        when(channel.isOpen()).thenReturn(true);
+        source = sourceOn(channel);
+        deliver(1L);
+        assertThat(firstAttemptStarted.await(FIVE_SECONDS.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+        deliver(2L);
+
+        when(channel.isOpen()).thenReturn(false);
+        firstAttemptMayFinish.countDown();
+        await().atMost(FIVE_SECONDS).until(() -> worker().isIdle());
+
+        assertThat(attempted).containsExactly("id-1");
+        verify(channel, never()).basicAck(eq(2L), anyBoolean());
     }
 
     private RabbitMqCloudEventSource sourceOn(Channel channel) {

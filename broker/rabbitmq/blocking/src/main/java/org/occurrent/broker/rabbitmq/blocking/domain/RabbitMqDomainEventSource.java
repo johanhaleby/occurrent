@@ -238,6 +238,9 @@ import static java.util.Objects.requireNonNull;
  * for the worker thread when its channel shuts down is not handled at all, and neither is one the client hands this
  * source after that, since RabbitMQ delivers it again on the recovered channel. On a channel that wraps the client's
  * own, one the client hands over after the shutdown is still handled, and RabbitMQ may deliver that message again.
+ * This source decides whether to start a delivery once, before mapping it. A shutdown after that check does
+ * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
+ * delivers it again too.
  * <p>
  * This source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose
  * the one a connection was built with. On a connection whose {@code ConnectionFactory} was given a condition of its own
