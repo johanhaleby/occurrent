@@ -59,6 +59,12 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
         STARTED, WONT_START, NOT_STARTED_BY_DEADLINE
     }
 
+    // A StartAnswer and the System.nanoTime the call that gave it counts as answered at, which is when that call
+    // returned or the end of the wait it was given, whichever is earlier. A call that saw the start counts by the
+    // caller's deadline when it was made by then, however late its answer arrives
+    record Asked(StartAnswer answer, long answeredAt) {
+    }
+
     @Override
     public boolean waitUntilStarted(Duration timeout) {
         final long timeStarted = System.nanoTime();
@@ -87,11 +93,11 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
             throw new IllegalStateException("The catch-up for subscription '" + id + "' failed", cause);
         }
         if (timeoutNanos < FOREVER_NANOS) {
-            return askUntil(subscription, timeStarted + timeoutNanos, wontStart) == StartAnswer.STARTED;
+            return askUntil(subscription, timeStarted + timeoutNanos, wontStart).answer() == StartAnswer.STARTED;
         }
         StartAnswer answer;
         do {
-            answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS, wontStart);
+            answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS, wontStart).answer();
         } while (answer == StartAnswer.NOT_STARTED_BY_DEADLINE);
         return answer == StartAnswer.STARTED;
     }
@@ -137,20 +143,22 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
     // Asks the subscription at least once, so one that started answers true to a deadline that has passed, and again
     // until the deadline unless it won't start. It won't once wontStart is true or it is a CancelledSubscription, and
     // otherwise when it answers false early enough
-    static StartAnswer askUntil(Subscription subscription, long deadline, BooleanSupplier wontStart) {
+    static Asked askUntil(Subscription subscription, long deadline, BooleanSupplier wontStart) {
         while (true) {
             long asked = System.nanoTime();
             long left = Math.max(0, Math.min(LONGEST_ASK_NANOS, deadline - asked));
-            if (subscription.waitUntilStarted(Duration.ofNanos(left))) {
-                return StartAnswer.STARTED;
-            }
+            boolean started = subscription.waitUntilStarted(Duration.ofNanos(left));
             long answered = System.nanoTime();
+            long answeredAt = answered - (asked + left) > 0 ? asked + left : answered;
+            if (started) {
+                return new Asked(StartAnswer.STARTED, answeredAt);
+            }
             if (subscription instanceof CancelledSubscription || wontStart.getAsBoolean()
                     || left >= SHORTEST_WAIT_TRUSTED_NANOS && answered - asked < left / 2) {
-                return StartAnswer.WONT_START;
+                return new Asked(StartAnswer.WONT_START, answeredAt);
             }
             if (answered - deadline >= 0) {
-                return StartAnswer.NOT_STARTED_BY_DEADLINE;
+                return new Asked(StartAnswer.NOT_STARTED_BY_DEADLINE, answeredAt);
             }
         }
     }
