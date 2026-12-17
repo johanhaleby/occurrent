@@ -38,6 +38,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.Logger;
@@ -93,7 +94,8 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
     private final DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
     private final AtomicBoolean registered = new AtomicBoolean(true);
     private final RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null, log);
-    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-queue", "queue", log);
+    private final RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.withoutShutdownCount();
+    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-queue", "queue", log, fence);
     private final AtomicBoolean brokerRedelivers = new AtomicBoolean();
     private RabbitMqDomainEventSource<Object> source;
 
@@ -296,7 +298,7 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
 
     private RabbitMqDomainEventSource<Object> sourceWith(RabbitMqDeliveryWorker worker) {
         return new RabbitMqDomainEventSource<>(feed, channel, "queue", 1, Duration.ofSeconds(1), failureAction, Duration.ofSeconds(1),
-                RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), worker);
+                RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), fence, worker);
     }
 
     private void poll() throws ReflectiveOperationException {

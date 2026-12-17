@@ -28,6 +28,7 @@ import com.rabbitmq.client.ShutdownSignalException;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -92,7 +93,8 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     private final Channel channel = mock(Channel.class);
     private final PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
     private final RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null, log);
-    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-queue", "queue", log);
+    private final RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.withoutShutdownCount();
+    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-queue", "queue", log, fence);
     private final AtomicBoolean brokerRedelivers = new AtomicBoolean();
     private RabbitMqCloudEventSource source;
 
@@ -364,7 +366,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
 
     private RabbitMqCloudEventSource sourceWith(PushSubscriptionModel model, Predicate<String> readinessSource, RabbitMqDeliveryWorker worker) {
         return new RabbitMqCloudEventSource(model, channel, "queue", 1, Duration.ofSeconds(1), failureAction, readinessSource,
-                Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), worker);
+                Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), fence, worker);
     }
 
     private void poll() throws ReflectiveOperationException {
