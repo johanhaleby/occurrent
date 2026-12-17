@@ -77,7 +77,7 @@ class CatchupLifecyclePropertyTest {
         assertSerialScriptGivesWhatTheReferenceModelGives(composite, script);
     }
 
-    private static void assertSerialScriptGivesWhatTheReferenceModelGives(boolean composite, List<LifecycleCall> script) {
+    static void assertSerialScriptGivesWhatTheReferenceModelGives(boolean composite, List<LifecycleCall> script) {
         Run run = new Run(new Scenario(composite, 0, 0, List.of(script)));
         try {
             State state = CatchupLifecycleSpec.initial();

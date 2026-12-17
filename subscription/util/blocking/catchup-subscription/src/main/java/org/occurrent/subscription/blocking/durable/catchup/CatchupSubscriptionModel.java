@@ -510,7 +510,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
             } catch (Throwable e) {
                 // Resumes run only when the delegate runs after the failed start, and then no child stops again, so
                 // resuming a subscription starts no stopped child. Otherwise the parked replays stay parked. The delegate
-                // isn't asked when the answer changes nothing, as a start(false) of started children
+                // isn't asked when the answer changes nothing, as a start(false) of started children. A delegate that
+                // already ran before this start answers that it runs also when it threw before it did anything, so such
+                // a start resumes as one that took effect
                 boolean liveDelegateRuns = (resumeSubscriptionsAutomatically || attempts.values().stream().anyMatch(AbstractCatchupSubscriptionModel.StartAttempt::wasStopped))
                         && AbstractCatchupSubscriptionModel.runsAfterFailedStart(getWrappedSubscriptionModel(), e);
                 undoStart(attempts, liveDelegateRuns, e);

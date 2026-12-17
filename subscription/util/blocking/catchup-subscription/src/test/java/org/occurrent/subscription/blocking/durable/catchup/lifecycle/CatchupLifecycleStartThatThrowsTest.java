@@ -130,6 +130,34 @@ class CatchupLifecycleStartThatThrowsTest {
 
     @ParameterizedTest(name = "when the model is a composite: {0}")
     @ValueSource(booleans = {false, true})
+    void a_start_true_whose_live_start_throws_before_it_took_effect_in_a_model_whose_live_model_already_runs_leaves_the_model_and_the_subscription_running_and_throws_what_the_live_model_threw(boolean composite) {
+        // Given a subscription whose replay has handed over and whose position is stored, a model that was stopped, and
+        // a start(false), which started the live model again
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.stop();
+        model.start(false);
+        assertThat(live.isRunning()).as("whether the live model runs before the start(true)").isTrue();
+
+        // When start(true) is made, and the live model's start throws before it took effect
+        live.failStartOnThisThread.set(StartFailure.BEFORE_EFFECT);
+        Throwable thrown;
+        try {
+            thrown = catchThrowable(() -> model.start(true));
+        } finally {
+            live.failStartOnThisThread.set(StartFailure.NONE);
+        }
+
+        // Then start(true) throws that failure, and the model and the subscription run, as after a start(true) that returned
+        assertThat(thrown).as("what start(true) threw").isInstanceOf(InjectedStartFailure.class);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs").isTrue();
+            assertThat(model.isRunning(A)).as("whether a runs").isTrue();
+        });
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
     void a_start_true_whose_live_start_and_the_resume_it_left_until_after_its_turn_throw_the_same_failure_throws_that_failure(boolean composite) throws Exception {
         // Given a subscription that starts live, which a stop left paused, a storage that holds back its read before the
         // turn of the start, and a live model whose start, after it took effect, and every resume of a throw the same

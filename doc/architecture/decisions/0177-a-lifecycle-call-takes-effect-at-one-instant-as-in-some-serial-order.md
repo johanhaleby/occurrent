@@ -166,7 +166,11 @@ Four more rows decide what a failure means:
   `stop()` made from inside the start, or a `shutdown()` begun since it began, stopped the model, or when the wrapped
   model doesn't run after the failed start. A `CatchupSubscriptionModel` whose wrapped model runs stops none of its
   catch-up models again, so resuming a subscription starts none of them
-  ([#1701](https://github.com/johanhaleby/occurrent/issues/1701)).
+  ([#1701](https://github.com/johanhaleby/occurrent/issues/1701)). When the wrapped model already ran before the
+  `start(..)`, such as after a `stop()` and a `start(false)`, the catch-up model can't tell whether a start that threw
+  took effect. It then runs the parked replays again and resumes what it resumes itself, as after a `start(..)` that
+  returned, also when the wrapped model threw before it did anything. A subscription the wrapped model's own start
+  resumes stays as that start left it.
 * A `resumeSubscription(X)` on a stopped model starts the model first. When the wrapped model throws before it
   started, nothing changes. When it throws after it started, the model runs, X stays as it was, and the caller gets
   the exception.
