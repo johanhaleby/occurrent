@@ -487,17 +487,11 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 if (!shouldConsume && tag != null) {
                     consumerRecovery.retire(tag);
                 }
-                boolean noneRetired;
-                boolean cancelledAConsumer;
-                try {
-                    long cancelsBefore = consumerRecovery.cancelsSent();
-                    noneRetired = consumerRecovery.cancelRetired(consumeChannel);
-                    cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
-                } catch (Throwable e) {
-                    // A cancel that keeps failing would otherwise leave a held delivery unanswered on every poll
-                    new RabbitMqTeardown(e).run(this::releaseHeldDeliveriesOrStop);
-                    throw e;
-                }
+                // A cancel that throws ends the poll, and the next poll's first release returns what was held since the
+                // first section. A consumer the cancel did not reach can hand a released delivery straight back
+                long cancelsBefore = consumerRecovery.cancelsSent();
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel);
+                boolean cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
                 // With no consumer to start, what was held since the first section waits for the next poll, so a
                 // delivery that comes straight back after the first release is not returned twice in one poll
                 if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
