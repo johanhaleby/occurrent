@@ -26,14 +26,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.occurrent.eventstore.api.PositionRange;
-import org.occurrent.eventstore.api.SortBy;
-import org.occurrent.eventstore.api.blocking.EventStoreQueries;
-import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
-import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
-import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
-import org.occurrent.filter.Filter;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
@@ -41,7 +34,6 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.StartAtCheckpoint;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StringBasedCheckpoint;
-import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
 import org.occurrent.subscription.internal.CatchupCheckpoints.Position;
@@ -57,13 +49,10 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
-import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -73,9 +62,9 @@ import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStor
 /**
  * A replay handed a subscription over to the live delegate at a live start, and the catch-up keeps a record of it.
  * Where a takeover of that live start replays from, and the live start itself when the live delegate resolves the start
- * again, are stored under the record's store lock. A store held up in the checkpoint storage holds up only what has to
- * come after it, the cancel's delete of the checkpoint, and no call that holds a lock other subscriptions need, a
- * resolve of the start, or a shutdown.
+ * again, are stored under the record's store lock. A store held up in the checkpoint storage or in the write version
+ * source holds up only what has to come after it, the cancel's delete of the checkpoint, and no call that holds a lock
+ * other subscriptions need, a resolve of the start, or a shutdown.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -90,7 +79,8 @@ class StreamCatchupStoreForAHandedOverLiveStartHoldsUpNoOtherCallTest {
     private InMemorySubscriptionModel eventFeed;
     private InMemoryEventStore eventStore;
     private ReplayCountingReads reads;
-    private HoldingStorage storage;
+    private HoldingCheckpointStorage storage;
+    private HoldingWriteVersionSource writeVersionSource;
     private HistoryLosingLiveModel liveModel;
     private StreamCatchupSubscriptionModel catchup;
     private final List<String> writtenIds = new CopyOnWriteArrayList<>();
@@ -100,18 +90,20 @@ class StreamCatchupStoreForAHandedOverLiveStartHoldsUpNoOtherCallTest {
         eventFeed = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(eventFeed);
         reads = new ReplayCountingReads(eventStore);
-        storage = new HoldingStorage();
+        storage = new HoldingCheckpointStorage();
+        writeVersionSource = new HoldingWriteVersionSource();
         for (int i = 1; i <= 3; i++) {
             writtenIds.add(write());
         }
         liveModel = new HistoryLosingLiveModel();
         catchup = new StreamCatchupSubscriptionModel(liveModel, reads,
-                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
+                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage, writeVersionSource).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
     }
 
     @AfterEach
     void shut_down() {
         storage.letTheHeldCallGo.countDown();
+        writeVersionSource.letTheHeldCallGo.countDown();
         reads.letTheHeldReplaysGo.countDown();
         catchup.shutdown();
         eventFeed.shutdown();
@@ -140,7 +132,7 @@ class StreamCatchupStoreForAHandedOverLiveStartHoldsUpNoOtherCallTest {
 
         // Then both returned while the store was still held
         assertAll(
-                () -> assertThat(otherResumeReturned).as("whether the resume of the other subscription returned while the store was held").isTrue(),
+                () -> assertThat(otherResumeReturned).as("whether the pause and the resume of the other subscription returned while the store was held").isTrue(),
                 () -> assertThat(shutdownReturned).as("whether the shutdown returned while the store was held").isTrue()
         );
         otherResume.awaitEnded();
@@ -256,34 +248,77 @@ class StreamCatchupStoreForAHandedOverLiveStartHoldsUpNoOtherCallTest {
     }
 
     @Test
-    void a_shutdown_while_a_loss_reported_under_the_model_lock_stores_where_the_takeover_replays_from_goes_on_past_that_store() {
-        // Given a subscription handed over at a live start, and a stopped model whose live model has since lost the history from it
-        handedOver(ID, fromTheBeginning());
-        Checkpoint liveStart = storage.read(ID);
+    void a_pause_and_a_resume_of_another_subscription_return_while_a_start_s_store_of_where_a_takeover_replays_from_is_held() {
+        // Given two subscriptions handed over, and a stopped model whose live model has since lost the history from the first one's live start
+        Checkpoint liveStart = handedOver(ID, fromTheBeginning());
+        handedOver(OTHER_ID, fromTheBeginning());
         catchup.stop();
         liveModel.withoutHistoryBack(liveStart);
         storage.holdTheNextSave(whereTheTakeoverReplaysFrom(ID, liveStart), false);
-
-        // When the model is started, the live model's start reports the loss under the model lock and its store of where the takeover replays from is held, and the model is shut down meanwhile
         CallOnAThread start = new CallOnAThread(() -> catchup.start(true));
-        assertThat(awaitUpTo15Seconds(storage.aCallIsHeld)).as("whether the store of where the takeover replays from is held").isTrue();
-        AtomicReference<@Nullable Throwable> shutdownThrew = new AtomicReference<>();
-        CallOnAThread shutdown = new CallOnAThread(() -> {
-            try {
-                catchup.shutdown();
-            } catch (Throwable e) {
-                shutdownThrew.set(e);
-            }
-        });
-        boolean shutdownReturned = waitUpTo(AbstractCatchupSubscriptionModel.LIFECYCLE_WAIT.plus(RETURNS_WITHIN), shutdown::hasReturned);
-        storage.letTheHeldCallGo.countDown();
-        awaitReturned(start);
+        assertThat(awaitUpTo15Seconds(storage.aCallIsHeld)).as("whether the start's store of where the takeover replays from is held").isTrue();
 
-        // Then the shutdown went on past the store while it was held, as past any wait for one subscription under the lock
+        // When the other subscription, which the start resumed, is paused and resumed while the start's store of where the takeover replays from is held
+        CallOnAThread otherResume = new CallOnAThread(() -> {
+            catchup.pauseSubscription(OTHER_ID);
+            catchup.resumeSubscription(OTHER_ID);
+        });
+        boolean otherResumeReturned = waitUpTo(RETURNS_WITHIN, otherResume::hasReturned);
+        storage.letTheHeldCallGo.countDown();
+
+        // Then the pause and the resume of the other subscription returned while the store was held
         assertAll(
-                () -> assertThat(shutdownReturned).as("whether the shutdown returned while the store was held").isTrue(),
-                () -> assertThat(shutdownThrew.get()).as("thrown by the shutdown").isInstanceOf(IllegalStateException.class)
-                        .hasMessageContaining(AbstractCatchupSubscriptionModel.SHUT_DOWN_PAST_A_WAIT)
+                () -> assertThat(liveModel.lossesReported).as("the losses the live model reported").containsExactly(liveStart),
+                () -> assertThat(otherResumeReturned).as("whether the pause and the resume of the other subscription returned while the store was held").isTrue()
+        );
+        otherResume.awaitEnded();
+        awaitReturned(start);
+    }
+
+    @Test
+    void a_cancel_of_another_subscription_returns_while_the_write_version_source_a_resolve_of_the_start_asks_is_held() {
+        // Given two subscriptions handed over at the live start kept in the checkpoint each was started from, and a resolve of the first one's start whose call of the write version source is held
+        handedOver(ID, fromAKeptCheckpoint());
+        handedOver(OTHER_ID, fromAKeptCheckpoint());
+        StartAt handedOverStart = liveModel.startOf(ID);
+        writeVersionSource.holdTheNextCallFor(ID);
+        CallOnAThread resolve = new CallOnAThread(() -> handedOverStart.get(new SubscriptionModelContext(HistoryLosingLiveModel.class)));
+        assertThat(awaitUpTo15Seconds(writeVersionSource.aCallIsHeld)).as("whether the resolve's call of the write version source is held").isTrue();
+
+        // When the other subscription is cancelled while that call is held
+        CallOnAThread cancel = new CallOnAThread(() -> catchup.cancelSubscription(OTHER_ID));
+        boolean cancelReturned = waitUpTo(RETURNS_WITHIN, cancel::hasReturned);
+        writeVersionSource.letTheHeldCallGo.countDown();
+        resolve.awaitEnded();
+        cancel.awaitEnded();
+
+        // Then the cancel returned while the call was held
+        assertAll(
+                () -> assertThat(cancelReturned).as("whether the cancel of the other subscription returned while the resolve's call of the write version source was held").isTrue(),
+                () -> assertThat(storage.read(OTHER_ID)).as("the checkpoint stored for the other subscription once the cancel returned").isNull()
+        );
+    }
+
+    @Test
+    void a_cancel_while_the_write_version_source_a_resolve_of_the_start_asks_is_held_returns_and_the_resolve_then_stores_nothing() {
+        // Given a subscription handed over at the live start kept in the checkpoint it was started from, and a resolve of the start whose call of the write version source is held
+        handedOver(ID, fromAKeptCheckpoint());
+        StartAt handedOverStart = liveModel.startOf(ID);
+        writeVersionSource.holdTheNextCallFor(ID);
+        CallOnAThread resolve = new CallOnAThread(() -> handedOverStart.get(new SubscriptionModelContext(HistoryLosingLiveModel.class)));
+        assertThat(awaitUpTo15Seconds(writeVersionSource.aCallIsHeld)).as("whether the resolve's call of the write version source is held").isTrue();
+
+        // When the subscription is cancelled while that call is held
+        CallOnAThread cancel = new CallOnAThread(() -> catchup.cancelSubscription(ID));
+        boolean cancelReturned = waitUpTo(RETURNS_WITHIN, cancel::hasReturned);
+        writeVersionSource.letTheHeldCallGo.countDown();
+        resolve.awaitEnded();
+        cancel.awaitEnded();
+
+        // Then the cancel returned while the call was held, and nothing is stored for the subscription once the resolve returned
+        assertAll(
+                () -> assertThat(cancelReturned).as("whether the cancel returned while the resolve's call of the write version source was held").isTrue(),
+                () -> assertThat(storage.read(ID)).as("the checkpoint stored once the cancel and the resolve returned").isNull()
         );
     }
 
@@ -361,121 +396,6 @@ class StreamCatchupStoreForAHandedOverLiveStartHoldsUpNoOtherCallTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
-        }
-    }
-
-    // Once told to, the next save that which matches waits for letTheHeldCallGo, before it writes or after, and so does
-    // the next read of a subscription. Records every save as it begins, and counts the deletes
-    private static final class HoldingStorage extends InMemoryCheckpointStorage {
-        private final AtomicReference<@Nullable BiPredicate<String, Checkpoint>> holds = new AtomicReference<>();
-        private volatile boolean holdsAfterItWrites;
-        private final AtomicReference<@Nullable String> holdsTheNextReadOf = new AtomicReference<>();
-        final CountDownLatch aCallIsHeld = new CountDownLatch(1);
-        final CountDownLatch letTheHeldCallGo = new CountDownLatch(1);
-        final List<Checkpoint> saves = new CopyOnWriteArrayList<>();
-        final AtomicInteger deletes = new AtomicInteger();
-
-        void holdTheNextSave(BiPredicate<String, Checkpoint> which, boolean afterItWrites) {
-            holdsAfterItWrites = afterItWrites;
-            holds.set(which);
-        }
-
-        void holdTheNextReadOf(String subscriptionId) {
-            holdsTheNextReadOf.set(subscriptionId);
-        }
-
-        @Override
-        public @Nullable Checkpoint read(String subscriptionId) {
-            String held = holdsTheNextReadOf.get();
-            if (subscriptionId.equals(held) && holdsTheNextReadOf.compareAndSet(held, null)) {
-                held();
-            }
-            return super.read(subscriptionId);
-        }
-
-        @Override
-        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-            saves.add(checkpoint);
-            BiPredicate<String, Checkpoint> which = holds.get();
-            if (which == null || !which.test(subscriptionId, checkpoint) || !holds.compareAndSet(which, null)) {
-                return super.save(subscriptionId, checkpoint, condition);
-            }
-            if (!holdsAfterItWrites) {
-                held();
-                return super.save(subscriptionId, checkpoint, condition);
-            }
-            Checkpoint saved = super.save(subscriptionId, checkpoint, condition);
-            held();
-            return saved;
-        }
-
-        @Override
-        public void delete(String subscriptionId) {
-            deletes.incrementAndGet();
-            super.delete(subscriptionId);
-        }
-
-        private void held() {
-            aCallIsHeld.countDown();
-            awaitUpTo15Seconds(letTheHeldCallGo);
-        }
-    }
-
-    // Counts the read scopes the replays open, and once told to, holds each one opened from then on until
-    // letTheHeldReplaysGo, so a replay neither reads nor hands over meanwhile
-    private static final class ReplayCountingReads implements EventStoreQueries, CatchupReads, PositionOrderedReader {
-        private final InMemoryEventStore delegate;
-        private final AtomicBoolean holds = new AtomicBoolean();
-        final AtomicInteger scopesOpened = new AtomicInteger();
-        final List<String> openedOn = new CopyOnWriteArrayList<>();
-        final CountDownLatch letTheHeldReplaysGo = new CountDownLatch(1);
-
-        private ReplayCountingReads(InMemoryEventStore delegate) {
-            this.delegate = delegate;
-        }
-
-        void holdEveryReplayFromNowOn() {
-            holds.set(true);
-        }
-
-        @Override
-        public CatchupReadScope openCatchupReadScope(@Nullable String notBefore) {
-            scopesOpened.incrementAndGet();
-            openedOn.add(Thread.currentThread().getName());
-            if (holds.get()) {
-                awaitUpTo15Seconds(letTheHeldReplaysGo);
-            }
-            return delegate.openCatchupReadScope(notBefore);
-        }
-
-        @Override
-        public Stream<CloudEvent> query(Filter filter, int skip, int limit, SortBy sortBy) {
-            return delegate.query(filter, skip, limit, sortBy);
-        }
-
-        @Override
-        public long count(Filter filter) {
-            return delegate.count(filter);
-        }
-
-        @Override
-        public boolean exists(Filter filter) {
-            return delegate.exists(filter);
-        }
-
-        @Override
-        public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
-            return delegate.readInPositionOrder(filter, range);
-        }
-
-        @Override
-        public long currentPosition() {
-            return delegate.currentPosition();
-        }
-
-        @Override
-        public boolean writesPosition() {
-            return delegate.writesPosition();
         }
     }
 }

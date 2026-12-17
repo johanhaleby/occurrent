@@ -79,6 +79,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     private volatile Runnable beforeTheNextSubscribe = () -> {
     };
     private volatile boolean defersTheNextAfterPause;
+    private volatile boolean resolvesTheNextSubscribedStartLater;
     private volatile @Nullable Runnable deferredAfterPause;
 
     final List<String> subscribeCalls = new CopyOnWriteArrayList<>();
@@ -125,6 +126,13 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     // Runs once, at the start of the next subscribe and before it fails or opens the subscription
     HistoryLosingLiveModel beforeTheNextSubscribe(Runnable beforeTheNextSubscribe) {
         this.beforeTheNextSubscribe = beforeTheNextSubscribe;
+        return this;
+    }
+
+    // Once, the next subscribe runs the subscription without resolving its start, as a live model that opens its stream
+    // after the subscribe returned does. The test resolves it with startOf
+    HistoryLosingLiveModel resolvesTheNextSubscribedStartLater() {
+        resolvesTheNextSubscribedStartLater = true;
         return this;
     }
 
@@ -195,6 +203,9 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
         if (insideSubscribe != null) {
             lossReportedInsideSubscribe = null;
             reportLoss(subscriptionId, open, insideSubscribe);
+        } else if (resolvesTheNextSubscribedStartLater) {
+            resolvesTheNextSubscribedStartLater = false;
+            running.put(subscriptionId, open);
         } else {
             open(subscriptionId, open);
         }
