@@ -48,6 +48,7 @@ import reactor.core.scheduler.Schedulers;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -209,9 +210,11 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
      * A subscribe on a thread where Reactor does not allow blocking comes while the delete of an earlier cancel of the
      * same id runs, with a dynamic start position that answers the model default, and is handed to a wrapped model that
      * manages named subscriptions. The model default is read once the subscribe has returned, so nothing blocks the
-     * subscribing thread. The hand-over may reach the wrapped model while the delete runs, and the model does not promise
-     * when. What it promises is that the subscription has not started, no position is saved and no event is delivered
-     * until the delete has ended, and that the subscription starts once it has.
+     * subscribing thread. The hand-over reaches the wrapped model while the delete runs, and an event is written once it
+     * has. What the model promises is that the subscription has not started, no position is saved and no event is
+     * delivered until the delete has ended, and that the subscription starts once it has. The delete is only released
+     * once the event has reached the gate of the model and the delivering thread has either run the action or parked
+     * on the delete, so an event let through early is recorded under any scheduling.
      */
     @Test
     void a_dynamic_start_position_answering_the_model_default_subscribed_on_a_thread_that_may_not_block_while_a_delete_runs_starts_once_the_delete_ends_when_handed_over() {
@@ -222,7 +225,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> deliveredWhileTheDeleteRuns = new CopyOnWriteArrayList<>();
         Function<CloudEvent, Mono<Void>> action = event -> Mono.fromRunnable(() -> {
-            if (storage.releaseDelete.getCount() > 0) {
+            if (storage.deleteApplied.getCount() > 0) {
                 deliveredWhileTheDeleteRuns.add(event.getId());
             }
         });
@@ -234,8 +237,18 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                     .block(TIMEOUT));
             CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
             // The write waits for the delete in the wrapped model once the hand-over has reached it, so it runs off this thread
+            // An event written before the hand-over reached the wrapped model does not reach its gate until the delete has ended
+            await().atMost(TIMEOUT).until(() -> feed.subscriptions.containsKey(SUBSCRIPTION_ID));
             CompletableFuture<Long> written = Mono.fromCallable(feed::write).subscribeOn(Schedulers.boundedElastic()).toFuture();
-            await().atMost(TIMEOUT).until(() -> feed.present.get() == 1);
+            await().atMost(TIMEOUT).until(() -> feed.eventReachedTheGate.getCount() == 0);
+            // The event has been let through or dropped, or the delivering thread is parked on the delete, before the delete is released
+            await().atMost(TIMEOUT).until(() -> {
+                Thread delivering = feed.deliveringThread;
+                Thread.State state = delivering == null ? null : delivering.getState();
+                boolean parked = (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
+                                 && Arrays.stream(delivering.getStackTrace()).anyMatch(frame -> frame.getClassName().endsWith("BlockingSingleSubscriber"));
+                return !deliveredWhileTheDeleteRuns.isEmpty() || feed.eventLeftTheGate.getCount() == 0 || parked;
+            });
             boolean startedWhileTheDeleteRuns = started.isDone();
             int savedWhileTheDeleteRuns = storage.saves.get();
             storage.releaseDelete.countDown();
@@ -243,11 +256,11 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             Throwable writeFailed = catchThrowable(() -> written.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
 
             // Then
+            assertThat(deliveredWhileTheDeleteRuns).as("events delivered to the subscription while the delete runs").isEmpty();
             assertThat(startedWhileTheDeleteRuns).as("whether waiting for the start of the subscription had ended while the delete runs").isFalse();
             assertThat(savedWhileTheDeleteRuns).as("positions saved while the delete runs").isZero();
             assertThat(thrown).as("how waiting for the start of the subscription ended").isNull();
             assertThat(writeFailed).as("how the write of an event ended").isNull();
-            assertThat(deliveredWhileTheDeleteRuns).as("events delivered to the subscription while the delete runs").isEmpty();
             assertThat(feed.subscriptions).as("subscriptions handed to the wrapped model").containsOnlyKeys(SUBSCRIPTION_ID);
         } finally {
             storage.releaseDelete.countDown();
@@ -2646,6 +2659,12 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         final Map<String, Named> subscriptions = new ConcurrentHashMap<>();
         private final List<Long> log = new CopyOnWriteArrayList<>();
         private volatile boolean running;
+        // Counted down when an event is subscribed to by the action handed to this feed, so it has reached the gate of the model
+        final CountDownLatch eventReachedTheGate = new CountDownLatch(1);
+        // Counted down when the action handed to this feed has ended for that event, with an outcome or not
+        final CountDownLatch eventLeftTheGate = new CountDownLatch(1);
+        volatile @Nullable Thread deliveringThread;
+
         NamedFeed(boolean running) {
             this.running = running;
         }
@@ -2687,14 +2706,24 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             log.add(position);
             if (running) {
                 subscriptions.values().stream().filter(named -> named.start >= 0 && position > named.start)
-                        .forEach(named -> named.action.apply(eventAt(position)).block());
+                        .forEach(named -> deliver(named, position));
             }
             return position;
         }
 
         private void begin(Named named) {
             named.start = startOf(named.startAt, present.get());
-            log.stream().filter(position -> position > named.start).forEach(position -> named.action.apply(eventAt(position)).block());
+            log.stream().filter(position -> position > named.start).forEach(position -> deliver(named, position));
+        }
+
+        private void deliver(Named named, long position) {
+            named.action.apply(eventAt(position))
+                    .doOnSubscribe(subscription -> {
+                        deliveringThread = Thread.currentThread();
+                        eventReachedTheGate.countDown();
+                    })
+                    .doFinally(signal -> eventLeftTheGate.countDown())
+                    .block();
         }
 
         @Override
