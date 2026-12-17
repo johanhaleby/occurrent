@@ -183,6 +183,19 @@ class LiveHandleTest {
         assertThat(started).as("whether a subscription that started answers started although a shutdown made the handle wont-start").isTrue();
     }
 
+    @Test
+    void a_takeover_whose_subscription_started_answers_true_though_the_subscription_it_replaced_wont_start_and_the_handle_wont_start() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> true);
+        handle.live().complete(new TakenOverWhileAsked(handle, new AlwaysStarted()));
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(started).as("whether the subscription of a takeover that started answers started although a shutdown made the handle wont-start").isTrue();
+    }
+
     // Stands for wontStart of a subscription a cancel forgets after delay
     private static BooleanSupplier turnsTrueAfter(Duration delay) {
         AtomicBoolean wontStart = new AtomicBoolean();
@@ -271,6 +284,33 @@ class LiveHandleTest {
         @Override
         public boolean waitUntilStarted(Duration timeout) {
             return true;
+        }
+    }
+
+    // Has a takeover follow the handle and hand over a started subscription the first time it is asked, then answers false
+    private static final class TakenOverWhileAsked implements Subscription {
+        private final LiveHandle handle;
+        private final Subscription takeover;
+        private final AtomicBoolean asked = new AtomicBoolean();
+
+        private TakenOverWhileAsked(LiveHandle handle, Subscription takeover) {
+            this.handle = handle;
+            this.takeover = takeover;
+        }
+
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            if (!asked.getAndSet(true)) {
+                CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
+                handle.follow(takeoverResult);
+                takeoverResult.complete(takeover);
+            }
+            return false;
         }
     }
 

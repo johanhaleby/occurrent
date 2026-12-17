@@ -253,6 +253,49 @@ class CatchupSubscriptionTest {
     }
 
     @Test
+    void a_replay_that_returns_a_started_subscription_only_after_the_deadline_passed_answers_false() {
+        // Given
+        Future<Subscription> future = new CompletesJustBeforeFirstSliceRunsOut(new FixedAnswerSubscription("delegated", true));
+
+        // When
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ZERO);
+
+        // Then
+        assertThat(started).as("whether a replay that returned after the deadline passed answers started").isFalse();
+    }
+
+    @Test
+    void a_pending_replay_that_handed_over_a_started_subscription_answers_true_though_the_handle_wont_start() {
+        // Given
+        CatchupSubscription.ReplayResult replay = new CatchupSubscription.ReplayResult();
+        replay.handedOver(new FixedAnswerSubscription("delegated", true));
+
+        // When
+        boolean started = new CatchupSubscription("sub", replay, () -> true).waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(started).as("whether a subscription the replay handed over before a cancel and that started answers started").isTrue();
+    }
+
+    @Test
+    void a_pending_replay_that_handed_over_a_subscription_that_has_not_started_answers_false_well_before_the_timeout_when_the_handle_wont_start() {
+        // Given
+        CatchupSubscription.ReplayResult replay = new CatchupSubscription.ReplayResult();
+        replay.handedOver(new FixedAnswerSubscription("delegated", false));
+
+        // When
+        long startedAt = System.nanoTime();
+        boolean started = new CatchupSubscription("sub", replay, () -> true).waitUntilStarted(Duration.ofSeconds(10));
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        // Then
+        assertAll(
+                () -> assertThat(started).as("whether a handed over subscription that hasn't started answers started").isFalse(),
+                () -> assertThat(elapsed).as("how long the wait took").isLessThan(Duration.ofSeconds(2))
+        );
+    }
+
+    @Test
     void a_cancelled_subscription_asked_with_under_the_shortest_trusted_wait_left_answers_wont_start_rather_than_spinning_to_the_deadline() {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2);
 

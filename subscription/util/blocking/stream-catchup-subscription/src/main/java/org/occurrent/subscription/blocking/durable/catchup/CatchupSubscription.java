@@ -24,6 +24,7 @@ import org.occurrent.subscription.api.blocking.Subscription;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +36,9 @@ import java.util.function.BooleanSupplier;
  * DCB catch-up models can hand back the same kind of handle while the replay runs on a background thread.
  * {@code wontStart} turns true once a cancel, a shutdown or another subscribe of the id means the subscription won't
  * start, so a wait answers {@code false} after the next answer of the subscription it waits for, however long that
- * subscription took to answer, and within {@link #LONGEST_ASK_NANOS} while the replay hasn't returned it yet.
+ * subscription took to answer, and within {@link #LONGEST_ASK_NANOS} while the replay hasn't returned it yet. A wait
+ * still asks a subscription the replay handed over before that, so one that has started answers {@code true}. Once the
+ * caller's deadline has passed, a wait answers {@code false} unless it has seen the subscription start.
  */
 @NullMarked
 record CatchupSubscription(String id, Future<Subscription> delegatedSubscription, BooleanSupplier wontStart) implements Subscription {
@@ -94,18 +97,39 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
     }
 
     // Waits for the replay a slice at a time, since a cancel can return while the replay is still in the action, and
-    // throws TimeoutException by the deadline, when it has one, or once wontStart is true. A replay that returned just
-    // after the slice ran out is still read, since the subscription it returned can have started before a shutdown
+    // throws TimeoutException once the deadline, when it has one, has passed. Once wontStart is true it throws while the
+    // replay is still pending and hasn't handed over, and otherwise answers with what the replay returned or handed over,
+    // since that subscription can have started before the cancel, the shutdown or the other subscribe
     private Subscription replayed(long deadline, boolean hasDeadline) throws InterruptedException, ExecutionException, TimeoutException {
         while (true) {
             long left = hasDeadline ? Math.max(0, deadline - System.nanoTime()) : LONGEST_ASK_NANOS;
             try {
                 return delegatedSubscription.get(Math.min(LONGEST_ASK_NANOS, left), TimeUnit.NANOSECONDS);
             } catch (TimeoutException e) {
-                if ((wontStart.getAsBoolean() || hasDeadline && deadline - System.nanoTime() <= 0) && !delegatedSubscription.isDone()) {
+                if (hasDeadline && deadline - System.nanoTime() <= 0) {
                     throw e;
                 }
+                if (wontStart.getAsBoolean() && !delegatedSubscription.isDone()) {
+                    Subscription handedOver = delegatedSubscription instanceof ReplayResult replay ? replay.handedOver : null;
+                    if (handedOver == null) {
+                        throw e;
+                    }
+                    return handedOver;
+                }
             }
+        }
+    }
+
+    /**
+     * What a replay returns, which also holds the handle its handover returns from the moment the live delegate got the
+     * subscription. The handover sets it under its lock, so a handle that finds the subscription forgotten while the
+     * replay is still pending can tell whether the live delegate got the subscription before that.
+     */
+    static final class ReplayResult extends CompletableFuture<Subscription> {
+        private volatile @Nullable Subscription handedOver;
+
+        void handedOver(Subscription handle) {
+            handedOver = handle;
         }
     }
 
