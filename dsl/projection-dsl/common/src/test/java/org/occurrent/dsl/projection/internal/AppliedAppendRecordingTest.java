@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -755,6 +756,55 @@ class AppliedAppendRecordingTest {
         assertThat(thrownForB).isNull();
         assertThat(written).containsExactlyInAnyOrder(b, c);
         assertThat(stillOwed).isTrue();
+    }
+
+    // A full set makes room by dropping its oldest append. That append gets one write attempt first, because the
+    // failure that stopped the head of the set says nothing about the one behind it.
+    @Test
+    void the_oldest_waiting_append_is_written_rather_than_dropped_when_a_failed_delivery_finds_the_set_full() {
+        AtomicBoolean filling = new AtomicBoolean(true);
+        AtomicBoolean recovered = new AtomicBoolean(false);
+        AtomicReference<AppendId> head = new AtomicReference<>();
+        AppendId x = AppendId.mint();
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                if (filling.get()) {
+                    throw new RuntimeException("recordApplied failed");
+                }
+                if (!recovered.get() && (head.compareAndSet(null, appendId) || appendId.equals(x))) {
+                    throw new RuntimeException("recordApplied failed");
+                }
+                delegate.recordApplied(projectionId, appendId);
+                written.add(appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        for (int i = 0; i < 1000; i++) {
+            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())));
+        }
+        filling.set(false);
+
+        Throwable thrownForX = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(x)));
+        List<AppendId> writtenByTheDelivery = List.copyOf(written);
+        recovered.set(true);
+        recording.pollForClear();
+
+        assertThat(writtenByTheDelivery).hasSize(1);
+        assertThat(thrownForX).isInstanceOf(RuntimeException.class);
+        assertThat(written).hasSize(1001).doesNotHaveDuplicates().contains(head.get(), x);
     }
 
     private static EventMetadata metadataWithAppendId(AppendId appendId) {

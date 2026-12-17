@@ -353,15 +353,29 @@ public final class AppliedAppendRecording {
             return;
         }
         if (awaitingWrite.size() >= MAX_AWAITING_WRITE) {
-            if (!awaitingWriteOverflowLogged) {
+            AppendId oldest = awaitingWrite.iterator().next();
+            // The oldest gets one write before it is dropped, so a store that refuses only some appends never costs
+            // one it would have accepted. Pointless while a clear is owed, since that clear would delete it.
+            boolean written = !pendingClear && writeBeforeDropping(oldest);
+            awaitingWrite.remove(oldest);
+            if (!written && !awaitingWriteOverflowLogged) {
                 log.warn("Projection '{}' has {} appends waiting to be recorded while its applied-append store keeps failing, so the oldest are being dropped. A wait for a dropped append answers false until it times out.", projectionId, MAX_AWAITING_WRITE);
                 awaitingWriteOverflowLogged = true;
             }
-            Iterator<AppendId> oldest = awaitingWrite.iterator();
-            oldest.next();
-            oldest.remove();
         }
         awaitingWrite.add(appendId);
+    }
+
+    // Assumes clearLock is already held by the caller. An Error still propagates, as from attemptClear.
+    private boolean writeBeforeDropping(AppendId appendId) {
+        try {
+            store.recordApplied(projectionId, appendId);
+        } catch (Exception e) {
+            log.debug("Projection '{}' could not record append {} before dropping it.", projectionId, appendId, e);
+            return false;
+        }
+        lastRecorded = appendId;
+        return true;
     }
 
     private @Nullable AppendId appendIdToRecord(EventMetadata metadata) {
