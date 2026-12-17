@@ -94,8 +94,10 @@ class MongoEventStoreDcbAppendTransactionOptionsTest {
 
             store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token));
 
-            assertThat(store.read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
+            // the read after the append commits a transaction of its own
             commands = new ArrayList<>(recorded);
+
+            assertThat(store.read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
         }
 
         BsonDocument first = commands.stream().filter(command -> command.containsKey("autocommit")).findFirst().orElseThrow();

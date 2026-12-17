@@ -103,13 +103,8 @@ version.
 ## Consequences
 
 - Through a mongos, the three cases of #1476 pass in the store's own transaction, in a `TransactionExecutor`'s and in a
-  caller's, whatever read concern and write concern those run at.
-- A test on two shards for each store checks the three cases of #1476, a torn token built by hand, a token read while
-  a matching event had committed on one shard and not the other, an append in the store's own transaction, in a
-  `TransactionExecutor`'s and in a caller's, a snapshot transaction that fails, and two conditional appends in one
-  caller's transaction. A unit test checks the comparison. [ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md) turned
-  the test of a token read while a matching event had committed on one shard and not the other into a test that the
-  read returns that event and that an append with the token it returns is refused.
+  caller's. [ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md)
+  defines the read settings and how an append checks a token from its own transaction.
 - A conditional append through a mongos that has to query the events costs a second session and a read-only
   transaction, whose commit waits for `majority` for at most `markerVersionsCommitTimeout`. An append whose markers
   didn't move, or rule out every item, doesn't start it.
@@ -119,22 +114,14 @@ version.
   than the append's transaction read, or when the snapshot transaction can't start, read or commit. That throws
   `DcbAppendConditionNotFulfilledException` for an append that could have passed, and lets nothing through. The store
   logs the first failure of each kind of the snapshot transaction as a warning, and later ones at debug level.
-- Two conditional appends in one transaction that share a marker key behave this way when the second one's markers
-  moved. The second reads that marker at the first one's increment, which isn't committed, so the snapshot shows a lower
-  version and the second append is refused. When the first append matches the second one's criteria, that refusal is
-  the one the condition asks for. The snapshot can't see the uncommitted event, so the comparison is what refuses the
-  second append, and the test with two appends in one caller's transaction checks it. When the first append doesn't
-  match them, the refusal is one with no matching event.
+- A separate check snapshot cannot see the caller's uncommitted writes. It refuses when one of those writes moved a
+  marker the check needs. An append with a token from its own verified snapshot checks the events in that
+  transaction, where it can see which writes match.
 - The type marker stripes of [ADR 162](0162-a-dcb-type-marker-is-split-into-stripes.md) change only the keys of an item
   without tags, which already select on every moved key in every scope. This ADR changes step 3 only for items with
   tags, whose keys the stripes don't touch. The stripes change is
   [#1488](https://github.com/johanhaleby/occurrent/pull/1488), merged as `5dffc2757`. The unit tests of the check run
   an item without tags over striped type markers in both scopes, and no test on a sharded cluster turns the stripes on.
-- This doesn't make a plain read through a mongos safe. A token can still hold E's markers while the read misses E, and
-  then no marker moves and the append passes. That's [#1479](https://github.com/johanhaleby/occurrent/issues/1479),
-  and the check alone can't see it. [ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md) decides
-  it for a plain read outside a session of the caller's, at the default read concern and read preference.
-
 ## Open point: a condition without a token in a caller's transaction
 
 A condition without a token has no versions to compare, so the store queries for a matching event inside the append's

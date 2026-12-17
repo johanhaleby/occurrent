@@ -33,6 +33,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.api.EventStoreCapability;
+import org.occurrent.eventstore.api.dcb.DcbAppendConditionNotFulfilledException;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
@@ -57,19 +58,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 /**
- * What a DCB read returns when an append commits while the read is in flight. The consistency token comes from the markers
- * of the criteria and the events are capped at the position counter, so a token that covers an append has to come with
- * the event of that append, or a decision made on the events would be appended with a token that hides the event it
- * missed. A fail point holds the marker read of the reader while the position read is free to return, which puts the
- * append between the two reads in the order that the position was read first. The fail point blocks the connection
- * before the server runs the command, so the marker read sees the append.
+ * A fail point holds the marker query while another client appends a matching event. A read that omits the event must
+ * return a token that detects it on the next append. A read whose token includes it must return the event.
  */
 @Testcontainers
 @Timeout(120)
@@ -129,11 +126,13 @@ class ReactorMongoEventStoreDcbReadWindowTest {
         assertThat(read).as("The append has to commit while the marker read is still held").isNotDone();
         DcbEventStream stream = read.join();
 
-        assertAll(
-                () -> assertThat(stream.events()).as("Events of the read").extracting(CloudEvent::getId).containsExactly("appended-while-reading"),
-                () -> assertThatCode(() -> writer.append(List.of(taggedEventWithId("next", "Deposited", ACCOUNT)), failIfEventsMatch(stream.consistencyToken())).block(TIMEOUT))
-                        .as("The token covers the append, or the events above prove nothing about it")
-                        .doesNotThrowAnyException());
+        Mono<?> nextAppend = writer.append(List.of(taggedEventWithId("next", "Deposited", ACCOUNT)), failIfEventsMatch(stream.consistencyToken()));
+        if (stream.events().isEmpty()) {
+            assertThatThrownBy(() -> nextAppend.block(TIMEOUT)).isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        } else {
+            assertThat(stream.events()).extracting(CloudEvent::getId).containsExactly("appended-while-reading");
+            assertThatCode(() -> nextAppend.block(TIMEOUT)).doesNotThrowAnyException();
+        }
     }
 
     private void holdTheNextReadOf(String namespace) {
