@@ -181,10 +181,7 @@ import java.util.stream.Stream;
  *   <li>A {@link PushObserver} on the push feed is told {@link org.occurrent.subscription.RoutingOutcome#DELIVERED}
  *       once the handler has handled an event the subscription reads after its catch-up. When a running subscription is
  *       replaced and the filter matches an event written while the replacement registers, the observer can be told
- *       {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the write or told nothing. The catch-up reads
- *       such an event from the store like every other event in its replay, unless the subscription is cancelled
- *       or the model shut down first, and the observer isn't told when the handler gets it, as for every event
- *       the catch-up hands over.</li>
+ *       {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the write or told nothing.</li>
  *   <li>While the subscription is registered, the store throws an {@link IllegalStateException} from
  *       {@code deleteAll}, {@code deleteEventStream}, {@code deleteEvent}, {@code delete} and {@code updateEvent}
  *       before it changes anything, and the push feed throws one from {@code accept} and {@code acceptOrDefer}. A
