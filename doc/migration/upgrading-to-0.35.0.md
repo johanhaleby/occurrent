@@ -5853,6 +5853,7 @@ What to do:
 2. Cancel the subscription, or shut the model down, before you call one of the five store operations above.
 3. Feed events to such a push feed only through the store. To feed the push feed yourself as well, build the model on a reader that isn't that store.
 4. Make a handler that can throw after it has changed something safe to run twice for the same event.
+5. Keep a `DataFieldReader` given to the store or to the push feed from calling the store or a subscription model. A call from the store's reader can deadlock, and a write to the store from the push feed's reader can make the write it runs inside throw.
 
 `InMemorySubscriptionModel`, and a subscription made directly on a `PushSubscriptionModel`, still handle only the events written while they run. See [#1599](https://github.com/johanhaleby/occurrent/issues/1599).
 

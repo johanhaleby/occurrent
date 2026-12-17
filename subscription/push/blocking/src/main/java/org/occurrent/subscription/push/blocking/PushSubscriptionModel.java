@@ -113,8 +113,8 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     private volatile @Nullable PairableEventStore pairedStore;
     // Wakes the cursor reader of the paired catch-up subscription while one is registered
     private volatile @Nullable Runnable pairedReaderWake;
-    // The paired store's event this thread is routing, cleared while the observer is told. A paired subscription
-    // refuses any other event routed to it
+    // The paired store's event this thread is routing, until the paired subscription or the observer is reached. A
+    // paired subscription refuses any other event routed to it
     private final ThreadLocal<@Nullable CloudEvent> routingPairedCommit = new ThreadLocal<>();
 
     /**
@@ -328,38 +328,20 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
         return true;
     }
 
-    // Marks the event for the paired subscription's decision only, and clears the mark while the observer is told.
-    // Each restores the mark it found, since the paired filter can read a payload field with a DataFieldReader that
-    // writes to the store, and that nested commit is routed here while the outer one still waits for its decision
+    // Marks the event for the paired subscription's decision only, and clears the mark before the observer is told
     private void acceptPairedCommit(CloudEvent cloudEvent) {
-        CloudEvent outer = routingPairedCommit.get();
         routingPairedCommit.set(cloudEvent);
         try {
             if (observing) {
-                routeReportingMatch(cloudEvent, true, this::notifyObserverUnmarked);
+                routeReportingMatch(cloudEvent, true, (event, outcome) -> {
+                    routingPairedCommit.remove();
+                    notifyObserver(event, outcome);
+                });
             } else {
                 route(cloudEvent);
             }
         } finally {
-            markRoutingPairedCommit(outer);
-        }
-    }
-
-    private void notifyObserverUnmarked(CloudEvent cloudEvent, RoutingOutcome outcome) {
-        CloudEvent marked = routingPairedCommit.get();
-        routingPairedCommit.remove();
-        try {
-            notifyObserver(cloudEvent, outcome);
-        } finally {
-            markRoutingPairedCommit(marked);
-        }
-    }
-
-    private void markRoutingPairedCommit(@Nullable CloudEvent cloudEvent) {
-        if (cloudEvent == null) {
             routingPairedCommit.remove();
-        } else {
-            routingPairedCommit.set(cloudEvent);
         }
     }
 
@@ -370,9 +352,11 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     }
 
     // Package-private. Lets the paired catch-up subscription refuse an event that passed refuseIfPaired before its
-    // reader was attached. Reads the mark without clearing it, since acceptPairedCommit sets and restores it
+    // reader was attached. Clears the mark, so it lets each routed commit through once
     void refuseUnlessRoutingPairedCommit(CloudEvent cloudEvent) {
-        if (routingPairedCommit.get() != cloudEvent) {
+        CloudEvent routing = routingPairedCommit.get();
+        routingPairedCommit.remove();
+        if (routing != cloudEvent) {
             throw new IllegalStateException(MANUAL_INGRESS_ON_PAIRED_FEED);
         }
     }

@@ -24,7 +24,6 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentExtensionGetter;
-import org.occurrent.condition.Condition;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.Tag;
@@ -46,9 +45,7 @@ import java.lang.management.ThreadInfo;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -63,7 +60,6 @@ import java.util.function.UnaryOperator;
 
 import static java.lang.Thread.State.BLOCKED;
 import static java.lang.Thread.State.TERMINATED;
-import static java.lang.Thread.State.WAITING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -797,132 +793,13 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
 
         // When
         releaseHandler.countDown();
-        await().atMost(Duration.ofSeconds(10)).until(() -> shutter.getState() == TERMINATED || isWaitingInsideAReaderClose(shutter));
+        await().atMost(Duration.ofSeconds(10)).until(() -> shutter.getState() == TERMINATED || isBlockedOn(shutter, canceller));
         proceed.countDown();
         Throwable deleteRightAfterShutdown = shutdown.get(10, TimeUnit.SECONDS);
         canceller.join(5000);
 
         // Then
         assertThat(deleteRightAfterShutdown).as("a delete right after shutdown returned").isNull();
-    }
-
-    @Test
-    void a_store_write_from_the_paired_filter_while_it_decides_on_a_commit_in_the_registration_gap_leaves_that_commit_accepted() {
-        // Given
-        AtomicReference<InMemoryEventStore> storeRef = new AtomicReference<>();
-        AtomicBoolean firstRead = new AtomicBoolean(true);
-        FeedWithAGapAfterRegistering feed = new FeedWithAGapAfterRegistering((cloudEvent, path) -> {
-            // Once, for the gap commit, so the nested commit is decided on inside the gap commit's decision
-            if (firstRead.compareAndSet(true, false)) {
-                storeRef.get().write("s2", List.of(cloudEvent("nested", "Created")));
-            }
-            return Optional.of("match");
-        }, PushObserver.noop());
-        feed.liveFeedReady();
-        InMemoryEventStore store = new InMemoryEventStore(feed::accept).withDataFieldReader((cloudEvent, path) -> Optional.of("match"));
-        storeRef.set(store);
-        CatchupThenPushSubscriptionModel model = paired(store, feed, null);
-        AtomicReference<Throwable> writeInTheGap = new AtomicReference<>();
-        feed.inTheGap = () -> writeInTheGap.set(catchThrowable(() -> store.write("s1", List.of(cloudEvent("gap", "Created")))));
-        List<String> handled = new CopyOnWriteArrayList<>();
-
-        // When
-        Subscription subscription = model.subscribe("proj", StreamSubscriptionFilter.filter(Filter.data("field", Condition.eq("match"))),
-                StartAt.subscriptionModelDefault(), e -> handled.add(e.getId()));
-
-        // Then
-        assertThat(firstRead.get()).as("whether the paired filter is still to read the gap commit").isFalse();
-        assertThat(writeInTheGap.get()).as("what writing to the store in the gap threw").isNull();
-        assertThat(subscription.waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
-        await().atMost(DELIVERY).untilAsserted(() -> assertThat(handled).as("handled from the store").containsExactly("gap", "nested"));
-        await().during(LONGER_THAN_A_TICK).atMost(LONGER_THAN_A_TICK.plusSeconds(1)).untilAsserted(() ->
-                assertThat(handled).as("handled after the first time").containsExactly("gap", "nested"));
-    }
-
-    @Test
-    void a_cancel_from_the_store_data_field_reader_while_shutdown_closes_the_paired_reader_lets_both_return() throws Exception {
-        // Given
-        PushSubscriptionModel feed = readyFeed();
-        AtomicReference<CatchupThenPushSubscriptionModel> modelRef = new AtomicReference<>();
-        AtomicReference<Thread> shutterRef = new AtomicReference<>();
-        CountDownLatch reading = new CountDownLatch(1);
-        InMemoryEventStore store = new InMemoryEventStore(feed::accept).withDataFieldReader((cloudEvent, path) -> {
-            reading.countDown();
-            Thread counting = Thread.currentThread();
-            // Inside count, holding the store's lock that the shutdown's close needs to release the claim
-            await().atMost(DELIVERY).until(() -> isBlockedInsideAReaderCloseOn(shutterRef.get(), counting));
-            modelRef.get().cancelSubscription("proj");
-            return Optional.of("match");
-        });
-        // Not tracked, so a deadlocked model cannot hang the teardown
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
-        modelRef.set(model);
-        assertThat(feed.isPairedWith(store)).as("the feed is paired with the store").isTrue();
-        store.write("s1", List.of(cloudEvent("e1", "Created")));
-        assertThat(model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
-        }).waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
-        AtomicReference<Throwable> thrownByCount = new AtomicReference<>();
-        Thread counter = new Thread(() -> thrownByCount.set(catchThrowable(() -> store.count(Filter.data("field", Condition.eq("match"))))));
-        counter.setDaemon(true);
-        Thread shutter = new Thread(model::shutdown);
-        shutter.setDaemon(true);
-        shutterRef.set(shutter);
-        counter.start();
-        assertThat(reading.await(5, TimeUnit.SECONDS)).as("the count is reading a data field").isTrue();
-
-        // When
-        shutter.start();
-        shutter.join(DELIVERY.toMillis());
-        counter.join(DELIVERY.toMillis());
-
-        // Then
-        assertThat(shutter.isAlive()).as("whether the shutdown is still running").isFalse();
-        assertThat(counter.isAlive()).as("whether the count is still running").isFalse();
-        assertThat(thrownByCount.get()).as("what the count threw").isNull();
-        assertThatCode(store::deleteAll).as("a delete once both have returned").doesNotThrowAnyException();
-    }
-
-    @Test
-    void a_call_into_the_model_from_the_store_data_field_reader_while_a_cancel_closes_the_paired_reader_lets_both_return() throws Exception {
-        // Given
-        PushSubscriptionModel feed = readyFeed();
-        AtomicReference<CatchupThenPushSubscriptionModel> modelRef = new AtomicReference<>();
-        AtomicReference<Thread> cancellerRef = new AtomicReference<>();
-        CountDownLatch reading = new CountDownLatch(1);
-        InMemoryEventStore store = new InMemoryEventStore(feed::accept).withDataFieldReader((cloudEvent, path) -> {
-            reading.countDown();
-            Thread counting = Thread.currentThread();
-            // Inside count, holding the store's lock that the cancel's close needs to release the claim
-            await().atMost(DELIVERY).until(() -> isBlockedInsideAReaderCloseOn(cancellerRef.get(), counting));
-            modelRef.get().cancelSubscription("other");
-            return Optional.of("match");
-        });
-        // Not tracked, so a deadlocked model cannot hang the teardown
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
-        modelRef.set(model);
-        assertThat(feed.isPairedWith(store)).as("the feed is paired with the store").isTrue();
-        store.write("s1", List.of(cloudEvent("e1", "Created")));
-        assertThat(model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> {
-        }).waitUntilStarted(DELIVERY)).as("the catch-up started").isTrue();
-        AtomicReference<Throwable> thrownByCount = new AtomicReference<>();
-        Thread counter = new Thread(() -> thrownByCount.set(catchThrowable(() -> store.count(Filter.data("field", Condition.eq("match"))))));
-        counter.setDaemon(true);
-        Thread canceller = new Thread(() -> model.cancelSubscription("proj"));
-        canceller.setDaemon(true);
-        cancellerRef.set(canceller);
-        counter.start();
-        assertThat(reading.await(5, TimeUnit.SECONDS)).as("the count is reading a data field").isTrue();
-
-        // When
-        canceller.start();
-        canceller.join(DELIVERY.toMillis());
-        counter.join(DELIVERY.toMillis());
-
-        // Then
-        assertThat(canceller.isAlive()).as("whether the cancel is still running").isFalse();
-        assertThat(counter.isAlive()).as("whether the count is still running").isFalse();
-        assertThat(thrownByCount.get()).as("what the count threw").isNull();
-        assertThatCode(store::deleteAll).as("a delete once both have returned").doesNotThrowAnyException();
     }
 
     @Test
@@ -957,10 +834,6 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
 
         FeedWithAGapAfterRegistering(PushObserver observer) {
             super(DataFieldReader.refusing(), observer);
-        }
-
-        FeedWithAGapAfterRegistering(DataFieldReader dataFieldReader, PushObserver observer) {
-            super(dataFieldReader, observer);
         }
 
         @Override
@@ -1062,24 +935,6 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
     private static boolean isBlockedOn(Thread thread, Thread lockHolder) {
         ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
         return info != null && info.getThreadState() == BLOCKED && info.getLockOwnerId() == lockHolder.threadId();
-    }
-
-    private static boolean isBlockedInsideAReaderCloseOn(Thread thread, Thread lockHolder) {
-        if (thread == null) {
-            return false;
-        }
-        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId(), Integer.MAX_VALUE);
-        return info != null && info.getThreadState() == BLOCKED && info.getLockOwnerId() == lockHolder.threadId() && isInsideAReaderClose(info);
-    }
-
-    private static boolean isWaitingInsideAReaderClose(Thread thread) {
-        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId(), Integer.MAX_VALUE);
-        return info != null && info.getThreadState() == WAITING && isInsideAReaderClose(info);
-    }
-
-    private static boolean isInsideAReaderClose(ThreadInfo info) {
-        String pairedReader = CatchupThenPushSubscriptionModel.class.getName() + "$PairedReader";
-        return Arrays.stream(info.getStackTrace()).anyMatch(frame -> frame.getClassName().equals(pairedReader) && frame.getMethodName().equals("close"));
     }
 
     private CatchupThenPushSubscriptionModel paired(InMemoryEventStore store, PushSubscriptionModel feed, CheckpointStorage marker) {
