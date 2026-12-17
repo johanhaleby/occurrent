@@ -25,7 +25,6 @@ class CatchupLifecycleExamplesTest {
         return LifecycleCall.of(kind, id);
     }
 
-    @Disabled("#1524: the second pause returns ok")
     @Example
     void a_second_pause_during_a_subscribe_started_replay_is_refused() throws Exception {
         Run run = plainRun();
@@ -35,6 +34,9 @@ class CatchupLifecycleExamplesTest {
             assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo(SubscriptionNotRunningException.class.getSimpleName());
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isPaused("a")).as("whether the refused second pause left the original pause in place").isTrue();
         } finally {
             run.history.gate.countDown();
             InterleavingRunner.quiesce(run);
