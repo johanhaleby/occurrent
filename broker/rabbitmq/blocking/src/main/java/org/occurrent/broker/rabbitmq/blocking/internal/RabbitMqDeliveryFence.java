@@ -49,6 +49,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * says nothing about the channel a delivery came on, so a wrapper is not asked, and a delivery that reaches the worker
  * between the close and the listeners can still start there.
  * <p>
+ * Two client threads can close the channel at once, a read failure and a write failure say. One marks the channel
+ * closed and has not yet called its shutdown listeners. The other reaches the final shutdown and starts the recovery,
+ * which gives the {@code AutorecoveringChannel} an open replacement before the recovery-start listener raises the
+ * cutoff. A delivery read in that gap sees an open channel and the old cutoff, so the worker can start it.
+ * <p>
  * This is the last check before an attempt starts. A source runs its inbound mapper and then the handler after it,
  * and a shutdown while either is running does not stop them. RabbitMQ put the message back on the queue when the
  * channel closed, so it delivers it again and the handler can see it twice. That is the at-least-once delivery a
@@ -130,8 +135,9 @@ public final class RabbitMqDeliveryFence {
      * @param shutdownsAtArrival What {@link #shutdownsSoFar()} returned when the client called back with the delivery.
      */
     public boolean isFenced(long deliveryTag, long shutdownsAtArrival) {
-        // The open state before the cutoff. A recovery swaps in an open replacement only after the shutdown raised the
-        // cutoff, so an open answer from a replacement is always followed by a cutoff read that refuses the old tag
+        // The open state before the cutoff. A recovery that follows its own channel's shutdown swaps in an open
+        // replacement only after that shutdown raised the cutoff, so an open answer from a replacement is followed by a
+        // cutoff read that refuses the old tag. Two threads closing the channel at once can break that order, see above
         return stopped
                 || closedForGood
                 || (clientChannel != null && !clientChannel.isOpen())

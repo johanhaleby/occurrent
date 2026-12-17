@@ -180,7 +180,7 @@ public final class RabbitMqDeliveryWorker {
                 public void handleRecovery(Recoverable recoverable) {
                 }
             };
-            // Runs while the delegate is still the dying channel, before a recovery replaces it
+            // Runs with the dying channel as the delegate, unless another thread's recovery already replaced it
             ShutdownListener shutdownListener = cause -> {
                 if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying) {
                     discardUpTo(dying.getActiveDeliveryTagOffset() + dying.getMaxSeenDeliveryTag());

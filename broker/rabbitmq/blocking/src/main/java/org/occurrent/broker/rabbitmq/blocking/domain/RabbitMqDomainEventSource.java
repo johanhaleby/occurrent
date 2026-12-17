@@ -238,6 +238,9 @@ import static java.util.Objects.requireNonNull;
  * for the worker thread when its channel shuts down is not handled at all, and neither is one the client hands this
  * source after that, since RabbitMQ delivers it again on the recovered channel. On a channel that wraps the client's
  * own, one the client hands over after the shutdown is still handled, and RabbitMQ may deliver that message again.
+ * On the client's own channel that also happens when two client threads close it at once, a read failure and a write
+ * failure say, and the one that starts the recovery gets ahead of the other one's shutdown listeners. A delivery read
+ * in that gap can still start.
  * This source decides whether to start a delivery once, before mapping it. A shutdown after that check does
  * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
  * delivers it again too.
