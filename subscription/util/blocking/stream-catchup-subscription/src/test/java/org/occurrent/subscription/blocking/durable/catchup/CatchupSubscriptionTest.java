@@ -26,9 +26,11 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Deterministic unit tests for {@link CatchupSubscription#waitUntilStarted(Duration)}, driving the
@@ -135,6 +137,45 @@ class CatchupSubscriptionTest {
                 .isGreaterThan(Duration.ZERO);
     }
 
+    @Test
+    void a_started_subscription_answers_true_to_a_zero_timeout_even_when_the_clock_ticks_while_waiting_for_the_replay() {
+        Future<Subscription> future = new TicksBeforeHandingOver(new FixedAnswerSubscription("delegated", true));
+
+        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ZERO);
+
+        assertThat(started)
+                .as("a subscription that has started answers true to being asked, however little time the caller gave")
+                .isTrue();
+    }
+
+    @Test
+    void a_started_subscription_answers_true_to_a_timeout_under_a_millisecond_even_when_the_clock_ticks_while_waiting_for_the_replay() {
+        Future<Subscription> future = new TicksBeforeHandingOver(new FixedAnswerSubscription("delegated", true));
+
+        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofNanos(500_000));
+
+        assertThat(started)
+                .as("the replay took less than the caller gave, so the caller's time has not run out and the subscription is asked")
+                .isTrue();
+    }
+
+    @Test
+    void a_delegate_that_started_just_after_a_false_answered_within_the_callers_timeout_answers_true() {
+        // As SpringMongoSubscription can answer false at once after a clock tick, though it starts a moment later
+        Duration timeout = Duration.ofNanos(1_500_000);
+        TicksBeforeHandingOver future = new TicksBeforeHandingOver(new FalseAtOnceThenStarted("delegated"));
+        long startedAt = System.nanoTime();
+
+        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(timeout);
+
+        long replayTook = future.handedOverAt - startedAt;
+        assumeTrue(replayTook < timeout.toNanos() - TimeUnit.MICROSECONDS.toNanos(250),
+                "the replay must leave the caller's timeout room for a second ask, but took " + Duration.ofNanos(replayTook));
+        assertThat(started)
+                .as("the false came back before the caller's time ran out, so the subscription is asked again")
+                .isTrue();
+    }
+
     // Stands for the Subscription a real replay hands over to once it completes, for example the wrapped model's own
     // subscription or a CancelledSubscription. CatchupSubscription.waitUntilStarted must forward this answer rather
     // than assume it.
@@ -164,6 +205,47 @@ class CatchupSubscriptionTest {
         public boolean waitUntilStarted(Duration timeout) {
             received = timeout;
             return true;
+        }
+    }
+
+    // Answers false at once the first time it is asked and has started from then on
+    private static final class FalseAtOnceThenStarted implements Subscription {
+        private final String id;
+        private final AtomicBoolean asked = new AtomicBoolean();
+
+        private FalseAtOnceThenStarted(String id) {
+            this.id = id;
+        }
+
+        @Override
+        public String id() {
+            return id;
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            return asked.getAndSet(true);
+        }
+    }
+
+    // Already completed, but its get spins until the millisecond clock has ticked, then hands out the delegate
+    private static final class TicksBeforeHandingOver extends CompletableFuture<Subscription> {
+        private final Subscription delegate;
+        private volatile long handedOverAt;
+
+        private TicksBeforeHandingOver(Subscription delegate) {
+            this.delegate = delegate;
+            complete(delegate);
+        }
+
+        @Override
+        public Subscription get(long timeout, TimeUnit unit) {
+            long enteredAt = System.currentTimeMillis();
+            while (System.currentTimeMillis() <= enteredAt) {
+                Thread.onSpinWait();
+            }
+            handedOverAt = System.nanoTime();
+            return delegate;
         }
     }
 }

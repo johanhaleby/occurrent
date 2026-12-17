@@ -18,14 +18,13 @@
 package org.occurrent.subscription.blocking.durable.catchup;
 
 import org.jspecify.annotations.NullMarked;
-import org.occurrent.subscription.DurationToTimeoutConverter;
-import org.occurrent.subscription.DurationToTimeoutConverter.Timeout;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -35,13 +34,29 @@ import java.util.concurrent.TimeoutException;
 @NullMarked
 record CatchupSubscription(String id, Future<Subscription> delegatedSubscription) implements Subscription {
 
+    // The longest wait a subscription is asked for at a time, so a wait it cuts short loses at most a millisecond and
+    // a clock tick
+    static final long LONGEST_ASK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+    // The shortest wait whose early false means the subscription won't start. A subscription that runs out of time
+    // answers less than 2 ms early, because DurationToTimeoutConverter drops what is under a whole millisecond and
+    // SpringMongoSubscription's System.currentTimeMillis can tick between its two reads. From 4 ms on, that is under
+    // half the wait
+    static final long SHORTEST_WAIT_TRUSTED_NANOS = TimeUnit.MILLISECONDS.toNanos(4);
+    // Longer than any wait that ends, so a wait at least this long never ends on its own
+    private static final long FOREVER_NANOS = Long.MAX_VALUE / 2;
+
+    // What a subscription answered when asked whether it started by a deadline
+    enum StartAnswer {
+        STARTED, WONT_START, NOT_STARTED_BY_DEADLINE
+    }
+
     @Override
     public boolean waitUntilStarted(Duration timeout) {
-        final long timeStarted = System.currentTimeMillis();
-        Timeout safeTimeout = DurationToTimeoutConverter.convertDurationToTimeout(timeout);
+        final long timeStarted = System.nanoTime();
+        final long timeoutNanos = nanosOf(timeout);
         final Subscription subscription;
         try {
-            subscription = delegatedSubscription.get(safeTimeout.timeout(), safeTimeout.timeUnit());
+            subscription = delegatedSubscription.get(timeoutNanos, TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             return false;
         } catch (CancellationException e) {
@@ -62,10 +77,43 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
             }
             throw new IllegalStateException("The catch-up for subscription '" + id + "' failed", cause);
         }
-        // The delegate gets whatever is left of the caller's budget. When the replay used all of it the subscription
-        // did not start within the timeout, and handing a negative duration on would rely on the delegate tolerating
-        // one, which nothing promises.
-        Duration remaining = timeout.minusMillis(System.currentTimeMillis() - timeStarted);
-        return !remaining.isNegative() && subscription.waitUntilStarted(remaining);
+        if (timeoutNanos < FOREVER_NANOS) {
+            return askUntil(subscription, timeStarted + timeoutNanos) == StartAnswer.STARTED;
+        }
+        StartAnswer answer;
+        do {
+            answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS);
+        } while (answer == StartAnswer.NOT_STARTED_BY_DEADLINE);
+        return answer == StartAnswer.STARTED;
+    }
+
+    // Asks the subscription at least once, so one that started answers true to a deadline that has passed, and again
+    // until the deadline unless it answers false early enough to show it won't start
+    static StartAnswer askUntil(Subscription subscription, long deadline) {
+        while (true) {
+            long asked = System.nanoTime();
+            long left = Math.max(0, Math.min(LONGEST_ASK_NANOS, deadline - asked));
+            if (subscription.waitUntilStarted(Duration.ofNanos(left))) {
+                return StartAnswer.STARTED;
+            }
+            long answered = System.nanoTime();
+            if (left >= SHORTEST_WAIT_TRUSTED_NANOS && answered - asked < left / 2) {
+                return StartAnswer.WONT_START;
+            }
+            if (answered - deadline >= 0) {
+                return StartAnswer.NOT_STARTED_BY_DEADLINE;
+            }
+        }
+    }
+
+    private static long nanosOf(Duration timeout) {
+        if (timeout.isNegative()) {
+            return 0;
+        }
+        try {
+            return timeout.toNanos();
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
     }
 }

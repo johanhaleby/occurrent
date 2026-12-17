@@ -19,6 +19,8 @@ package org.occurrent.subscription.blocking.durable.catchup;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel.LiveHandle;
 
@@ -28,8 +30,10 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * A {@link LiveHandle} that follows takeovers asks the subscription it follows in short slices, and answers false
@@ -38,25 +42,44 @@ import static org.assertj.core.api.Assertions.assertThat;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class LiveHandleTest {
 
-    private static final long ONE_MILLI_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
-    private static final long BEFORE_END_OF_TIMEOUT_NANOS = TimeUnit.MICROSECONDS.toNanos(500);
+    private static final Duration ONE_MILLI = Duration.ofMillis(1);
+    private static final Duration SHORTEST_WAIT_TRUSTED = Duration.ofMillis(4);
+    private static final long LEFT_WHEN_HANDED_OVER_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
 
     @Test
-    void waiting_answers_true_when_the_delegate_started_just_after_a_wait_too_short_for_it_to_count() {
-        StartsWithinOneMillisecond delegate = new StartsWithinOneMillisecond();
+    void waiting_answers_true_when_the_delegate_started_just_after_a_false_to_a_wait_of_a_few_milliseconds() {
+        Timeline timeline = new Timeline();
+        FalseAtOnceThenStarted delegate = new FalseAtOnceThenStarted(timeline);
         LiveHandle handle = new LiveHandle("id", true);
-        setLive(handle, new ReachesDelegateWithLessThanOneMillisecondLeft(delegate));
+        setLive(handle, new HandsOverWithTwoMillisecondsLeft(delegate, timeline));
 
         boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
+        timeline.event();
 
-        assertThat(delegate.timeouts)
-                .as("the handle must have reached the delegate with a wait that rounds down to nothing, or this proves nothing")
+        assertThat(delegate.requests)
+                .as("the handle must have asked the delegate, or this proves nothing")
                 .isNotEmpty();
-        assertThat(delegate.timeouts.get(0))
-                .isGreaterThan(Duration.ZERO)
-                .isLessThan(Duration.ofMillis(1));
+        Duration firstRequest = delegate.requests.get(0);
+        assumeTrue(firstRequest.compareTo(ONE_MILLI) >= 0 && firstRequest.compareTo(SHORTEST_WAIT_TRUSTED) < 0,
+                "the first request must be a wait of at least 1 ms and under 4 ms, but was " + firstRequest);
+        Duration firstAnswerTook = timeline.upperBoundOfFirstAnswer();
+        assumeTrue(firstAnswerTook.compareTo(firstRequest.dividedBy(2)) < 0,
+                "the false must have come back in under half of " + firstRequest + ", but took up to " + firstAnswerTook);
         assertThat(started)
-                .as("a delegate that answers false at once to a wait it rounded to zero has not given up on starting")
+                .as("a delegate that answers false at once to a wait of a few milliseconds has not given up on starting")
+                .isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_started_subscription_answers_true_to_a_zero_timeout_even_when_the_clock_ticks_while_the_handle_waits(boolean takeoversFollow) {
+        LiveHandle handle = new LiveHandle("id", takeoversFollow);
+        setLive(handle, new TicksBeforeHandingOver(new AlwaysStarted()));
+
+        boolean started = handle.waitUntilStarted(Duration.ZERO);
+
+        assertThat(started)
+                .as("a subscription that has started answers true to being asked, however little time the caller gave")
                 .isTrue();
     }
 
@@ -84,9 +107,33 @@ class LiveHandleTest {
         }
     }
 
-    // Answers false for a timeout under 1 ms, as DurationToTimeoutConverter turns it into a 0 ms wait, and true from 1 ms
-    private static final class StartsWithinOneMillisecond implements Subscription {
-        private final List<Duration> timeouts = new CopyOnWriteArrayList<>();
+    // Bounds how long the handle's first call to the delegate took. The handle measures that call from just before it
+    // to just after it, which lies between the first handover and the next event
+    private static final class Timeline {
+        private final AtomicReference<Long> firstHandedOverAt = new AtomicReference<>();
+        private final AtomicReference<Long> nextEventAt = new AtomicReference<>();
+
+        private void firstHandedOver() {
+            firstHandedOverAt.set(System.nanoTime());
+        }
+
+        private void event() {
+            nextEventAt.compareAndSet(null, System.nanoTime());
+        }
+
+        private Duration upperBoundOfFirstAnswer() {
+            return Duration.ofNanos(nextEventAt.get() - firstHandedOverAt.get());
+        }
+    }
+
+    // Answers false at once the first time it is asked, as SpringMongoSubscription can after a clock tick, and has started from then on
+    private static final class FalseAtOnceThenStarted implements Subscription {
+        private final List<Duration> requests = new CopyOnWriteArrayList<>();
+        private final Timeline timeline;
+
+        private FalseAtOnceThenStarted(Timeline timeline) {
+            this.timeline = timeline;
+        }
 
         @Override
         public String id() {
@@ -95,30 +142,69 @@ class LiveHandleTest {
 
         @Override
         public boolean waitUntilStarted(Duration timeout) {
-            timeouts.add(timeout);
-            return timeout.toNanos() >= ONE_MILLI_NANOS;
+            boolean firstAsk = requests.isEmpty();
+            requests.add(timeout);
+            if (!firstAsk) {
+                timeline.event();
+            }
+            return !firstAsk;
         }
     }
 
-    // Already completed, but its first get spins until 500 microseconds of the timeout are left, then hands out the delegate
-    private static final class ReachesDelegateWithLessThanOneMillisecondLeft extends CompletableFuture<Subscription> {
+    private static final class AlwaysStarted implements Subscription {
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            return true;
+        }
+    }
+
+    // Already completed, but its first get spins until 2 ms of the timeout are left, then hands out the delegate
+    private static final class HandsOverWithTwoMillisecondsLeft extends CompletableFuture<Subscription> {
         private final Subscription delegate;
+        private final Timeline timeline;
         private boolean firstGet = true;
 
-        private ReachesDelegateWithLessThanOneMillisecondLeft(Subscription delegate) {
+        private HandsOverWithTwoMillisecondsLeft(Subscription delegate, Timeline timeline) {
+            this.delegate = delegate;
+            this.timeline = timeline;
+            complete(delegate);
+        }
+
+        @Override
+        public Subscription get(long timeout, TimeUnit unit) {
+            if (!firstGet) {
+                timeline.event();
+                return delegate;
+            }
+            firstGet = false;
+            long spinUntil = System.nanoTime() + unit.toNanos(timeout) - LEFT_WHEN_HANDED_OVER_NANOS;
+            while (System.nanoTime() < spinUntil) {
+                Thread.onSpinWait();
+            }
+            timeline.firstHandedOver();
+            return delegate;
+        }
+    }
+
+    // Already completed, but its get spins until the millisecond clock has ticked, then hands out the delegate
+    private static final class TicksBeforeHandingOver extends CompletableFuture<Subscription> {
+        private final Subscription delegate;
+
+        private TicksBeforeHandingOver(Subscription delegate) {
             this.delegate = delegate;
             complete(delegate);
         }
 
         @Override
         public Subscription get(long timeout, TimeUnit unit) {
-            if (firstGet) {
-                firstGet = false;
-                long enteredAt = System.nanoTime();
-                long spinUntil = enteredAt + unit.toNanos(timeout) - BEFORE_END_OF_TIMEOUT_NANOS;
-                while (System.nanoTime() < spinUntil) {
-                    Thread.onSpinWait();
-                }
+            long enteredAt = System.currentTimeMillis();
+            while (System.currentTimeMillis() <= enteredAt) {
+                Thread.onSpinWait();
             }
             return delegate;
         }

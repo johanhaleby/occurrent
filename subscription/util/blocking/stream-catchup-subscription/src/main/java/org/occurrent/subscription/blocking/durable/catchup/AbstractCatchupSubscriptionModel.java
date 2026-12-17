@@ -3712,9 +3712,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private static final Duration FOLLOW_SLICE = Duration.ofMillis(EARLIER_ATTEMPT_POLL_MILLIS);
         // Longer than any wait that ends, so a wait at least this long never ends on its own
         private static final Duration FOREVER = Duration.ofNanos(Long.MAX_VALUE / 2);
-        // The shortest wait whose early false ends this handle's wait. A delegate can round a shorter one down to no
-        // wait at all and answer false at once, though it starts a moment later
-        private static final long SHORTEST_WAIT_TRUSTED_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
         private final String id;
         // False when the live delegate can't have a takeover follow, so a wait gives it the caller's whole timeout
         private final boolean takeoversFollow;
@@ -3765,14 +3762,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 long slice = forever ? FOLLOW_SLICE.toNanos() : Math.max(0, Math.min(FOLLOW_SLICE.toNanos(), deadline - sliceStarted));
                 try {
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
-                    long left = Math.max(0, slice - (System.nanoTime() - sliceStarted));
-                    long waitStarted = System.nanoTime();
-                    if (subscription.waitUntilStarted(Duration.ofNanos(left))) {
+                    CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice);
+                    if (answer == CatchupSubscription.StartAnswer.STARTED) {
                         return true;
                     }
-                    // One that answers false long before the time it was given has passed, such as the handle of a
-                    // cancelled replay, won't start, unless a takeover follows it
-                    if (following == live && left >= SHORTEST_WAIT_TRUSTED_NANOS && System.nanoTime() - waitStarted < left / 2) {
+                    // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
+                    // follows it
+                    if (answer == CatchupSubscription.StartAnswer.WONT_START && following == live) {
                         return false;
                     }
                 } catch (TimeoutException e) {

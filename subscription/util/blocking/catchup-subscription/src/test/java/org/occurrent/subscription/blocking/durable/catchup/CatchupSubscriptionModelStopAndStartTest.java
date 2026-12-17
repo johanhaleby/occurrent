@@ -919,6 +919,7 @@ class CatchupSubscriptionModelStopAndStartTest {
         private final String id;
         private final Consumer<CloudEvent> action;
         private final List<CloudEvent> held = new ArrayList<>();
+        private final CountDownLatch goneLive = new CountDownLatch(1);
         private volatile boolean started = false;
 
         private FakeSubscription(String id, Consumer<CloudEvent> action) {
@@ -939,6 +940,7 @@ class CatchupSubscriptionModelStopAndStartTest {
                 started = true;
                 held.forEach(action);
                 held.clear();
+                goneLive.countDown();
             }
         }
 
@@ -949,10 +951,19 @@ class CatchupSubscriptionModelStopAndStartTest {
 
         @Override
         public boolean waitUntilStarted(Duration timeout) {
-            try {
-                await().atMost(timeout).until(() -> started);
+            if (started) {
                 return true;
-            } catch (org.awaitility.core.ConditionTimeoutException e) {
+            }
+            long nanos;
+            try {
+                nanos = timeout.toNanos();
+            } catch (ArithmeticException e) {
+                nanos = Long.MAX_VALUE;
+            }
+            try {
+                return goneLive.await(nanos, TimeUnit.NANOSECONDS) && started;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return false;
             }
         }
