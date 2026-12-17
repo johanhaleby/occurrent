@@ -56,12 +56,16 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-surefire-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
       - name: Build and install (skip tests)
         run: mvn $MVN -T1C -DskipTests install
+      # Resolves Surefire's JUnit platform provider, which -DskipTests skips until test time, so it is
+      # saved in the cache below and the shards stop fetching it from Maven Central.
+      - name: Resolve the Surefire JUnit platform provider
+        run: mvn $MVN -f common/filter/pom.xml test -Dtest=EventTypeExpansionTest
       # Hand this commit's freshly built SNAPSHOTs to the test shards as an immutable per-run
       # artifact, so fresh jars never linger in the long-lived dependency cache.
       - name: Upload project artifacts
@@ -107,7 +111,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java21-surefire-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-m2deps-java21-
             ${{ runner.os }}-m2deps-
@@ -204,10 +208,13 @@ jobs:
   # travels with it.
   #
   # Use -f <subtree>/pom.xml, NOT -pl: -pl on an aggregator does not descend into its children and
-  # would run zero tests. We do NOT pass -o: the build job's `install -DskipTests` does not resolve
-  # Surefire's JUnit-platform provider (that happens lazily at test execution), so a fully offline
-  # shard could fail to resolve it on a cold runner. The restored dependency cache + downloaded
-  # project artifacts still supply the bulk; only genuinely missing artifacts fall back to network.
+  # would run zero tests. We do NOT pass -o: the restored dependency cache and the downloaded
+  # project artifacts supply nearly everything, but a shard can still need an artifact the build
+  # job never touched, and that falls back to the network. The build job's `install -DskipTests`
+  # does not resolve Surefire's JUnit platform provider, because that happens lazily at test time.
+  # It runs one small test (see "Resolve the Surefire JUnit platform provider") so the provider is
+  # in the cache before it is saved. The cache key contains "surefire" so a cache saved before that
+  # step existed is not an exact hit and gets saved again with the provider in it.
   test:
     name: test (${{ matrix.shard.name }}, java-${{ matrix.java }})
     # mirror-images is continue-on-error, so waiting on it costs nothing when it fails. It only means
@@ -300,7 +307,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-surefire-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
