@@ -94,14 +94,15 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
     }
 
     // Waits for the replay a slice at a time, since a cancel can return while the replay is still in the action, and
-    // throws TimeoutException by the deadline, when it has one, or once wontStart is true
+    // throws TimeoutException by the deadline, when it has one, or once wontStart is true. A replay that returned just
+    // after the slice ran out is still read, since the subscription it returned can have started before a shutdown
     private Subscription replayed(long deadline, boolean hasDeadline) throws InterruptedException, ExecutionException, TimeoutException {
         while (true) {
             long left = hasDeadline ? Math.max(0, deadline - System.nanoTime()) : LONGEST_ASK_NANOS;
             try {
                 return delegatedSubscription.get(Math.min(LONGEST_ASK_NANOS, left), TimeUnit.NANOSECONDS);
             } catch (TimeoutException e) {
-                if (wontStart.getAsBoolean() || hasDeadline && deadline - System.nanoTime() <= 0) {
+                if ((wontStart.getAsBoolean() || hasDeadline && deadline - System.nanoTime() <= 0) && !delegatedSubscription.isDone()) {
                     throw e;
                 }
             }

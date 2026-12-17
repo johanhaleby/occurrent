@@ -24,8 +24,10 @@ import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
@@ -239,6 +241,18 @@ class CatchupSubscriptionTest {
     }
 
     @Test
+    void a_replay_that_returns_a_started_subscription_just_as_a_slice_runs_out_answers_true_though_the_handle_wont_start() {
+        // Given
+        Future<Subscription> future = new CompletesJustBeforeFirstSliceRunsOut(new FixedAnswerSubscription("delegated", true));
+
+        // When
+        boolean started = new CatchupSubscription("sub", future, () -> true).waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(started).as("whether a subscription that started answers started although a shutdown made the handle wont-start").isTrue();
+    }
+
+    @Test
     void a_cancelled_subscription_asked_with_under_the_shortest_trusted_wait_left_answers_wont_start_rather_than_spinning_to_the_deadline() {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2);
 
@@ -321,6 +335,25 @@ class CatchupSubscriptionTest {
         @Override
         public boolean waitUntilStarted(Duration timeout) {
             return asked.getAndSet(true);
+        }
+    }
+
+    // Its first timed get completes with the delegate and then times out, as a replay returning just as the slice ran out
+    private static final class CompletesJustBeforeFirstSliceRunsOut extends CompletableFuture<Subscription> {
+        private final Subscription delegate;
+        private final AtomicBoolean timedOut = new AtomicBoolean();
+
+        private CompletesJustBeforeFirstSliceRunsOut(Subscription delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Subscription get(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+            if (!timedOut.getAndSet(true)) {
+                complete(delegate);
+                throw new TimeoutException();
+            }
+            return super.get(timeout, unit);
         }
     }
 

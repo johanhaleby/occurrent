@@ -3810,7 +3810,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     }
                 } catch (TimeoutException e) {
                     // Asked again in the next slice, unless a cancel returned while the replay is still in the action
-                    if (wontStart.getAsBoolean()) {
+                    if (wontStart.getAsBoolean() && !following.isDone()) {
                         return false;
                     }
                 } catch (CancellationException e) {

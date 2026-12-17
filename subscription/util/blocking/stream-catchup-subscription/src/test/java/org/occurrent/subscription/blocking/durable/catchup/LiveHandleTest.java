@@ -29,7 +29,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -168,6 +170,19 @@ class LiveHandleTest {
         assertThat(started).as("whether a slow subscription that can still start answers started once it arrives").isTrue();
     }
 
+    @Test
+    void a_live_subscription_that_arrives_started_just_as_a_slice_runs_out_answers_true_though_the_handle_wont_start() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> true);
+        setLive(handle, new CompletesJustBeforeFirstSliceRunsOut(new AlwaysStarted()));
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(started).as("whether a subscription that started answers started although a shutdown made the handle wont-start").isTrue();
+    }
+
     // Stands for wontStart of a subscription a cancel forgets after delay
     private static BooleanSupplier turnsTrueAfter(Duration delay) {
         AtomicBoolean wontStart = new AtomicBoolean();
@@ -256,6 +271,25 @@ class LiveHandleTest {
         @Override
         public boolean waitUntilStarted(Duration timeout) {
             return true;
+        }
+    }
+
+    // Its first timed get completes with the delegate and then times out, as a subscription arriving just as the slice ran out
+    private static final class CompletesJustBeforeFirstSliceRunsOut extends CompletableFuture<Subscription> {
+        private final Subscription delegate;
+        private final AtomicBoolean timedOut = new AtomicBoolean();
+
+        private CompletesJustBeforeFirstSliceRunsOut(Subscription delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Subscription get(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+            if (!timedOut.getAndSet(true)) {
+                complete(delegate);
+                throw new TimeoutException();
+            }
+            return super.get(timeout, unit);
         }
     }
 
