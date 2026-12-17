@@ -146,7 +146,6 @@ class CatchupLifecycleExamplesTest {
         assertThat(unexplained).isZero();
     }
 
-    @Disabled("#1520: a start(true) that throws after the live model started leaves the parked replay parked, where a start(true) that returns runs it again")
     @Example
     void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
         Run run = plainRun();
