@@ -1,0 +1,10 @@
+# Files outside every module that no test reads, so a change to only these selects no shard.
+# select-ci-shards.sh runs git grep over every src/test tree for each entry and selects every shard
+# when one is mentioned, so this list cannot go stale unnoticed. Add a file only after checking that.
+# AGENTS.md and everything under doc/ are not listed on purpose, tests read them.
+changelog.md
+README.md
+CLAUDE.md
+colima.md
+ideas.md
+nordvpn.md

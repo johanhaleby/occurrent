@@ -4,8 +4,10 @@
 #   EVENT_NAME  the GitHub event (push, workflow_dispatch)
 #   REF         the pushed ref, for example refs/heads/main
 #   BASE_REF    what a branch is compared against, default origin/main
+#   BEFORE      the branch tip before this push, when the event has one
 #   MVN         extra Maven arguments, default "-B -ntp"
 #   SHARDS_FILE the shard map, default .github/shards.json
+#   UNREAD_FILE the files no test reads, default .github/unread-by-tests.txt
 #
 # Prints shards=<json array> and has_shards=<true|false> to $GITHUB_OUTPUT (stdout when unset).
 # Every doubt resolves to all shards. A skipped shard is a test that did not run, and a shard run
@@ -51,12 +53,39 @@ add_module() {
   changed_modules+=("$1")
 }
 
-while IFS= read -r file; do
-  [[ -z "$file" ]] && continue
-  # Markdown outside doc/ is read by no test, so a changelog edit does not widen the selection. Tests
-  # do read files under doc/, such as doc/migration/upgrading-to-0.35.0.md. Those sit outside every
-  # module and select every shard.
-  [[ "$file" == *.md && "$file" != doc/* ]] && continue
+# A path is skipped only when it is known that no test reads it. The files listed here are that
+# knowledge, and each entry is checked against the test sources on every run, so a test that starts
+# reading one of them selects every shard. Markdown anywhere else maps to its module, or selects every
+# shard when it sits outside one (AGENTS.md and doc/ are read by tests).
+unread_file="${UNREAD_FILE:-.github/unread-by-tests.txt}"
+unread=()
+while IFS= read -r entry; do
+  [[ -z "$entry" || "$entry" == '#'* ]] && continue
+  rc=0
+  git grep -qF -e "$entry" -- ':(glob)**/src/test/**' || rc=$?
+  [[ $rc -eq 0 ]] && all_shards "a test source mentions $entry, listed in $unread_file as read by no test."
+  [[ $rc -ne 1 ]] && all_shards "git grep failed while checking $entry from $unread_file."
+  unread+=("$entry")
+done <"$unread_file" || all_shards "$unread_file could not be read."
+
+# The paths go to a file with NUL separators and each git call is checked, so a failing git diff
+# cannot pass as an empty change and a path with a newline in it stays one path. The push's own
+# changes count too: a push that reverts part of an earlier one changes a path the merge base diff
+# no longer shows. A new branch has no previous tip, and a previous tip that is missing here, as after
+# a force push, selects every shard.
+changed_files="$(mktemp)"
+git diff --name-only -z --no-renames "$base" HEAD >"$changed_files" || all_shards "git diff against $base failed."
+before="${BEFORE:-}"
+if [[ -n "$before" && "$before" != "0000000000000000000000000000000000000000" ]]; then
+  git cat-file -e "$before^{commit}" 2>/dev/null || all_shards "the previous tip $before of this branch is not in the history."
+  git diff --name-only -z --no-renames "$before" HEAD >>"$changed_files" || all_shards "git diff against $before failed."
+fi
+[[ -s "$changed_files" ]] || all_shards "git diff against $base listed no file, which a push that started CI cannot be."
+
+while IFS= read -r -d '' file; do
+  skip=""
+  for entry in ${unread[@]+"${unread[@]}"}; do [[ "$file" == "$entry" ]] && skip=1; done
+  [[ -n "$skip" ]] && continue
   [[ "$file" == .github/* ]] && all_shards "$file is under .github/."
   [[ "$(basename "$file")" == "pom.xml" ]] && all_shards "$file is a pom.xml."
   dir="$(dirname "$file")"
@@ -64,10 +93,10 @@ while IFS= read -r file; do
   [[ "$dir" == "." ]] && all_shards "$file is outside every module."
   grep -q '<packaging>pom</packaging>' "$dir/pom.xml" && all_shards "$file sits in the aggregator $dir, not in a module with code."
   add_module "$dir"
-done < <(git diff --name-only --no-renames "$base" HEAD)
+done <"$changed_files"
 
 if [[ ${#changed_modules[@]} -eq 0 ]]; then
-  summary "No module changed since $base, so no shard runs."
+  summary "Only files that no test reads changed since $base, so no shard runs."
   emit '[]'
   exit 0
 fi
@@ -132,7 +161,9 @@ if [[ ${#in_reactor[@]} -gt 0 ]]; then
   done <<<"$dir_map"
 fi
 for dir in ${outside_reactor[@]+"${outside_reactor[@]}"}; do
-  shard_names+="$(shards_of "$dir")"$'\n'
+  found="$(shards_of "$dir")"
+  [[ -z "$found" ]] && all_shards "$dir is outside the reactor and no shard claims it."
+  shard_names+="$found"$'\n'
 done
 
 names_json="$(printf '%s' "$shard_names" | jq -R . | jq -sc 'map(select(. != ""))')"

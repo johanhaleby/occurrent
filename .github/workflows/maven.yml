@@ -1,9 +1,10 @@
 name: Java CI with Maven
 
 on:
+  # No path filter, because one filter would apply to main too, and a push to main has to run the
+  # full matrix whatever it changed. The plan job below decides what a branch push needs, and
+  # skips the build and test jobs when every changed file is one that no test reads.
   push:
-    paths-ignore:
-      - '**/*.md'
   # So the image mirror can be refreshed by hand instead of waiting for a push to notice a gap.
   workflow_dispatch:
 
@@ -31,8 +32,11 @@ jobs:
   # Decides which test shards this push needs. A push to main and a manual run take every shard. A push
   # to any other branch takes the shards that hold a changed module or a module that depends on one,
   # asked of Maven's own reactor, and every shard when the change touches a pom.xml, anything under
-  # .github/ or a file outside a module, or when the merge base with origin/main cannot be computed.
-  # See .github/scripts/select-ci-shards.sh. A branch that selects no shard still runs the build job.
+  # .github/, a file outside a module or a module no shard claims, or when the merge base with
+  # origin/main or the list of changed files cannot be computed. Only the files in
+  # .github/unread-by-tests.txt are skipped, and a push that changes only those runs no build or
+  # test job. The previous tip of the branch is passed in as well, so a push that reverts part of
+  # an earlier one is judged by what it changed too. See .github/scripts/select-ci-shards.sh.
   plan:
     name: select test shards
     runs-on: ubuntu-latest
@@ -55,6 +59,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
         run: bash .github/scripts/select-ci-shards.sh
 
   # Stage 1: compile and install every module artifact into the local repo, skipping tests.
@@ -65,6 +70,8 @@ jobs:
   # single-job build (measured: tests dominate), so this stage is cheap.
   build:
     name: build (java-${{ matrix.java }})
+    needs: plan
+    if: needs.plan.outputs.has_shards == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
