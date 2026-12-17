@@ -3755,11 +3755,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final BooleanSupplier wontStart;
         // Completed with the subscription the live delegate got, or with what ended the takeover's replay
         private volatile CompletableFuture<Subscription> live = new CompletableFuture<>();
-        // Set once a wait has seen the subscription start, so a takeover that follows and ends without starting doesn't
-        // turn that start into false
-        private volatile boolean startSeen;
-        // When a wait first saw the subscription start, by System.nanoTime, written before startSeen
-        private volatile long startSeenAt;
+        // The earliest System.nanoTime at which a wait saw the subscription start, and null until one has, so a
+        // takeover that follows and ends without starting doesn't turn that start into false
+        private final AtomicReference<@Nullable Long> startSeenAt = new AtomicReference<>();
 
         LiveHandle(String id, boolean takeoversFollow, BooleanSupplier wontStart) {
             this.id = id;
@@ -3795,7 +3793,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         @Override
         public boolean waitUntilStarted(Duration timeout) {
-            if (startSeen) {
+            if (startSeenAt.get() != null) {
                 return true;
             }
             if (!takeoversFollow) {
@@ -3805,7 +3803,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             long deadline = forever ? 0 : System.nanoTime() + timeout.toNanos();
             // Read again, since another wait can have seen the start before a takeover that follows it ended, and
             // taken only when that wait saw it by this wait's deadline
-            return followUntilStarted(forever, deadline) || startSeen && (forever || startSeenAt - deadline <= 0);
+            if (followUntilStarted(forever, deadline)) {
+                return true;
+            }
+            Long seenAt = startSeenAt.get();
+            return seenAt != null && (forever || seenAt - deadline <= 0);
+        }
+
+        private static Long earlier(@Nullable Long seen, Long now) {
+            return seen == null || now - seen < 0 ? now : seen;
         }
 
         private boolean followUntilStarted(boolean forever, long deadline) {
@@ -3817,10 +3823,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
                     CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
                     if (answer == CatchupSubscription.StartAnswer.STARTED) {
-                        if (!startSeen) {
-                            startSeenAt = System.nanoTime();
-                            startSeen = true;
-                        }
+                        // Kept at the earliest, since two waits that see the start together can record it in either
+                        // order
+                        startSeenAt.accumulateAndGet(System.nanoTime(), LiveHandle::earlier);
                         return true;
                     }
                     // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
