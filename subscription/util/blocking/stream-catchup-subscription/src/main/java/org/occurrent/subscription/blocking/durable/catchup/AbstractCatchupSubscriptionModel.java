@@ -6129,7 +6129,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // The handle of the subscription a call that hasn't run yet completes made with. It judges whether that
     // subscription won't start once the call has made it, and not by the record there now, which a cancel run before
-    // the call forgets. Until then the call can still make it
+    // the call forgets. Until then it won't start only once the model shuts down
     private CatchupSubscription handleOfACallToCome(String subscriptionId, CompletableFuture<Subscription> made) {
         // Run by the thread that completes made, so a record it reads is the one there when the call returned
         CompletableFuture<BooleanSupplier> judged = made.thenApply(subscription -> switch (subscription) {
@@ -6137,7 +6137,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             case LiveHandle live -> live.wontStart;
             default -> forgotten(subscriptionId, null);
         });
-        return new CatchupSubscription(subscriptionId, made, () -> judged.isDone() && !judged.isCompletedExceptionally() && judged.join().getAsBoolean());
+        return new CatchupSubscription(subscriptionId, made, () -> judged.isDone() ? !judged.isCompletedExceptionally() && judged.join().getAsBoolean() : shuttingDown);
     }
 
     // Runs body on the lifecycle thread once the action has returned, after the calls handed over before it, under the
