@@ -3712,13 +3712,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private static final Duration FOLLOW_SLICE = Duration.ofMillis(EARLIER_ATTEMPT_POLL_MILLIS);
         // Longer than any wait that ends, so a wait at least this long never ends on its own
         private static final Duration FOREVER = Duration.ofNanos(Long.MAX_VALUE / 2);
+        // The shortest wait whose early false ends this handle's wait. A delegate can round a shorter one down to no
+        // wait at all and answer false at once, though it starts a moment later
+        private static final long SHORTEST_WAIT_TRUSTED_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
         private final String id;
         // False when the live delegate can't have a takeover follow, so a wait gives it the caller's whole timeout
         private final boolean takeoversFollow;
         // Completed with the subscription the live delegate got, or with what ended the takeover's replay
         private volatile CompletableFuture<Subscription> live = new CompletableFuture<>();
 
-        private LiveHandle(String id, boolean takeoversFollow) {
+        LiveHandle(String id, boolean takeoversFollow) {
             this.id = id;
             this.takeoversFollow = takeoversFollow;
         }
@@ -3769,7 +3772,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     }
                     // One that answers false long before the time it was given has passed, such as the handle of a
                     // cancelled replay, won't start, unless a takeover follows it
-                    if (following == live && left > 0 && System.nanoTime() - waitStarted < left / 2) {
+                    if (following == live && left >= SHORTEST_WAIT_TRUSTED_NANOS && System.nanoTime() - waitStarted < left / 2) {
                         return false;
                     }
                 } catch (TimeoutException e) {
