@@ -16,7 +16,10 @@
 
 package org.occurrent.application.service.mongodb.nativedriver;
 
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
 import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import org.jspecify.annotations.NullMarked;
@@ -46,21 +49,31 @@ import java.util.function.Supplier;
 @NullMarked
 public class NativeMongoTransactionExecutor implements TransactionExecutor {
 
+    private static final TransactionOptions DEFAULT_TRANSACTION_OPTIONS = TransactionOptions.builder()
+            .readPreference(ReadPreference.primary())
+            .readConcern(ReadConcern.SNAPSHOT)
+            .writeConcern(WriteConcern.MAJORITY)
+            .build();
+
     private final MongoClient mongoClient;
     private final TransactionOptions transactionOptions;
 
     /**
-     * Create an executor using default {@link TransactionOptions}.
+     * Create an executor that uses {@code ReadPreference.primary()}, {@code ReadConcern.SNAPSHOT}
+     * and {@code WriteConcern.MAJORITY}.
      *
      * @param mongoClient The {@link MongoClient} used to open sessions. The same client must back the
      *                    {@code MongoEventStore} whose writes should join the transaction.
      */
     public NativeMongoTransactionExecutor(MongoClient mongoClient) {
-        this(mongoClient, TransactionOptions.builder().build());
+        this(mongoClient, DEFAULT_TRANSACTION_OPTIONS);
     }
 
     /**
-     * Create an executor using the supplied {@link TransactionOptions}.
+     * Create an executor using the supplied {@link TransactionOptions}. Unset options use the same defaults as
+     * {@link #NativeMongoTransactionExecutor(MongoClient)}. A DCB read in the transaction requires
+     * {@code ReadPreference.primary()} and {@code ReadConcern.SNAPSHOT}. Through a mongos it also requires
+     * {@code WriteConcern.MAJORITY}.
      *
      * @param mongoClient        The {@link MongoClient} used to open sessions. The same client must back the
      *                           {@code MongoEventStore} whose writes should join the transaction.
@@ -68,7 +81,8 @@ public class NativeMongoTransactionExecutor implements TransactionExecutor {
      */
     public NativeMongoTransactionExecutor(MongoClient mongoClient, TransactionOptions transactionOptions) {
         this.mongoClient = Objects.requireNonNull(mongoClient, "mongoClient cannot be null");
-        this.transactionOptions = Objects.requireNonNull(transactionOptions, "transactionOptions cannot be null");
+        this.transactionOptions = TransactionOptions.merge(
+                Objects.requireNonNull(transactionOptions, "transactionOptions cannot be null"), DEFAULT_TRANSACTION_OPTIONS);
     }
 
     @Override

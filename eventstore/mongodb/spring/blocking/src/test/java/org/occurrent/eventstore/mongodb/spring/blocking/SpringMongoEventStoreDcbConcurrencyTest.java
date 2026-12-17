@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.dcb.DcbAppendCondition.failIfEventsMatch;
@@ -650,37 +651,21 @@ class SpringMongoEventStoreDcbConcurrencyTest {
     }
 
     @Test
-    void a_read_in_a_transaction_whose_manager_does_not_synchronize_returns_no_event_above_the_head_it_reports() {
+    void refuses_a_decision_read_when_the_transaction_manager_does_not_synchronize() {
         SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
-        AtomicReference<Runnable> beforeEventsQuery = new AtomicReference<>();
         SpringMongoEventStore store = new SpringMongoEventStore(new MongoTemplate(factory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(new MongoTransactionManager(factory))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
                 .eventStoreCapabilities(STREAM, DCB)
-                .queryOptions(query -> {
-                    Runnable action = query.getSortObject().containsKey("position") ? beforeEventsQuery.getAndSet(null) : null;
-                    if (action != null) {
-                        action.run();
-                    }
-                    return query;
-                })
                 .build());
-        DcbCriteria boundary = tags(Tag.parse("unsynchronized:1"));
-        store.append(List.of(taggedEvent("Before", "unsynchronized:1")));
         MongoTransactionManager callersManager = new MongoTransactionManager(factory);
         callersManager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
 
-        DcbEventStream read = new TransactionTemplate(callersManager).execute(status -> {
-            // Commits between the read of the head and the events query
-            beforeEventsQuery.set(() -> CompletableFuture.runAsync(() -> eventStore.append(List.of(taggedEvent("Concurrent", "unsynchronized:1")))).join());
-            return store.read(boundary);
-        });
-
-        assertThat(requireNonNull(read).events()).extracting(CloudEvent::getType).containsExactly("Before");
-        assertThat(store.read(boundary).events()).extracting(CloudEvent::getType)
-                .as("the concurrent append committed, or the read above proves nothing")
-                .containsExactly("Before", "Concurrent");
+        new TransactionTemplate(callersManager).executeWithoutResult(status ->
+                assertThatThrownBy(() -> store.read(tags(Tag.parse("unsynchronized:1"))))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("does not join the bound MongoDB transaction"));
     }
 
     private List<Throwable> runAppendsInOuterTransaction(SpringMongoEventStore store, MongoTransactionManager txManager, int threadCount, String tagPrefix, int maxAttempts) throws Exception {

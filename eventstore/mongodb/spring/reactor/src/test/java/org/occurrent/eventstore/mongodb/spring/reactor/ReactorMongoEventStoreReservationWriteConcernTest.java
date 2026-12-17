@@ -95,7 +95,8 @@ class ReactorMongoEventStoreReservationWriteConcernTest {
         clientSettings.accept(settings);
         mongoClient = MongoClients.create(settings.build());
         String database = connectionString.getDatabase();
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, database));
+        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, database);
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(transactionManager)
@@ -103,7 +104,7 @@ class ReactorMongoEventStoreReservationWriteConcernTest {
                 .eventStoreCapabilities(STREAM, DCB)
                 .markerVersionsCommitTimeout(Duration.ofMillis(COMMIT_TIMEOUT_MILLIS))
                 .build();
-        store = new ReactorMongoEventStore(new ReactiveMongoTemplate(mongoClient, database), config);
+        store = new ReactorMongoEventStore(new ReactiveMongoTemplate(databaseFactory), config);
     }
 
     @AfterEach
