@@ -165,6 +165,42 @@ class RabbitMqDeliveryFenceTest {
             assertThat(fence.isFenced(1, fence.shutdownsSoFar())).isFalse();
         }
 
+        // The shutdown raises the cutoff and the recovery swaps in an open replacement while the fence asks, so an
+        // open answer is only safe when the cutoff is read after it
+        @Test
+        void refuses_a_delivery_whose_tag_the_cutoff_reached_while_the_channel_was_asked() {
+            // Given
+            AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+            RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
+            given(channel.isOpen()).will(invocation -> {
+                fence.raiseCutoff(5);
+                return true;
+            });
+
+            // When
+            boolean fenced = fence.isFenced(5, fence.shutdownsSoFar());
+
+            // Then
+            assertThat(fenced).isTrue();
+        }
+
+        @Test
+        void admits_a_delivery_above_the_cutoff_raised_while_the_channel_was_asked() {
+            // Given
+            AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+            RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
+            given(channel.isOpen()).will(invocation -> {
+                fence.raiseCutoff(5);
+                return true;
+            });
+
+            // When
+            boolean fenced = fence.isFenced(6, fence.shutdownsSoFar());
+
+            // Then
+            assertThat(fenced).isFalse();
+        }
+
         // A wrapper's open state says nothing about the channel a delivery came on, so it must not refuse anything
         @Test
         void is_not_asked_of_a_wrapper_channel() {

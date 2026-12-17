@@ -130,10 +130,12 @@ public final class RabbitMqDeliveryFence {
      * @param shutdownsAtArrival What {@link #shutdownsSoFar()} returned when the client called back with the delivery.
      */
     public boolean isFenced(long deliveryTag, long shutdownsAtArrival) {
+        // The open state before the cutoff. A recovery swaps in an open replacement only after the shutdown raised the
+        // cutoff, so an open answer from a replacement is always followed by a cutoff read that refuses the old tag
         return stopped
                 || closedForGood
+                || (clientChannel != null && !clientChannel.isOpen())
                 || deliveryTag <= cutoff.get()
-                || (countsShutdowns && shutdowns.get() > shutdownsAtArrival)
-                || (clientChannel != null && !clientChannel.isOpen());
+                || (countsShutdowns && shutdowns.get() > shutdownsAtArrival);
     }
 }

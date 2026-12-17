@@ -123,6 +123,13 @@ class RabbitMqCloudEventSourceLateCallbackAfterShutdownTest {
             publish("warm-up");
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(attempted).containsExactly("warm-up"));
             await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+            // The handler records warm-up before the source acknowledges it, and a close before the acknowledgement
+            // reaches the broker would put warm-up back on the queue
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(worker(source).isIdle()).isTrue();
+                assertThat(ready()).isZero();
+                assertThat(unacknowledged()).isZero();
+            });
 
             Gate lateDelivery = consumerExecutor.holdNext();
             publish("d0");
