@@ -18,21 +18,27 @@
 package org.occurrent.subscription.blocking.durable.catchup;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 /**
  * A {@link Subscription} whose start is running asynchronously (the catch-up replay). Public so both the stream and
  * DCB catch-up models can hand back the same kind of handle while the replay runs on a background thread.
+ * {@code wontStart} turns true once a cancel, a shutdown or another subscribe of the id means the subscription won't
+ * start, so a wait answers {@code false} after the next answer of the subscription it waits for, however long that
+ * subscription took to answer.
  */
 @NullMarked
-record CatchupSubscription(String id, Future<Subscription> delegatedSubscription) implements Subscription {
+record CatchupSubscription(String id, Future<Subscription> delegatedSubscription, BooleanSupplier wontStart) implements Subscription {
 
     // The longest wait a subscription is asked for at a time, so a wait it cuts short loses at most a millisecond and
     // a clock tick
@@ -78,18 +84,19 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
             throw new IllegalStateException("The catch-up for subscription '" + id + "' failed", cause);
         }
         if (timeoutNanos < FOREVER_NANOS) {
-            return askUntil(subscription, timeStarted + timeoutNanos) == StartAnswer.STARTED;
+            return askUntil(subscription, timeStarted + timeoutNanos, wontStart) == StartAnswer.STARTED;
         }
         StartAnswer answer;
         do {
-            answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS);
+            answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS, wontStart);
         } while (answer == StartAnswer.NOT_STARTED_BY_DEADLINE);
         return answer == StartAnswer.STARTED;
     }
 
     // Asks the subscription at least once, so one that started answers true to a deadline that has passed, and again
-    // until the deadline unless it answers false early enough to show it won't start
-    static StartAnswer askUntil(Subscription subscription, long deadline) {
+    // until the deadline unless it won't start. It won't once wontStart is true or it is a CancelledSubscription, and
+    // otherwise when it answers false early enough
+    static StartAnswer askUntil(Subscription subscription, long deadline, BooleanSupplier wontStart) {
         while (true) {
             long asked = System.nanoTime();
             long left = Math.max(0, Math.min(LONGEST_ASK_NANOS, deadline - asked));
@@ -97,13 +104,25 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
                 return StartAnswer.STARTED;
             }
             long answered = System.nanoTime();
-            if (left >= SHORTEST_WAIT_TRUSTED_NANOS && answered - asked < left / 2) {
+            if (subscription instanceof CancelledSubscription || wontStart.getAsBoolean()
+                    || left >= SHORTEST_WAIT_TRUSTED_NANOS && answered - asked < left / 2) {
                 return StartAnswer.WONT_START;
             }
             if (answered - deadline >= 0) {
                 return StartAnswer.NOT_STARTED_BY_DEADLINE;
             }
         }
+    }
+
+    // Equal by the id and the replay it waits for, since each handle of that replay gets its own wontStart
+    @Override
+    public boolean equals(@Nullable Object other) {
+        return other instanceof CatchupSubscription that && id.equals(that.id) && delegatedSubscription.equals(that.delegatedSubscription);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(id, delegatedSubscription);
     }
 
     private static long nanosOf(Duration timeout) {

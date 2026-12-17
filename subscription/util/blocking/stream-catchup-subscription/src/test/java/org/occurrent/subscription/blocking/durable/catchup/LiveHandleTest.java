@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -50,7 +51,7 @@ class LiveHandleTest {
     void waiting_answers_true_when_the_delegate_started_just_after_a_false_to_a_wait_of_a_few_milliseconds() {
         Timeline timeline = new Timeline();
         FalseAtOnceThenStarted delegate = new FalseAtOnceThenStarted(timeline);
-        LiveHandle handle = new LiveHandle("id", true);
+        LiveHandle handle = new LiveHandle("id", true, () -> false);
         setLive(handle, new HandsOverWithTwoMillisecondsLeft(delegate, timeline));
 
         boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
@@ -73,7 +74,7 @@ class LiveHandleTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void a_started_subscription_answers_true_to_a_zero_timeout_even_when_the_clock_ticks_while_the_handle_waits(boolean takeoversFollow) {
-        LiveHandle handle = new LiveHandle("id", takeoversFollow);
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, () -> false);
         setLive(handle, new TicksBeforeHandingOver(new AlwaysStarted()));
 
         boolean started = handle.waitUntilStarted(Duration.ZERO);
@@ -85,7 +86,7 @@ class LiveHandleTest {
 
     @Test
     void waiting_answers_false_long_before_the_deadline_when_the_delegate_will_never_start() {
-        LiveHandle handle = new LiveHandle("id", true);
+        LiveHandle handle = new LiveHandle("id", true, () -> false);
         setLive(handle, CompletableFuture.completedFuture(new CancelledSubscription("id")));
         Duration timeout = Duration.ofSeconds(10);
 
@@ -95,6 +96,29 @@ class LiveHandleTest {
 
         assertThat(started).isFalse();
         assertThat(elapsed).isLessThan(Duration.ofSeconds(2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waiting_without_a_timeout_returns_when_the_handle_wont_start_though_the_delegate_takes_its_whole_wait_to_say_false(boolean takeoversFollow) {
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, () -> true);
+        setLive(handle, CompletableFuture.completedFuture(new SleepsItsWholeWaitThenFalse()));
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> handle.waitUntilStarted());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waiting_with_a_timeout_answers_false_well_before_it_when_the_handle_wont_start_though_the_delegate_takes_its_whole_wait_to_say_false(boolean takeoversFollow) {
+        LiveHandle handle = new LiveHandle("id", takeoversFollow, () -> true);
+        setLive(handle, CompletableFuture.completedFuture(new SleepsItsWholeWaitThenFalse()));
+
+        long startedAt = System.nanoTime();
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(2));
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        assertThat(started).isFalse();
+        assertThat(elapsed).isLessThan(Duration.ofSeconds(1));
     }
 
     private static void setLive(LiveHandle handle, CompletableFuture<Subscription> live) {
@@ -148,6 +172,24 @@ class LiveHandleTest {
                 timeline.event();
             }
             return !firstAsk;
+        }
+    }
+
+    // Answers false only after sleeping the whole wait it was given
+    private static final class SleepsItsWholeWaitThenFalse implements Subscription {
+        @Override
+        public String id() {
+            return "id";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(timeout.toNanos());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return false;
         }
     }
 

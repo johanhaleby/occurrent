@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -47,7 +48,7 @@ class CatchupSubscriptionTest {
         // whatever the delegate says.
         Future<Subscription> future = CompletableFuture.completedFuture(new FixedAnswerSubscription("delegated", false));
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5));
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5));
 
         assertThat(started).isFalse();
     }
@@ -56,7 +57,7 @@ class CatchupSubscriptionTest {
     void returns_true_when_the_delegate_answers_true() {
         Future<Subscription> future = CompletableFuture.completedFuture(new FixedAnswerSubscription("delegated", true));
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5));
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5));
 
         assertThat(started).isTrue();
     }
@@ -65,7 +66,7 @@ class CatchupSubscriptionTest {
     void a_future_that_does_not_resolve_within_the_timeout_answers_false() {
         Future<Subscription> future = new CompletableFuture<>(); // Never completes.
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofMillis(50));
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofMillis(50));
 
         assertThat(started).isFalse();
     }
@@ -78,7 +79,7 @@ class CatchupSubscriptionTest {
         CompletableFuture<Subscription> future = new CompletableFuture<>();
         future.cancel(false);
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5));
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5));
 
         assertThat(started).isFalse();
     }
@@ -89,7 +90,7 @@ class CatchupSubscriptionTest {
         CompletableFuture<Subscription> future = new CompletableFuture<>();
         future.completeExceptionally(replayFailure);
 
-        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5)));
+        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5)));
 
         assertThat(thrown).isSameAs(replayFailure);
     }
@@ -100,7 +101,7 @@ class CatchupSubscriptionTest {
         CompletableFuture<Subscription> future = new CompletableFuture<>();
         future.completeExceptionally(replayFailure);
 
-        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5)));
+        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5)));
 
         assertThat(thrown).isSameAs(replayFailure);
     }
@@ -111,7 +112,7 @@ class CatchupSubscriptionTest {
         CompletableFuture<Subscription> future = new CompletableFuture<>();
         future.completeExceptionally(checkedFailure);
 
-        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5)));
+        Throwable thrown = catchThrowable(() -> new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5)));
 
         assertThat(thrown)
                 .isInstanceOf(IllegalStateException.class)
@@ -128,7 +129,7 @@ class CatchupSubscriptionTest {
         CompletableFuture<Subscription> future = new CompletableFuture<>();
         CompletableFuture.delayedExecutor(200, TimeUnit.MILLISECONDS).execute(() -> future.complete(delegate));
 
-        new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofSeconds(5));
+        new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofSeconds(5));
 
         assertThat(delegate.received)
                 .as("the delegate waits out the remainder of the budget, not the whole of it again")
@@ -141,7 +142,7 @@ class CatchupSubscriptionTest {
     void a_started_subscription_answers_true_to_a_zero_timeout_even_when_the_clock_ticks_while_waiting_for_the_replay() {
         Future<Subscription> future = new TicksBeforeHandingOver(new FixedAnswerSubscription("delegated", true));
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ZERO);
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ZERO);
 
         assertThat(started)
                 .as("a subscription that has started answers true to being asked, however little time the caller gave")
@@ -152,7 +153,7 @@ class CatchupSubscriptionTest {
     void a_started_subscription_answers_true_to_a_timeout_under_a_millisecond_even_when_the_clock_ticks_while_waiting_for_the_replay() {
         Future<Subscription> future = new TicksBeforeHandingOver(new FixedAnswerSubscription("delegated", true));
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(Duration.ofNanos(500_000));
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(Duration.ofNanos(500_000));
 
         assertThat(started)
                 .as("the replay took less than the caller gave, so the caller's time has not run out and the subscription is asked")
@@ -166,7 +167,7 @@ class CatchupSubscriptionTest {
         TicksBeforeHandingOver future = new TicksBeforeHandingOver(new FalseAtOnceThenStarted("delegated"));
         long startedAt = System.nanoTime();
 
-        boolean started = new CatchupSubscription("sub", future).waitUntilStarted(timeout);
+        boolean started = new CatchupSubscription("sub", future, () -> false).waitUntilStarted(timeout);
 
         long replayTook = future.handedOverAt - startedAt;
         assumeTrue(replayTook < timeout.toNanos() - TimeUnit.MICROSECONDS.toNanos(250),
@@ -174,6 +175,54 @@ class CatchupSubscriptionTest {
         assertThat(started)
                 .as("the false came back before the caller's time ran out, so the subscription is asked again")
                 .isTrue();
+    }
+
+    @Test
+    void waiting_without_a_timeout_returns_when_the_handle_wont_start_though_the_delegate_takes_its_whole_wait_to_say_false() {
+        Future<Subscription> future = CompletableFuture.completedFuture(new SleepsItsWholeWaitThenFalse());
+        CatchupSubscription handle = new CatchupSubscription("sub", future, () -> true);
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> handle.waitUntilStarted());
+    }
+
+    @Test
+    void waiting_with_a_timeout_answers_false_well_before_it_when_the_handle_wont_start_though_the_delegate_takes_its_whole_wait_to_say_false() {
+        Future<Subscription> future = CompletableFuture.completedFuture(new SleepsItsWholeWaitThenFalse());
+        CatchupSubscription handle = new CatchupSubscription("sub", future, () -> true);
+
+        long startedAt = System.nanoTime();
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(2));
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - startedAt);
+
+        assertThat(started).isFalse();
+        assertThat(elapsed).isLessThan(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void a_cancelled_subscription_asked_with_under_the_shortest_trusted_wait_left_answers_wont_start_rather_than_spinning_to_the_deadline() {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2);
+
+        CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(new CancelledSubscription("sub"), deadline, () -> false);
+
+        assertThat(answer).isEqualTo(CatchupSubscription.StartAnswer.WONT_START);
+    }
+
+    // Answers false only after sleeping the whole wait it was given
+    private record SleepsItsWholeWaitThenFalse() implements Subscription {
+        @Override
+        public String id() {
+            return "delegated";
+        }
+
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(timeout.toNanos());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return false;
+        }
     }
 
     // Stands for the Subscription a real replay hands over to once it completes, for example the wrapped model's own

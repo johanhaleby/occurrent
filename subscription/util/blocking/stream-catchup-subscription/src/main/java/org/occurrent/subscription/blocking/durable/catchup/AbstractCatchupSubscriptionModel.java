@@ -999,6 +999,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return now != null && now.isFromTheSameSubscribeAs(made);
     }
 
+    // True once a cancel, a shutdown or another subscribe of subscriptionId has forgotten made, or the record there now
+    // when made is null, so a handle answers false at once for a subscription that won't start. Never true without a
+    // record, where the handle tells only by how soon the subscription answered
+    BooleanSupplier forgotten(String subscriptionId, @Nullable Subscribed made) {
+        Subscribed record = made == null ? subscribed.get(subscriptionId) : made;
+        return record == null ? () -> false : () -> !isStillSubscribed(subscriptionId, record);
+    }
+
     // Hands event to action once the replays have returned, and throws AttemptNotMade instead once the subscription is
     // no longer wanted
     private void acceptAfterEndedReplays(String subscriptionId, Subscribed made, CompletableFuture<Void> endedReplaysReturned, Consumer<CloudEvent> action, CloudEvent event) {
@@ -2106,7 +2114,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 logHandedCallThrew(model, "resumeSubscription(" + subscriptionId + ")", e);
             }
         }));
-        return new CatchupSubscription(subscriptionId, resumed);
+        return new CatchupSubscription(subscriptionId, resumed, forgotten(subscriptionId, null));
     }
 
     // The takeover a resume left until the model lock is free, run once the call that made the resume has returned. Runs
@@ -2119,7 +2127,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return replayStarted;
         }
         CatchupAttempt running = currentAttempt.get(subscriptionId);
-        return running != null && !running.abandoned() ? new CatchupSubscription(subscriptionId, running.replay.result) : keptFromRunning(subscriptionId);
+        return running != null && !running.abandoned() ? new CatchupSubscription(subscriptionId, running.replay.result, forgotten(subscriptionId, null)) : keptFromRunning(subscriptionId);
     }
 
     private static long stopsOf(List<AbstractCatchupSubscriptionModel> models) {
@@ -2842,7 +2850,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             CatchupAttempt running = currentAttempt.get(subscriptionId);
             if (running != null && !running.abandoned()) {
-                return new CatchupSubscription(subscriptionId, running.replay.result);
+                return new CatchupSubscription(subscriptionId, running.replay.result, forgotten(subscriptionId, null));
             }
             // After a cancel the live delegate failed, the subscription replays again, while the replay the cancel
             // ended may still be in the action
@@ -2868,7 +2876,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return replay.replayFrom(lastStored);
             };
             CompletableFuture<Void> endedReplayDone = CompletableFuture.allOf(running == null ? CompletableFuture.completedFuture(null) : running.done, resumeReplay.cancelledReplayReturned());
-            return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, refusingWithoutLiveStart, parked, true, endedReplayDone, null, null, owed, since));
+            return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, refusingWithoutLiveStart, parked, true, endedReplayDone, null, null, owed, since), forgotten(subscriptionId, null));
         }
     }
 
@@ -2977,7 +2985,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // Held before the pause is taken off, so isPaused stays true in between
                 hold(subscriptionId, attempt);
                 pauseRequestedDuringCatchup.remove(subscriptionId);
-                return new CatchupSubscription(subscriptionId, attempt.replay.result);
+                return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
             }
             StartAt liveStart = liveStartOf(startAtToUse);
             // Asked again once the live start is resolved, since resolving it reads checkpoint storage, which can keep
@@ -2986,7 +2994,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // replays from the last catch-up position it stored and resolves the live start again
             if ((stopped || attempt.owesAPark()) && !shuttingDown) {
                 parkIfStillCurrent(subscriptionId, attempt);
-                return new CatchupSubscription(subscriptionId, attempt.replay.result);
+                return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
             }
             Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt.replay.takesOver);
             if (currentAttempt.remove(subscriptionId, attempt)) {
@@ -3416,7 +3424,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             log.warn("The subscription model lost the history from the live start that catch-up subscription {} went live from, so the catch-up replays again from \"{}\" and redelivers the events in between. Live start: {}",
                     subscriptionId, made.replayAgainFrom().asString(), made.liveStart().asString());
-            return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, replay, pauseAsked, true, subscription.cancelledReplayReturned(), made, null, null, since));
+            return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, replay, pauseAsked, true, subscription.cancelledReplayReturned(), made, null, null, since), forgotten(subscriptionId, subscription));
         }
     }
 
@@ -3661,13 +3669,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final LongestReplay longestReplay;
 
         private ReplayState(String subscriptionId, CatchupReplay catchup, CompletableFuture<Subscription> result, boolean resuming, @Nullable HandedOver takenOver,
-                            boolean takeoversFollow, @Nullable Subscribed made) {
+                            boolean takeoversFollow, @Nullable Subscribed made, BooleanSupplier forgotten) {
             this.catchup = catchup;
             this.result = result;
             this.resuming = resuming;
             this.takesOver = takenOver != null;
             this.made = made;
-            this.handle = takenOver == null ? new LiveHandle(subscriptionId, takeoversFollow) : takenOver.replay().handle;
+            this.handle = takenOver == null ? new LiveHandle(subscriptionId, takeoversFollow, forgotten) : takenOver.replay().handle;
             this.replaysAgainBefore = takenOver == null ? 0 : takenOver.replay().replaysAgain + 1;
             this.longestReplay = takenOver == null ? new LongestReplay() : takenOver.replay().longestReplay;
         }
@@ -3715,12 +3723,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final String id;
         // False when the live delegate can't have a takeover follow, so a wait gives it the caller's whole timeout
         private final boolean takeoversFollow;
+        // True once a cancel, a shutdown or another subscribe of the id means the subscription won't start
+        private final BooleanSupplier wontStart;
         // Completed with the subscription the live delegate got, or with what ended the takeover's replay
         private volatile CompletableFuture<Subscription> live = new CompletableFuture<>();
 
-        LiveHandle(String id, boolean takeoversFollow) {
+        LiveHandle(String id, boolean takeoversFollow, BooleanSupplier wontStart) {
             this.id = id;
             this.takeoversFollow = takeoversFollow;
+            this.wontStart = wontStart;
         }
 
         CompletableFuture<Subscription> live() {
@@ -3752,7 +3763,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         @Override
         public boolean waitUntilStarted(Duration timeout) {
             if (!takeoversFollow) {
-                return new CatchupSubscription(id, live).waitUntilStarted(timeout);
+                return new CatchupSubscription(id, live, wontStart).waitUntilStarted(timeout);
             }
             boolean forever = timeout.compareTo(FOREVER) >= 0;
             long deadline = forever ? 0 : System.nanoTime() + timeout.toNanos();
@@ -3762,13 +3773,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 long slice = forever ? FOLLOW_SLICE.toNanos() : Math.max(0, Math.min(FOLLOW_SLICE.toNanos(), deadline - sliceStarted));
                 try {
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
-                    CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice);
+                    CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
                     if (answer == CatchupSubscription.StartAnswer.STARTED) {
                         return true;
                     }
                     // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
-                    // follows it
-                    if (answer == CatchupSubscription.StartAnswer.WONT_START && following == live) {
+                    // follows it, and so does a cancel, a shutdown or another subscribe of the id
+                    if (answer == CatchupSubscription.StartAnswer.WONT_START && (following == live || wontStart.getAsBoolean())) {
                         return false;
                     }
                 } catch (TimeoutException e) {
@@ -4329,7 +4340,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     private @Nullable Subscription relaunchParkedReplay(String subscriptionId, boolean resuming, @Nullable OwedResume owed, @Nullable ShutdownSnapshot since) {
         RunAgain runAgain = runParkedReplayAgain(subscriptionId, resuming, owed, since);
-        return runAgain == null ? null : new CatchupSubscription(subscriptionId, runAgain.replay().result);
+        return runAgain == null ? null : new CatchupSubscription(subscriptionId, runAgain.replay().result, forgotten(subscriptionId, null));
     }
 
     /**
@@ -6065,7 +6076,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private static Subscription keptFromRunning(String subscriptionId) {
         CompletableFuture<Subscription> keptFromRunning = new CompletableFuture<>();
         keptFromRunning.cancel(false);
-        return new CatchupSubscription(subscriptionId, keptFromRunning);
+        return new CatchupSubscription(subscriptionId, keptFromRunning, () -> true);
     }
 
     // A resume, whose call begins once its turn is over, or a subscribe or a positioned resume, which begins at its claim,
@@ -6084,7 +6095,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 resumed.complete(resume.get());
             }
         }, whenThrows), whenThrows);
-        return new CatchupSubscription(subscriptionId, resumed);
+        return new CatchupSubscription(subscriptionId, resumed, forgotten(subscriptionId, null));
     }
 
     // Runs body on the lifecycle thread once the action has returned, after the calls handed over before it, under the
@@ -7325,7 +7336,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private Future<Subscription> startCatchupAsync(String subscriptionId, CatchupReplay catchup, boolean holdPaused, boolean resuming, CompletableFuture<Void> earlierAttemptsDone,
                                                    @Nullable HandedOver takenOver, @Nullable Subscribed made, @Nullable OwedResume owed, @Nullable ShutdownSnapshot since) {
         CompletableFuture<Subscription> result = new CompletableFuture<>();
-        ReplayState replay = new ReplayState(subscriptionId, catchup, result, resuming, takenOver, takesOverLostLiveStarts(), made);
+        ReplayState replay = new ReplayState(subscriptionId, catchup, result, resuming, takenOver, takesOverLostLiveStarts(), made, forgotten(subscriptionId, made));
         if (takenOver != null) {
             replay.handle.follow(result);
         }
