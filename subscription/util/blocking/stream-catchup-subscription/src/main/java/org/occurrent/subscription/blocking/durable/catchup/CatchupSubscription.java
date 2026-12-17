@@ -98,8 +98,8 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
 
     // Waits for the replay a slice at a time, since a cancel can return while the replay is still in the action, and
     // throws TimeoutException once the deadline, when it has one, has passed. Once wontStart is true it throws while the
-    // replay is still pending and hasn't handed over, and otherwise answers with what the replay returned or handed over,
-    // since that subscription can have started before the cancel, the shutdown or the other subscribe
+    // replay is still pending and hasn't begun to hand over, and otherwise answers with what the replay returned or
+    // hands over, since that subscription can have started before the cancel, the shutdown or the other subscribe
     private Subscription replayed(long deadline, boolean hasDeadline) throws InterruptedException, ExecutionException, TimeoutException {
         while (true) {
             long left = hasDeadline ? Math.max(0, deadline - System.nanoTime()) : LONGEST_ASK_NANOS;
@@ -121,9 +121,10 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
     }
 
     /**
-     * What a replay returns, which also holds the handle its handover returns from the moment the live delegate got the
-     * subscription. The handover sets it under its lock, so a handle that finds the subscription forgotten while the
-     * replay is still pending can tell whether the live delegate got the subscription before that.
+     * What a replay returns, which also holds the handle its handover returns. The handover sets it under its lock
+     * before it gives the live delegate the subscription, since the live delegate can start it before that call
+     * returns and a shutdown doesn't wait for the lock. A handle that finds the subscription forgotten while the replay
+     * is still pending asks that handle, which answers whether the live delegate started the subscription.
      */
     static final class ReplayResult extends CompletableFuture<Subscription> {
         private volatile @Nullable Subscription handedOver;

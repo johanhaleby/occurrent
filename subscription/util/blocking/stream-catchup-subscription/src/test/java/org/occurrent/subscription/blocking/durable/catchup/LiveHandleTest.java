@@ -196,6 +196,52 @@ class LiveHandleTest {
         assertThat(started).as("whether the subscription of a takeover that started answers started although a shutdown made the handle wont-start").isTrue();
     }
 
+    @Test
+    void a_subscription_seen_started_answers_true_again_after_a_takeover_that_follows_it_is_cancelled() {
+        // Given
+        LiveHandle handle = new LiveHandle("id", true, () -> true);
+        handle.live().complete(new AlwaysStarted());
+        boolean startedBeforeTheTakeover = handle.waitUntilStarted(Duration.ofSeconds(5));
+        CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
+        handle.follow(takeoverResult);
+        takeoverResult.complete(new CancelledSubscription("id"));
+
+        // When
+        boolean started = handle.waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertAll(
+                () -> assertThat(startedBeforeTheTakeover).as("whether the subscription answered started before the takeover").isTrue(),
+                () -> assertThat(started).as("whether a subscription seen started answers started once a takeover that follows it is cancelled").isTrue()
+        );
+    }
+
+    @Test
+    void a_takeover_that_follows_just_as_a_slice_runs_out_answers_true_when_its_subscription_started_though_the_handle_wont_start() {
+        // Given
+        AtomicReference<LiveHandle> handle = new AtomicReference<>();
+        handle.set(new LiveHandle("id", true, takenOverWhenFirstAsked(handle, new AlwaysStarted())));
+
+        // When
+        boolean started = handle.get().waitUntilStarted(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(started).as("whether the subscription of a takeover that followed as a slice ran out answers started although the handle won't start").isTrue();
+    }
+
+    // Stands for wontStart of a subscription a shutdown forgot, read for the first time just as a takeover that started follows the handle
+    private static BooleanSupplier takenOverWhenFirstAsked(AtomicReference<LiveHandle> handle, Subscription takeover) {
+        AtomicBoolean asked = new AtomicBoolean();
+        return () -> {
+            if (!asked.getAndSet(true)) {
+                CompletableFuture<Subscription> takeoverResult = new CompletableFuture<>();
+                handle.get().follow(takeoverResult);
+                takeoverResult.complete(takeover);
+            }
+            return true;
+        };
+    }
+
     // Stands for wontStart of a subscription a cancel forgets after delay
     private static BooleanSupplier turnsTrueAfter(Duration delay) {
         AtomicBoolean wontStart = new AtomicBoolean();

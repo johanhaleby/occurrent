@@ -2996,18 +2996,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 parkIfStillCurrent(subscriptionId, attempt);
                 return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
             }
+            attempt.replay.result.handedOver(attempt.replay.handle);
             Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt.replay.takesOver);
             if (currentAttempt.remove(subscriptionId, attempt)) {
                 runningCatchupSubscriptions.remove(subscriptionId);
             }
             markDidNotGoLive(subscriptionId, false);
             live.complete(resumed);
-            attempt.replay.result.handedOver(attempt.replay.handle);
             return attempt.replay.handle;
         }
         Subscribed made = attempt.replay.made;
         Consumer<CloudEvent> letInByTheRecord = made == null ? event -> acceptInAnAction(subscriptionId, liveConsumer, event) : afterEndedReplaysReturned(subscriptionId, liveConsumer, made);
         Subscription subscription;
+        attempt.replay.result.handedOver(attempt.replay.handle);
         try {
             subscription = getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAtToUse, letInByTheRecord);
         } finally {
@@ -3016,7 +3017,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         attempt.wentLive = true;
         markDidNotGoLive(subscriptionId, false);
         live.complete(subscription);
-        attempt.replay.result.handedOver(attempt.replay.handle);
         applyPendingPauseIfAny(subscriptionId);
         return attempt.replay.handle;
     }
@@ -3755,6 +3755,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final BooleanSupplier wontStart;
         // Completed with the subscription the live delegate got, or with what ended the takeover's replay
         private volatile CompletableFuture<Subscription> live = new CompletableFuture<>();
+        // Set once a wait has seen the subscription start, so a takeover that follows and ends without starting doesn't
+        // turn that start into false
+        private volatile boolean startSeen;
 
         LiveHandle(String id, boolean takeoversFollow, BooleanSupplier wontStart) {
             this.id = id;
@@ -3790,6 +3793,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         @Override
         public boolean waitUntilStarted(Duration timeout) {
+            if (startSeen) {
+                return true;
+            }
             if (!takeoversFollow) {
                 return new CatchupSubscription(id, live, wontStart).waitUntilStarted(timeout);
             }
@@ -3803,6 +3809,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     Subscription subscription = following.get(slice, TimeUnit.NANOSECONDS);
                     CatchupSubscription.StartAnswer answer = CatchupSubscription.askUntil(subscription, sliceStarted + slice, wontStart);
                     if (answer == CatchupSubscription.StartAnswer.STARTED) {
+                        startSeen = true;
                         return true;
                     }
                     // One that won't start, such as the handle of a cancelled replay, ends the wait unless a takeover
