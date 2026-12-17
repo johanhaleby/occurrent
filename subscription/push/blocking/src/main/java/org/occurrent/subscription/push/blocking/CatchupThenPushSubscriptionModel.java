@@ -179,11 +179,12 @@ import java.util.stream.Stream;
  *   <li>The replay of a subscription always reads its whole history. A catch-up-complete marker doesn't skip it,
  *       since the marker doesn't say how far the subscription read.</li>
  *   <li>A {@link PushObserver} on the push feed is told {@link org.occurrent.subscription.RoutingOutcome#DELIVERED}
- *       once the handler has handled an event the subscription reads after its catch-up. When a running subscription
- *       is being registered and its filter matches an event written meanwhile, the observer is told
- *       {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the write. The catch-up reads that event from
- *       the store, unless the subscription is cancelled or the model shut down first, and the observer isn't told when
- *       the handler gets it, as for every event the catch-up hands over.</li>
+ *       once the handler has handled an event the subscription reads after its catch-up. When this model replaces a
+ *       running subscription and the filter matches an event written meanwhile, the observer is told
+ *       {@link org.occurrent.subscription.RoutingOutcome#DEFERRED} at the write. A replacement made through another
+ *       model over the same store and push feed can get no {@code DEFERRED} for such a write. Either way the catch-up
+ *       reads that event from the store, unless the subscription is cancelled or the model shut down first, and the
+ *       observer isn't told when the handler gets it, as for every event the catch-up hands over.</li>
  *   <li>While the subscription is registered, the store throws an {@link IllegalStateException} from
  *       {@code deleteAll}, {@code deleteEventStream}, {@code deleteEvent}, {@code delete} and {@code updateEvent}
  *       before it changes anything, and the push feed throws one from {@code accept} and {@code acceptOrDefer}. A
