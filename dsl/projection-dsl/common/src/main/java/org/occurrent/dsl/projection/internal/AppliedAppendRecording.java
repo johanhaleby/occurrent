@@ -219,7 +219,9 @@ public final class AppliedAppendRecording {
      * thousand appends wait. Past that, an append other than this call's own whose write the store refused during this
      * call is dropped with a warning. While a clear is owed, which means the store refused the clear this call
      * attempted, the oldest appends other than this call's own are dropped instead, since the clear would delete them
-     * if they were written. This call throws only when its own append's write threw, so it does not throw while a clear
+     * if they were written. A store call that throws an {@link Error} propagates it and can leave a thousand and one
+     * appends waiting, and the next delivery then drops the oldest before it adds its own. This call throws an
+     * Exception only when its own append's write threw, so it does not throw while a clear
      * is owed or while the history is being read. An append with no identifier (it
      * predates this feature, or arrived through a push feed whose producer supplied none), a malformed one, or a repeat
      * of the one just recorded for this instance, is skipped quietly in every phase.
@@ -231,7 +233,8 @@ public final class AppliedAppendRecording {
         requireNonNull(metadata, "metadata cannot be null");
         clearLock.lock();
         try {
-            if (reactToAnyNewCatchup()) {
+            Catchup seen = reactToAnyNewCatchupAndReturnWhatItSaw();
+            if (seen != null && seen.readingHistory()) {
                 // The clear this catch-up owes, and nothing else. A history of N events clears once rather than
                 // running N deleteMany calls, because a clear that succeeds is no longer owed.
                 if (pendingClear) {
@@ -243,6 +246,7 @@ public final class AppliedAppendRecording {
             // written or still waiting afterwards.
             AppendId own = appendIdToRecord(metadata);
             if (own != null && !own.equals(lastRecorded)) {
+                makeRoomForOneMore(own);
                 awaitingWrite.add(own);
             } else {
                 own = null;
@@ -250,7 +254,7 @@ public final class AppliedAppendRecording {
             if (pendingClear) {
                 attemptClear();
             }
-            Exception ownFailure = writeAwaiting(own);
+            Exception ownFailure = writeAwaiting(own, seen);
             if (ownFailure != null) {
                 throw AppliedAppendRecording.<RuntimeException>sneakyThrow(ownFailure);
             }
@@ -260,11 +264,16 @@ public final class AppliedAppendRecording {
     }
 
     /**
-     * Writes what waits, in no order a caller can rely on, gated on the buffer rather than on whichever call happened to run the clear
-     * that succeeded. A clear can succeed inside the history branch of a poll tick, which writes nothing, and a write
-     * placed inside a {@code pendingClear} guard would then never run again because no clear is owed any more. Runs
-     * under the same lock acquisition as the delivery it precedes, so nothing interleaves between the clear and these
-     * writes.
+     * Writes what waits, in no order a caller can rely on, gated on the buffer rather than on whichever call happened
+     * to run the clear that succeeded. A clear can succeed inside the history branch of a poll tick, which writes
+     * nothing, and a write placed inside a {@code pendingClear} guard would then never run again because no clear is
+     * owed any more. Runs under the same lock acquisition as the delivery it precedes, so nothing interleaves between
+     * the clear and these writes.
+     * <p>
+     * {@link #catchupStarted(Object)} takes no lock, so a catch-up can start while a write here is in flight. Before
+     * each store call this checks that the catch-up is still the one {@code seen}, and stops when it is not, so no write
+     * starts during the history read of a catch-up that began meanwhile. What it did not write is dropped by the next
+     * locked call, which reacts to that catch-up.
      * <p>
      * This is the only place that writes an append or drops one for the cap, and it removes an append only after the
      * store call about it has finished. A write that returned removes it. A write that threw an Exception moves it to
@@ -279,11 +288,12 @@ public final class AppliedAppendRecording {
      * <p>
      * Assumes clearLock is already held by the caller.
      *
-     * @param own the append of the delivery calling this, which is in the buffer, or {@code null} for a poll
-     * @return the exception of {@code own}'s write when it threw, or {@code null} when {@code own} was written or is
-     * {@code null}. A failure of another append is logged here instead.
+     * @param own  the append of the delivery calling this, which is in the buffer, or {@code null} for a poll
+     * @param seen the catch-up the caller's locked call reacted to, or {@code null} when there was none
+     * @return the exception of {@code own}'s write when it threw, or {@code null} when {@code own} was not refused.
+     * A failure of another append is logged here instead.
      */
-    private @Nullable Exception writeAwaiting(@Nullable AppendId own) {
+    private @Nullable Exception writeAwaiting(@Nullable AppendId own, @Nullable Catchup seen) {
         if (pendingClear) {
             dropOverCap(own);
             return null;
@@ -291,6 +301,11 @@ public final class AppliedAppendRecording {
         Exception ownFailure = null;
         Exception otherFailure = null;
         for (AppendId appendId : new ArrayList<>(awaitingWrite)) {
+            if (catchup.get() != seen) {
+                // That catch-up drops what waits anyway, so this only keeps the bound
+                dropOverCap(own);
+                break;
+            }
             boolean overCap = awaitingWrite.size() > MAX_AWAITING_WRITE;
             boolean refusedAlready = ownFailure != null || otherFailure != null;
             if (refusedAlready && !overCap && !appendId.equals(own)) {
@@ -329,7 +344,7 @@ public final class AppliedAppendRecording {
     }
 
     // Assumes clearLock is already held by the caller. Only called while a clear is owed and after this call attempted
-    // it, so every append it drops is one the store just refused to make room for.
+    // it, or once a catch-up started during this call, so every append it drops is one that clear deletes anyway.
     private void dropOverCap(@Nullable AppendId own) {
         Iterator<AppendId> oldest = awaitingWrite.iterator();
         while (awaitingWrite.size() > MAX_AWAITING_WRITE && oldest.hasNext()) {
@@ -337,6 +352,21 @@ public final class AppliedAppendRecording {
                 oldest.remove();
                 warnDropped();
             }
+        }
+    }
+
+    // Assumes clearLock is already held by the caller. A call that ended on an Error can leave the buffer one over the
+    // cap, since the Error left no refused append to drop. Dropping the oldest here, before this append is added, keeps
+    // the buffer at no more than one over the cap whatever the store throws next.
+    private void makeRoomForOneMore(AppendId own) {
+        if (awaitingWrite.contains(own)) {
+            return;
+        }
+        Iterator<AppendId> oldest = awaitingWrite.iterator();
+        while (awaitingWrite.size() > MAX_AWAITING_WRITE && oldest.hasNext()) {
+            oldest.next();
+            oldest.remove();
+            warnDropped();
         }
     }
 
@@ -539,13 +569,13 @@ public final class AppliedAppendRecording {
     public boolean pollForClear() {
         clearLock.lock();
         try {
-            reactToAnyNewCatchup();
+            Catchup seen = reactToAnyNewCatchupAndReturnWhatItSaw();
             if (pendingClear) {
                 attemptClear();
             }
             // Nothing is ever waiting while the history is being read, since a catch-up start drops what the
             // previous one held and a delivery during the history read buffers nothing.
-            writeAwaiting(null);
+            writeAwaiting(null, seen);
             return pendingClear || !awaitingWrite.isEmpty();
         } finally {
             clearLock.unlock();

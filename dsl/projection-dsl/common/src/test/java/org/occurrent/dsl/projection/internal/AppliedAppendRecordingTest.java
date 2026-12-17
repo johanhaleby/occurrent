@@ -33,9 +33,11 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -814,6 +816,157 @@ class AppliedAppendRecordingTest {
         assertThat(written).containsExactlyInAnyOrderElementsOf(expected);
     }
 
+    // An Error leaves no refused append to drop, so the set stayed one over the cap and the next delivery added one more,
+    // without a bound.
+    @Test
+    void consecutive_errors_from_a_write_never_let_the_waiting_set_grow_past_one_over_the_cap() {
+        AtomicInteger writeMode = new AtomicInteger(OK);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, scriptedStore(writeMode, new AtomicInteger(OK), written));
+        writeMode.set(REFUSE);
+        for (int i = 0; i < 1000; i++) {
+            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(AppendId.mint())));
+        }
+        writeMode.set(ERROR);
+        List<Throwable> thrown = new ArrayList<>();
+        AppendId last = null;
+        for (int i = 0; i < 50; i++) {
+            AppendId appendId = AppendId.mint();
+            last = appendId;
+            thrown.add(catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(appendId))));
+        }
+        writeMode.set(OK);
+        recording.pollForClear();
+
+        assertThat(written).hasSizeLessThanOrEqualTo(1001).contains(last);
+        assertThat(thrown).allSatisfy(t -> assertThat(t).isInstanceOf(Error.class));
+    }
+
+    @Test
+    void consecutive_errors_from_a_clear_that_is_owed_never_let_the_waiting_set_grow_past_one_over_the_cap() {
+        AtomicInteger clearMode = new AtomicInteger(OK);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, scriptedStore(new AtomicInteger(OK), clearMode, written));
+        Object episode = new Object();
+        recording.catchupStarted(episode);
+        recording.historyRead(episode);
+        clearMode.set(REFUSE);
+        for (int i = 0; i < 1000; i++) {
+            recording.recordIfReady(metadataWithAppendId(AppendId.mint()));
+        }
+        clearMode.set(ERROR);
+        List<Throwable> thrown = new ArrayList<>();
+        AppendId last = null;
+        for (int i = 0; i < 50; i++) {
+            AppendId appendId = AppendId.mint();
+            last = appendId;
+            thrown.add(catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(appendId))));
+        }
+        clearMode.set(OK);
+        recording.pollForClear();
+
+        assertThat(written).hasSizeLessThanOrEqualTo(1001).contains(last);
+        assertThat(thrown).allSatisfy(t -> assertThat(t).isInstanceOf(Error.class));
+    }
+
+    // catchupStarted takes no lock, so it can land while a drain is blocked in the store. The new catch-up rebuilds the
+    // read model, so a write that starts afterwards would reinstate what the clear it owes is about to remove.
+    @Test
+    void a_drain_starts_no_write_after_a_catch_up_started_while_it_was_blocked_in_the_store() throws InterruptedException {
+        AppendId older = AppendId.mint();
+        AppendId current = AppendId.mint();
+        List<AppendId> attempts = new CopyOnWriteArrayList<>();
+        AtomicBoolean refusing = new AtomicBoolean(true);
+        AtomicReference<AppendId> blocking = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        AppliedAppendStore store = new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                attempts.add(appendId);
+                if (refusing.get()) {
+                    throw new RuntimeException("recordApplied failed");
+                }
+                if (appendId.equals(blocking.get())) {
+                    entered.countDown();
+                    try {
+                        if (!release.await(10, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("never released");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(e);
+                    }
+                }
+                delegate.recordApplied(projectionId, appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                delegate.clear(projectionId);
+            }
+        };
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(older)));
+        refusing.set(false);
+        blocking.set(older);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread delivery = new Thread(() -> thrown.set(catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(current)))));
+        delivery.start();
+        assertThat(entered.await(10, TimeUnit.SECONDS)).as("the drain reached the blocked write").isTrue();
+
+        recording.catchupStarted(new Object());
+        release.countDown();
+        delivery.join(10_000);
+
+        assertThat(delivery.isAlive()).isFalse();
+        assertThat(attempts).containsExactly(older, older);
+        assertThat(thrown.get()).isNull();
+    }
+
+    private static final int OK = 0;
+    private static final int REFUSE = 1;
+    private static final int ERROR = 2;
+
+    // Each store call returns, throws an Exception or throws an Error according to its mode.
+    private static AppliedAppendStore scriptedStore(AtomicInteger writeMode, AtomicInteger clearMode, List<AppendId> written) {
+        AppliedAppendStore delegate = AppliedAppendStore.inMemory();
+        return new AppliedAppendStore() {
+            @Override
+            public void recordApplied(String projectionId, AppendId appendId) {
+                fail(writeMode.get(), "recordApplied");
+                delegate.recordApplied(projectionId, appendId);
+                written.add(appendId);
+            }
+
+            @Override
+            public boolean hasApplied(String projectionId, AppendId appendId) {
+                return delegate.hasApplied(projectionId, appendId);
+            }
+
+            @Override
+            public void clear(String projectionId) {
+                fail(clearMode.get(), "clear");
+                delegate.clear(projectionId);
+            }
+
+            private void fail(int mode, String call) {
+                if (mode == REFUSE) {
+                    throw new RuntimeException(call + " failed");
+                }
+                if (mode == ERROR) {
+                    throw new Error(call + " errored");
+                }
+            }
+        };
+    }
+
     // A seeded model of what a waiting append is owed, against a store whose every call randomly returns, throws an
     // Exception or throws an Error. The seed is in the failure message. Sequences are long enough to fill the set
     // to its real bound, since the bound is not configurable.
@@ -855,6 +1008,9 @@ class AppliedAppendRecordingTest {
         private boolean ready = true;
         private boolean lastCallEndedWithError = false;
         private int calls = 0;
+        // Appends a delivery may have dropped at admission, one for each delivery that met a set an earlier Error left
+        // over the cap. The model cannot tell which, so each is one unexplained loss it allows.
+        private int admissionDrops = 0;
         private final AppliedAppendRecording recording;
 
         private WaitingSetModelRun(long seed) {
@@ -938,6 +1094,15 @@ class AppliedAppendRecordingTest {
             for (int i = 0; i < length && calls < CALLS; i++) {
                 step(down);
             }
+            if (down && random.nextDouble() < 0.6) {
+                // Consecutive Errors against a set at the cap, which must not let it grow
+                pReturn = 0;
+                pException = 0;
+                int streak = 30 + random.nextInt(100);
+                for (int i = 0; i < streak && calls < CALLS; i++) {
+                    step(true);
+                }
+            }
         }
 
         private void step(boolean down) {
@@ -965,6 +1130,9 @@ class AppliedAppendRecordingTest {
             ready = false;
             unresolved.clear();
             excused.clear();
+            admissionDrops = 0;
+            // The next locked call reacts to the catch-up before anything else, and forgets the last recorded append
+            lastReturned = null;
             trace.add("catchupStarted");
         }
 
@@ -993,6 +1161,9 @@ class AppliedAppendRecordingTest {
                 own = appendId;
             }
             boolean owed = own != null && ready && !own.equals(lastReturned);
+            if (owed && unresolved.size() > MAX_WAITING && !unresolved.contains(own)) {
+                admissionDrops++;
+            }
             if (owed) {
                 unresolved.add(own);
                 excused.remove(own);
@@ -1067,12 +1238,18 @@ class AppliedAppendRecordingTest {
             trace.add("drain wrote " + writes);
             check("drain", thrown == null, "a recovered store made pollForClear throw " + thrown);
             check("drain", !stillOwed[0], "pollForClear still reports an append waiting after a recovered store took everything");
-            check("P4", writes <= MAX_WAITING + (lastCallEndedWithError ? 1 : 0), "bound: the set held " + writes + " appends");
+            check("P3", writes <= MAX_WAITING + 1, "bound: the set held " + writes + " appends, more than one over the cap");
+            check("P4", writes <= MAX_WAITING + (lastCallEndedWithError ? 1 : 0), "bound: the set held " + writes + " appends after a call that did not end on an Error");
+            List<AppendId> lost = new ArrayList<>();
             for (AppendId appendId : unresolved) {
-                check("P1", excused.contains(appendId), "no loss: " + appendId + " was handed in after the history was read and is neither written nor waiting, last calls " + trace.subList(Math.max(0, trace.size() - 6), trace.size()));
+                if (!excused.contains(appendId)) {
+                    lost.add(appendId);
+                }
             }
+            check("P1", lost.size() <= admissionDrops, "no loss: " + lost + " were handed in after the history was read and are neither written nor waiting, with " + admissionDrops + " admission drops allowed, last calls " + trace.subList(Math.max(0, trace.size() - 6), trace.size()));
             unresolved.clear();
             excused.clear();
+            admissionDrops = 0;
             lastCallEndedWithError = false;
         }
 
