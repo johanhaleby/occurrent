@@ -421,8 +421,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // resuming automatically, as the delegate itself resumes only then. When the delegate's start throws, each child
     // that was stopped stops again, unless the delegate runs, or a resume of the delegate came in the meantime. The
     // whole start runs alone under the model lock the children share, and called from inside the action of a live call or
-    // a replay it takes effect once the action has returned, as runInTurn describes. A shutdown under way keeps it from
-    // starting the delegate, and one that comes while the delegate starts doesn't wait for it, as startTheLiveDelegate
+    // a replay it takes effect once the action has returned, as runInTurn describes. A shutdown under way when its turn
+    // begins, or one that begins after it was called, keeps it from starting the delegate, and one that comes while the delegate starts doesn't wait for it, as startTheLiveDelegate
     // describes. The delegate is asked whether it runs once,
     // before any child takes its lock.
     // When a subscription the delegate holds paused would replay on resumeSubscription(..), a replay that a cancel ended
@@ -454,12 +454,14 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        // Read before the wait for the lock, as a child's own start does
+        long shutdownsBegunBefore = anyCatchupModel().shutdownsBegun(this);
         AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeAlone);
         anyCatchupModel().runInTurn(this, "start(..)", () -> {
             if (resumeSubscriptionsAutomatically) {
                 startResumes.readBeforeTheTurn();
             }
-        }, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, anyCatchupModel().shutdownsBegun(this), false), startResumes::resumeAfterTheTurn);
+        }, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegunBefore, false), startResumes::resumeAfterTheTurn);
     }
 
     // start(false) for a resume, from the count of shutdowns the resume read as it began, so the resume's decision to

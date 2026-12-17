@@ -31,6 +31,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +52,10 @@ class StreamCatchupShutdownSkipsAStartQueuedBehindAStartTest {
     private StreamCatchupSubscriptionModel model;
     private final CountDownLatch firstStartEntered = new CountDownLatch(1);
     private final AtomicReference<@Nullable CountDownLatch> endsTheLatestStart = new AtomicReference<>();
+    private final AtomicInteger startsEntered = new AtomicInteger();
+    private final AtomicBoolean holdTheNextCallBeforeTheLock = new AtomicBoolean();
+    private final CountDownLatch callIsHeldBeforeTheLock = new CountDownLatch(1);
+    private final CountDownLatch heldCallMayTakeTheLock = new CountDownLatch(1);
     private final List<CallOnAThread> calls = new ArrayList<>();
 
     @BeforeEach
@@ -57,6 +63,10 @@ class StreamCatchupShutdownSkipsAStartQueuedBehindAStartTest {
         inMemory = new InMemorySubscriptionModel();
         wrapped = new HookedSubscriptionModel(inMemory);
         wrapped.beforeStart = () -> {
+            // Only the first start is stuck, so a start that wrongly gets here fails the count of starts instead of hanging
+            if (startsEntered.incrementAndGet() > 1) {
+                return;
+            }
             CountDownLatch shutdownCameAfterThisStartBegan = new CountDownLatch(1);
             endsTheLatestStart.set(shutdownCameAfterThisStartBegan);
             firstStartEntered.countDown();
@@ -78,6 +88,7 @@ class StreamCatchupShutdownSkipsAStartQueuedBehindAStartTest {
             if (endsIt != null) {
                 endsIt.countDown();
             }
+            heldCallMayTakeTheLock.countDown();
             calls.forEach(CallOnAThread::awaitEnded);
         } finally {
             model.shutdown();
@@ -90,18 +101,47 @@ class StreamCatchupShutdownSkipsAStartQueuedBehindAStartTest {
     void a_shutdown_returns_while_a_start_is_queued_behind_a_start_stuck_in_the_wrapped_start_and_the_queued_start_never_enters_the_wrapped_start() throws InterruptedException {
         // Given
         model.stop();
-        calls.add(new CallOnAThread(() -> model.start(false)));
+        calls.add(new CallOnAThread("first-start", () -> model.start(false)));
         assertThat(firstStartEntered.await(5, TimeUnit.SECONDS)).as("the first start is inside the wrapped model's start").isTrue();
-        CallOnAThread queuedStart = new CallOnAThread(() -> model.start(false));
+        CallOnAThread queuedStart = new CallOnAThread("queued-start", () -> model.start(false));
         calls.add(queuedStart);
         queuedStart.awaitReturnedOrWaiting();
 
         // When
-        CallOnAThread shutdown = new CallOnAThread(model::shutdown);
+        CallOnAThread shutdown = new CallOnAThread("shutdown", model::shutdown);
         calls.add(shutdown);
 
         // Then
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(shutdown.hasReturned()).as("whether the shutdown returned within 5 seconds while the first start was stuck and a second start was queued behind it").isTrue());
+        calls.forEach(CallOnAThread::awaitEnded);
+        assertThat(wrapped.starts.get()).as("the number of calls to the wrapped model's start").isEqualTo(1);
+    }
+
+    @Test
+    @Timeout(40)
+    void a_start_that_takes_the_lock_only_after_a_shutdown_began_and_returned_does_not_enter_the_wrapped_start() throws InterruptedException {
+        // Given the first start stuck in the wrapped start, and a second start held just before it waits for the model lock
+        model.stop();
+        model.runBetweenTheHandedCallsAndTheLock(() -> {
+            if (holdTheNextCallBeforeTheLock.compareAndSet(true, false)) {
+                callIsHeldBeforeTheLock.countDown();
+                awaitLatch(heldCallMayTakeTheLock);
+            }
+        });
+        calls.add(new CallOnAThread("first-start", () -> model.start(false)));
+        assertThat(firstStartEntered.await(5, TimeUnit.SECONDS)).as("the first start is inside the wrapped model's start").isTrue();
+        holdTheNextCallBeforeTheLock.set(true);
+        CallOnAThread queuedStart = new CallOnAThread("queued-start", () -> model.start(false));
+        calls.add(queuedStart);
+        assertThat(callIsHeldBeforeTheLock.await(5, TimeUnit.SECONDS)).as("the second start is held before the model lock").isTrue();
+
+        // When a shutdown begins, ends the first start and returns before the second start takes the lock
+        CallOnAThread shutdown = new CallOnAThread("shutdown", model::shutdown);
+        calls.add(shutdown);
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(shutdown.hasReturned()).as("whether the shutdown returned within 5 seconds while the second start was held before the model lock").isTrue());
+        heldCallMayTakeTheLock.countDown();
+
+        // Then
         calls.forEach(CallOnAThread::awaitEnded);
         assertThat(wrapped.starts.get()).as("the number of calls to the wrapped model's start").isEqualTo(1);
     }
