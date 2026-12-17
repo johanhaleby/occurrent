@@ -265,6 +265,34 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
     }
 
     /**
+     * The consumer is still live while its cancel keeps failing, so the feed gets the returned delivery back under a
+     * new tag and defers it again. That delivery waits for the next poll, which releases it once.
+     */
+    @Test
+    void a_delivery_that_comes_back_while_the_cancel_keeps_failing_is_not_returned_again_in_the_same_poll() throws Exception {
+        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        source = sourceWith(worker);
+        poll();
+        doThrow(new IllegalStateException("thrown by a TrafficListener")).when(channel).basicCancel(CONSUMER_TAG);
+        doAnswer(invocation -> {
+            source.route(RoutingOutcome.DEFERRED, 2L, new BasicProperties(), new byte[0]);
+            return null;
+        }).when(channel).basicNack(1L, false, true);
+        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        registered.set(false);
+
+        poll();
+
+        verify(channel).basicCancel(CONSUMER_TAG);
+        verify(channel).basicNack(1L, false, true);
+        verify(channel, never()).basicNack(eq(2L), anyBoolean(), anyBoolean());
+
+        poll();
+
+        verify(channel).basicNack(2L, false, true);
+    }
+
+    /**
      * The mocked broker sends the delivery straight back on the live consumer the moment it is nacked, and the feed
      * defers it again, so the source is holding it again before the nack returns.
      */
