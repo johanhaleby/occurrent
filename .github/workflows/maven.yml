@@ -17,7 +17,12 @@ env:
   # deterministic across jobs (avoids '~' expansion differences in actions/cache and
   # upload/download-artifact). Unquoted expansion is intentional: the value word-splits into
   # separate mvn arguments.
-  MVN: -B -ntp -Dmaven.repo.local=${{ github.workspace }}/.m2repo
+  #
+  # The two retryHandler properties make the Maven resolver retry a 429 or 503 from Maven Central with a
+  # growing delay. The delay only applies from Maven Resolver 1.9.16, an older one retries at once and a
+  # property it does not know is ignored. Prefetching the Surefire provider in the build job is what keeps the
+  # shards off Central, so this is only the second line of defence.
+  MVN: -B -ntp -Dmaven.repo.local=${{ github.workspace }}/.m2repo -Daether.transport.http.retryHandler.count=5 -Daether.transport.http.retryHandler.interval=10000
   # Per-shard warning threshold for test time, in seconds. Most shards exceed it today, so a warning
   # no longer means a shard grew. Exceeding it warns and never fails, because a timing gate that can redden an
   # unrelated push would just get ignored.
@@ -56,12 +61,19 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
       - name: Build and install (skip tests)
         run: mvn $MVN -T1C -DskipTests install
+      # `install -DskipTests` never resolves Surefire's JUnit-platform provider, because Surefire fetches it
+      # only when it runs a test. Without this step every test shard downloaded it from Maven Central and
+      # the shards, starting together, got 429 Too Many Requests. Running one cheap unit test through
+      # surefire:test resolves the provider and its dependencies at the version the build uses, with no
+      # second copy of the version to keep in sync, and the cache below then carries them to the shards.
+      - name: Prefetch the Surefire provider
+        run: mvn $MVN -f cloudevents-extension/pom.xml -Dtest=EventMetadataTest -Dsurefire.failIfNoSpecifiedTests=false surefire:test
       # Hand this commit's freshly built SNAPSHOTs to the test shards as an immutable per-run
       # artifact, so fresh jars never linger in the long-lived dependency cache.
       - name: Upload project artifacts
@@ -107,7 +119,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java21-
             ${{ runner.os }}-m2deps-
@@ -206,10 +218,12 @@ jobs:
   # travels with it.
   #
   # Use -f <subtree>/pom.xml, NOT -pl: -pl on an aggregator does not descend into its children and
-  # would run zero tests. We do NOT pass -o: the build job's `install -DskipTests` does not resolve
-  # Surefire's JUnit-platform provider (that happens lazily at test execution), so a fully offline
-  # shard could fail to resolve it on a cold runner. The restored dependency cache + downloaded
-  # project artifacts still supply the bulk; only genuinely missing artifacts fall back to network.
+  # would run zero tests. We do NOT pass -o: a fully offline shard would fail on any artifact the cache
+  # lacks. The build job's `install -DskipTests` does not resolve Surefire's JUnit-platform provider (that
+  # happens lazily at test execution), so the build job's "Prefetch the Surefire provider" step does, and the
+  # `-surefire-provider` suffix on the cache key makes the cache that holds it get saved once. The restored
+  # dependency cache + downloaded project artifacts then supply the provider too, and only genuinely missing
+  # artifacts fall back to network, where the retryHandler properties in MVN retry a 429.
   test:
     name: test (${{ matrix.shard.name }}, java-${{ matrix.java }})
     # mirror-images is continue-on-error, so waiting on it costs nothing when it fails. It only means
@@ -309,7 +323,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
