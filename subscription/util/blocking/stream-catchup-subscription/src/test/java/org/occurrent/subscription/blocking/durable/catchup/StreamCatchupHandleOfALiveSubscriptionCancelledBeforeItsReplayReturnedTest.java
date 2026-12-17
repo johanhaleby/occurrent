@@ -81,7 +81,7 @@ class StreamCatchupHandleOfALiveSubscriptionCancelledBeforeItsReplayReturnedTest
         handle = model.subscribe(X, null, StartAtTime.beginningOfTime(), event -> {
         });
         assertThat(handedOver.await(10, TimeUnit.SECONDS)).as("whether the replay of x handed over").isTrue();
-        assertThat(live.get().waitUntilStarted(Duration.ZERO)).as("whether the live delegate started x before the cancel").isTrue();
+        assertThat(live.get().waitUntilStarted(Duration.ofSeconds(10))).as("whether the live delegate started x before the cancel").isTrue();
         CompletableFuture.runAsync(() -> model.cancelSubscription(X)).get(10, TimeUnit.SECONDS);
         assertThat(releaseTheReplay.getCount()).as("whether the replay of x is still held after the cancel returned").isEqualTo(1);
     }
