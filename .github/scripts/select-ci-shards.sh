@@ -53,8 +53,10 @@ add_module() {
 
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
-  # Markdown never starts this workflow on its own (paths-ignore) and no test reads it.
-  [[ "$file" == *.md ]] && continue
+  # Markdown outside doc/ is read by no test, so a changelog edit does not widen the selection. Tests
+  # do read files under doc/, such as doc/migration/upgrading-to-0.35.0.md. Those sit outside every
+  # module and select every shard.
+  [[ "$file" == *.md && "$file" != doc/* ]] && continue
   [[ "$file" == .github/* ]] && all_shards "$file is under .github/."
   [[ "$(basename "$file")" == "pom.xml" ]] && all_shards "$file is a pom.xml."
   dir="$(dirname "$file")"
