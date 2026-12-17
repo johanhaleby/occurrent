@@ -5466,6 +5466,29 @@ failed until you cancel it and subscribe again, and that replay delivers every e
 store. A history too large to replay while the writers fill the buffer needs a larger `maxBufferedEvents` in its
 `CatchupThenLiveOptions`.
 
+## A write to a stopped blocking catch-up subscription throws
+
+A blocking `CatchupThenPushSubscriptionModel` over the in-memory event store gets every write through the store's
+listener. In 0.34.0 a write that reached a subscription whose catch-up had been stopped before it went live returned
+normally, and the subscription dropped the live event. The next replay read the event from the store and applied it,
+but a projection that records its appends never recorded that write's append, so `waitUntilApplied` for it timed out.
+
+The write now throws once the store has committed the event, with a message that says the subscription was stopped
+before it went live. A `PushObserver` is told `NOT_DELIVERABLE` for that event, where 0.34.0 told it `DEFERRED`. A
+write to the in-memory event store can throw this way:
+
+* while the subscription waits 100, 200 and 400 ms to retry a catch-up that failed on an interrupted thread,
+* after it gave those retries up, until `resumeSubscription(id)` or `start(true)` replays again,
+* right after `resumeSubscription(id)` or `start(true)`, until the replay that call starts has begun.
+
+A write made while the model is stopped, or while the subscription is paused, doesn't reach the subscription and still
+returns normally, as in 0.34.0.
+
+Don't retry a write that threw this way, since the store already has the event and a retry stores it twice. The
+subscription's next replay delivers the event. If a listener of yours feeds several models in turn, the throw from one
+of them stops the models after it from getting the write, so call each one in its own `try` and rethrow once all of them
+have had it.
+
 ## A blocking catch-up stopped while it delivers what it held ends there
 
 A blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `DomainEventFeed` delivers the live events it

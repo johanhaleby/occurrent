@@ -630,10 +630,12 @@ class BlockingHandoverTest {
         stopped.stopAfter(1);
         handover.catchUp(stopped);
 
-        // Not applied, so accept(..) must not return as if it were. Refused as not applied rather than as a failed
-        // catch-up, and the handover does not refuse for good, which is what lets a shared feed keep serving its other
-        // projections.
-        assertThat(handover.acceptReportingDelivery("L1")).isFalse();
+        // Not applied, so neither accept(..) nor acceptReportingDelivery(..) may return as if it were. Refused as not
+        // applied rather than as a failed catch-up, and the handover does not refuse for good, which is what lets a
+        // shared feed keep serving its other projections.
+        assertThat(catchThrowable(() -> handover.acceptReportingDelivery("L1")))
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .hasMessage(HandoverMessages.stoppedBeforeBuffered(NOUN));
         Throwable thrownByAccept = catchThrowable(() -> handover.accept("L1"));
         assertThat(thrownByAccept)
                 .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
@@ -641,6 +643,27 @@ class BlockingHandoverTest {
         assertThat(handover.refusesPermanently()).isFalse();
         // Dropped rather than buffered, since nothing is coming to drain it.
         assertThat(delivered).containsExactly("R1");
+    }
+
+    @Test
+    void a_payload_fed_without_waiting_to_a_stopped_handover_is_refused_for_that_handover_alone_and_kept_by_neither_buffer_nor_delivery() {
+        List<String> delivered = new ArrayList<>();
+        BlockingHandover<String, String> handover = handover(delivered);
+        FakeSource stopped = source(List.of("R1", "R2"), false);
+        stopped.stopAfter(1);
+        handover.catchUp(stopped);
+
+        Throwable thrown = catchThrowable(() -> handover.acceptReportingDelivery("L1"));
+
+        assertThat(thrown)
+                .isInstanceOfSatisfying(BlockingHandover.PreDispatchRefusalException.class, refusal -> {
+                    assertThat(refusal.refusedCallTo(handover)).as("refused by this handover").isTrue();
+                    assertThat(refusal.refusedCallTo(handover(new ArrayList<>()))).as("refused by another handover").isFalse();
+                })
+                .hasMessage(HandoverMessages.stoppedBeforeBuffered(NOUN));
+        assertThat(handover.refusesPermanently()).isFalse();
+        assertThat(handover.catchUp(source(List.of(), true))).as("the next catch-up goes live").isTrue();
+        assertThat(delivered).as("the refused payload was neither buffered for that catch-up nor delivered").containsExactly("R1");
     }
 
     @Test
@@ -4258,7 +4281,8 @@ class BlockingHandoverTest {
 
         assertThat(delivered).as("only what it delivered before it was stopped").containsExactly("B1");
         assertThat(handover.isReadyForLiveDelivery()).isFalse();
-        assertThat(handover.acceptReportingDelivery("L1")).as("a payload fed after the stop is not buffered").isFalse();
+        assertThat(catchThrowable(() -> handover.acceptReportingDelivery("L1"))).as("a payload fed after the stop is refused, not buffered")
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
         assertThat(handover.catchUp(source(List.of(), true))).isTrue();
         assertThat(delivered).as("the next catch-up delivers the kept payloads in order, once").containsExactly("B1", "B2", "B3");
         assertThat(handover.isReadyForLiveDelivery()).isTrue();
