@@ -1,3 +1,0 @@
-Resolve the Surefire JUnit platform provider in the build job
-
-The build job's install -DskipTests does not resolve the provider, so every one of the 22 shards downloaded surefire-junit-platform from Maven Central and some were refused. The build job now runs one small test before the cache is saved, and the cache key gains "surefire" so a cache saved without the provider is not an exact hit.
