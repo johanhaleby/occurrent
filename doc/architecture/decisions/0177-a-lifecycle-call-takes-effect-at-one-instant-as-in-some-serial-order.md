@@ -158,15 +158,14 @@ The serial result of each call, as one step on that state:
 
 Four more rows decide what a failure means:
 
-* A `start(..)` whose wrapped model throws before it started leaves the model stopped, as if the call never happened,
-  unless a resume of the wrapped model returned while the start ran. A `CatchupSubscriptionModel` decides this for
-  each child. A `start(true)` that throws and keeps the model started runs the parked replays again and resumes each
-  subscription the catch-up model resumes itself, as a `start(true)` that returned would, and the caller still gets
-  the exception. In a `CatchupSubscriptionModel` only the children that stayed started run their parked replays again,
-  and no subscription is resumed when any child stopped again, since resuming one starts the stopped children. A
-  `stop()` made from inside the start, or a `shutdown()` begun since it began, keeps it from resuming anything. A
-  `start(false)` that throws keeps the parked replays parked. A subscription the wrapped model's own `start(true)`
-  resumes stays as that start left it.
+* A `start(..)` whose wrapped model throws before it started leaves the model stopped, as if the call never happened.
+  One that throws after the wrapped model started leaves everything as a successful `start(..)` would, and the
+  caller still gets the exception. A `start(true)` that does so in a `StreamCatchupSubscriptionModel` or a
+  `DcbCatchupSubscriptionModel` runs the parked replays again and resumes each subscription the catch-up model resumes
+  itself, as a `start(true)` that returned would. That doesn't happen when a `stop()` made from inside the start, or a
+  `shutdown()` begun since it began, stopped the model, or when the failed start left the model stopped. A `CatchupSubscriptionModel`
+  keeps the parked replays parked until `resumeSubscription(id)`, as in 0.34.0, tracked in
+  [#1701](https://github.com/johanhaleby/occurrent/issues/1701).
 * A `resumeSubscription(X)` on a stopped model starts the model first. When the wrapped model throws before it
   started, nothing changes. When it throws after it started, the model runs, X stays as it was, and the caller gets
   the exception.
@@ -695,13 +694,17 @@ These are disabled today:
 * [#1256](https://github.com/johanhaleby/occurrent/issues/1256), a pause during a replay that a subscribe started
   returns, and the replay keeps delivering to the action until the handover. S2 with a pause, the mixed serial-order
   property with a pause, and 1 example.
-* [#1516](https://github.com/johanhaleby/occurrent/issues/1516), a `resumeSubscription(id)` that overlaps a `stop()`
-  leaves the model running or stopped where no serial order does. The mixed serial-order property without a pause.
-* [#1524](https://github.com/johanhaleby/occurrent/issues/1524), a second `pauseSubscription(X)` during a replay that a
-  subscribe started returns normally instead of throwing `SubscriptionNotRunningException`. Both serial-order
-  properties with a pause, and 1 example.
+* [#1516](https://github.com/johanhaleby/occurrent/issues/1516), `resumeSubscription(id)` after `stop()` returns
+  normally and the model stays stopped, when the subscribe it resumes overlapped the stop. The mixed serial-order
+  property without a pause, and 1 example.
 * [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 32, a catch-up that is cancelled once its history
   has been read still returns true and writes the marker. 2 handover properties and 2 examples.
+
+[#1701](https://github.com/johanhaleby/occurrent/issues/1701) isn't disabled in the harness. The serial-order property that
+holds a `start(true)` which throws after the wrapped model started runs on `StreamCatchupSubscriptionModel` only, and a
+`CatchupSubscriptionModel` is checked on scripts without such a call.
+
+A second `pauseSubscription(X)` of a paused subscription throws `SubscriptionNotRunningException`, since [#1524](https://github.com/johanhaleby/occurrent/issues/1524). Queued from an event action it returns at once, and the refusal is logged by the per-subscription worker the lifecycle thread dispatches to.
 
 Each disabled serial-order property has an enabled copy that runs the same check on scripts without the calls its
 issues need, such as a second pause of one id, or a `stop()` in the same script as a `start(..)` or a resume. The

@@ -1112,6 +1112,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * throws what the delegate threw once those resumes have run, with what they threw added as suppressed. It resumes
      * nothing when a {@link #stop()} made from inside the start, or a {@code shutdown()} begun since the start began,
      * stopped the model. A subscription the delegate's own {@code start(true)} resumes stays as that start left it.
+     * A {@code CatchupSubscriptionModel} does none of this and keeps the parked replays parked until
+     * {@code resumeSubscription(id)}, as in 0.34.0.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.
@@ -3490,13 +3492,33 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         try {
             pause.run();
         } catch (SubscriptionNotRunningException e) {
-            if (owed == null || !owed.stillOwed(this) || owed.droppedByAStop(this)) {
+            if (e.getCause() == PENDING_PAUSE || owed == null || !owed.stillOwed(this) || owed.droppedByAStop(this)) {
                 throw e;
             }
         }
         if (owed != null) {
             owedResumes.remove(subscriptionId, owed);
         }
+    }
+
+    /**
+     * The cause that marks the refusal of a pause of a subscription whose earlier pause is still pending for the
+     * handover or the takeover. {@link #pauseTakingOffTheOwedResume} lets such a refusal through, since it isn't the
+     * live delegate's refusal that the owed resume stands in for, and the pause it answers changed nothing, the owed
+     * resume included. The exception class is final, so the marker is its cause.
+     */
+    private static final class PendingPauseMarker extends RuntimeException {
+        private PendingPauseMarker() {
+            super("An earlier pause is pending", null, false, false);
+        }
+    }
+
+    private static final PendingPauseMarker PENDING_PAUSE = new PendingPauseMarker();
+
+    private static SubscriptionNotRunningException alreadyPausedByAPendingPause(String subscriptionId) {
+        SubscriptionNotRunningException refusal = new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+        refusal.initCause(PENDING_PAUSE);
+        return refusal;
     }
 
     private void pauseHoldingTheClaim(String subscriptionId) {
@@ -3508,13 +3530,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } else if (parkedReplays.containsKey(subscriptionId)) {
                 // Refused here, since the live delegate doesn't have the subscription yet when a subscribe started the
                 // replay, and would throw UnknownSubscriptionException
-                throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+                throw alreadyPausedByAPendingPause(subscriptionId);
             } else if (runningCatchupSubscriptions.containsKey(subscriptionId)) {
+                if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
+                    throw alreadyPausedByAPendingPause(subscriptionId);
+                }
                 // Recorded for the handover, or for runAgainAfter when the replay fails first. The replay itself keeps
                 // running until the handover since interrupting and resuming it would require persisting the exact
                 // replay cursor, which this class does not do.
                 pauseRequestedDuringCatchup.put(subscriptionId, true);
             } else if (takeover != null && takeover.owner() == this && (takeover.takeOverAsked().get() || takeover.takingOver().get())) {
+                if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
+                    throw alreadyPausedByAPendingPause(subscriptionId);
+                }
                 // The takeover keeps the subscription paused once it finds the pause. Until the live delegate holds the
                 // subscription paused for the takeover, the pause goes to the live delegate too. The live delegate can
                 // pause it for the takeover in between and then refuse this pause, which counts once the takeover is due
