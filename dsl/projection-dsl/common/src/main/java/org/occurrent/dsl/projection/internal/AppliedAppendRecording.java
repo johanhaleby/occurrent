@@ -213,7 +213,8 @@ public final class AppliedAppendRecording {
      * An append handled during a reconciliation while a clear is still owed waits until that clear lands, since
      * recording it any earlier would only give the pending clear something more to delete. An append whose
      * {@link AppliedAppendStore#recordApplied} throws waits too, and this call still throws, so a caller that can offer
-     * the event again does. The next call here, or the next {@link #pollForClear()}, writes what waits. Up to a
+     * the event again does. The next call here, or the next {@link #pollForClear()}, writes what waits, and this call
+     * logs rather than throws when one of those earlier writes fails, so it throws only for its own append. Up to a
      * thousand appends wait, and past that the oldest are dropped with a warning. An append with no identifier (it
      * predates this feature, or arrived through a push feed whose producer supplied none), a malformed one, or a repeat
      * of the one just recorded for this instance, is skipped quietly in every phase.
@@ -240,13 +241,24 @@ public final class AppliedAppendRecording {
                 awaitWrite(appendIdOrNull(metadata));
                 return;
             }
-            // Held before any write, so a write that throws, this append's or one waiting ahead of it, leaves this
-            // append waiting rather than lost.
-            AppendId appendId = appendIdToRecord(metadata);
-            if (appendId != null && !appendId.equals(lastRecorded)) {
-                awaitWrite(appendId);
+            // What waits is written first, so a full buffer makes room before this append needs a place in it. Its
+            // failure is logged rather than thrown, since this delivery's caller can only act on its own append.
+            Exception waitingFailure = writeAwaiting();
+            if (waitingFailure != null) {
+                logWriteFailure(waitingFailure);
             }
-            writeAwaiting();
+            AppendId appendId = appendIdToRecord(metadata);
+            if (appendId == null || appendId.equals(lastRecorded)) {
+                return;
+            }
+            try {
+                store.recordApplied(projectionId, appendId);
+            } catch (Throwable e) {
+                awaitWrite(appendId);
+                throw e;
+            }
+            awaitingWrite.remove(appendId);
+            lastRecorded = appendId;
         } finally {
             clearLock.unlock();
         }
@@ -257,22 +269,45 @@ public final class AppliedAppendRecording {
      * that succeeded. A clear can succeed inside the history branch of a poll tick, which writes nothing, and a write
      * placed inside a {@code pendingClear} guard would then never run again because no clear is owed any more. Runs
      * under the same lock acquisition as the delivery it precedes, so nothing interleaves between the clear and these
-     * writes. An append is removed from the buffer only after its write returned, so after a throw that append and
-     * every one after it still wait.
+     * writes.
+     * <p>
+     * An append is removed only after its write returned. The first write that throws moves its append to the back
+     * and ends the call, so an append the store keeps refusing does not hold up the ones behind it, and a store that
+     * is down costs one failed write per call rather than one per waiting append.
+     *
+     * @return the exception of the write that failed, or {@code null} when everything waiting was written
      */
-    private void writeAwaiting() {
-        if (pendingClear) {
-            return;
+    private @Nullable Exception writeAwaiting() {
+        if (pendingClear || awaitingWrite.isEmpty()) {
+            return null;
         }
         Iterator<AppendId> waiting = awaitingWrite.iterator();
         while (waiting.hasNext()) {
             AppendId appendId = waiting.next();
-            store.recordApplied(projectionId, appendId);
+            try {
+                store.recordApplied(projectionId, appendId);
+            } catch (Exception e) {
+                // Exception rather than RuntimeException for the reason attemptClear gives
+                waiting.remove();
+                awaitingWrite.add(appendId);
+                return e;
+            }
             lastRecorded = appendId;
             waiting.remove();
         }
         awaitingWriteOverflowLogged = false;
         writeFailureLogged = false;
+        return null;
+    }
+
+    // Assumes clearLock is already held by the caller.
+    private void logWriteFailure(Exception e) {
+        if (writeFailureLogged) {
+            log.debug("Projection '{}' retried recording {} appends it applied and it is still failing.", projectionId, awaitingWrite.size(), e);
+        } else {
+            log.error("Projection '{}' could not record {} appends it applied. A wait for one of them times out unless a later poll or delivery records it first.", projectionId, awaitingWrite.size(), e);
+            writeFailureLogged = true;
+        }
     }
 
     /**
@@ -473,16 +508,9 @@ public final class AppliedAppendRecording {
             }
             // Nothing is ever waiting while the history is being read, since a catch-up start drops what the
             // previous one held and a delivery during the history read buffers nothing.
-            try {
-                writeAwaiting();
-            } catch (Exception e) {
-                // Exception rather than RuntimeException for the reason attemptClear gives.
-                if (writeFailureLogged) {
-                    log.debug("Projection '{}' retried recording {} appends it applied and it is still failing.", projectionId, awaitingWrite.size(), e);
-                } else {
-                    log.error("Projection '{}' could not record {} appends it applied. A wait for one of them times out unless a later poll or delivery records it first.", projectionId, awaitingWrite.size(), e);
-                    writeFailureLogged = true;
-                }
+            Exception failure = writeAwaiting();
+            if (failure != null) {
+                logWriteFailure(failure);
             }
             return pendingClear || !awaitingWrite.isEmpty();
         } finally {

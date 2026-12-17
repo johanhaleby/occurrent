@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -708,17 +709,70 @@ class AppliedAppendRecordingTest {
         assertThat(stillOwed).isFalse();
     }
 
+    // Making room for a new append used to evict the oldest waiting one before anything was written, so a full set
+    // lost an append the recovered store would have taken.
+    @Test
+    void a_delivery_after_the_store_recovers_writes_every_append_that_waited_even_when_the_set_was_full() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppliedAppendStore store = writeFailingStore(failing, written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        List<AppendId> waiting = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            AppendId appendId = AppendId.mint();
+            waiting.add(appendId);
+            catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(appendId)));
+        }
+        AppendId fresh = AppendId.mint();
+
+        failing.set(false);
+        recording.recordIfReady(metadataWithAppendId(fresh));
+
+        List<AppendId> expected = new ArrayList<>(waiting);
+        expected.add(fresh);
+        assertThat(written).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    // One append the store keeps rejecting must neither fail the delivery of another nor hold back the ones that
+    // waited behind it.
+    @Test
+    void an_append_the_store_keeps_rejecting_neither_fails_a_later_delivery_nor_holds_back_the_ones_waiting_behind_it() {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        List<AppendId> written = new ArrayList<>();
+        AppendId a = AppendId.mint();
+        AppendId b = AppendId.mint();
+        AppendId c = AppendId.mint();
+        AppliedAppendStore store = writeFailingStore(failing, Set.of(a), written);
+        AppliedAppendRecording recording = new AppliedAppendRecording(PROJECTION_ID, store);
+        Throwable thrownForA = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(a)));
+        catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(c)));
+        failing.set(false);
+
+        Throwable thrownForB = catchThrowable(() -> recording.recordIfReady(metadataWithAppendId(b)));
+        boolean stillOwed = recording.pollForClear();
+
+        assertThat(thrownForA).isInstanceOf(RuntimeException.class);
+        assertThat(thrownForB).isNull();
+        assertThat(written).containsExactlyInAnyOrder(b, c);
+        assertThat(stillOwed).isTrue();
+    }
+
     private static EventMetadata metadataWithAppendId(AppendId appendId) {
         return new EventMetadata(Map.of(OccurrentCloudEventExtension.APPEND_ID, appendId.toString()));
     }
 
     // Fails recordApplied(..) while failing is true, and lists each append it did write in order.
     private static AppliedAppendStore writeFailingStore(AtomicBoolean failing, List<AppendId> written) {
+        return writeFailingStore(failing, Set.of(), written);
+    }
+
+    // As above, and also rejects every write of an append in rejected for as long as the store lives.
+    private static AppliedAppendStore writeFailingStore(AtomicBoolean failing, Set<AppendId> rejected, List<AppendId> written) {
         AppliedAppendStore delegate = AppliedAppendStore.inMemory();
         return new AppliedAppendStore() {
             @Override
             public void recordApplied(String projectionId, AppendId appendId) {
-                if (failing.get()) {
+                if (failing.get() || rejected.contains(appendId)) {
                     throw new RuntimeException("recordApplied failed");
                 }
                 delegate.recordApplied(projectionId, appendId);
