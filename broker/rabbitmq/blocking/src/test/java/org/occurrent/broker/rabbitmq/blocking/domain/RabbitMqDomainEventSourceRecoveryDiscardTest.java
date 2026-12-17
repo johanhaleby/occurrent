@@ -135,6 +135,8 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
         RecoveryAwareChannelN replacement = mock(RecoveryAwareChannelN.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
+        // Answers for the replacement, which is open by the time the recovery starts
+        when(channel.isOpen()).thenReturn(true);
         when(channel.getDelegate()).thenReturn(replacement);
         // The dead channel issued tags 1 to 3, so the replacement numbers its deliveries from 4.
         when(replacement.getActiveDeliveryTagOffset()).thenReturn(3L);
