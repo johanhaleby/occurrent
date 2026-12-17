@@ -253,8 +253,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // UNAVAILABLE, in place of nacking it there and then. With prefetchCount == 1 (the default) the
     // broker sends nothing further on this consumer once a delivery is left unacked, so the churn stops at that
     // instant with no cancel involved at all. Configured above 1, up to that many can be held between releases,
-    // since that many can be outstanding at once. reconcileConsumption, on its own poll thread, releases at most a
-    // snapshot of what is here under its own lock, once per pollInterval, which is what bounds this to at most one
+    // since that many can be outstanding at once. reconcileConsumption, on its own poll thread, releases a snapshot
+    // of what is here under its own lock at the start of every poll, and again only right before it starts a
+    // consumer, when none is there to send a released delivery straight back. That bounds this to at most one
     // redelivery per pollInterval per unit of prefetchCount, by construction, rather than racing a scheduled cancel
     // against however fast the broker itself round-trips a nack. A deque rather than a single held tag, so a source
     // configured with prefetchCount above 1 never drops an earlier held tag under a later one, and a failed release
@@ -315,14 +316,23 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                                       Predicate<String> readinessSource, Duration closeTimeout, RabbitMqInboundMapper inboundMapper,
                                       RabbitMqSourceListenerCalls listener) {
         this(model, consumeChannel, queue, prefetchCount, pollInterval, failureAction, readinessSource, closeTimeout,
-                inboundMapper, listener, RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue));
+                inboundMapper, listener, defaultWorker(queue));
+    }
+
+    // Takes the worker so a test can spy on it
+    RabbitMqCloudEventSource(PushSubscriptionModel model, Channel consumeChannel,
+                                      String queue, int prefetchCount, Duration pollInterval, RabbitMqDeliveryFailureAction failureAction,
+                                      Predicate<String> readinessSource, Duration closeTimeout, RabbitMqInboundMapper inboundMapper,
+                                      RabbitMqSourceListenerCalls listener, RabbitMqDeliveryWorker worker) {
+        this(model, consumeChannel, queue, prefetchCount, pollInterval, failureAction, readinessSource, closeTimeout,
+                inboundMapper, listener, RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue), worker);
     }
 
     private RabbitMqCloudEventSource(PushSubscriptionModel model, Channel consumeChannel,
                                      String queue, int prefetchCount, Duration pollInterval, RabbitMqDeliveryFailureAction failureAction,
                                      Predicate<String> readinessSource, Duration closeTimeout, RabbitMqInboundMapper inboundMapper,
                                      RabbitMqSourceListenerCalls listener, RabbitMqAdmissionGate gate,
-                                     ScheduledExecutorService scheduler) {
+                                     ScheduledExecutorService scheduler, RabbitMqDeliveryWorker worker) {
         this.gate = gate;
         this.listener = listener;
         this.inboundMapper = inboundMapper;
@@ -334,10 +344,14 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         this.failureAction = failureAction;
         this.readinessSource = readinessSource;
         this.scheduler = scheduler;
-        this.worker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
+        this.worker = worker;
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
+    }
+
+    private static RabbitMqDeliveryWorker defaultWorker(String queue) {
+        return new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-" + queue, queue, log);
     }
 
     private static ScheduledExecutorService defaultPollScheduler(String queue) {
@@ -434,21 +448,38 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // has at most one element by ADR 90 (PushSubscriptionModel declares Consumers.ONE), so there is never an
     // ambiguity about which id to ask isRunning(...) or readinessSource about.
     //
-    // Also releases any DEFERRED delivery handleDelivery is holding unacked, every pass, regardless of
-    // shouldConsume: a subscription that stops or pauses right after a delivery was held must not leave that
-    // delivery sitting unacked on this channel until this source eventually closes, so this runs whether or not
-    // this poll also starts or cancels the consumer.
+    // Also releases every delivery handleDelivery holds unacknowledged, on every pass. The first release runs before
+    // the model and readinessSource are read, so a readinessSource that keeps throwing can't leave a held delivery
+    // unanswered until the broker's consumer_timeout closes the channel. The second lock section re-runs the stop
+    // checks, since the source may have stopped in between. Before it starts a consumer it reads worker.isIdle() and
+    // then releases again, so a delivery held before that read goes back first and one held after it makes the read
+    // false. A poll that cancelled a consumer starts none, since a delivery sent to that consumer can still reach the
+    // worker after basicCancel returns.
     private void reconcileConsumption() {
         // Abandoned, or interrupted by the scheduler's shutdown, ends this poll without consuming
         if (!gate.awaitDecision()) {
             return;
         }
         try {
+            consumeLock.lock();
+            try {
+                if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
+                    return;
+                }
+                releaseHeldDeliveriesOrStop();
+                // A release whose nack failed stops the source
+                if (permanentlyStopped) {
+                    return;
+                }
+            } finally {
+                consumeLock.unlock();
+            }
             Set<String> subscriptionIds = model.subscriptionIds();
             String subscriptionId = subscriptionIds.isEmpty() ? null : subscriptionIds.iterator().next();
             boolean shouldConsume = !permanentlyStopped && subscriptionId != null && model.isRunning(subscriptionId) && readinessSource.test(subscriptionId);
             consumeLock.lock();
             try {
+                // A stop or a close since the first section must not be followed by a basicConsume
                 if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
                     return;
                 }
@@ -456,17 +487,29 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 if (!shouldConsume && tag != null) {
                     consumerRecovery.retire(tag);
                 }
+                boolean noneRetired;
+                boolean cancelledAConsumer;
                 try {
-                    // Waits for the worker to finish what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle.
-                    if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null && worker.isIdle()) {
-                        consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, this::submitDelivery, this::handleCancel));
-                    }
+                    long cancelsBefore = consumerRecovery.cancelsSent();
+                    noneRetired = consumerRecovery.cancelRetired(consumeChannel);
+                    cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
                 } catch (Throwable e) {
                     // A cancel that keeps failing would otherwise leave a held delivery unanswered on every poll
                     new RabbitMqTeardown(e).run(this::releaseHeldDeliveriesOrStop);
                     throw e;
                 }
+                // With no consumer to start, what was held since the first section waits for the next poll, so a
+                // delivery that comes straight back after the first release is not returned twice in one poll
+                if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
+                    return;
+                }
+                // Read before the release, since a task holds its delivery before the worker stops counting it
+                boolean idle = worker.isIdle();
                 releaseHeldDeliveriesOrStop();
+                if (permanentlyStopped || !idle) {
+                    return;
+                }
+                consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, this::submitDelivery, this::handleCancel));
             } finally {
                 consumeLock.unlock();
             }
@@ -576,8 +619,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // Nacks (with requeue) a snapshot of what handleDelivery left held, if anything, bypassing DeliveryFailurePolicy
     // exactly as the DEFERRED branch there always has. Always called under consumeLock, since it issues a
     // blocking Channel call per held tag. With prefetchCount == 1 (the default), the broker sends nothing further
-    // on this consumer between a delivery being held and this releasing it, so calling this once per pollInterval
-    // is what bounds a DEFERRED delivery to at most one redelivery per poll interval by construction, not a race
+    // on this consumer between a delivery being held and this releasing it. Called at the start of every poll, and a
+    // second time only right before the poll starts a consumer, when none is there to send the delivery straight
+    // back, which bounds a DEFERRED delivery to at most one redelivery per poll interval by construction, not a race
     // against however fast the broker itself round-trips a nack.
     //
     // The snapshot size is read once, up front, rather than draining until empty: a nack this loop issues can
@@ -1343,7 +1387,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();
                 source = new RabbitMqCloudEventSource(model, channel, queue, prefetchCount,
-                        pollInterval, failureAction, readinessSource, closeTimeout, inboundMapper, listenerCalls, gate, scheduler);
+                        pollInterval, failureAction, readinessSource, closeTimeout, inboundMapper, listenerCalls, gate, scheduler,
+                        defaultWorker(queue));
                 source.start(this, destinations, holder);
                 return source;
             } catch (Throwable e) {
