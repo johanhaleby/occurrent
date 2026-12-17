@@ -5482,7 +5482,8 @@ write to the in-memory event store can throw this way:
 * right after `resumeSubscription(id)` or `start(true)`, until the replay that call starts has begun.
 
 A write made while the model is stopped, or while the subscription is paused, doesn't reach the subscription and still
-returns normally, as in 0.34.0.
+returns normally, as in 0.34.0. When the model reads from that same in-memory event store, no write throws this way,
+since the subscription then reads each write from the store itself.
 
 Don't retry a write that threw this way, since the store already has the event and a retry stores it twice. The
 subscription's next replay delivers the event. If a listener of yours feeds several models in turn, the throw from one

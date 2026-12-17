@@ -101,10 +101,10 @@ import java.util.stream.Stream;
  *       400 ms. After 3 such retries in a row that read no further into the history than an earlier attempt, it gives
  *       up, and the handle {@code subscribe} returned throws the failure. The catch-up is then left for
  *       {@link #resumeSubscription(String)} or {@code start(true)}, like a catch-up that {@link #stop()} interrupted,
- *       and they count the retries from zero again. A write to the in-memory event store that reaches the
- *       subscription during those waits, after it gives up, or after {@link #resumeSubscription(String)} or
- *       {@code start(true)} before the new replay starts, throws once the store has committed the event. The next
- *       replay delivers that event, so the writer must not write it again.
+ *       and they count the retries from zero again. Unless the store is paired, a write to the in-memory event store
+ *       that reaches the subscription during those waits, after it gives up, or after
+ *       {@link #resumeSubscription(String)} or {@code start(true)} before the new replay starts, throws once the store
+ *       has committed the event. The next replay delivers that event, so the writer must not write it again.
  *       <p>
  *       The history here ends at the head of the store as the first attempt that reaches the replay reads it, so
  *       events written since do not count as getting further. When an attempt fails before the replay, while it
