@@ -421,8 +421,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // resuming automatically, as the delegate itself resumes only then. When the delegate's start throws, each child
     // that was stopped stops again, unless the delegate runs, or a resume of the delegate came in the meantime. The
     // whole start runs alone under the model lock the children share, and called from inside the action of a live call or
-    // a replay it takes effect once the action has returned, as runInTurn describes. A shutdown under way when it is
-    // called, or one that begins while it waits for its turn, keeps it from starting the delegate, and one that comes while the delegate starts doesn't wait for it, as startTheLiveDelegate
+    // a replay it takes effect once the action has returned, as runInTurn describes. A shutdown under way when its turn
+    // begins, or one that begins after it was called, keeps it from starting the delegate, and one that comes while the delegate starts doesn't wait for it, as startTheLiveDelegate
     // describes. The delegate is asked whether it runs once,
     // before any child takes its lock.
     // When a subscription the delegate holds paused would replay on resumeSubscription(..), a replay that a cancel ended

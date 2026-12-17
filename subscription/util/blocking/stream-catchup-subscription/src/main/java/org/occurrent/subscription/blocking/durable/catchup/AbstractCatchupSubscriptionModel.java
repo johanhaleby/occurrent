@@ -1148,9 +1148,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * runs after a {@code shutdown()} that returned normally as it did in 0.34.0, and calls the live delegate's
      * {@code start(..)}, as {@link #runInTurn} describes. A {@code shutdown()} that comes while the live delegate's
      * {@code start(..)} runs shuts the live delegate down without waiting for this start, as {@link #shutDownInTurn} describes, and keeps it from resuming
-     * anything once the live delegate's {@code start(..)} has returned. One under way when this start is called, or one
-     * that begins while this start waits for its turn, keeps it from starting the live delegate, also when that
-     * shutdown has returned by the time this start's turn comes.
+     * anything once the live delegate's {@code start(..)} has returned. One under way when this start's turn begins, or
+     * one that begins after this start was called, keeps it from starting the live delegate, also when that shutdown
+     * has returned by the time this start's turn comes.
      * <p>
      * A {@code shutdown()} made on the thread of this start, from code it runs such as a {@code StartAt.dynamic} function
      * or the live delegate's {@code start(..)}, returns without waiting for this start, which can't return before it. When
