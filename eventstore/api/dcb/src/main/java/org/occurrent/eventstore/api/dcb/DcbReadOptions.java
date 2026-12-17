@@ -174,9 +174,7 @@ public record DcbReadOptions(PositionRange positionRange, Direction direction, i
      * <p>
      * The store reports them only when the read has no limit, no skip, no position bound and doesn't read backwards,
      * because such a read may stop before the end of the boundary, or start after an event that commits late below
-     * its lower bound. A MongoDB store reads the markers, the head and the
-     * events in one short read-only transaction, so asking for versions costs a commit. A read that doesn't ask takes
-     * the same path as before.
+     * its lower bound. A MongoDB store reads the markers, the head and the events in a single snapshot.
      */
     public DcbReadOptions withVersions() {
         return new DcbReadOptions(positionRange, direction, skip, limit, true, afterVersions, confirmsAppendBeforeSaving, firstOperationOfTransaction);
@@ -185,16 +183,13 @@ public record DcbReadOptions(PositionRange positionRange, Direction direction, i
     /**
      * Returns a copy of these options that asks for marker versions, as {@link #withVersions()} does, and tells the store
      * that you save no snapshot at the versions this read reports, and save at an append's versions only after
-     * {@link DcbAppendConfirmation} confirms that append. A Spring MongoDB store then binds a session transaction to
-     * Spring's transaction synchronization when one is active, no transaction is, and no session is bound for its database
-     * yet, and an append in the same synchronization commits or rolls back with it. On a replica set the read is that
-     * transaction's first operation. Anywhere else the store reads on a session of its own before it binds the
-     * transaction. Without this, the store reads on a session of its own there.
+     * {@link DcbAppendConfirmation} confirms that append. When Spring synchronization is active without a transaction
+     * or a bound MongoDB session, the blocking Spring store can bind a snapshot transaction for the read. An append
+     * that joins it commits or rolls back when synchronization ends. A direct append on the reactive store requires
+     * a Spring MongoDB transaction when synchronization is active.
      * <p>
-     * On a replica set the versions of such a read come from a transaction that hasn't committed when the read returns, so a write they
-     * count can still roll back. The session such a read binds stays bound until the synchronization ends, and the store
-     * doesn't retry a conflict on an append in it. The DCB application services set it on a read that asks for versions
-     * when they dispatch synchronously and their transaction executor started the synchronization the read runs in.
+     * The transaction can still roll back after the read returns. The DCB application services set this
+     * option when they dispatch synchronously and their transaction executor started the synchronization the read runs in.
      */
     public DcbReadOptions confirmingAppendBeforeSaving() {
         return new DcbReadOptions(positionRange, direction, skip, limit, true, afterVersions, true, firstOperationOfTransaction);
@@ -202,11 +197,9 @@ public record DcbReadOptions(PositionRange positionRange, Direction direction, i
 
     /**
      * Returns a copy of these options that asks for marker versions, as {@link #withVersions()} does, and tells the store
-     * the read is the first operation of the transaction it runs in. It implies {@link #confirmingAppendBeforeSaving()}. A MongoDB store reports no versions for a read in a
-     * transaction, since the transaction's own writes may still abort, unless this is set. With it set, a MongoDB store on
-     * a replica set reads the markers, the head and the events in that transaction and reports versions from them.
-     * Anywhere else it reads them in a read-only transaction of its own, on a second session, and reports versions from
-     * that.
+     * the read is the first operation of the transaction it runs in. It implies {@link #confirmingAppendBeforeSaving()}.
+     * A MongoDB read in a caller's transaction can report marker versions when this is set. The native store through
+     * mongos uses a second read-only transaction for this read.
      * <p>
      * Set it only when you opened the transaction the read runs in and have made no DCB write in it before the read.
      * Versions that count a write the transaction later aborts are handed out again to other events, and a snapshot saved
