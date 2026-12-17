@@ -64,8 +64,10 @@ jobs:
         run: mvn $MVN -T1C -DskipTests install
       # Resolves Surefire's JUnit platform provider, which -DskipTests skips until test time, so it is
       # saved in the cache below and the shards stop fetching it from Maven Central.
+      # A failed step only means the shards fetch the provider themselves, as before.
       - name: Resolve the Surefire JUnit platform provider
-        run: mvn $MVN -f common/filter/pom.xml test -Dtest=EventTypeExpansionTest
+        continue-on-error: true
+        run: mvn $MVN -f common/filter/pom.xml test -Dtest=EventTypeExpansionTest -Dsurefire.failIfNoSpecifiedTests=false
       # Hand this commit's freshly built SNAPSHOTs to the test shards as an immutable per-run
       # artifact, so fresh jars never linger in the long-lived dependency cache.
       - name: Upload project artifacts
