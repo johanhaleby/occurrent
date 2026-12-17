@@ -54,6 +54,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupThenPushSubscriptionModelTest {
@@ -154,15 +155,15 @@ class CatchupThenPushSubscriptionModelTest {
         // recovered from the store.
         store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
 
-        List<String> delivered = new ArrayList<>();
+        List<String> delivered = new CopyOnWriteArrayList<>();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
 
         assertThat(delivered).containsExactly("1", "2", "3");
 
-        // A live write is forwarded to the feed and delivered without another store read.
+        // The store is paired with the feed, so the live write is handled on the subscription's own reader thread
         store.write("s1", List.of(cloudEvent("4", "Updated")));
-        assertThat(delivered).containsExactly("1", "2", "3", "4");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(delivered).containsExactly("1", "2", "3", "4"));
     }
 
     @Test
@@ -185,7 +186,7 @@ class CatchupThenPushSubscriptionModelTest {
         model.resumeSubscription("proj").waitUntilStarted();
         store.write("s1", List.of(cloudEvent("4", "Updated")));
 
-        assertThat(delivered).containsExactly("1", "2", "3", "4");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(delivered).containsExactly("1", "2", "3", "4"));
     }
 
     @Test
@@ -274,7 +275,7 @@ class CatchupThenPushSubscriptionModelTest {
         feed1.liveFeedReady();
         sink.set(feed1);
         List<String> firstRun = new ArrayList<>();
-        new CatchupThenPushSubscriptionModel(store, feed1, marker)
+        new CatchupThenPushSubscriptionModel(externallyFed(store), feed1, marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> firstRun.add(ce.getId()))
                 .waitUntilStarted();
         assertThat(firstRun).containsExactly("1", "2");
@@ -284,7 +285,7 @@ class CatchupThenPushSubscriptionModelTest {
         feed2.liveFeedReady();
         sink.set(feed2);
         List<String> secondRun = new ArrayList<>();
-        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(store, feed2, marker);
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(externallyFed(store), feed2, marker);
         EpisodeLog log = new EpisodeLog();
         restarted.listenForCatchup("proj", log);
         restarted.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> secondRun.add(ce.getId()))
@@ -318,7 +319,7 @@ class CatchupThenPushSubscriptionModelTest {
         sink.set(feed);
         List<String> delivered = new ArrayList<>();
 
-        new CatchupThenPushSubscriptionModel(store, feed, marker)
+        new CatchupThenPushSubscriptionModel(externallyFed(store), feed, marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId()))
                 .waitUntilStarted();
 
@@ -953,7 +954,7 @@ class CatchupThenPushSubscriptionModelTest {
         feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         List<String> delivered = new ArrayList<>();
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(externallyFed(store), feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
 
         model.stop();
@@ -968,7 +969,7 @@ class CatchupThenPushSubscriptionModelTest {
         feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         List<String> delivered = new ArrayList<>();
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(externallyFed(store), feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> delivered.add(ce.getId())).waitUntilStarted();
 
         model.pauseSubscription("proj");
@@ -1152,9 +1153,9 @@ class CatchupThenPushSubscriptionModelTest {
         // partly folded run is still in there, which is the at-least-once contract the fold has to tolerate anyway.
         assertThat(folded).endsWith("1", "2", "3");
 
-        // And the live feed works afterwards, so the handover really did hand over rather than just stop replaying.
-        feed.accept(cloudEvent("4", "Updated"));
-        assertThat(folded).endsWith("2", "3", "4");
+        // And a live write is handled afterwards, so the handover really did hand over rather than just stop replaying.
+        store.write("s1", List.of(cloudEvent("4", "Updated")));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).endsWith("2", "3", "4"));
     }
 
     /**
@@ -1592,7 +1593,7 @@ class CatchupThenPushSubscriptionModelTest {
         feed.liveFeedReady();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);
         store.write("s1", List.of(cloudEvent("1", "Created")));
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(externallyFed(store), feed, marker);
 
         CountDownLatch oldReplayParkedOnHistoricalEvent = new CountDownLatch(1);
         CountDownLatch releaseHistoricalEvent = new CountDownLatch(1);
@@ -1752,8 +1753,8 @@ class CatchupThenPushSubscriptionModelTest {
 
         assertThat(marker.exists("proj")).isTrue();
         assertThat(folded).endsWith("1", "2");
-        feed.accept(cloudEvent("3", "Updated"));
-        assertThat(folded).endsWith("1", "2", "3");
+        store.write("s1", List.of(cloudEvent("3", "Updated")));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).endsWith("1", "2", "3"));
     }
 
     @Test
@@ -2157,6 +2158,27 @@ class CatchupThenPushSubscriptionModelTest {
             @Override
             public boolean writesPosition() {
                 return true;
+            }
+        };
+    }
+
+    // Reads the store but is not the store, so the model is not paired with it and its subscriptions take the events
+    // the push feed routes to them
+    static PositionOrderedReader externallyFed(InMemoryEventStore store) {
+        return new PositionOrderedReader() {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return store.readInPositionOrder(filter, range);
+            }
+
+            @Override
+            public long currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return store.writesPosition();
             }
         };
     }

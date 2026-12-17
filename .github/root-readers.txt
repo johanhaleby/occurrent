@@ -1,0 +1,12 @@
+# Test sources that walk up to the repository root, so what they read is put together at run time and
+# check-shard-inputs.sh cannot find it by name. A new one fails that check until it is listed here and
+# the modules it reads are listed as inputs of its shard in shards.json.
+#
+# Reads the source files of the projection DSL, the autoconfigure common module, framework/annotations
+# and the blocking and reactor subscription API and push modules. All are inputs of the framework shard.
+subscription/core/src/test/java/org/occurrent/subscription/internal/NewIdStepCopiesTest.java
+# Reads doc/migration/upgrading-to-0.35.0.md through the helper above. The file is outside every module,
+# so a change to it selects every shard.
+subscription/core/src/test/java/org/occurrent/subscription/internal/GuideAnchorTest.java
+# Reads doc/migration/upgrading-to-0.35.0.md. The file is outside every module, so a change to it selects every shard.
+dsl/saga-dsl/mongodb-spring/src/test/java/org/occurrent/dsl/saga/mongodb/spring/SpringMongoSagaStateStoreStreamMarksTest.java
