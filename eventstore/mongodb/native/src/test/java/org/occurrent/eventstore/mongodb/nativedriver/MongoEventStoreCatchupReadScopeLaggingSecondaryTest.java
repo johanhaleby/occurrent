@@ -17,7 +17,9 @@
 
 package org.occurrent.eventstore.mongodb.nativedriver;
 
+import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.AfterAll;
@@ -28,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.LaggingSecondaryReplicaSet;
@@ -39,7 +42,11 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
+import static org.occurrent.testsupport.mongodb.LaggingSecondaryReplicaSet.LAGGING_MEMBER;
 import static org.occurrent.tck.ConformanceEvents.event;
 import static org.occurrent.tck.ConformanceEvents.idsOf;
 
@@ -85,6 +92,30 @@ class MongoEventStoreCatchupReadScopeLaggingSecondaryTest {
             try (Stream<CloudEvent> events = scope.readInPositionOrder(Filter.all(), PositionRange.upToPosition(scope.currentPosition()))) {
                 assertThat(idsOf(events)).containsExactly("first", "second", "third");
             }
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void the_decision_read_includes_an_event_whose_marker_is_ahead_of_the_configured_secondary() {
+        MongoDatabase database = writerClient.getDatabase(DATABASE);
+        String collection = "dcb_events";
+        String type = "Deposited";
+        String boundary = "account:a1";
+        EventStoreConfig config = new EventStoreConfig.Builder().timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(DCB).build();
+        MongoEventStore primary = new MongoEventStore(writerClient, DATABASE, collection, config);
+        MongoEventStore reader = new MongoEventStore(writerClient, database,
+                database.getCollection(collection).withReadPreference(ReadPreference.secondary(LAGGING_MEMBER)), config);
+
+        replicaSet.stopApplyingWrites();
+        try {
+            primary.append(List.of(taggedEventWithId("matching", type, boundary)));
+
+            assertThat(reader.read(DcbCriteria.type(type).tags(tag(boundary))).events())
+                    .extracting(CloudEvent::getId).containsExactly("matching");
+        } finally {
+            replicaSet.resumeApplyingWrites();
         }
     }
 

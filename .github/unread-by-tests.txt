@@ -1,0 +1,21 @@
+# Files outside every module that no test reads, so a change to only these selects no test shard.
+# select-ci-shards.sh runs git grep over the src/test and src/main trees of every module for each
+# entry, and selects every shard when one is mentioned, so this list cannot go stale unnoticed.
+# Each entry below was found by none of them when this list was written, and the reason it is safe
+# is given above it. Add a file only after checking the same.
+# AGENTS.md and everything under doc/ are not listed on purpose, tests read them. A README.md inside
+# a module is not listed either, it is a file of that module and selects its shards.
+#
+# The release notes. Nothing mentions the file name, and the prose in a javadoc that says "the
+# changelog" opens no file.
+changelog.md
+# The root readme. No source names it and no pom packages it.
+README.md
+# The pointer to AGENTS.md for Claude Code. It holds one line and no source names it.
+CLAUDE.md
+# A developer note. Two javadocs say the word Colima, and neither names the file.
+colima.md
+# A developer note. No source names it.
+ideas.md
+# A developer note. Only mvn_release.sh, outside every module, names it.
+nordvpn.md
