@@ -24,10 +24,12 @@ env:
   # property it does not know is ignored. Prefetching the Surefire provider in the build job is what keeps the
   # shards off Central, so this is only the second line of defence.
   MVN: -B -ntp -Dmaven.repo.local=${{ github.workspace }}/.m2repo -Daether.transport.http.retryHandler.count=5 -Daether.transport.http.retryHandler.interval=10000
-  # Per-shard warning threshold for test time, in seconds. Most shards exceed it today, so a warning
-  # no longer means a shard grew. Exceeding it warns and never fails, because a timing gate that can redden an
-  # unrelated push would just get ignored.
-  SHARD_BUDGET_SECONDS: 240
+  # Per-shard warning threshold for test time, in seconds. Runners vary by about 20%, and a job spends
+  # about 40 seconds outside its tests, so a shard at 900 seconds on main can take 20 minutes on a slow
+  # runner. A shard over it needs a path moved or its classes split before it reaches the test job's
+  # timeout. Exceeding it warns and never fails, because a timing gate that can redden an unrelated push
+  # would just get ignored.
+  SHARD_BUDGET_SECONDS: 900
   # Private mirror of the Docker Hub images the tests need, so a Docker Hub outage cannot fail a run.
   # Images keep their Docker Hub repository and tag under this prefix, so mongo:8.0 is mirrored as
   # <prefix>/mongo:8.0.
@@ -284,7 +286,9 @@ jobs:
     # A matrix with no shard in it is an error, so a push that selects none skips this job instead.
     if: needs.plan.outputs.has_shards == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Several modules take 840 to 950 seconds of test time on main by themselves, so no move between
+    # shards gets their shard well under 20 minutes on a runner 20% slower than usual.
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: read
