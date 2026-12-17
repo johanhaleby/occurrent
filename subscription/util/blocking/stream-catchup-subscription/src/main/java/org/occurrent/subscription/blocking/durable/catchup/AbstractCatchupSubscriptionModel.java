@@ -1107,11 +1107,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * that ran in the meantime, as {@link #stop()} does. Unlike {@link #stop()}, it doesn't wait for a call to the
      * subscriber's action that such a replay let through, though it tells that call its event is no longer wanted, so
      * a competing consumer's wait for its lease in the action ends. It doesn't stop again when the delegate runs
-     * afterwards, or when a resume of the delegate came while the delegate was starting. When the model stays started,
-     * {@code start(true)} runs parked replays again and resumes the subscriptions it resumes after a start that returned, and
+     * afterwards, or when a resume of the delegate came while the delegate was starting. When the delegate runs after it
+     * threw, {@code start(true)} runs parked replays again and resumes the subscriptions it resumes after a start that returned, and
      * throws what the delegate threw once those resumes have run, with what they threw added as suppressed. It resumes
      * nothing when a {@link #stop()} made from inside the start, or a {@code shutdown()} begun since the start began,
-     * stopped the model. A subscription the delegate's own {@code start(true)} resumes stays as that start left it.
+     * stopped the model. When the delegate doesn't run, the parked replays stay parked, also after a
+     * {@link #resumeReplay()} that let replays run again before the start. A subscription the delegate's own {@code start(true)} resumes stays as that start left it.
      * A {@code CatchupSubscriptionModel} does none of this and keeps the parked replays parked until
      * {@code resumeSubscription(id)}, as in 0.34.0.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
@@ -1227,10 +1228,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             try {
                 startTheLiveDelegate(this, shutdownsBegunBefore, () -> getWrappedSubscriptionModel().start(resumeSubscriptionsAutomatically && !resumeEachHere));
             } catch (Throwable e) {
-                // A start that undoStart stopped again resumes nothing. lastCallSince(call) doesn't count that stop,
-                // since undoStart gives it the start's own number. One left started runs the resumes one that returned
-                // runs here, and still throws e
-                if (!undoStart(attempt, attempt.wasStopped() && runsAfterFailedStart(getWrappedSubscriptionModel(), e), e)) {
+                // Resumes run only when the live delegate runs after the failed start, also on a model that wasn't stopped
+                // before, as after a resumeReplay(). Otherwise the parked replays stay parked
+                boolean liveDelegateRuns = runsAfterFailedStart(getWrappedSubscriptionModel(), e);
+                undoStart(attempt, liveDelegateRuns, e);
+                if (liveDelegateRuns) {
                     try {
                         resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
                     } catch (Throwable resumeFailed) {
@@ -7208,17 +7210,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param liveDelegateRuns What {@link #runsAfterFailedStart} answered, asked before this is called, so the
      *                         lifecycle lock is never held while the delegate is called
      * @param startFailure     What the start threw, which a failure to park a replay is added to as suppressed
-     * @return Whether it stopped this model again
      */
-    boolean undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
+    void undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
         if (!attempt.wasStopped() || liveDelegateRuns) {
-            return false;
+            return;
         }
         synchronized (lifecycleLock) {
             // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now, and one
             // still under way clears this stop in liveDelegateResumed() once it returns
             if (attempt.generation() != lifecycleGeneration || attempt.liveDelegateResumes() != liveDelegateResumes) {
-                return false;
+                return;
             }
             stopped = true;
             stoppedByFailedStart = true;
@@ -7239,7 +7240,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // tells each one its event is unwanted, as a stop does, since an action waiting for a lease waits for nothing else
             admitted.forEach(action -> action.unwanted().complete(null));
         }
-        return true;
     }
 
     /**

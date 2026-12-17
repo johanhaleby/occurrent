@@ -147,6 +147,27 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     }
 
     @Test
+    void start_true_after_a_stop_and_a_resume_replay_whose_wrapped_model_throws_before_it_started_runs_no_parked_replay() throws Exception {
+        // Given a history for x, and a replay of x that a stop parked and a resumeReplay let run again
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+        model.resumeReplay();
+
+        // When start(true) is made and the wrapped model throws before it started
+        throwBeforeStarting.set(true);
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws that failure and the replay of x stays parked
+        assertThat(thrown).as("what start(true) threw").isSameAs(failure);
+        assertThatXStaysParkedAndDeliversNothingFor(LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER);
+
+        // And a later start(true) that succeeds delivers the history
+        throwBeforeStarting.set(false);
+        model.start(true);
+        eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after the start that succeeded").containsExactlyElementsOf(idsOf(history)));
+    }
+
+    @Test
     void start_false_whose_wrapped_model_throws_after_it_started_keeps_the_replay_parked() throws Exception {
         // Given a history for x, and a replay of x that a stop parked
         List<CloudEvent> history = writeEvents(2);
