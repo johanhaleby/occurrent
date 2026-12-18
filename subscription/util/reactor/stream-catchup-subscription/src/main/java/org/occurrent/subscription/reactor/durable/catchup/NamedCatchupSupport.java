@@ -922,7 +922,7 @@ final class NamedCatchupSupport {
     // none of its locks held. Its isPaused(..) takes no lock, and its subscriptionIds() and latestRun(..) take its
     // monitor, under which it calls no listener. ReactorDurableSubscriptionModel as the wrapped model passes the listener on to the model it
     // wraps and calls no listener itself. Its isPaused(..) and subscriptionIds() take its positionLock and ask the
-    // model it wraps outside it, and no block of it that holds a monitor calls the model it wraps, an action or a
+    // model it wraps outside it, its latestRun(..) takes no lock and forwards to the model it wraps, and no block of it that holds a monitor calls the model it wraps, an action or a
     // listener. Neither can call this model holding a lock that a thread under the lock of an id waits for. A wrapped
     // model that reports a loss on the thread of a handover breaks the order instead, since the answer then takes the
     // lock of the id under the monitor of a state, which the class javadoc rules out.
@@ -1126,11 +1126,12 @@ final class NamedCatchupSupport {
     // reopened the wrapped model at the same position, which gets a report of its own, a pause that closed the run first,
     // a stop, a cancel or a later report.
     // <p>
-    // A proposal commits only against the native run that reported the loss, and a pause, a resume, a start(true) or a
-    // later report of any other run leaves it uncommitted. Whether it commits is decided under the lock of the id,
-    // before a resume or a start(true) reopens the subscription in the wrapped model or once that reopen returned, never
-    // while one is under way, and a proposal whose run a reopen replaced is dropped, since the run that replaced it
-    // reports the loss again. A takeover once applied launches its replay exactly once, by whichever of this, a resume,
+    // A proposal commits, and a takeover is applied, only against the native run that reported the loss, and a pause, a
+    // resume, a start(true) or a later report of any other run leaves it uncommitted and unapplied. Whether it commits
+    // or is applied is decided under the lock of the id, before a resume or a start(true) reopens the subscription in
+    // the wrapped model or once that reopen returned, never while one is under way, and a proposal whose run a reopen
+    // replaced before the apply is dropped, since the run that replaced it reports the loss again. A report from a
+    // wrapped model that names no run is applied as it comes, since it names no run to hold the apply against. A takeover once applied launches its replay exactly once, by whichever of this, a resume,
     // a start(true) or the end of a reopen comes first. A pause only holds that replay for the next resume or start(true).
     private void commitTakeOver(String subscriptionId, Owned record, ProposedTakeOver proposal) {
         CatchupState launches = underIdLock(subscriptionId, () -> {
@@ -1186,17 +1187,21 @@ final class NamedCatchupSupport {
     // it before proposals existed, so the resume finds the takeover and the commit launches it. A proposal whose run is
     // closed is dropped, since the wrapped model paused that run already and the resume reopens it at the same position,
     // where the new run reports the loss again. A proposal an earlier resume applied is kept, since its commit is what
-    // launches the takeover replay it registered.
+    // launches the takeover replay it registered. A proposal whose run is open while a reopen of the id is under way is
+    // left to the end of that reopen, since the reopen can replace the run before the wrapped model pauses it, and this
+    // resume then goes to the wrapped model as one more reopen.
     private void resolveProposedTakeOverForResume(String subscriptionId) {
         Owned record = owned.get(subscriptionId);
         ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
         if (proposal == null || proposal.applied) {
             return;
         }
-        if (proposal.run.isOpen()) {
-            applyTakeOver(subscriptionId, record, proposal);
-        } else {
+        if (!proposal.run.isOpen()) {
             record.proposedTakeOver = null;
+        } else if (record.reopensUnderWay > 0) {
+            proposal.waitsForReopen = true;
+        } else {
+            applyTakeOver(subscriptionId, record, proposal);
         }
     }
 
