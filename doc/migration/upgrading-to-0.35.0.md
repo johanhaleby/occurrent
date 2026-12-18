@@ -6017,14 +6017,13 @@ again.
 
 ### How to recover from a refused build
 
-A model or feed refuses every later call for as long as it lives. Restart the application, and build every source
-before its catch-up starts.
+A model or feed refuses every later call for as long as it lives.
 
 A catch-up paired with its event store reads an `InMemoryEventStore`, which keeps no history across a restart of the
 application. The steps below are for a catch-up that isn't paired with its event store.
 
-Then get back the events stored since the catch-up read the event store. The queue of a refused RabbitMQ source has only what was published after it was bound. Do this in order, and
-start the application last.
+To get back the events stored since the catch-up read the event store, do this in order, and start the application
+last. The queue of a refused RabbitMQ source has only what was published after it was bound.
 
 1. Stop every instance.
 2. Change the application so that every source is built before its catch-up starts.
