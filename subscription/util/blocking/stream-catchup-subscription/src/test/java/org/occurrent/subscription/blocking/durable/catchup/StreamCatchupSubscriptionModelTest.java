@@ -4262,6 +4262,101 @@ class StreamCatchupSubscriptionModelTest {
         }
     }
 
+    /**
+     * Issue #1746. The subscribe that starts the replay releases the handover lock before it releases its claim, and the
+     * replay can reach its first action in between. A cancel from that action must not fail on the claim the subscribe
+     * still holds.
+     */
+    @Test
+    @Timeout(30)
+    void a_cancel_from_inside_a_replays_first_action_returns_while_the_subscribe_that_started_the_replay_still_holds_its_claim() throws InterruptedException {
+        // Given
+        InMemoryEventStore eventStore = new InMemoryEventStore(inMemorySubscriptionModel).withoutStreamPosition();
+        write(eventStore, nameDefined("event1"));
+        StreamCatchupSubscriptionModel subscription = new StreamCatchupSubscriptionModel(subscriptionModel, eventStore, new CatchupSubscriptionModelConfig(100));
+        CountDownLatch replayReachedTheAction = new CountDownLatch(1);
+        CountDownLatch cancelRan = new CountDownLatch(1);
+        AtomicBoolean subscribeWaited = new AtomicBoolean();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        subscription.runBetweenHandoverLockAndAction(replayReachedTheAction::countDown);
+        subscription.runBetweenTheHandoverLockAndTheClaimOfASubscribe(() -> {
+            if (subscribeWaited.compareAndSet(false, true)) {
+                if (waitUntilTheReplayRanTheActionOrIsParkedInTheFix(replayReachedTheAction)) {
+                    awaitLatchFor(cancelRan, 5);
+                }
+            }
+        });
+
+        try {
+            // When
+            subscription.subscribe("subscription", StartAtTime.beginningOfTime(), cloudEvent -> {
+                try {
+                    subscription.cancelSubscription("subscription");
+                } catch (Throwable t) {
+                    thrown.set(t);
+                } finally {
+                    cancelRan.countDown();
+                }
+            });
+
+            // Then
+            assertThat(cancelRan.await(5, TimeUnit.SECONDS)).as("the cancel made from the action returned").isTrue();
+            assertThat(thrown.get()).as("what the cancel from inside the action threw").isNull();
+            assertThat(subscription.isRunning("subscription")).as("the subscription runs after the cancel").isFalse();
+        } finally {
+            subscription.shutdown();
+        }
+    }
+
+    /**
+     * Returns true when the replay ran its action while the claim is held, which is the bug, so the caller can wait for
+     * the cancel it made. Returns false when the replay thread is parked in the fix's wait for the call that holds the
+     * claim, which only ends once the claim is released, so the caller must release it now. Has no deadline of its own.
+     */
+    private static boolean waitUntilTheReplayRanTheActionOrIsParkedInTheFix(CountDownLatch replayReachedTheAction) {
+        try {
+            while (true) {
+                if (replayReachedTheAction.getCount() == 0) {
+                    return true;
+                }
+                if (theReplayThreadIsParkedInTheFix()) {
+                    return false;
+                }
+                Thread.sleep(10);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    // The replay thread is virtual, so Thread.getAllStackTraces does not list it, a thread dump does.
+    private static boolean theReplayThreadIsParkedInTheFix() {
+        try {
+            java.nio.file.Path dump = java.nio.file.Files.createTempFile("catchup-threads", ".txt");
+            java.nio.file.Files.delete(dump);
+            try {
+                java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class)
+                        .dumpThreads(dump.toString(), com.sun.management.HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
+                return Arrays.stream(java.nio.file.Files.readString(dump).split("\\R\\R"))
+                        .anyMatch(thread -> thread.contains("\"occurrent-catchup-subscription\"") && thread.contains(".awaitTheCallHoldingTheClaim("));
+            } finally {
+                java.nio.file.Files.deleteIfExists(dump);
+            }
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    private static boolean awaitLatchFor(CountDownLatch latch, long seconds) {
+        try {
+            return latch.await(seconds, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     @Test
     @Timeout(30)
     void a_pause_returns_while_the_replay_stores_a_position_instead_of_waiting_for_the_store() throws InterruptedException {
