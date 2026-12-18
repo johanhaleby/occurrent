@@ -43,6 +43,7 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.reactor.*;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
@@ -180,7 +181,7 @@ import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFin
  */
 @NullMarked
 public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, QuietPositionReportingSubscriptions,
-        HistoryLossReportingSubscriptions, RepositionableSubscriptions, CancellableRegistration, AcknowledgingSubscriptions, ReadGates {
+        HistoryLossReportingSubscriptions, RepositionableSubscriptions, CancellableRegistration, AcknowledgingSubscriptions, ReadGates, NativeRuns {
     private static final Logger log = LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
     // Above the 10 seconds between the no-op writes an idle replica set makes, so a client that is idle but has heard
     // from the server since the last one still starts from the cluster time it knows
@@ -462,6 +463,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         String subscriptionId = internalSubscription.subscriptionId;
         Run run = new Run();
         internalSubscription.run = run;
+        internalSubscription.latestRun = run;
         runningSubscriptions.put(subscriptionId, internalSubscription);
         // Covers every earlier run, and not only the last one, since a cancel can end a run that is still waiting for
         // the one before it
@@ -1396,6 +1398,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return !shutdown && pausedSubscriptions.containsKey(subscriptionId);
     }
 
+    /**
+     * Internal, not part of the public API, see {@link NativeRuns#latestRun(String)}. Synchronized for the same reason
+     * as {@link #subscriptionIds()}, since a pause moves the subscription between the two maps.
+     */
+    @Override
+    public synchronized @Nullable NativeRun latestRun(String subscriptionId) {
+        InternalSubscription internalSubscription = runningSubscriptions.get(subscriptionId);
+        if (internalSubscription == null) {
+            internalSubscription = pausedSubscriptions.get(subscriptionId);
+        }
+        return shutdown || internalSubscription == null ? null : internalSubscription.latestRun;
+    }
+
     private boolean isKnown(String subscriptionId) {
         return runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId);
     }
@@ -1439,6 +1454,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // The run that reads for the subscription while it's running. Written only while holding the model's monitor.
         // A run that ends compares itself to it without the monitor.
         volatile @Nullable Run run;
+        // The run started last for the subscription, which a pause keeps. Written only while holding the model's monitor.
+        volatile @Nullable Run latestRun;
 
         private InternalSubscription(String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, AtomicBoolean opened,
                                      RefusedResumeTokens refusedResumeTokens, Function<CloudEvent, Mono<Void>> action) {
