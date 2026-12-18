@@ -752,6 +752,17 @@ public final class ReactiveHandover<T, K> {
         return current == null ? null : current.cause();
     }
 
+    // Why a catch-up stops after a wait, or null when it goes on: a failure that started after the one it began with,
+    // or any failed payload answered once queued, since a catch-up refuses at its start once one has failed. Read after
+    // every wait, since that payload can fail on another thread during it, also once failureStarted is taken.
+    private @Nullable Throwable failedWhileWaiting(@Nullable Throwable failureBeforeWaiting) {
+        Throwable failed = failure();
+        if (failed != null && failed != failureBeforeWaiting) {
+            return failed;
+        }
+        return queuedDeliveryFailureCause();
+    }
+
     // The failure a catch-up compares against, from the moment this handover starts failing.
     private @Nullable Throwable failure() {
         Throwable failed = terminalError.get();
@@ -1401,11 +1412,12 @@ public final class ReactiveHandover<T, K> {
                 // waited, including on a handover that had already failed before this call.
                 return awaitLiveDeliveryResumed().then(Mono.defer(() -> {
                     RecordedFailure failed = latestFailure.get();
-                    if (failed == null || failed == latestFailureBeforeWaiting) {
+                    Throwable queuedFailed = queuedDeliveryFailureCause();
+                    if ((failed == null || failed == latestFailureBeforeWaiting) && queuedFailed == null) {
                         return Mono.<Void>empty();
                     }
                     refusedForAnotherFailure.set(true);
-                    return Mono.<Void>error(refusal(failed.cause()));
+                    return Mono.<Void>error(refusal(queuedFailed != null ? queuedFailed : failed.cause()));
                 }));
             }
             // Deferred, so the hold is installed once the turn is taken rather than when this pipeline is put together.
@@ -1416,8 +1428,8 @@ public final class ReactiveHandover<T, K> {
                 // told to replace it. So this replay does not start and fold a history into a view its caller was
                 // told to stop using. A caller that asks for a catch-up on a handover that had already failed still
                 // gets one, which is what it asked for.
-                Throwable failed = failure();
-                if (failed == null || failed == failureBeforeWaiting) {
+                Throwable failed = failedWhileWaiting(failureBeforeWaiting);
+                if (failed == null) {
                     long asked = askedByOwnCodeAfter.get();
                     if (asked >= 0 && latestReplayGoneLive.get() > asked) {
                         answeredByAnotherReplay.set(true);
@@ -1436,6 +1448,14 @@ public final class ReactiveHandover<T, K> {
             })).publishOn(Schedulers.boundedElastic()).then(Mono.defer(() -> {
                 if (answeredByAnotherReplay.get()) {
                     return Mono.<Void>empty();
+                }
+                // Read again once live delivery is paused, since the check above runs before the pause waits for a live
+                // fold, and that fold or what it fed can fail meanwhile. Nothing live runs from here on, so none fails
+                // between this check and the replay.
+                Throwable failedDuringPause = failedWhileWaiting(failureBeforeWaiting);
+                if (failedDuringPause != null) {
+                    refusedForAnotherFailure.set(true);
+                    return Mono.<Void>error(refusal(failedDuringPause));
                 }
                 // Cleared again here, not only when this call was made, because the catch-up it waited for can have
                 // stopped in between. The payloads arriving during this replay belong in its buffer, and a handover
@@ -1475,8 +1495,8 @@ public final class ReactiveHandover<T, K> {
             if (done || answeredByAnotherReplay.get()) {
                 return Mono.<Void>empty();
             }
-            Throwable before = failure();
-            if (before != null && before != failureBeforeWaiting) {
+            Throwable before = failedWhileWaiting(failureBeforeWaiting);
+            if (before != null) {
                 refusedForAnotherFailure.set(true);
                 return Mono.<Void>error(refusal(before));
             }
@@ -1488,8 +1508,8 @@ public final class ReactiveHandover<T, K> {
             }
             markerMayBeWritten.set(true);
             return source.markCaughtUp().then(Mono.defer(() -> {
-                Throwable after = failure();
-                if (after == null || after == failureBeforeWaiting) {
+                Throwable after = failedWhileWaiting(failureBeforeWaiting);
+                if (after == null) {
                     return Mono.<Void>empty();
                 }
                 refusedForAnotherFailure.set(true);

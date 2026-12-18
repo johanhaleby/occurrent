@@ -4241,6 +4241,44 @@ class ReactiveHandoverTest {
                 () -> assertThat(log).containsExactly("R1"));
     }
 
+    // A probe taken in before the pause is answered only once it is folded, behind F1, so the probe is not waited for
+    private static boolean answeredFalseAtOnce(CompletableFuture<Boolean> probe) {
+        return probe.isDone() && !probe.isCompletedExceptionally() && !probe.join();
+    }
+
+    // The catch-up has its turn and waits in the pause for the live fold of F1, which L1's fold fed, when that fold
+    // fails. acceptIfLive answers false once the pause is in place, which is how the test knows the catch-up waits there.
+    @Test
+    void a_catch_up_waiting_for_the_live_fold_of_a_fed_payload_that_fails_never_starts_its_replay() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        CountDownLatch foldingF1 = new CountDownLatch(1);
+        Sinks.Empty<Void> releaseF1 = Sinks.empty();
+        ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
+            case "L1" -> self.accept("F1").then(Mono.fromRunnable(() -> log.add("L1")));
+            case "F1" -> releaseF1.asMono()
+                    .doOnSubscribe(subscription -> foldingF1.countDown())
+                    .then(Mono.error(new IllegalArgumentException("fold failed for F1")));
+            default -> Mono.fromRunnable(() -> log.add(payload));
+        });
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+        try {
+            handover.accept("L1").subscribe(queued -> {}, error -> {});
+            assertThat(foldingF1.await(5, TimeUnit.SECONDS)).as("folding F1").isTrue();
+            FakeSource source = source(List.of("R1"), false);
+
+            CompletableFuture<Boolean> replay = handover.catchUp(source).subscribeOn(Schedulers.boundedElastic()).toFuture();
+            await().atMost(Duration.ofSeconds(5)).until(() -> answeredFalseAtOnce(handover.acceptIfLive("probe").toFuture()));
+            releaseF1.tryEmitEmpty();
+
+            assertThat(catchThrowable(() -> replay.get(5, TimeUnit.SECONDS))).as("the catch-up").hasRootCauseMessage("fold failed for F1");
+            assertAll(
+                    () -> assertThat(source.replayStartedCallCount).as("replays started").isZero(),
+                    () -> assertThat(log).as("folded").doesNotContain("R1"));
+        } finally {
+            releaseF1.tryEmitEmpty();
+        }
+    }
+
     // Each payload in the chain is fed by the fold of the one before it, and the chain ends at N100 so that a handover
     // without the cap fails the assertion instead of running out of memory.
     @Test
