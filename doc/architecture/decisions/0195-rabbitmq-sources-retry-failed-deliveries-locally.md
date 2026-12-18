@@ -1,4 +1,4 @@
-# ADR 195. RabbitMQ sources retry failed deliveries locally
+# 195. RabbitMQ sources retry failed deliveries locally
 
 ## Status
 
