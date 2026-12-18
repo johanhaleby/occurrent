@@ -54,7 +54,7 @@ expect "an ADR selects no shard" "" "$adr"
 expect "the runbooks select no shard" "" doc/runbooks/position-backfill.md doc/runbooks/update-event-repair.md
 expect "an ADR and the readme select no shard" "" "$adr" README.md
 expect "the upgrade guide selects the shards that read it" "dsl,framework" doc/migration/upgrading-to-0.35.0.md
-expect "an older upgrade guide selects no shard" "" doc/migration/upgrading-to-0.34.0.md
+expect "an older upgrade guide selects the shard that could be linked to it" "framework" doc/migration/upgrading-to-0.34.0.md
 expect "AGENTS.md selects the shard that reads it" "framework" AGENTS.md
 expect "an ADR and the upgrade guide select what the guide selects" "dsl,framework" "$adr" doc/migration/upgrading-to-0.35.0.md
 expect "an unlisted file outside every module selects every shard" "$all" some-new-root-file.txt
