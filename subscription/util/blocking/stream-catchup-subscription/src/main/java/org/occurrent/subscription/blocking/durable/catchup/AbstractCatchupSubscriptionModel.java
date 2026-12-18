@@ -1846,6 +1846,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * unless a {@code shutdown()} has begun since this resume began, or a catch-up replay of the subscription holds its
      * handover lock for {@link #LIFECYCLE_WAIT} more.
      * <p>
+     * When this started a stopped model and a {@link #cancelSubscription(String)} of the subscription then takes effect
+     * before this claims it again, this throws {@link UnknownSubscriptionException} and the model stays started.
+     * <p>
      * It runs alone against the {@link #start(boolean)}, {@link #stop()} and {@code shutdown()} calls of this model, so
      * none of them takes effect between the moment it finds the model stopped or running and the moment it starts the
      * model or the live delegate resumes the subscription. It waits with no deadline for one of them under way, and one

@@ -41,6 +41,8 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     volatile boolean running = true;
     volatile long startDelayMicros = 0;
     final ThreadLocal<StartFailure> failStartOnThisThread = ThreadLocal.withInitial(() -> StartFailure.NONE);
+    // Whether this live model was running when the start(..) on this thread threw its injected BEFORE_EFFECT failure, false when none did
+    private final ThreadLocal<Boolean> wasRunningWhenStartFailed = ThreadLocal.withInitial(() -> false);
     // The next start(..), on any thread, fails as this says with its failure, and the starts after it don't
     final AtomicReference<@Nullable FailNextStart> failNextStart = new AtomicReference<>();
     final AtomicInteger starts = new AtomicInteger();
@@ -111,6 +113,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
             LockSupport.parkNanos(delay * 1000);
         }
         if (mode == StartFailure.BEFORE_EFFECT) {
+            wasRunningWhenStartFailed.set(running);
             throw once == null ? new InjectedStartFailure("start failed before taking effect") : once.failure();
         }
         synchronized (this) {
@@ -122,6 +125,13 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
         if (mode == StartFailure.AFTER_EFFECT) {
             throw once == null ? new InjectedStartFailure("start failed after taking effect") : once.failure();
         }
+    }
+
+    /** Returns what {@link #running} was when this thread's start(..) threw its injected BEFORE_EFFECT failure, and clears it */
+    boolean takeWasRunningWhenStartFailed() {
+        boolean was = wasRunningWhenStartFailed.get();
+        wasRunningWhenStartFailed.remove();
+        return was;
     }
 
     @Override
