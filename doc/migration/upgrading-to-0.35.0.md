@@ -3524,7 +3524,7 @@ and answers 280 when another matching event arrives.
 
 A resume from a token never promised the events before it, and MongoDB drops them the same way when it does find the
 token, so no event the subscription was owed is lost. Reopening at the token's time can deliver those earlier events,
-but they are not owed. What the subscription does after the 280 follows its `RetryStrategy`, as for any other error.
+but they are not owed.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
 
