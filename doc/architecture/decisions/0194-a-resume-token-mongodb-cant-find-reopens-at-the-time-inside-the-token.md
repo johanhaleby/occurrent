@@ -79,7 +79,7 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
   event and then the event of the token, and the filter excludes the token's event. MongoDB passes over the matching
   event while it looks for the token, returns empty batches with a later resume token, and answers 280 when another
   matching event arrives. A resume from a token never promised the events before it, and MongoDB drops them the same
-  way when it does find the token, so no owed event is lost.
+  way when it does find the token, so the skipped event is not one the subscription was owed.
 - The events written at exactly the token's time can reach an action twice.
 - The model depends on the layout of a field MongoDB doesn't document. A server that changes it makes the token
   unreadable, and the subscription then stops with the error in decision 4 instead of guessing. The decoder is checked

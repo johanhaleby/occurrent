@@ -3523,7 +3523,7 @@ MongoDB passes over the matching event while it looks for the token, returns emp
 and answers 280 when another matching event arrives.
 
 A resume from a token never promised the events before it, and MongoDB drops them the same way when it does find the
-token, so no event the subscription was owed is lost. Reopening at the token's time can deliver those earlier events,
+token, so the skipped event is not one the subscription was owed. Reopening at the token's time can deliver those earlier events,
 but they are not owed.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
