@@ -16,12 +16,14 @@
 
 package org.occurrent.subscription.reactor.durable.catchup;
 
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
@@ -29,15 +31,20 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
 import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.ScriptedReader;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
+import java.net.URI;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static java.util.Objects.requireNonNull;
+import static org.awaitility.Awaitility.await;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -53,6 +60,7 @@ class ReactorCatchupRunBoundHistoryLossTest {
     private static final String ID = "sub";
 
     private final ScriptedReader reader = new ScriptedReader();
+    private final List<String> delivered = new CopyOnWriteArrayList<>();
     private RunReportingModel wrapped;
     private ReactorStreamCatchupSubscriptionModel catchup;
     private Checkpoint liveStart;
@@ -70,7 +78,10 @@ class ReactorCatchupRunBoundHistoryLossTest {
             public void historyRead(Object episode) {
             }
         });
-        catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty())
+        catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
+                    delivered.add(cloudEvent.getId());
+                    return Mono.empty();
+                })
                 .waitUntilStarted().block(Duration.ofSeconds(5));
         awaitNoReplayInFlight(catchup);
         liveStart = wrapped.positionOf(ID);
@@ -232,6 +243,34 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse()
         );
         reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_second_resume_after_the_reporting_run_closed_keeps_the_takeover_a_first_resume_applied() {
+        // Given a report of an open run, and a first resume that applies the proposed takeover and finds its replay in flight
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        Throwable firstResume = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // And the wrapped model then paused the reporting run, which is closed, and a second resume came before what runs after that pause
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        Throwable secondResume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        takeOver.afterPause().run();
+
+        // Then the takeover replay the first resume registered runs once and hands the subscription back to live delivery
+        assertAll(
+                () -> assertThat(firstResume).as("what the first resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                () -> assertThat(secondResume).as("what the second resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class)
+        );
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(wrapped.resumedAt).as("where the takeover replays handed over").hasSize(1).doesNotContain(liveStart));
+        awaitNoReplayInFlight(catchup);
+        wrapped.deliver(OccurrentCloudEventExtension.withPosition(CloudEventBuilder.v1().withId("after").withSource(URI.create("urn:test")).withType("type").build(), reader.head + 1));
+        assertAll(
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
+                () -> assertThat(delivered).as("which events reached the action").contains("after")
+        );
     }
 
     private HistoryLossHandling.TakeOver report(Run run) {

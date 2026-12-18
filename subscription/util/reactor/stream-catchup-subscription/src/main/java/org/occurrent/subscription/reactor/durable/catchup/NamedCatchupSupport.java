@@ -1166,11 +1166,12 @@ final class NamedCatchupSupport {
     // Called under the lock of the id by a resume. A proposal whose run is still open is applied, as a report applied
     // it before proposals existed, so the resume finds the takeover and the commit launches it. A proposal whose run is
     // closed is dropped, since the wrapped model paused that run already and the resume reopens it at the same position,
-    // where the new run reports the loss again.
+    // where the new run reports the loss again. A proposal an earlier resume applied is kept, since its commit is what
+    // launches the takeover replay it registered.
     private void resolveProposedTakeOverForResume(String subscriptionId) {
         Owned record = owned.get(subscriptionId);
         ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
-        if (proposal == null) {
+        if (proposal == null || proposal.applied) {
             return;
         }
         if (proposal.run.isOpen()) {
