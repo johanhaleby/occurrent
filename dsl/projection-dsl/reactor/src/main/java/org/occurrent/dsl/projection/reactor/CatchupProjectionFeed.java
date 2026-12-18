@@ -401,11 +401,11 @@ public final class CatchupProjectionFeed<E> {
      * event again. ADR 179's "What a reactor catch-up start replays" says what such a catch-up replays. A feed built
      * without a {@link CheckpointStorage} for the marker replays the whole history each time, and so without end.
      * <p>
-     * Once an event fed from code this feed runs failed to fold, this call errors, also after the feed failed for
-     * good, since the view lacks that event and a replay into it would either skip the event after a marker that
-     * could not be deleted or fold the history again on top of what the view holds. Build a new feed into an empty
-     * view under a new id, or with no {@link CheckpointStorage} for the marker. A catch-up that failed leaves the feed
-     * open to another call once it has failed for good.
+     * Once an event fed from code this feed runs failed to fold, during a replay or live, this call errors, also after
+     * the feed failed for good, since the view lacks that event and a replay into it would either skip the event after
+     * a marker that could not be deleted or fold the history again on top of what the view holds. Build a new feed
+     * into an empty view under a new id, or with no {@link CheckpointStorage} for the marker. A catch-up that failed
+     * with no such event failing leaves the feed open to another call once it has failed for good.
      *
      * @return A {@link Mono} that completes when the catch-up replay has finished, the events fed from it have been
      *         folded and the feed has gone live, or, for a call the view makes while this feed is calling it, once the

@@ -1257,8 +1257,9 @@ public final class ReactiveHandover<T, K> {
      * {@code false} when {@link Source#keepReplaying()} stopped it partway. A failure errors it instead, and so does a
      * call while this handover is failing, see {@link #acceptReportingDelivery(Object)}, without replaying or writing
      * the marker. Once a payload this handover answered once queued has failed, every later call errors the same way,
-     * also after this handover has failed for good, since the view lacks that payload. Only a catch-up failure leaves
-     * this handover open to a later call. Called from code this handover is running, it emits {@code true} without waiting for the replay, see
+     * also after this handover has failed for good, since the view lacks that payload. That includes a payload a
+     * replayed fold fed, whose failure also fails its catch-up. Only a catch-up failure in which no such payload failed
+     * leaves this handover open to a later call. Called from code this handover is running, it emits {@code true} without waiting for the replay, see
      * below.
      * <p>
      * The catch-up does not call {@link Source#markCaughtUp()} while a payload that code this handover runs fed is held
@@ -1809,6 +1810,11 @@ public final class ReactiveHandover<T, K> {
                         return Mono.delay(FED_BY_REPLAY_RETRY_DELAY, Schedulers.boundedElastic()).then();
                     }
                     return foldFedByReplay(next, feed).onErrorResume(failure -> {
+                        // A replayed fold was told this payload was taken in, so a later catch-up refuses too, as it
+                        // does after a failed payload fed live, rather than replay into a view that lacks it
+                        synchronized (admission) {
+                            queuedDeliveryFailure.compareAndSet(null, failure);
+                        }
                         feed.failed(failure);
                         return Mono.empty();
                     });

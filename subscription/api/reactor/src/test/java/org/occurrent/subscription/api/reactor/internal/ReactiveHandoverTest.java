@@ -4192,7 +4192,7 @@ class ReactiveHandoverTest {
     }
 
     // bad1 fails, and Y behind it and Z that Y's fold feeds are folded anyway. The catch-up fails with the failure of
-    // bad1, so the next catch-up replays the history that feeds them again.
+    // bad1.
     @Test
     void a_payload_a_replayed_fold_feeds_that_fails_fails_the_catch_up_after_the_rest_are_folded_and_writes_no_marker() {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -4217,6 +4217,28 @@ class ReactiveHandoverTest {
                         .hasMessage(HandoverMessages.catchUpFailed("test payload"))
                         .hasRootCauseMessage("fold failed for bad1"))
                 .verify(Duration.ofSeconds(5));
+    }
+
+    // The failed catch-up has failed the handover for good by the time it errors, which is when a later catch-up after
+    // a failed replay of the history replays again. The view lacks bad1, so a replay into it is refused instead.
+    @Test
+    void a_payload_a_replayed_fold_feeds_that_fails_refuses_a_later_catch_up_once_the_handover_failed_for_good() {
+        List<String> log = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(log, Map.of("R1", self -> self.accept("bad1")));
+        StepVerifier.create(handover.catchUp(source(List.of("R1"), false)))
+                .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
+                .verify(Duration.ofSeconds(5));
+        FakeSource later = source(List.of("R2"), false);
+
+        StepVerifier.create(handover.catchUp(later))
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                        .hasRootCauseMessage("fold failed for bad1"))
+                .verify(Duration.ofSeconds(5));
+
+        assertAll(
+                () -> assertThat(later.replayCallCount).as("replays").isZero(),
+                () -> assertThat(log).containsExactly("R1"));
     }
 
     // Each payload in the chain is fed by the fold of the one before it, and the chain ends at N100 so that a handover

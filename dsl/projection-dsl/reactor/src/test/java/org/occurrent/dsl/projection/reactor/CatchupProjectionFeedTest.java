@@ -66,6 +66,7 @@ import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
@@ -1376,6 +1377,31 @@ class CatchupProjectionFeedTest {
         }
 
         assertThat(folded).containsExactly("1");
+    }
+
+    @Test
+    void an_event_a_replayed_fold_feeds_that_fails_makes_the_feed_refuse_a_later_catch_up_and_going_live() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+        Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+            case "1" -> Mono.fromRunnable(() -> folded.add("1")).then(feedRef.get().acceptAndWait(new Counted("c")));
+            case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+            default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
+        feedRef.set(feed);
+        StepVerifier.create(feed.catchUp())
+                .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for c"))
+                .verify(ofSeconds(5));
+
+        assertAll(
+                () -> assertThatRefusedFor(feed.catchUp(), "catchUp", "fold failed for c"),
+                () -> assertThatRefusedFor(feed.goLive(), "goLive", "fold failed for c"),
+                () -> assertThat(folded).as("the history is not replayed again").containsExactly("1"));
+    }
+
+    private static void assertThatRefusedFor(Mono<?> call, String name, String failure) {
+        assertThat(catchThrowable(() -> call.block(ofSeconds(5)))).as(name).isInstanceOf(IllegalStateException.class).hasRootCauseMessage(failure);
     }
 
     // The feed goes live, and the fold of "2" feeds "c" and is held there. A catch-up then asks for the turn, and its
