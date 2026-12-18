@@ -196,12 +196,14 @@ public final class RabbitMqDeliveryWorker {
                 public void handleRecovery(Recoverable recoverable) {
                 }
             };
-            // An open delegate is a replacement whose recovery started after this channel's shutdown, so the client ran
-            // this listener late, and handleRecoveryStarted raises the cutoff past every tag of the dying channel
+            // An open delegate is a replacement, so the client ran this listener late. Its offset is past every tag of
+            // the dying channel and below every tag of its own, and a late old delivery can reach the fence before
+            // handleRecoveryStarted raises the cutoff
             ShutdownListener shutdownListener = cause -> {
-                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying
-                        && !dying.isOpen()) {
-                    discardUpTo(dying.getActiveDeliveryTagOffset() + dying.getMaxSeenDeliveryTag());
+                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN delegate) {
+                    discardUpTo(delegate.isOpen()
+                            ? delegate.getActiveDeliveryTagOffset()
+                            : delegate.getActiveDeliveryTagOffset() + delegate.getMaxSeenDeliveryTag());
                 }
             };
             synchronized (recoveryListenerRemovals) {

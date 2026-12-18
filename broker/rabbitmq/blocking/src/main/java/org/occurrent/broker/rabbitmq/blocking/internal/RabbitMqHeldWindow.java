@@ -208,10 +208,18 @@ public final class RabbitMqHeldWindow {
     public Consumer consumer(java.util.function.Consumer<String> brokerCancelled) {
         requireNonNull(brokerCancelled, "brokerCancelled cannot be null");
         return new Consumer() {
+            // Keeps a RETIRING or CANCELLED consumer of the current channel, since an old channel's consume-ok can run
+            // after a recovery registered the same tag again and the poll cancelled it
             @Override
             public void handleConsumeOk(String consumerTag) {
                 synchronized (RabbitMqHeldWindow.this) {
-                    consumers.put(consumerTag, new ConsumerEntry(ConsumerState.LIVE, channelGeneration.getAsLong()));
+                    long generation = channelGeneration.getAsLong();
+                    ConsumerEntry entry = consumers.get(consumerTag);
+                    if (entry != null && entry.channelGeneration() == generation
+                            && (entry.state() == ConsumerState.RETIRING || entry.state() == ConsumerState.CANCELLED)) {
+                        return;
+                    }
+                    consumers.put(consumerTag, new ConsumerEntry(ConsumerState.LIVE, generation));
                 }
             }
 

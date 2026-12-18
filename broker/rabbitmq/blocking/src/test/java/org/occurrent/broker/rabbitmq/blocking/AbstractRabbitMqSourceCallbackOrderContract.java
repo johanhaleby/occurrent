@@ -25,12 +25,18 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
+import com.rabbitmq.client.Recoverable;
+import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.impl.ChannelN;
 import com.rabbitmq.client.impl.ShutdownNotifierComponent;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.Test;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Field;
@@ -45,6 +51,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -233,6 +240,59 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     }
 
     @Test
+    void a_consume_ok_from_before_recovery_that_runs_after_the_window_cancelled_the_recovered_consumer_keeps_the_failed_delivery_held_until_its_cancel_ok_with_the_delivery_ahead_of_that_behind_it() throws Exception {
+        // The handleConsumeOk of the first channel, and later the broker cancel of the deleted queue, wait in one task
+        Gate staleConsumeOk = consumerExecutor.holdNext();
+        try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
+             StartedSource source = startSource(connection, SourceOptions.prefetch(5).withLocalRetryWindow(Duration.ofSeconds(5)))) {
+            AtomicInteger recoveries = countRecoveries(connection);
+            Map<String, RecordedConsumer> recorded = ((AutorecoveringConnection) connection).getRecordedConsumers();
+            RabbitMqHeldWindow heldWindow = sourceField(source, "heldWindow", RabbitMqHeldWindow.class);
+            Gate cancelOk = null;
+            try {
+                assertThat(staleConsumeOk.awaitEntered()).isTrue();
+                await().atMost(TIMEOUT).until(() -> consumerCount() == 1);
+                Map<?, ?> replacedChannelConsumers = clientConsumersOf(((AutorecoveringChannel) consumeChannelOf(source)).getDelegate());
+                deleteQueue();
+                await().atMost(TIMEOUT).until(replacedChannelConsumers::isEmpty);
+                declareQueue();
+                forceCloseAllConnections();
+                await().atMost(TIMEOUT).until(() -> recoveries.get() == 1 && consumerCount() == 1);
+                publish("warm-up");
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).containsExactly("warm-up"));
+                publish("d0");
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.attempted).contains("d0"));
+                await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 1);
+                // d1 and then the handleCancelOk of the poll's cancel at the end of the window wait in one task of the
+                // recovered channel
+                cancelOk = consumerExecutor.holdNext();
+                publish("d1");
+                assertThat(cancelOk.awaitEntered()).isTrue();
+                await().atMost(TIMEOUT).pollInterval(Duration.ofMillis(1))
+                        .until(() -> recorded.isEmpty() && heldWindow.uncancelledConsumers().isEmpty());
+                staleConsumeOk.release();
+                assertThat(staleConsumeOk.awaitRan()).isTrue();
+                await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                    assertThat(recorded).as("consumers registered before the handleCancelOk").isEmpty();
+                    assertThat(ready()).as("returned before the handleCancelOk").isZero();
+                });
+                probe.fail.set(false);
+            } finally {
+                staleConsumeOk.release();
+                if (cancelOk != null) {
+                    cancelOk.release();
+                }
+            }
+            assertThat(cancelOk.awaitRan()).isTrue();
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up", "d0", "d1");
+                assertThat(unacknowledged()).isZero();
+                assertThat(consumerCount()).isOne();
+            });
+        }
+    }
+
+    @Test
     void a_shutdown_listener_of_a_replaced_channel_that_runs_after_the_recovery_keeps_the_failed_delivery_held_with_the_next_one_behind_it() throws Exception {
         try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
              StartedSource source = startSource(connection, 5)) {
@@ -266,6 +326,74 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
 
             await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(probe.applied).as("applied while d0 is held").containsExactly("warm-up"));
+            probe.fail.set(false);
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up", "d0", "d1");
+                assertThat(unacknowledged()).isZero();
+            });
+        }
+    }
+
+    @Test
+    void a_shutdown_listener_of_a_replaced_channel_that_runs_after_the_swap_and_before_the_recovery_starts_keeps_its_late_delivery_from_the_handler_while_the_failed_one_is_held() throws Exception {
+        try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
+             StartedSource source = startSource(connection, 5)) {
+            AtomicInteger recoveries = countRecoveries(connection);
+            RabbitMqDeliveryWorker worker = sourceField(source, "worker", RabbitMqDeliveryWorker.class);
+            publish("warm-up");
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up");
+                assertThat(unacknowledged()).isZero();
+            });
+            publish("d0");
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.attempted).contains("d0");
+                assertThat(unacknowledged()).isOne();
+            });
+            await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+            AutorecoveringChannel channel = (AutorecoveringChannel) consumeChannelOf(source);
+            Channel replaced = channel.getDelegate();
+            // The worker's listener runs on the replaced channel only once the recovery has swapped in the replacement,
+            // as when the thread that closed the channel calls its listeners late
+            ShutdownListener lateShutdownListener = shutdownListenerOf(replaced, RabbitMqDeliveryWorker.class);
+            replaced.removeShutdownListener(lateShutdownListener);
+            AtomicReference<Throwable> stagingFailure = new AtomicReference<>();
+            Gate lateDelivery = consumerExecutor.holdNext();
+            publish("d1");
+            try {
+                assertThat(lateDelivery.awaitEntered()).isTrue();
+                // Ahead of the worker's recovery listener, so the late delivery reaches the worker before that one runs
+                recoveryListenersOf(channel).add(0, new RecoveryListener() {
+                    @Override
+                    public void handleRecoveryStarted(Recoverable recoverable) {
+                        try {
+                            lateShutdownListener.shutdownCompleted(replaced.getCloseReason());
+                            lateDelivery.release();
+                            assertThat(lateDelivery.awaitRan()).isTrue();
+                            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                            while (!worker.isIdle() && System.nanoTime() < deadline) {
+                                Thread.sleep(10);
+                            }
+                        } catch (Throwable e) {
+                            stagingFailure.set(e);
+                        }
+                    }
+
+                    @Override
+                    public void handleRecovery(Recoverable recoverable) {
+                    }
+                });
+                forceCloseAllConnections();
+                await().atMost(TIMEOUT).until(() -> recoveries.get() == 1 && consumerCount() == 1);
+            } finally {
+                lateDelivery.release();
+            }
+            assertThat(stagingFailure.get()).as("staging in the recovery listener").isNull();
+
+            await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(probe.attempted).as("handled while d0 is held").doesNotContain("d1");
+                assertThat(probe.applied).as("applied while d0 is held").containsExactly("warm-up");
+            });
             probe.fail.set(false);
             await().atMost(TIMEOUT).untilAsserted(() -> {
                 assertThat(probe.applied).containsExactly("warm-up", "d0", "d1");
@@ -443,9 +571,40 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     }
 
     private static Channel consumeChannelOf(StartedSource started) throws ReflectiveOperationException {
-        Field consumeChannel = started.source().getClass().getDeclaredField("consumeChannel");
-        consumeChannel.setAccessible(true);
-        return (Channel) consumeChannel.get(started.source());
+        return sourceField(started, "consumeChannel", Channel.class);
+    }
+
+    private static <T> T sourceField(StartedSource started, String name, Class<T> type) throws ReflectiveOperationException {
+        Field field = started.source().getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return type.cast(field.get(started.source()));
+    }
+
+    // The client's own map of the consumers it has on a channel, which a broker cancel removes a consumer from before
+    // the client calls it back
+    private static Map<?, ?> clientConsumersOf(Channel channel) throws ReflectiveOperationException {
+        Field consumers = ChannelN.class.getDeclaredField("_consumers");
+        consumers.setAccessible(true);
+        return (Map<?, ?>) consumers.get(channel);
+    }
+
+    private static ShutdownListener shutdownListenerOf(Channel channel, Class<?> owner) throws ReflectiveOperationException {
+        Field listeners = ShutdownNotifierComponent.class.getDeclaredField("shutdownListeners");
+        listeners.setAccessible(true);
+        List<?> added = List.copyOf((List<?>) listeners.get(channel));
+        List<ShutdownListener> owned = added.stream()
+                .filter(listener -> listener.getClass().getName().startsWith(owner.getName() + "$$"))
+                .map(ShutdownListener.class::cast)
+                .toList();
+        assertThat(owned).as("shutdown listeners of " + owner.getSimpleName()).hasSize(1);
+        return owned.get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<RecoveryListener> recoveryListenersOf(AutorecoveringChannel channel) throws ReflectiveOperationException {
+        Field listeners = AutorecoveringChannel.class.getDeclaredField("recoveryListeners");
+        listeners.setAccessible(true);
+        return (List<RecoveryListener>) listeners.get(channel);
     }
 
     private static List<Long> negativelyAcknowledgedTags(RabbitMqInstrumentedConnection connection) {
