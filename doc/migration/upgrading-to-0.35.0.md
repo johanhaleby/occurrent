@@ -6025,15 +6025,13 @@ only what was published after it was bound. Do this in order, and start the appl
 
 1. Stop every instance.
 2. Change the application so that every source is built before its catch-up starts.
-3. Work out whether the next start of the application replays. A catch-up over a paired store replays its matching
-   history when its subscription is registered on a new model, which a start of the application does, whether or not
-   its marker is stored. An unpaired catch-up replays only when its marker isn't stored.
-4. When the next start replays and the read model can't take an event twice, delete the read model's data first, as the
-   rebuild steps in [How to recover](#how-to-recover) say.
-5. For an unpaired catch-up whose marker is stored, delete the marker, as
+3. When the read model can't take an event twice, delete its data, as the rebuild steps in
+   [How to recover](#how-to-recover) say.
+4. For a catch-up that isn't paired with its event store and has stored its marker, delete the marker, as
    [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-   describes. The catch-up then replays the whole history, so the handler gets events it already handled again.
-6. Start the application.
+   describes. A catch-up paired with its event store replays without that.
+5. Start the application. The catch-up replays its matching history, so the handler gets events it already handled
+   again.
 
 Replaying only the events the late source missed is [#1634](https://github.com/johanhaleby/occurrent/issues/1634).
 
