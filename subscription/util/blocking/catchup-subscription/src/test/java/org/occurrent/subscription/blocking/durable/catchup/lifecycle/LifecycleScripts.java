@@ -42,10 +42,6 @@ final class LifecycleScripts {
         return mixedCalls().list().ofMinSize(1).ofMaxSize(6);
     }
 
-    static Arbitrary<List<LifecycleCall>> serialScriptsWithoutStartTrueAfterEffect() {
-        return mixedCalls().filter(call -> !(call.kind() == Kind.START_TRUE && call.failure() == StartFailure.AFTER_EFFECT)).list().ofMinSize(1).ofMaxSize(6);
-    }
-
     /** Without a scenario in which an id is cancelled and subscribed by two or more calls, the shape of #1517 */
     static Arbitrary<Scenario> withoutAnIdCancelledAndSubscribedMoreThanOnce(Arbitrary<Scenario> scenarios) {
         return scenarios.filter(scenario -> IDS.stream().noneMatch(id -> count(scenario, Kind.CANCEL, id) > 0 && count(scenario, Kind.SUBSCRIBE, id) > 1));

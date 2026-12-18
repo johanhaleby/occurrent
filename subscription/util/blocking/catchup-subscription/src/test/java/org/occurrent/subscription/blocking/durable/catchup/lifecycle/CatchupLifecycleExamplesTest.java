@@ -25,7 +25,6 @@ class CatchupLifecycleExamplesTest {
         return LifecycleCall.of(kind, id);
     }
 
-    @Disabled("#1524: the second pause returns ok")
     @Example
     void a_second_pause_during_a_subscribe_started_replay_is_refused() throws Exception {
         Run run = plainRun();
@@ -35,6 +34,9 @@ class CatchupLifecycleExamplesTest {
             assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo(SubscriptionNotRunningException.class.getSimpleName());
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isPaused("a")).as("whether the refused second pause left the original pause in place").isTrue();
         } finally {
             run.history.gate.countDown();
             InterleavingRunner.quiesce(run);
@@ -144,7 +146,13 @@ class CatchupLifecycleExamplesTest {
         assertThat(unexplained).isZero();
     }
 
-    @Disabled("#1520: a start(true) that throws after the live model started leaves the parked replay parked, where a start(true) that returns runs it again")
+    @Example
+    void a_start_true_that_throws_before_it_took_effect_in_a_model_whose_live_model_already_runs_runs_the_parked_replay_as_the_reference_model_says() {
+        List<LifecycleCall> script = List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "a"), call(Kind.START_FALSE, null), new LifecycleCall(Kind.START_TRUE, null, StartFailure.BEFORE_EFFECT));
+        CatchupLifecyclePropertyTest.assertSerialScriptGivesWhatTheReferenceModelGives(false, script);
+        CatchupLifecyclePropertyTest.assertSerialScriptGivesWhatTheReferenceModelGives(true, script);
+    }
+
     @Example
     void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
         Run run = plainRun();

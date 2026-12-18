@@ -146,6 +146,18 @@ public final class HandoverMessages {
     }
 
     /**
+     * Refuses a live event fed without waiting, the write path of an in-memory event store, while this handover is
+     * stopped before it went live. The event is already stored, so it says not to write it again rather than to offer
+     * it again.
+     *
+     * @param noun The noun describing what did not apply the event, e.g. {@code "subscription"}.
+     */
+    public static String stoppedBeforeBuffered(String noun) {
+        return "This " + noun + " was stopped before it went live, so it neither applied the event nor kept it for its "
+                + "catch-up. The event is stored, so do not write it again. The next catch-up reads it from the store.";
+    }
+
+    /**
      * Refuses a live event because another delivery of the same event was still running, so this call cannot tell
      * whether it will be applied. Only the blocking engine refuses for this reason, since it delivers live events
      * concurrently and turns away a second copy of one it is still delivering.

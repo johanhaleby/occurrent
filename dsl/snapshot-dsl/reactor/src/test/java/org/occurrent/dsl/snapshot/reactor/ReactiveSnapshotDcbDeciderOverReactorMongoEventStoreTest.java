@@ -18,6 +18,11 @@ package org.occurrent.dsl.snapshot.reactor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import org.jspecify.annotations.NonNull;
@@ -110,8 +115,13 @@ class ReactiveSnapshotDcbDeciderOverReactorMongoEventStoreTest {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".reactivesnapshotdecider");
         String database = requireNonNull(connectionString.getDatabase());
         mongoClient = MongoClients.create(connectionString);
-        template = new ReactiveMongoTemplate(mongoClient, database);
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, database));
+        SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, database);
+        template = new ReactiveMongoTemplate(databaseFactory);
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, TransactionOptions.builder()
+                .readPreference(ReadPreference.primary())
+                .readConcern(ReadConcern.SNAPSHOT)
+                .writeConcern(WriteConcern.MAJORITY)
+                .build());
         converter = new JacksonCloudEventConverter.Builder<DomainEvent>(new ObjectMapper(), URI.create("urn:test")).idMapper(DomainEvent::eventId).build();
         eventStore = storeOver(TransactionalOperator.create(transactionManager));
         snapshots = ReactiveSnapshotStore.inMemory();

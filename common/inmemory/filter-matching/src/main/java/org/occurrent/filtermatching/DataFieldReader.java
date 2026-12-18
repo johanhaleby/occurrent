@@ -45,6 +45,11 @@ import java.util.Optional;
  * <p>
  * A value must not be converted to text on the way out. A payload holding {@code {"amount":42}} answers with a number,
  * because {@code Filter.data("amount", eq("42"))} does not match on MongoDB and must not match here either.
+ * <p>
+ * <strong>A reader must not call the event store it reads for, or a subscription model.</strong> That means no method
+ * of that store and no method of any subscription model. {@code InMemoryEventStore} holds its lock while it calls the
+ * reader, and {@code CatchupThenPushSubscriptionModel} holds its own lock while it waits for that one, so such a call
+ * can deadlock.
  */
 @NullMarked
 public interface DataFieldReader {

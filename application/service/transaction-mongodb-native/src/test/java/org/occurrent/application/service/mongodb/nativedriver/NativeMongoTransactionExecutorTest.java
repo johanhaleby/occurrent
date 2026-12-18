@@ -17,6 +17,10 @@
 package org.occurrent.application.service.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -428,7 +432,11 @@ class NativeMongoTransactionExecutorTest {
         try (ClientSession session = mongoClient.startSession()) {
             ClientSessionHolder.set(session);
             try {
-                session.startTransaction();
+                session.startTransaction(TransactionOptions.builder()
+                    .readPreference(ReadPreference.primary())
+                    .readConcern(ReadConcern.SNAPSHOT)
+                    .writeConcern(WriteConcern.MAJORITY)
+                    .build());
                 Throwable thrown = catchThrowable(command::run);
                 session.commitTransaction();
                 return thrown;

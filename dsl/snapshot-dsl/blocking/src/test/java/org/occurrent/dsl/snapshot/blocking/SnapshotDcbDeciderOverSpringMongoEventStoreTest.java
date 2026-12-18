@@ -16,6 +16,10 @@
 
 package org.occurrent.dsl.snapshot.blocking;
 
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import org.junit.jupiter.api.DisplayName;
 import org.occurrent.eventstore.api.dcb.DcbEventStore;
 import org.occurrent.eventstore.mongodb.spring.blocking.EventStoreConfig;
@@ -40,7 +44,11 @@ class SnapshotDcbDeciderOverSpringMongoEventStoreTest extends MongoBackedSnapsho
     @Override
     DcbEventStore eventStore() {
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
-        transactionManager = new MongoTransactionManager(databaseFactory);
+        transactionManager = new MongoTransactionManager(databaseFactory, TransactionOptions.builder()
+                .readPreference(ReadPreference.primary())
+                .readConcern(ReadConcern.SNAPSHOT)
+                .writeConcern(WriteConcern.MAJORITY)
+                .build());
         template = new MongoTemplate(databaseFactory);
         return storeOver(transactionManager);
     }

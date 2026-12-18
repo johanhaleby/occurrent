@@ -237,7 +237,7 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
             return subscribeLiveUnlessItsStartIsLost(subscriptionId, firstStartAt, holdPaused,
                     paused -> subscribeLiveWithoutCatchup(subscriptionId, withCapabilityScope(filter), goingLiveFrom(startAt, firstStartAt), action, paused, made));
         }
-        return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, replay, holdPaused, made));
+        return new CatchupSubscription(subscriptionId, startCatchupAsync(subscriptionId, replay, holdPaused, made), forgotten(subscriptionId, made));
     }
 
     // A store that writes no position has no global position above 0 to replay after, and the wrapped model refuses to

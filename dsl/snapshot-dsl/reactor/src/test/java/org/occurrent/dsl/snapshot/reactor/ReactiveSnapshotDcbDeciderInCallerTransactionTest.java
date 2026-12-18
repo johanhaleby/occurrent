@@ -19,6 +19,11 @@ package org.occurrent.dsl.snapshot.reactor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -130,7 +135,11 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
         String database = requireNonNull(connectionString.getDatabase());
         mongoClient = MongoClients.create(connectionString);
         SimpleReactiveMongoDatabaseFactory databaseFactory = new SimpleReactiveMongoDatabaseFactory(mongoClient, database);
-        transactionManager = new ReactiveMongoTransactionManager(databaseFactory);
+        transactionManager = new ReactiveMongoTransactionManager(databaseFactory, TransactionOptions.builder()
+                .readPreference(ReadPreference.primary())
+                .readConcern(ReadConcern.SNAPSHOT)
+                .writeConcern(WriteConcern.MAJORITY)
+                .build());
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
                 .transactionConfig(TransactionalOperator.create(transactionManager))
@@ -222,8 +231,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_whatever_the_executor_does_with_that_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRED, TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_second_command_in_the_callers_transaction_sees_the_first_ones_event_whether_the_executor_joins_or_suspends_that_transaction(int propagationBehavior) {
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
@@ -239,8 +248,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_leaves_that_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_command_in_the_callers_transaction_sees_what_another_writer_committed_when_the_executor_suspends_that_transaction(int propagationBehavior) {
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagationBehavior);
         List<Integer> eventsSeen = new CopyOnWriteArrayList<>();
 
@@ -259,8 +268,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @ParameterizedTest(name = "propagation behavior {0}")
-    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW, TransactionDefinition.PROPAGATION_NOT_SUPPORTED})
-    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_leaves_the_callers_transaction(int propagationBehavior) {
+    @ValueSource(ints = {TransactionDefinition.PROPAGATION_REQUIRES_NEW})
+    void a_snapshot_deciders_second_command_folds_the_first_ones_event_when_the_executor_suspends_the_callers_transaction(int propagationBehavior) {
         ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagationBehavior));
 
         List<String> state = TransactionalOperator.create(transactionManager).execute(status ->
@@ -270,50 +279,79 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
         assertThat(state).as("the state after the second command").containsExactly("first", "second");
     }
 
+    @Test
+    void a_snapshot_deciders_command_in_the_callers_transaction_is_refused_when_the_executor_suspends_that_transaction_without_opening_one() {
+        appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
+        ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
+
+        Throwable thrown = catchThrowable(() -> TransactionalOperator.create(transactionManager).execute(status -> service.execute(new Add("first"), decider)).collectList().block(TIMEOUT));
+
+        assertAppendOutcome("PROPAGATION_NOT_SUPPORTED", positionBefore, thrown);
+    }
+
+    @Test
+    void a_plain_command_in_the_callers_transaction_is_refused_when_the_executor_suspends_that_transaction_without_opening_one() {
+        appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
+        GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+
+        Throwable thrown = catchThrowable(() -> TransactionalOperator.create(transactionManager).execute(status -> service.execute(criteria(), events -> List.of(nameWasChanged("first")))).collectList().block(TIMEOUT));
+
+        assertAppendOutcome("PROPAGATION_NOT_SUPPORTED", positionBefore, thrown);
+    }
+
     @ParameterizedTest(name = "caller {0}, executor {1}")
     @MethodSource("callerScopesWithoutATransactionAndExecutorPropagations")
-    void a_snapshot_deciders_command_in_a_callers_scope_without_a_transaction_stores_its_event_whatever_the_executor_does_with_that_scope(String callerScope, String executorPropagation) {
+    void a_snapshot_deciders_command_in_a_synchronization_scope_appends_only_when_the_executor_opens_a_transaction(String callerScope, String executorPropagation) {
         appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
         TransactionalOperator caller = TransactionalOperator.create(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
         ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> service = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(propagation(executorPropagation)));
 
         Throwable thrown = catchThrowable(() -> caller.execute(status -> service.execute(new Add("first"), decider)).collectList().block(TIMEOUT));
 
-        assertAll(
-                () -> assertThat(thrown).as("what execute threw").isNull(),
-                () -> assertThat(eventStore.read(criteria()).block(TIMEOUT).events()).as("events stored").hasSize(2),
-                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1)
-        );
+        assertAppendOutcome(executorPropagation, positionBefore, thrown);
     }
 
-    // A plain execute reads with no versions through the caller's synchronization, unlike the decider above, so its read
-    // can bind a session the executor then fails on
     @ParameterizedTest(name = "caller {0}, executor {1}")
     @MethodSource("callerScopesWithoutATransactionAndExecutorPropagations")
-    void an_execute_with_no_snapshot_in_a_callers_scope_without_a_transaction_stores_its_event_whatever_the_executor_does_with_that_scope(String callerScope, String executorPropagation) {
+    void a_plain_command_in_a_synchronization_scope_appends_only_when_the_executor_opens_a_transaction(String callerScope, String executorPropagation) {
         appendSeed();
+        long positionBefore = eventStore.currentPosition().block(TIMEOUT);
         TransactionalOperator caller = TransactionalOperator.create(transactionManager, new DefaultTransactionDefinition(propagation(callerScope)));
         GenericDcbApplicationService<DomainEvent> service = applicationServiceOnPropagation(propagation(executorPropagation));
 
         Throwable thrown = catchThrowable(() -> caller.execute(status -> service.execute(criteria(), events -> List.of(nameWasChanged("first")))).collectList().block(TIMEOUT));
 
-        assertAll(
-                () -> assertThat(thrown).as("what execute threw").isNull(),
-                () -> assertThat(eventStore.read(criteria()).block(TIMEOUT).events()).as("events stored").hasSize(2),
-                () -> assertThat(seenBySubscription).as("events the subscription saw").hasSize(1)
-        );
+        assertAppendOutcome(executorPropagation, positionBefore, thrown);
+    }
+
+    private void assertAppendOutcome(String executorPropagation, long positionBefore, Throwable thrown) {
+        int propagation = propagation(executorPropagation);
+        boolean opensTransaction = propagation == TransactionDefinition.PROPAGATION_REQUIRED
+                || propagation == TransactionDefinition.PROPAGATION_REQUIRES_NEW;
+        if (opensTransaction) {
+            assertThat(thrown).isNull();
+            assertThat(eventStore.read(criteria()).block(TIMEOUT).events()).hasSize(2);
+            assertThat(seenBySubscription).hasSize(1);
+        } else {
+            assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContaining("direct DCB append");
+            assertThat(eventStore.currentPosition().block(TIMEOUT)).isEqualTo(positionBefore);
+            assertThat(eventStore.read(criteria()).block(TIMEOUT).events()).hasSize(1);
+            assertThat(seenBySubscription).isEmpty();
+        }
     }
 
     @Test
-    void a_snapshot_decider_resumes_from_its_snapshot_in_a_callers_scope_without_a_transaction_when_an_earlier_execute_in_that_scope_saved_it() {
+    void a_snapshot_decider_resumes_from_its_snapshot_when_each_execute_opens_a_transaction_inside_the_callers_scope() {
         appendSeed();
-        ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> supporting = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_SUPPORTS));
 
         List<String> state = callerScopeWithoutATransaction().transactional(
-                supporting.execute(new Add("first"), decider)
+                service.execute(new Add("first"), decider)
                         .then(snapshots.findLatest(DcbSnapshotKeys.canonicalKey(criteria())))
                         .flatMap(saved -> snapshots.save(DcbSnapshotKeys.canonicalKey(criteria()), Snapshot.atMarkerVersions(List.of("snapshot-only"), saved.markerVersions().orElseThrow(), saved.highestFoldedPosition(), 1)))
-                        .then(supporting.executeAndReturnState(new Add("second"), decider))).block(TIMEOUT);
+                        .then(service.executeAndReturnState(new Add("second"), decider))).block(TIMEOUT);
 
         assertAll(
                 () -> assertThat(state).as("the state, resumed from the snapshot so only the tail was read").containsExactly("snapshot-only", "second"),
@@ -322,15 +360,13 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @Test
-    void a_snapshot_decider_folds_the_event_a_plain_command_appended_earlier_in_a_callers_scope_without_a_transaction() {
+    void a_snapshot_decider_folds_an_event_committed_by_an_earlier_command_in_the_same_synchronization_scope() {
         appendSeed();
-        GenericDcbApplicationService<DomainEvent> plain = applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_SUPPORTS);
-        ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> supporting = new ReactiveSnapshotDcbDeciderApplicationService<>(plain);
         AtomicReference<List<String>> state = new AtomicReference<>();
 
         Throwable thrown = catchThrowable(() -> callerScopeWithoutATransaction().transactional(
-                plain.execute(criteria(), events -> List.of(nameWasChanged("plain")))
-                        .then(supporting.executeAndReturnState(new Add("second"), decider))
+                applicationService.execute(criteria(), events -> List.of(nameWasChanged("plain")))
+                        .then(service.executeAndReturnState(new Add("second"), decider))
                         .doOnNext(state::set)).block(TIMEOUT));
 
         assertAll(
@@ -346,7 +382,8 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
 
     private static Stream<Arguments> callerScopesWithoutATransactionAndExecutorPropagations() {
         return Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS").flatMap(callerScope ->
-                Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS", "PROPAGATION_NEVER", "PROPAGATION_REQUIRES_NEW").map(executorPropagation -> Arguments.of(callerScope, executorPropagation)));
+                Stream.of("PROPAGATION_NOT_SUPPORTED", "PROPAGATION_SUPPORTS", "PROPAGATION_NEVER",
+                        "PROPAGATION_REQUIRED", "PROPAGATION_REQUIRES_NEW").map(executorPropagation -> Arguments.of(callerScope, executorPropagation)));
     }
 
     private static int propagation(String name) {
@@ -354,6 +391,7 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
             case "PROPAGATION_NOT_SUPPORTED" -> TransactionDefinition.PROPAGATION_NOT_SUPPORTED;
             case "PROPAGATION_SUPPORTS" -> TransactionDefinition.PROPAGATION_SUPPORTS;
             case "PROPAGATION_NEVER" -> TransactionDefinition.PROPAGATION_NEVER;
+            case "PROPAGATION_REQUIRED" -> TransactionDefinition.PROPAGATION_REQUIRED;
             case "PROPAGATION_REQUIRES_NEW" -> TransactionDefinition.PROPAGATION_REQUIRES_NEW;
             default -> throw new IllegalArgumentException(name);
         };
@@ -378,13 +416,11 @@ class ReactiveSnapshotDcbDeciderInCallerTransactionTest {
     }
 
     @Test
-    void a_synchronous_handler_that_fails_after_the_append_undoes_it_on_an_executor_that_opens_no_transaction() {
+    void a_synchronous_handler_that_fails_after_the_append_rolls_back_the_executors_transaction() {
         appendSeed();
         IllegalStateException failure = new IllegalStateException("from the handler");
         subscriptions.subscribe("failing", event -> Mono.error(failure));
-        ReactiveSnapshotDcbDeciderApplicationService<DomainEvent> notSupportingTransactions = new ReactiveSnapshotDcbDeciderApplicationService<>(applicationServiceOnPropagation(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
-
-        Throwable thrown = catchThrowable(() -> notSupportingTransactions.execute(new Add("first"), decider).block(TIMEOUT));
+        Throwable thrown = catchThrowable(() -> service.execute(new Add("first"), decider).block(TIMEOUT));
 
         assertAll(
                 () -> assertThat(thrown).as("what execute threw").isSameAs(failure),

@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -207,6 +210,7 @@ class MongoEventStoreDcbShardedClusterTest {
         BsonDocument sessionOfTheTransaction = commands.stream().filter(command -> command.containsKey("abortTransaction"))
                 .map(command -> command.getDocument("lsid")).findFirst().orElseThrow();
         assertThat(commands.stream().filter(command -> command.containsKey("readConcern")
+                        && command.getString("find", new BsonString("")).getValue().equals("events_dcb_checkpoints")
                         && command.getDocument("readConcern").getString("level", new BsonString("")).getValue().equals("snapshot"))
                 .map(command -> command.getDocument("lsid")))
                 .as("the snapshot transaction of the read runs in a session of its own")
@@ -230,7 +234,7 @@ class MongoEventStoreDcbShardedClusterTest {
 
     private void inTransactionThatRollsBack(Runnable body) {
         try (ClientSession session = transactionalClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build());
             ClientSessionHolder.set(session);
             try {
                 body.run();

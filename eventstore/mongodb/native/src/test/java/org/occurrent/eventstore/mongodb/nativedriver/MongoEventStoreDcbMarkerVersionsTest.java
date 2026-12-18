@@ -18,6 +18,9 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -96,6 +99,8 @@ import static org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel.EVENT
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class MongoEventStoreDcbMarkerVersionsTest {
 
+    private static final TransactionOptions SNAPSHOT = TransactionOptions.builder()
+            .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY).build();
     private static final URI SOURCE = URI.create("urn:test");
     private static final String EVENTS = "events";
     private static final String DEPOSITED = "Deposited";
@@ -309,7 +314,7 @@ class MongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reports_the_events_of_a_read_that_asks_for_versions_but_no_versions_when_it_cannot_start_a_session() {
+    void refuses_a_read_that_asks_for_versions_when_it_cannot_start_a_session() {
         eventStore.append(List.of(taggedEvent("a", DEPOSITED, ACCOUNT_A)));
         AtomicBoolean failing = new AtomicBoolean();
         MongoEventStore store = storeOver(HoldingMongoClient.beforeEachSession(mongoClient, () -> {
@@ -321,10 +326,9 @@ class MongoEventStoreDcbMarkerVersionsTest {
         assertThat(store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()).markerVersions()).as("reported while sessions start").isPresent();
         failing.set(true);
 
-        DcbEventStream read = store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions());
-
-        assertThat(read.markerVersions()).isEmpty();
-        assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("a");
+        assertThatThrownBy(() -> store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
+                .isInstanceOf(MongoException.class)
+                .hasMessage("injected failure to start a session");
     }
 
     @Test
@@ -346,7 +350,7 @@ class MongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
-    void reports_the_events_of_a_read_that_asks_for_versions_but_no_versions_when_the_commit_of_its_snapshot_fails() {
+    void refuses_a_read_that_asks_for_versions_when_the_commit_of_its_snapshot_fails() {
         eventStore.append(List.of(taggedEvent("a", DEPOSITED, ACCOUNT_A)));
         AtomicBoolean failing = new AtomicBoolean();
         MongoEventStore store = storeOver(failingToCommitWhen(mongoClient, failing), config -> {
@@ -354,10 +358,9 @@ class MongoEventStoreDcbMarkerVersionsTest {
         assertThat(store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()).markerVersions()).as("reported while commits succeed").isPresent();
         failing.set(true);
 
-        DcbEventStream read = store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions());
-
-        assertThat(read.markerVersions()).isEmpty();
-        assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("a");
+        assertThatThrownBy(() -> store.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()))
+                .isInstanceOf(MongoException.class)
+                .hasMessage("injected failure to commit");
     }
 
     @Test
@@ -372,6 +375,88 @@ class MongoEventStoreDcbMarkerVersionsTest {
         assertThat(catchThrowable(() -> store.read(BOUNDARY_A, DcbReadOptions.afterVersions(saved))))
                 .isInstanceOf(DcbSnapshotInvalidException.class)
                 .hasRootCauseMessage("injected failure to commit");
+    }
+
+    @Test
+    void refuses_a_token_after_the_snapshot_that_missed_a_matching_append_ends() {
+        eventStore.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A)));
+        DcbConsistencyToken before = eventStore.read(BOUNDARY_A).consistencyToken();
+        DcbEventStream read;
+        try (ClientSession session = mongoClient.startSession()) {
+            session.startTransaction(SNAPSHOT);
+            database.getCollection(EVENTS).find(session, eq("id", "before")).first();
+            eventStore.append(List.of(taggedEvent("matching", DEPOSITED, ACCOUNT_A)));
+
+            ClientSessionHolder.set(session);
+            try {
+                read = eventStore.read(BOUNDARY_A);
+            } finally {
+                ClientSessionHolder.remove();
+            }
+            session.commitTransaction();
+        }
+
+        long reserved = eventStore.currentPosition();
+        Throwable failure = catchThrowable(() -> eventStore.append(
+                List.of(taggedEvent("should-conflict", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(read.consistencyToken())));
+
+        assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("before");
+        assertThat(failure).as("The token of the ended transaction must be refused").isInstanceOf(IllegalStateException.class);
+        assertThat(eventStore.currentPosition()).isEqualTo(reserved);
+        assertThat(read.consistencyToken().markers()).isEqualTo(before.markers());
+        assertThat(read.lastSequencePosition()).isLessThan(reserved);
+        assertThat(eventStore.read(BOUNDARY_A).events()).extracting(CloudEvent::getId).containsExactly("before", "matching");
+    }
+
+    @Test
+    void refuses_a_token_in_the_next_transaction_on_the_same_session_without_reserving_positions() {
+        eventStore.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A)));
+
+        try (ClientSession session = mongoClient.startSession()) {
+            session.startTransaction(SNAPSHOT);
+            ClientSessionHolder.set(session);
+            try {
+                DcbConsistencyToken token = eventStore.read(BOUNDARY_A).consistencyToken();
+                session.commitTransaction();
+                session.startTransaction(SNAPSHOT);
+                long reserved = eventStore.currentPosition();
+
+                assertThatThrownBy(() -> eventStore.append(List.of(taggedEvent("stale", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(token)))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(eventStore.currentPosition()).isEqualTo(reserved);
+            } finally {
+                ClientSessionHolder.remove();
+                if (session.hasActiveTransaction()) {
+                    session.abortTransaction();
+                }
+            }
+        }
+    }
+
+    @Test
+    void cannot_commit_a_matching_append_in_the_snapshot_that_missed_a_matching_event() {
+        eventStore.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A)));
+
+        try (ClientSession session = mongoClient.startSession()) {
+            session.startTransaction(SNAPSHOT);
+            database.getCollection(EVENTS).find(session, eq("id", "before")).first();
+            eventStore.append(List.of(taggedEvent("matching", DEPOSITED, ACCOUNT_A)));
+
+            ClientSessionHolder.set(session);
+            try {
+                DcbEventStream read = eventStore.read(BOUNDARY_A);
+                assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("before");
+                assertThatThrownBy(() -> eventStore.append(
+                        List.of(taggedEvent("should-conflict", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(read.consistencyToken())))
+                        .isInstanceOfAny(DcbAppendConditionNotFulfilledException.class, MongoException.class);
+            } finally {
+                ClientSessionHolder.remove();
+                if (session.hasActiveTransaction()) {
+                    session.abortTransaction();
+                }
+            }
+        }
+        assertThat(eventStore.read(BOUNDARY_A).events()).extracting(CloudEvent::getId).containsExactly("before", "matching");
     }
 
     @Test
@@ -718,7 +803,7 @@ class MongoEventStoreDcbMarkerVersionsTest {
 
     private void inCallerTransaction(Runnable body) {
         try (ClientSession session = mongoClient.startSession()) {
-            session.startTransaction();
+            session.startTransaction(SNAPSHOT);
             ClientSessionHolder.set(session);
             try {
                 body.run();

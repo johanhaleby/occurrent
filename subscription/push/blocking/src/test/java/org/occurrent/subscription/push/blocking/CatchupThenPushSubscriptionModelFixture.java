@@ -62,22 +62,22 @@ class CatchupThenPushSubscriptionModelFixture implements SubscriptionModelFixtur
     }
 
     /**
-     * Once {@code waitUntilStarted()} has returned, the replay is over and the id has been forgotten from the replaying
-     * map, so pausing goes to {@code liveFeed.pauseSubscription(..)} and lands on the same
-     * {@code RegisteringSubscribable.route} as the raw push model: dropped, not deferred.
+     * The store's listener is the live feed this model wraps, so the model is paired with the store and a caught-up
+     * subscription reads the store from a cursor of its own. An event written while it is paused stays ahead of that
+     * cursor and is handled once it is resumed.
      */
     @Override
     public boolean deliversEventsPublishedWhilePaused() {
-        return false;
+        return true;
     }
 
     /**
-     * A live event reaches the handler through the live feed's unguarded {@code route(..)}, with no retry anywhere on
-     * the path, so a handler that throws throws back out of the write that fed it.
+     * Paired, a live event reaches the handler on the subscription's own reader thread rather than on the writer's, and a
+     * handler that throws gets the same event again after a back-off instead of throwing out of the write.
      */
     @Override
     public boolean retriesAFailingHandler() {
-        return false;
+        return true;
     }
 
     /**

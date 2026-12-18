@@ -16,6 +16,11 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
@@ -30,18 +35,15 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqBuildFailureClassifier;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqTeardown;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveredBytes;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -233,8 +235,15 @@ import static java.util.Objects.requireNonNull;
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
  * nothing, so RabbitMQ requeues the message as well. You end up with a parked copy and a copy still on the original
  * queue, which is the same at-least-once delivery this source gives you everywhere else. A delivery still waiting
- * for the worker thread when the connection drops is not handled at all. It is dropped as soon as the recovery
- * starts, since RabbitMQ delivers it again on the recovered channel.
+ * for the worker thread when its channel shuts down is not handled at all, and neither is one the client hands this
+ * source after that, since RabbitMQ delivers it again on the recovered channel. On a channel that wraps the client's
+ * own, one the client hands over after the shutdown is still handled, and RabbitMQ may deliver that message again.
+ * On the client's own channel that also happens when two client threads close it at once, a read failure and a write
+ * failure say, and the one that starts the recovery gets ahead of the other one's shutdown listeners. A delivery read
+ * in that gap can still start.
+ * This source decides whether to start a delivery once, before mapping it. A shutdown after that check does
+ * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
+ * delivers it again too.
  * <p>
  * This source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose
  * the one a connection was built with. On a connection whose {@code ConnectionFactory} was given a condition of its own
@@ -253,6 +262,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final Duration pollInterval;
     private final RabbitMqDeliveryFailureAction failureAction;
     private final ScheduledExecutorService scheduler;
+    // The worker reads it before every delivery starts. stopPermanently() and close() stop it, onChannelShutdown
+    // reports each shutdown of the channel, and the worker's own shutdown listener raises its cutoff.
+    private final RabbitMqDeliveryFence fence;
     private final RabbitMqDeliveryWorker worker;
     private final Duration closeTimeout;
     private final RabbitMqInboundMapper inboundMapper;
@@ -269,7 +281,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // its equivalent field for the full reasoning. In short: with prefetchCount == 1 (the default) leaving a
     // DEFERRED delivery unacked is what stops the broker sending anything further on this consumer, so the churn
     // stops at that instant with no cancel involved at all, and reconcileConsumption releases a snapshot of what
-    // is held, under consumeLock, at most once per pollInterval. A deque rather than a single held tag, so a
+    // is held, under consumeLock, at the start of every poll, and again only right before it starts a consumer. A
+    // delivery is therefore returned at most once per pollInterval. A deque rather than a single held tag, so a
     // source configured with prefetchCount above 1 never drops an earlier held tag under a later one, and a
     // failed release can push a tag back to the front rather than only ever appending to the back.
     private final Deque<Long> heldDeferredDeliveryTags = new ConcurrentLinkedDeque<>();
@@ -332,13 +345,31 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                                        Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
                                        RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener) {
         this(feed, consumeChannel, queue, prefetchCount, pollInterval, failureAction, closeTimeout, inboundMapper, listener,
-                RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue));
+                RabbitMqDeliveryFence.forChannel(consumeChannel));
     }
 
     private RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
                                       Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
                                       RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener,
-                                      RabbitMqAdmissionGate gate, ScheduledExecutorService scheduler) {
+                                      RabbitMqDeliveryFence fence) {
+        this(feed, consumeChannel, queue, prefetchCount, pollInterval, failureAction, closeTimeout, inboundMapper, listener,
+                fence, defaultWorker(queue, fence));
+    }
+
+    // Takes the worker so a test can spy on it, and the fence that worker reads, so this source feeds that one
+    RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
+                                       Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
+                                       RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener,
+                                       RabbitMqDeliveryFence fence, RabbitMqDeliveryWorker worker) {
+        this(feed, consumeChannel, queue, prefetchCount, pollInterval, failureAction, closeTimeout, inboundMapper, listener,
+                RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue), fence, worker);
+    }
+
+    private RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
+                                      Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
+                                      RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener,
+                                      RabbitMqAdmissionGate gate, ScheduledExecutorService scheduler,
+                                      RabbitMqDeliveryFence fence, RabbitMqDeliveryWorker worker) {
         this.gate = gate;
         this.listener = listener;
         this.inboundMapper = inboundMapper;
@@ -349,10 +380,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.pollInterval = pollInterval;
         this.failureAction = failureAction;
         this.scheduler = scheduler;
-        this.worker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-" + queue, queue, log);
+        this.fence = fence;
+        this.worker = worker;
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
+    }
+
+    private static RabbitMqDeliveryWorker defaultWorker(String queue, RabbitMqDeliveryFence fence) {
+        return new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-" + queue, queue, log, fence);
     }
 
     private static ScheduledExecutorService defaultPollScheduler(String queue) {
@@ -382,12 +418,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return "RabbitMqDomainEventSource on queue \"" + queue + "\"";
     }
 
-    // Runs on a thread of the client, so it only records the close for the poll to act on
+    // Runs on a thread of the client, so it only records the close for the poll and the fence to act on. The fence
+    // counts it first, since on a wrapper channel connectionDrops and closedForGood can both miss a close a recovery
+    // underneath reopens.
     private void onChannelShutdown(ShutdownSignalException cause) {
+        fence.channelShutDown();
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
         } else if (failureAction.isClosedForGood(cause)) {
             closedForGood = cause;
+            fence.channelClosedForGood();
         }
     }
 
@@ -446,6 +486,14 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // lock while stopPermanently() ran and cancelled the consumer, would otherwise restart the very consumer that
     // permanent stop just cancelled once the lock finally freed, feeding a live event straight back into the same
     // permanently refused filter this exists to stop redelivering into.
+    //
+    // Every delivery handleDelivery holds unacknowledged is released first, before the feed is read, so a feed that
+    // keeps throwing can't leave a held delivery unanswered until the broker's consumer_timeout closes the channel. A
+    // release whose nack fails stops the source from inside this section, so permanentlyStopped is read again after
+    // each release. Before it starts a consumer the poll reads worker.isIdle() and then releases again, so a delivery
+    // held before that read goes back first and one held after it makes the read false. A poll that cancelled a
+    // consumer starts none, since a delivery sent to that consumer can still reach the worker after basicCancel
+    // returns.
     private void reconcileConsumption() {
         // Abandoned, or interrupted by the scheduler's shutdown, ends this poll without consuming
         if (!gate.awaitDecision()) {
@@ -455,6 +503,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             consumeLock.lock();
             try {
                 if (permanentlyStopped || stopIfClosedForGood() || stopUnlessConnectionDropped()) {
+                    return;
+                }
+                releaseHeldDeliveriesOrStop();
+                if (permanentlyStopped) {
                     return;
                 }
                 boolean readyForLiveDelivery = feed.isReadyForLiveDelivery();
@@ -475,17 +527,23 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 if (!shouldConsume && tag != null) {
                     consumerRecovery.retire(tag);
                 }
-                try {
-                    // Waits for the worker to finish what an earlier consumer sent it, see RabbitMqDeliveryWorker#isIdle.
-                    if (consumerRecovery.cancelRetired(consumeChannel) && shouldConsume && consumerTag.get() == null && worker.isIdle()) {
-                        consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, this::submitDelivery, this::handleCancel));
-                    }
-                } catch (Throwable e) {
-                    // A cancel that keeps failing would otherwise leave a held delivery unanswered on every poll
-                    new RabbitMqTeardown(e).run(this::releaseHeldDeliveriesOrStop);
-                    throw e;
+                // A cancel that throws ends the poll, and the next poll's first release returns what was held since the
+                // first release. A consumer the cancel did not reach can hand a released delivery straight back
+                long cancelsBefore = consumerRecovery.cancelsSent();
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel);
+                boolean cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
+                // With no consumer to start, what was held since the first release waits for the next poll, so a
+                // delivery that comes straight back after the first release is not returned twice in one poll
+                if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
+                    return;
                 }
+                // Read before the release, since a task holds its delivery before the worker stops counting it
+                boolean idle = worker.isIdle();
                 releaseHeldDeliveriesOrStop();
+                if (permanentlyStopped || !idle) {
+                    return;
+                }
+                consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, this::submitDelivery, this::handleCancel));
             } finally {
                 consumeLock.unlock();
             }
@@ -594,8 +652,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // Nacks (with requeue) a snapshot of what handleDelivery left held, if anything, bypassing DeliveryFailurePolicy
     // exactly as the DEFERRED branch there always has. Always called under consumeLock, since it issues a
     // blocking Channel call per held tag. With prefetchCount == 1 (the default), the broker sends nothing further
-    // on this consumer between a delivery being held and this releasing it, so calling this once per pollInterval
-    // is what bounds a DEFERRED delivery to at most one redelivery per poll interval by construction.
+    // on this consumer between a delivery being held and this releasing it. Called at the start of every poll, and a
+    // second time only right before the poll starts a consumer, when none is there to send the delivery straight
+    // back, which bounds a DEFERRED delivery to at most one redelivery per poll interval by construction.
     //
     // The snapshot size is read once, up front, rather than draining until empty: a nack this loop issues can
     // cause an immediate redelivery whose DEFERRED handleDelivery call appends a fresh tag to this same deque
@@ -737,7 +796,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         long deliveryTag = delivery.getEnvelope().getDeliveryTag();
         CloudEvent cloudEvent;
         try {
-            cloudEvent = inboundMapper.toCloudEvent(delivery.getProperties(), delivery.getBody());
+            cloudEvent = inboundMapper.toCloudEvent(RabbitMqDeliveredBytes.copyOf(delivery.getProperties()), RabbitMqDeliveredBytes.copyOf(delivery.getBody()));
             if (cloudEvent == null) {
                 throw new IllegalStateException("The " + RabbitMqInboundMapper.class.getSimpleName() + " returned null");
             }
@@ -891,8 +950,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         // poll and the worker still need stopping. The first failure is thrown with the later ones suppressed on it.
         new RabbitMqTeardown(null)
                 // Set under the same lock reconcileConsumption() reads it under, so whichever of the two takes the
-                // lock first decides the consumer's fate before the other reads the flag.
-                .run(() -> permanentlyStopped = true)
+                // lock first decides the consumer's fate before the other reads the flag. The fence stops in the same
+                // step, so no delivery starts once the flag is set.
+                .run(() -> {
+                    permanentlyStopped = true;
+                    fence.stop();
+                })
                 // Before the channel close requeues a delivery the client may still dispatch, like close() does
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
@@ -1009,6 +1072,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         // Every step runs, also after one throws, like stopPermanently()'s. The first failure is thrown with the later
         // ones suppressed on it.
         closed = true;
+        // No delivery starts once close() has begun
+        fence.stop();
         new RabbitMqTeardown(null)
                 .run(() -> bringCloseDeadlineForwardTo(deadline))
                 .run(scheduler::shutdownNow)
@@ -1365,8 +1430,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 RabbitMqSourceListenerCalls listenerCalls = new RabbitMqSourceListenerCalls(listener, queue, log);
                 failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();
+                RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
                 source = new RabbitMqDomainEventSource<>(feed, channel, queue, prefetchCount, pollInterval, failureAction, closeTimeout,
-                        inboundMapper, listenerCalls, gate, scheduler);
+                        inboundMapper, listenerCalls, gate, scheduler, fence, defaultWorker(queue, fence));
                 source.start(this, destinations, holder);
                 return source;
             } catch (Throwable e) {

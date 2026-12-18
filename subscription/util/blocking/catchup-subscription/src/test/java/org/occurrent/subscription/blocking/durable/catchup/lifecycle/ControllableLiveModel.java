@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -40,6 +41,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     volatile boolean running = true;
     volatile long startDelayMicros = 0;
     final ThreadLocal<StartFailure> failStartOnThisThread = ThreadLocal.withInitial(() -> StartFailure.NONE);
+    // The next start(..), on any thread, fails as this says with its failure, and the starts after it don't
+    final AtomicReference<@Nullable FailNextStart> failNextStart = new AtomicReference<>();
+    final AtomicInteger starts = new AtomicInteger();
     // Answers the live start check, false when the feed no longer has the history back to the checkpoint
     volatile Predicate<Checkpoint> canResume = checkpoint -> true;
     // Runs at the start of resumeSubscription(id), before the model's monitor is taken, so a test can hold a resume in the live model
@@ -99,13 +103,15 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        StartFailure mode = failStartOnThisThread.get();
+        starts.incrementAndGet();
+        FailNextStart once = failNextStart.getAndSet(null);
+        StartFailure mode = once == null ? failStartOnThisThread.get() : once.when();
         long delay = startDelayMicros;
         if (delay > 0) {
             LockSupport.parkNanos(delay * 1000);
         }
         if (mode == StartFailure.BEFORE_EFFECT) {
-            throw new InjectedStartFailure("start failed before taking effect");
+            throw once == null ? new InjectedStartFailure("start failed before taking effect") : once.failure();
         }
         synchronized (this) {
             running = true;
@@ -114,7 +120,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
             }
         }
         if (mode == StartFailure.AFTER_EFFECT) {
-            throw new InjectedStartFailure("start failed after taking effect");
+            throw once == null ? new InjectedStartFailure("start failed after taking effect") : once.failure();
         }
     }
 
@@ -186,6 +192,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     @Override
     public synchronized void cancelSubscription(String subscriptionId) {
         subscriptions.remove(subscriptionId);
+    }
+
+    record FailNextStart(StartFailure when, RuntimeException failure) {
     }
 
     static final class FakeSubscription implements Subscription {

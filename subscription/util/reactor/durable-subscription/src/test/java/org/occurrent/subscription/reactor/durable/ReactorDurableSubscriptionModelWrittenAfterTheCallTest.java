@@ -20,6 +20,7 @@ import ch.qos.logback.classic.Level;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
@@ -48,10 +49,10 @@ import reactor.core.scheduler.Schedulers;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,6 +88,29 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                                                                     + NamedFeed.class.getName() + " answered nothing when asked where its feed was when subscribe(..) was called.";
     private static final String DELETE_FAILED = "The storage cannot delete right now";
     private static final String SAVE_FAILED = "The storage cannot save right now";
+    // The holds of the storage that nothing released within the timeout, which the test then fails on
+    private static final List<String> HOLDS_TIMED_OUT = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void no_hold_released_itself() {
+        List<String> timedOut = List.copyOf(HOLDS_TIMED_OUT);
+        HOLDS_TIMED_OUT.clear();
+        assertThat(timedOut).as("holds of the storage that nothing released before they timed out").isEmpty();
+    }
+
+    // Waits for the test to release a hold. A hold that times out is not released by that, so what it held back is never
+    // applied, the timeout is recorded for no_hold_released_itself(), and the held call fails
+    private static boolean heldUntilReleased(CountDownLatch release, String held) throws InterruptedException {
+        return heldUntilReleased(release, held, TIMEOUT);
+    }
+
+    private static boolean heldUntilReleased(CountDownLatch release, String held, Duration limit) throws InterruptedException {
+        if (!release.await(limit.toMillis(), TimeUnit.MILLISECONDS)) {
+            HOLDS_TIMED_OUT.add(held);
+            throw new IllegalStateException("The " + held + " was never released within " + limit);
+        }
+        return true;
+    }
 
     /**
      * The model is stopped when the subscribe comes, and a cancel of the same id is still deleting its position. The
@@ -146,7 +170,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -156,6 +180,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             Subscription subscription = model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(() -> answer(answer)), deliveredTo(delivered));
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             subscription.waitUntilStarted().block(TIMEOUT);
             written.add(feed.write());
 
@@ -181,7 +206,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -193,6 +218,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                     .block(TIMEOUT));
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
             written.add(feed.write());
 
@@ -210,7 +236,11 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
      * A subscribe on a thread where Reactor does not allow blocking comes while the delete of an earlier cancel of the
      * same id runs, with a dynamic start position that answers the model default, and is handed to a wrapped model that
      * manages named subscriptions. The model default is read once the subscribe has returned, so nothing blocks the
-     * subscribing thread, and the subscription is handed to the wrapped model and starts once the delete has ended.
+     * subscribing thread. The hand-over reaches the wrapped model while the delete runs, and an event is written once it
+     * has. What the model promises is that the subscription has not started, no position is saved and no event is
+     * delivered until the delete has ended, and that the subscription starts once it has. The delete is only released
+     * once the event has reached the gate of the model and the delivering thread has either run the action or parked
+     * on the delete, so an event let through early is recorded under any scheduling.
      */
     @Test
     void a_dynamic_start_position_answering_the_model_default_subscribed_on_a_thread_that_may_not_block_while_a_delete_runs_starts_once_the_delete_ends_when_handed_over() {
@@ -219,19 +249,44 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         NamedFeed feed = new NamedFeed(true);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
+        List<String> deliveredWhileTheDeleteRuns = new CopyOnWriteArrayList<>();
+        Function<CloudEvent, Mono<Void>> action = event -> Mono.fromRunnable(() -> {
+            if (storage.deleteApplied.getCount() > 0) {
+                deliveredWhileTheDeleteRuns.add(event.getId());
+            }
+        });
 
         try {
             // When
-            Subscription subscription = requireNonNull(Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::subscriptionModelDefault), __ -> Mono.empty()))
+            Subscription subscription = requireNonNull(Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::subscriptionModelDefault), action))
                     .subscribeOn(Schedulers.parallel())
                     .block(TIMEOUT));
-            Set<String> handedOverWhileTheDeleteRuns = Set.copyOf(feed.subscriptions.keySet());
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            // The write waits for the delete in the wrapped model once the hand-over has reached it, so it runs off this thread
+            // An event written before the hand-over reached the wrapped model does not reach its gate until the delete has ended
+            await().atMost(TIMEOUT).until(() -> feed.subscriptions.containsKey(SUBSCRIPTION_ID));
+            CompletableFuture<Long> written = Mono.fromCallable(feed::write).subscribeOn(Schedulers.boundedElastic()).toFuture();
+            await().atMost(TIMEOUT).until(() -> feed.eventReachedTheGate.getCount() == 0);
+            // The event has been let through or dropped, or the delivering thread is parked on the delete, before the delete is released
+            await().atMost(TIMEOUT).until(() -> {
+                Thread delivering = feed.deliveringThread;
+                Thread.State state = delivering == null ? null : delivering.getState();
+                boolean parked = (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
+                                 && Arrays.stream(delivering.getStackTrace()).anyMatch(frame -> frame.getClassName().endsWith("BlockingSingleSubscriber"));
+                return !deliveredWhileTheDeleteRuns.isEmpty() || feed.eventLeftTheGate.getCount() == 0 || parked;
+            });
+            boolean startedWhileTheDeleteRuns = started.isDone();
+            int savedWhileTheDeleteRuns = storage.saves.get();
             storage.releaseDelete.countDown();
-            Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
+            Throwable thrown = catchThrowable(() -> started.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            Throwable writeFailed = catchThrowable(() -> written.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
 
             // Then
-            assertThat(handedOverWhileTheDeleteRuns).as("subscriptions handed to the wrapped model while the delete runs").isEmpty();
+            assertThat(deliveredWhileTheDeleteRuns).as("events delivered to the subscription while the delete runs").isEmpty();
+            assertThat(startedWhileTheDeleteRuns).as("whether waiting for the start of the subscription had ended while the delete runs").isFalse();
+            assertThat(savedWhileTheDeleteRuns).as("positions saved while the delete runs").isZero();
             assertThat(thrown).as("how waiting for the start of the subscription ended").isNull();
+            assertThat(writeFailed).as("how the write of an event ended").isNull();
             assertThat(feed.subscriptions).as("subscriptions handed to the wrapped model").containsOnlyKeys(SUBSCRIPTION_ID);
         } finally {
             storage.releaseDelete.countDown();
@@ -262,11 +317,13 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             // When
             feed.readFails = read.equals("fails");
             feed.answersNothing = read.equals("empty");
+            feed.readHeld = read.equals("fails");
             Subscription subscription = model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
             feed.readFails = false;
             feed.answersNothing = false;
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
             written.add(feed.write());
 
@@ -711,6 +768,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
     void the_read_of_where_the_feed_was_and_its_warnings_end_with_the_subscription_that_waits_for_it_when_it_is_cancelled_or_the_model_is_shut_down(boolean handsOver, String end) {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
+        // The held delete outlasts the 11 seconds the test lets pass, and the finally releases it
+        storage.deleteHoldLimit = Duration.ofSeconds(60);
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
         feed.readHangs = true;
         storage.stored.save(SUBSCRIPTION_ID, checkpoint(0)).block();
@@ -1380,8 +1439,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         }
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
-        model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
         feed.readHeld = true;
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
 
         try {
             // When
@@ -1461,7 +1520,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         NamedFeed feed = new NamedFeed(false);
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -1472,6 +1531,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             Mono.fromRunnable(() -> model.start(true)).subscribeOn(Schedulers.parallel()).block(TIMEOUT);
             List<Long> writtenAfterTheStart = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             writtenAfterTheStart.add(feed.write());
 
             // Then
@@ -2369,6 +2429,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         final InMemoryCheckpointStorage stored;
         volatile CountDownLatch releaseDelete = new CountDownLatch(1);
         volatile boolean deleteFails;
+        // How long a delete waits for releaseDelete before it fails, longer where a test keeps it held on purpose
+        volatile Duration deleteHoldLimit = TIMEOUT;
         final AtomicInteger deleteAttempts = new AtomicInteger();
         final AtomicInteger saves = new AtomicInteger();
         // How many of the next saves fail, as during a short outage
@@ -2424,7 +2486,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                 releaseNextRead = null;
                 return Mono.fromCallable(() -> {
                             nextReadEntered.countDown();
-                            return release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                            return heldUntilReleased(release, "read");
                         })
                         .subscribeOn(Schedulers.boundedElastic())
                         .then(Mono.defer(() -> processEnded ? Mono.never() : stored.read(subscriptionId)));
@@ -2456,7 +2518,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                 CountDownLatch release = releaseFirstVersionedSave;
                 if ((firstVersionedSaveNeverArrives || release != null) && writeCondition instanceof CheckpointWriteCondition.NotOlderThan
                     && versionedSaveHeld.compareAndSet(false, true)) {
-                    return release == null ? Mono.never() : Mono.fromCallable(() -> release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    return release == null ? Mono.never() : Mono.fromCallable(() -> heldUntilReleased(release, "versioned save"))
                             .subscribeOn(Schedulers.boundedElastic())
                             .then(Mono.defer(() -> processEnded ? Mono.never() : stored.save(subscriptionId, checkpoint, writeCondition)));
                 }
@@ -2504,7 +2566,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             }
             return Mono.fromCallable(() -> {
                         deleteHeld.countDown();
-                        return releaseDelete.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                        return heldUntilReleased(releaseDelete, "delete", deleteHoldLimit);
                     })
                     .subscribeOn(Schedulers.boundedElastic())
                     // Before the model hears that the delete ended, so nothing it starts then reaches the store
@@ -2630,6 +2692,12 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         final Map<String, Named> subscriptions = new ConcurrentHashMap<>();
         private final List<Long> log = new CopyOnWriteArrayList<>();
         private volatile boolean running;
+        // Counted down when an event is subscribed to by the action handed to this feed, so it has reached the gate of the model
+        final CountDownLatch eventReachedTheGate = new CountDownLatch(1);
+        // Counted down when the action handed to this feed has ended for that event, with an outcome or not
+        final CountDownLatch eventLeftTheGate = new CountDownLatch(1);
+        volatile @Nullable Thread deliveringThread;
+
         NamedFeed(boolean running) {
             this.running = running;
         }
@@ -2671,14 +2739,24 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             log.add(position);
             if (running) {
                 subscriptions.values().stream().filter(named -> named.start >= 0 && position > named.start)
-                        .forEach(named -> named.action.apply(eventAt(position)).block());
+                        .forEach(named -> deliver(named, position));
             }
             return position;
         }
 
         private void begin(Named named) {
             named.start = startOf(named.startAt, present.get());
-            log.stream().filter(position -> position > named.start).forEach(position -> named.action.apply(eventAt(position)).block());
+            log.stream().filter(position -> position > named.start).forEach(position -> deliver(named, position));
+        }
+
+        private void deliver(Named named, long position) {
+            named.action.apply(eventAt(position))
+                    .doOnSubscribe(subscription -> {
+                        deliveringThread = Thread.currentThread();
+                        eventReachedTheGate.countDown();
+                    })
+                    .doFinally(signal -> eventLeftTheGate.countDown())
+                    .block();
         }
 
         @Override

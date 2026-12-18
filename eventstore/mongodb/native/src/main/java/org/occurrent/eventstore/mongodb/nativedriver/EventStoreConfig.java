@@ -83,7 +83,7 @@ public class EventStoreConfig {
     // When true, an append increments the type marker stripe its append id picks instead of stripe 0. See
     // Builder.spreadTypeMarkerWrites(boolean).
     public final boolean spreadTypeMarkerWrites;
-    // The bound on the read-only transaction that reports marker versions, and through a mongos on the one a conditional
+    // The bound on a read in the store's own transaction, and through a mongos on the one a conditional
     // append queries the events in. See Builder.markerVersionsCommitTimeout(Duration).
     public final Duration markerVersionsCommitTimeout;
 
@@ -215,7 +215,8 @@ public class EventStoreConfig {
          * This is an advanced feature and should be used sparingly. For example, you can configure cursor timeout, whether slave is OK, etc. By default, mongodb default query options are used.
          * <br><br>
          * Note that you must <i>not</i> use this to change the query itself, i.e. don't use the {@link FindIterable#sort(Bson)} etc. Only use options such as {@link FindIterable#batchSize(int)} that doesn't change
-         * the actual query or sort order.
+         * the actual query or sort order. For DCB decision reads, return the supplied iterable. The store disables
+         * partial results so a read cannot issue a token while leaving out a shard's events.
          *
          * @param queryOptions The query options function to use, it cannot return null.
          * @return A same {@code Builder instance}
@@ -392,9 +393,9 @@ public class EventStoreConfig {
         }
 
         /**
-         * How long the read-only transaction that reports marker versions may run and take to commit. Defaults to
-         * 5 seconds. A read that doesn't commit within it reports no marker versions. The transaction never uses the
-         * {@link #transactionOptions(TransactionOptions) transaction options} configured for writes.
+         * How long a read in the store's own transaction may run and take to commit. Defaults to 5 seconds.
+         * If the read cannot commit within that time, the store can try another transaction without marker versions.
+         * If the retry fails, the read fails. The transaction uses its own options.
          * <p>
          * It also bounds how long an append waits for a majority to acknowledge its position reservation. An append
          * that isn't acknowledged within it throws and writes no event. On a client with a {@code timeoutMS} above

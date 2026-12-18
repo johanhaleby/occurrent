@@ -100,6 +100,8 @@ class DomainEventFeedCatchUpCalledByAFoldAfterCloseBeganOnAnotherFeedTest {
             // Then
             assertThat(calls.otherCatchUpReturned.await(20, SECONDS)).as("the catch-up the fold called on the other feed returned").isTrue();
             assertThat(calls.otherCatchUpFailure.get()).as("failure of the catch-up on the other feed").isNull();
+            await("the other feed to become ready for live delivery").atMost(20, SECONDS)
+                    .until(otherFeed::isReadyForLiveDelivery);
             assertThat(otherViews.findById("other")).as("events the other feed replayed into its view").contains(2);
             assertThat(otherReader.reads.get()).as("reads of the store of the other feed").isPositive();
             assertThat(otherFeed.isReadyForLiveDelivery()).as("other feed ready for live delivery").isTrue();

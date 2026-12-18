@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
@@ -78,6 +79,8 @@ public final class RabbitMqConsumerRecovery {
     private long recoveryCount;
     // Consumers the source no longer wants and has not yet seen cancelled. Under lock.
     private final Set<String> retired = new LinkedHashSet<>();
+    // Every basicCancel cancelRetired has sent, failed ones included. Under lock.
+    private long cancelsSent;
     // When cancelRetired first found the channel open during the current recovery, and whether it has warned about
     // that recovery. Under lock.
     private boolean openDuringRecovery;
@@ -237,6 +240,9 @@ public final class RabbitMqConsumerRecovery {
             return false;
         }
         for (String tag : toCancel) {
+            synchronized (lock) {
+                cancelsSent++;
+            }
             Throwable failure = null;
             try {
                 channel.basicCancel(tag);
@@ -263,6 +269,17 @@ public final class RabbitMqConsumerRecovery {
         }
         synchronized (lock) {
             return retired.isEmpty();
+        }
+    }
+
+    /**
+     * How many cancels {@link #cancelRetired(Channel)} has sent so far, failed ones included. A source compares the
+     * count before and after a call to tell whether that call cancelled a consumer, since a delivery the cancelled
+     * consumer was sent can still be on its way to the source after the cancel returns.
+     */
+    public long cancelsSent() {
+        synchronized (lock) {
+            return cancelsSent;
         }
     }
 

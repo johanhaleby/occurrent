@@ -143,7 +143,7 @@ class DcbCatchupSubscriptionModel extends AbstractCatchupSubscriptionModel {
         // stored position does not move back
         Future<Subscription> subscriptionCompletableFuture = startCatchupAsync(subscriptionId,
                 lastStored -> startDcbCatchupSubscription(subscriptionId, filter, startAt, action, lastStored == null ? firstStartAt : StartAt.checkpoint(lastStored)), holdPaused, made);
-        return new CatchupSubscription(subscriptionId, subscriptionCompletableFuture);
+        return new CatchupSubscription(subscriptionId, subscriptionCompletableFuture, forgotten(subscriptionId, made));
     }
 
     @Override
