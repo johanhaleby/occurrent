@@ -3461,15 +3461,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (!takeOverIsDue(subscriptionId, made)) {
                 return null;
             }
-            // Asked again, since a shutdown can begin after the check above
-            boolean shutdownBegun = shuttingDown || shutDownSince(since);
-            if (shutdownBegun && made.takeOverAsked().get()) {
-                saveForTheShutdown(subscriptionId, made);
-                return null;
-            }
             // A resume asks since again once the live delegate has answered, since a shutdown() goes on past it
-            if (shutdownBegun || subscribed.get(subscriptionId) != subscription) {
-                handedOver.remove(subscriptionId, made);
+            if (shuttingDown || shutDownSince(since) || subscribed.get(subscriptionId) != subscription) {
+                // Asked again after the read of subscribed, since a shutdown clears it once it has flagged the model
+                if (made.takeOverAsked().get() && (shuttingDown || shutDownSince(since))) {
+                    saveForTheShutdown(subscriptionId, made);
+                } else {
+                    handedOver.remove(subscriptionId, made);
+                }
                 return null;
             }
             // Not stored under the model lock. The takeover runs outside the lock first, under the claim, as its own
