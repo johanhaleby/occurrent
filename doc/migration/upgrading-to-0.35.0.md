@@ -6221,8 +6221,10 @@ Three things change for code that runs on these models:
    returned once the action has been called, so a `doOnCancel` on that `Mono` doesn't run. The next call can start on
    the thread that ended the previous call before Reactor runs that call's `doFinally`, after a stop and in a replay
    nothing interrupted alike. So an action must not block on the cleanup of the call before it, and cleanup the next
-   call needs goes in `Mono.usingWhen`. A call that ends after the stop stores no checkpoint, so the replay or the
-   live delivery that runs again can hand the action the same event once more, one call after the other. Delivery is
+   call needs goes in `Mono.usingWhen`. The replay or the live delivery that runs again starts from a position before
+   the event of that call, so it can hand the action the same event once more, one call after the other. A
+   checkpoint save that was already under way can still store the event's position, and a restart of the application
+   then starts after it. Delivery is
    at-least-once, see [ADR 59](../architecture/decisions/0059-projection-annotation.md).
 2. **An action that never ends holds up its own subscription.** The replay that runs again, and every later call for
    that id, waits for it. Other subscriptions keep receiving events. Give a call that can hang a timeout of its own.

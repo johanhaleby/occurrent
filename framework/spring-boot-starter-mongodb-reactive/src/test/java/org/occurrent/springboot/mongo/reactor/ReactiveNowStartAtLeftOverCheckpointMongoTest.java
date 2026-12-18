@@ -115,7 +115,7 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
     // the planted checkpoint. live-1 may reach the handler again, since delivery across a pause is at least once.
     @Test
     void now_with_same_as_start_at_does_not_replay_from_a_catch_up_checkpoint_planted_while_paused_when_it_is_resumed() {
-        List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused", false);
+        List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused", false).handled();
 
         assertResumedWithoutReplayingFromTheCheckpoint(handled);
     }
@@ -124,9 +124,14 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
     // resume then hands live-1 to the handler again before live-2.
     @Test
     void now_with_same_as_start_at_does_not_replay_from_a_catch_up_checkpoint_planted_while_paused_when_the_save_of_live_1_ends_after_the_resume() {
-        List<String> handled = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused-save", true);
+        PausedRun run = pauseAndResumeWithCatchUpCheckpointPlanted("reactive-now-left-over-paused-save", true);
 
-        assertThat(handled).containsExactly("live-1", "live-1", "live-2");
+        assertThat(run.handled()).containsExactly("live-1", "live-1", "live-2");
+        assertThat(run.heldSaveCancelled()).as("whether the pause cancelled the held save of live-1").isFalse();
+        assertThat(run.heldSaveCompleted()).as("whether the held save of live-1 completed after the release").isTrue();
+    }
+
+    private record PausedRun(List<String> handled, boolean heldSaveCancelled, boolean heldSaveCompleted) {
     }
 
     private static void assertResumedWithoutReplayingFromTheCheckpoint(List<String> handled) {
@@ -134,7 +139,7 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
         assertThat(handled.stream().distinct()).containsExactly("live-1", "live-2");
     }
 
-    private static List<String> pauseAndResumeWithCatchUpCheckpointPlanted(String databaseName, boolean holdTheSaveOfLive1) {
+    private static PausedRun pauseAndResumeWithCatchUpCheckpointPlanted(String databaseName, boolean holdTheSaveOfLive1) {
         String[] args = Stream.concat(Stream.of(bootArgs(databaseName, "now-same-as-start-at", "historic-1,historic-2", "live-1")),
                 Stream.of("--test.hold-the-save-of-live-1=" + holdTheSaveOfLive1)).toArray(String[]::new);
         try (ConfigurableApplicationContext context = ApplicationRestart.bootWritingHistoryFirst(RestartApplication.class, args)) {
@@ -153,6 +158,8 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
             assertThat(GlobalCheckpoint.isGlobalCheckpoint(storage.read(LEFT_OVER_ID).block())).as("catch-up checkpoint").isTrue();
             var resumed = subscriptionModel.resumeSubscription(LEFT_OVER_ID);
             if (holdTheSaveOfLive1) {
+                await().during(ofSeconds(1)).atMost(ofSeconds(5)).pollInterval(ofMillis(50))
+                        .untilAsserted(() -> assertThat(handler.names()).as("deliveries of live-1 while the held save is not released").containsOnlyOnce("live-1"));
                 context.getBean(HoldTheSaveOfLive1.class).release();
             }
             resumed.waitUntilStarted().block(ofSeconds(30));
@@ -160,7 +167,8 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
             ApplicationService<TestEvent> applicationService = context.getBean(ApplicationService.class);
             applicationService.execute("live-2", __ -> List.of(new TestEvent("live-2"))).block();
             awaitDelivered(handler, "live-2");
-            return handler.names();
+            HoldTheSaveOfLive1 held = holdTheSaveOfLive1 ? context.getBean(HoldTheSaveOfLive1.class) : null;
+            return new PausedRun(handler.names(), held != null && held.cancelled(), held != null && held.completed());
         }
     }
 
@@ -272,6 +280,8 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
         private final CountDownLatch held = new CountDownLatch(1);
         private final Sinks.Empty<Void> release = Sinks.empty();
         private final AtomicBoolean holding = new AtomicBoolean(true);
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean completed = new AtomicBoolean();
         private BeanFactory beanFactory;
 
         @Override
@@ -292,6 +302,14 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
             release.tryEmitEmpty();
         }
 
+        boolean cancelled() {
+            return cancelled.get();
+        }
+
+        boolean completed() {
+            return completed.get();
+        }
+
         private class HoldingCheckpointStorage implements CheckpointStorage {
             private final CheckpointStorage delegate;
 
@@ -303,7 +321,9 @@ class ReactiveNowStartAtLeftOverCheckpointMongoTest {
             public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
                 String live1 = beanFactory.getBean(LeftOverNowSameAsStartAt.class).checkpointOf("live-1");
                 if (checkpoint.asString().equals(live1) && holding.compareAndSet(true, false)) {
-                    return Mono.fromRunnable(held::countDown).then(release.asMono()).then(Mono.defer(() -> delegate.save(subscriptionId, checkpoint, condition)));
+                    return Mono.fromRunnable(held::countDown).then(release.asMono()).then(Mono.defer(() -> delegate.save(subscriptionId, checkpoint, condition)))
+                            .doOnSuccess(__ -> completed.set(true))
+                            .doOnCancel(() -> cancelled.set(true));
                 }
                 return delegate.save(subscriptionId, checkpoint, condition);
             }
