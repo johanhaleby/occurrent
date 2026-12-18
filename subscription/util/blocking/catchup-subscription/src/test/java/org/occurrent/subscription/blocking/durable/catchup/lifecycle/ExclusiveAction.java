@@ -136,11 +136,21 @@ final class ExclusiveAction {
     }
 
     void end(LifecycleCall call, @Nullable Generation made, boolean returned) {
+        end(call, made, returned, false);
+    }
+
+    /**
+     * @param liveWasRunningWhenStartFailed whether the live delegate already ran when the call's start failed, so a start(true) that
+     *                                      failed before its effect still left the model running
+     */
+    void end(LifecycleCall call, @Nullable Generation made, boolean returned, boolean liveWasRunningWhenStartFailed) {
         synchronized (lock) {
             clock++;
             switch (call.kind()) {
                 case RESUME -> finish(enablingOfThisThread.get(), returned);
-                case START_TRUE -> finish(enablingOfThisThread.get(), returned || call.failure() == LifecycleCall.StartFailure.AFTER_EFFECT);
+                case START_TRUE -> finish(enablingOfThisThread.get(), returned
+                        || call.failure() == LifecycleCall.StartFailure.AFTER_EFFECT
+                        || (call.failure() == LifecycleCall.StartFailure.BEFORE_EFFECT && liveWasRunningWhenStartFailed));
                 case SUBSCRIBE -> {
                     if (returned && made != null) {
                         made.subscribedOk = true;

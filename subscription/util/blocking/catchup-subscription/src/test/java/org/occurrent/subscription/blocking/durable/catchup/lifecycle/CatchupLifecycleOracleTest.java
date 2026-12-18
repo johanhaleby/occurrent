@@ -99,6 +99,17 @@ class CatchupLifecycleOracleTest {
     }
 
     @Example
+    void a_start_true_that_failed_before_its_effect_on_a_model_that_already_ran_lifts_a_stop() {
+        ExclusiveAction monitor = new ExclusiveAction(Set.of("a"));
+        ExclusiveAction.Generation generation = subscribed(monitor);
+        callToCompletion(monitor, STOP, true);
+        monitor.begin(START_TRUE_FAILING_BEFORE_ITS_EFFECT);
+        monitor.end(START_TRUE_FAILING_BEFORE_ITS_EFFECT, null, false, true);
+        monitor.actionOf(generation).accept(EVENT);
+        assertThat(monitor.s2Violations).isEmpty();
+    }
+
+    @Example
     void a_start_true_that_ended_without_returning_and_had_no_injected_failure_leaves_a_stop_in_force() {
         ExclusiveAction monitor = new ExclusiveAction(Set.of("a"));
         ExclusiveAction.Generation generation = subscribed(monitor);

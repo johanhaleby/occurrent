@@ -214,10 +214,12 @@ final class InterleavingRunner {
         ExclusiveAction.Generation made = call.kind() == LifecycleCall.Kind.SUBSCRIBE ? run.monitor.newGeneration(call.id()) : null;
         run.monitor.begin(call);
         String outcome = "ok";
+        boolean liveWasRunningWhenStartFailed = false;
         run.live.failStartOnThisThread.set(call.failure());
         try {
             invoke(run, call, made);
         } catch (Throwable e) {
+            liveWasRunningWhenStartFailed = run.live.isRunning();
             outcome = e.getClass().getSimpleName();
             if (!(e instanceof RuntimeException)) {
                 run.notes.add(call + " threw " + e);
@@ -227,7 +229,7 @@ final class InterleavingRunner {
         } finally {
             run.live.failStartOnThisThread.set(StartFailure.NONE);
         }
-        run.monitor.end(call, made, outcome.equals("ok"));
+        run.monitor.end(call, made, outcome.equals("ok"), liveWasRunningWhenStartFailed);
         return outcome;
     }
 
