@@ -31,11 +31,20 @@ import static org.awaitility.Awaitility.await;
  * when the call threw.
  */
 final class CallOnAThread {
+    private static final String UNNAMED = "call-on-a-thread";
+
+    private final String name;
     private final Thread thread;
     private final AtomicBoolean returned = new AtomicBoolean();
     private final AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
 
     CallOnAThread(Runnable body) {
+        this(UNNAMED, body);
+    }
+
+    // The name is the thread's name and is part of what awaitEnded() reports, so a failure says which call it was
+    CallOnAThread(String name, Runnable body) {
+        this.name = name;
         thread = new Thread(() -> {
             try {
                 body.run();
@@ -44,7 +53,7 @@ final class CallOnAThread {
             } finally {
                 returned.set(true);
             }
-        }, "call-on-a-thread");
+        }, name);
         thread.setDaemon(true);
         thread.start();
     }
@@ -65,7 +74,7 @@ final class CallOnAThread {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        assertThat(thread.isAlive()).as("whether the call is still running 15 seconds after the test released what held it").isFalse();
-        assertThat(thrown.get()).as("what the call threw").isNull();
+        assertThat(thread.isAlive()).as("whether the call '%s' is still running 15 seconds after the test released what held it", name).isFalse();
+        assertThat(thrown.get()).as("what the call '%s' threw", name).isNull();
     }
 }

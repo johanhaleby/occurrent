@@ -15,6 +15,7 @@
  */
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
@@ -23,7 +24,6 @@ import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqTestSupport;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;

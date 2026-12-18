@@ -16,6 +16,8 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;

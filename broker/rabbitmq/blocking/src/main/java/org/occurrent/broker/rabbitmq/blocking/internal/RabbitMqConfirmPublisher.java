@@ -16,9 +16,9 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSink;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishTimeoutException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;

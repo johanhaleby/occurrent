@@ -19,6 +19,8 @@ package org.occurrent.subscription.push.blocking;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.eventstore.api.blocking.internal.CommitNotification;
+import org.occurrent.eventstore.api.blocking.internal.PairableEventStore;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
@@ -72,6 +74,11 @@ import java.util.function.Consumer;
  * {@code position} when a catch-up model reads them). Forward the stored cloud event as CloudEvents JSON and
  * reconstruct it on the listener side.
  * <p>
+ * A {@link CatchupThenPushSubscriptionModel} built on the {@code InMemoryEventStore} whose listener calls
+ * {@link #accept(Iterable)} pairs with this model. Its subscription then reads the store itself, and {@link #accept(CloudEvent)},
+ * {@link #acceptOrDefer(CloudEvent)} and an {@link #accept(Iterable)} of anything but that store's events throw an
+ * {@link IllegalStateException} while it is registered, as that class describes.
+ * <p>
  * Like {@code SynchronousSubscriptionModel}, it has no start position, checkpoint, catch-up, or replay. It only
  * ever reacts to events fed to it here and now. It is a full {@link org.occurrent.subscription.api.blocking.SubscriptionModel}, so stopping it, or pausing
  * a subscription, drops rather than defers events that arrive in the meantime (ADR 85). {@link #accept(CloudEvent)}
@@ -93,6 +100,22 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     // does purely for the observer's benefit is skipped for every existing caller that configured none.
     private final boolean observing;
     private final LiveFeedFence liveFeedFence = new LiveFeedFence();
+
+    private static final String SECOND_STORE_ON_PAIRED_FEED = "This push feed is paired with the InMemoryEventStore that announced itself to it first, "
+            + "so it refuses the events of another store. Give each InMemoryEventStore a push feed of its own.";
+    private static final String MANUAL_INGRESS_ON_PAIRED_FEED = "The catch-up subscription on this push feed reads its events from the "
+            + "InMemoryEventStore it is paired with, so it refuses events fed to it any other way. Feed it only through that store's listener, "
+            + "or build the CatchupThenPushSubscriptionModel on a PositionOrderedReader that is not that store to feed it yourself.";
+
+    // Guards the pairing, see acceptCommitNotification
+    private final Object pairing = new Object();
+    // The store whose announcement reached this feed first. Set once and never cleared
+    private volatile @Nullable PairableEventStore pairedStore;
+    // Wakes the cursor reader of the paired catch-up subscription while one is registered
+    private volatile @Nullable Runnable pairedReaderWake;
+    // The paired store's event this thread is routing, until the paired subscription or the observer is reached. A
+    // paired subscription refuses any other event routed to it
+    private final ThreadLocal<@Nullable CloudEvent> routingPairedCommit = new ThreadLocal<>();
 
     /**
      * Creates a model that refuses a subscription filter on a {@code data} payload field, which is what it has always
@@ -189,6 +212,7 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     @Override
     public void accept(CloudEvent cloudEvent) {
         Objects.requireNonNull(cloudEvent, "cloudEvent cannot be null");
+        refuseIfPaired();
         acceptEvent(cloudEvent);
     }
 
@@ -235,6 +259,7 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      */
     public RoutingOutcome acceptOrDefer(CloudEvent cloudEvent) {
         Objects.requireNonNull(cloudEvent, "cloudEvent cannot be null");
+        refuseIfPaired();
         AtomicReference<@Nullable RoutingOutcome> reported = new AtomicReference<>();
         routeRedeliverable(cloudEvent, (event, outcome) -> {
             reported.set(outcome);
@@ -261,8 +286,113 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
      */
     public void accept(Iterable<CloudEvent> cloudEvents) {
         Objects.requireNonNull(cloudEvents, "cloudEvents cannot be null");
+        if (cloudEvents instanceof CommitNotification notification && acceptCommitNotification(notification)) {
+            return;
+        }
+        refuseIfPaired();
         for (CloudEvent cloudEvent : cloudEvents) {
             acceptEvent(cloudEvent);
+        }
+    }
+
+    // True when the notification is handled here. A store announcing itself pairs this feed with it, a commit from that
+    // store wakes the paired cursor reader, and a commit from another store is refused. A commit from that store with
+    // no paired reader attached routes as an ordinary batch does, and false hands an unpaired feed's batch back to the caller.
+    private boolean acceptCommitNotification(CommitNotification notification) {
+        PairableEventStore store = notification.store();
+        synchronized (pairing) {
+            if (pairedStore == null && notification.isAnnouncement()) {
+                pairedStore = store;
+                return true;
+            }
+        }
+        PairableEventStore paired = pairedStore;
+        if (paired == null) {
+            return false;
+        }
+        if (paired != store) {
+            throw new IllegalStateException(SECOND_STORE_ON_PAIRED_FEED);
+        }
+        if (notification.isAnnouncement()) {
+            return true;
+        }
+        Runnable wake = pairedReaderWake;
+        if (wake != null) {
+            wake.run();
+            return true;
+        }
+        // Routed here, since a reader attached after the wake check above would make refuseIfPaired throw at the writer
+        for (CloudEvent cloudEvent : notification) {
+            acceptPairedCommit(cloudEvent);
+        }
+        return true;
+    }
+
+    // Marks the event for the paired subscription's decision only, and clears the mark before the observer is told
+    private void acceptPairedCommit(CloudEvent cloudEvent) {
+        routingPairedCommit.set(cloudEvent);
+        try {
+            if (observing) {
+                routeReportingMatch(cloudEvent, true, (event, outcome) -> {
+                    routingPairedCommit.remove();
+                    notifyObserver(event, outcome);
+                });
+            } else {
+                route(cloudEvent);
+            }
+        } finally {
+            routingPairedCommit.remove();
+        }
+    }
+
+    private void refuseIfPaired() {
+        if (pairedReaderWake != null) {
+            throw new IllegalStateException(MANUAL_INGRESS_ON_PAIRED_FEED);
+        }
+    }
+
+    // Package-private. Lets the paired catch-up subscription refuse an event that passed refuseIfPaired before its
+    // reader was attached. Clears the mark, so it lets each routed commit through once
+    void refuseUnlessRoutingPairedCommit(CloudEvent cloudEvent) {
+        CloudEvent routing = routingPairedCommit.get();
+        routingPairedCommit.remove();
+        if (routing != cloudEvent) {
+            throw new IllegalStateException(MANUAL_INGRESS_ON_PAIRED_FEED);
+        }
+    }
+
+    // Package-private, so CatchupThenPushSubscriptionModel can tell whether its reader's announcement reached this feed
+    boolean isPairedWith(PairableEventStore store) {
+        return pairedStore == store;
+    }
+
+    // Package-private. Registers the cursor reader of the paired catch-up subscription, which a commit from the paired
+    // store then wakes instead of routing its events, and until it is detached every other way of feeding this model
+    // throws.
+    void attachPairedReader(Runnable wake) {
+        Objects.requireNonNull(wake, "wake cannot be null");
+        synchronized (pairing) {
+            if (pairedStore == null) {
+                throw new IllegalStateException("This push feed is not paired with an event store.");
+            }
+            pairedReaderWake = wake;
+        }
+    }
+
+    // Package-private. Tells a configured observer about an event the paired reader has folded, since such an event
+    // never passes through accept
+    void observePairedDelivery(CloudEvent cloudEvent) {
+        if (observing) {
+            notifyObserver(cloudEvent, RoutingOutcome.DELIVERED);
+        }
+    }
+
+    // Package-private. Detaches the reader, only when it is still the one attached
+    void detachPairedReader(Runnable wake) {
+        synchronized (pairing) {
+            if (pairedReaderWake == wake) {
+                pairedReaderWake = null;
+            }
         }
     }
 

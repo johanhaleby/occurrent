@@ -127,7 +127,10 @@ final class CatchupLifecycleSpec {
 
     private static Step start(State state, boolean resumeAutomatically, StartFailure failure) {
         if (failure == StartFailure.BEFORE_EFFECT) {
-            return new Step(INJECTED, state);
+            // On a model that already runs nothing tells whether the failed start took effect, so the catch-up runs the
+            // parked replays as after a start that did. What the live model holds paused stays paused, since its own
+            // start resumed nothing
+            return new Step(INJECTED, state.running() && resumeAutomatically ? state.mapPhases(p -> p == Phase.PARKED ? Phase.REPLAYING : p) : state);
         }
         State started = state.running(true);
         if (failure == StartFailure.AFTER_EFFECT) {

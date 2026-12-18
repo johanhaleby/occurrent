@@ -115,6 +115,9 @@ other sections compile fine and behave differently, so read them first.
   token value saved under 0.34.0 isn't valid. **Breaks the build** if you create a token, call
   `new DcbEventStream(events, head)` or `new DcbDomainEventStream(events, head)`, or call `value()`, which a
   `DcbEventStore` of your own usually does.
+- [MongoDB transaction and read settings](#mongodb-transaction-and-read-settings). Use the token in the transaction
+  that returned it. Set snapshot read concern on your MongoDB transaction manager, and run a direct reactive append
+  outside a Spring synchronization-only scope or in an open MongoDB transaction.
 - [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). On MongoDB, sharing a type
   with a criteria item that has tags is no longer a reason for a condition to refuse.
 - [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
@@ -349,6 +352,9 @@ other sections compile fine and behave differently, so read them first.
   and `PolledCatchupSignals` move to `org.occurrent.springboot.common.internal`, and `UpgradeToOccurrent_0_35` rewrites
   the references. Code that calls `invokeDescriptorFactory`, `runsImplementationOf` or `resolveTypeFilter` directly
   sees the changes the starters make to find inherited handlers. **Breaks the build** if you refer to one of the five.
+- [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
+  `RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move to `org.occurrent.broker.rabbitmq.blocking.internal`,
+  and `UpgradeToOccurrent_0_35` rewrites the references. **Breaks the build** if you import either.
 - [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
   `occurrent.saga.quarantine-after` defaults to 5 minutes, so a `@Saga` quarantines unless you set
   `occurrent.saga.quarantine-enabled=false`. A blank value fails startup and names `quarantine-enabled=false`. The
@@ -419,7 +425,7 @@ other sections compile fine and behave differently, so read them first.
 ### The rewrite recipe
 
 Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0, and then move the dependency to 0.35.0.
-`MoveAttemptNotMade_0_35` and `MoveSpringBootCommonTypesToInternal_0_35` look for each type at its old name, and once
+`MoveAttemptNotMade_0_35`, `MoveSpringBootCommonTypesToInternal_0_35` and `MoveRabbitMqInternalTypes_0_35` look for each type at its old name, and once
 the dependency is 0.35.0 no type has that name, so they change nothing.
 
 - `org.occurrent.MigrateDcbDeciderConstructor_0_35` changes `new DcbDecider<>(decider, criteria, tags)` to
@@ -438,6 +444,9 @@ the dependency is 0.35.0 no type has that name, so they change nothing.
   nested types, `PushCatchupStatusImpl`, `AsynchronousSubscribables`, `AppliedAppendRecordingRegistry` and
   `PolledCatchupSignals` to the package `org.occurrent.springboot.common.internal`. See
   [Five types the Spring Boot starters share move to an internal package](#five-types-the-spring-boot-starters-share-move-to-an-internal-package).
+- `org.occurrent.MoveRabbitMqInternalTypes_0_35` changes each reference to `RabbitMqDeliveryWorker` and
+  `RabbitMqDeliveryFailureAction` to the package `org.occurrent.broker.rabbitmq.blocking.internal`. See
+  [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
 - No recipe rewrites a `DcbConsistencyToken` or the streams that create one. See
   [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
 - No recipe rewrites a record pattern over `SagaFailure` or `SagaEnvelope`, and none changes
@@ -2305,15 +2314,15 @@ What changes on MongoDB without you doing anything:
 - Every DCB append counts its marker increments in a new field `s`, gives each marker document an `epoch`, and writes an
   `mv` field into each event with the epoch and version of each of its markers. A read never returns `mv` as part of a
   CloudEvent. The store creates an index on `mv` at start, together with the other DCB indexes.
-- A read that asks for versions runs in a short read-only transaction of its own on the primary. Its commit waits at
-  most `markerVersionsCommitTimeout`, 5 seconds by default, a new setting in each MongoDB `EventStoreConfig`. When the commit fails,
-  `withVersions()` returns the events without versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`.
+- A read that asks for versions outside your transaction opens a read-only transaction on the primary. Its commit
+  waits at most `markerVersionsCommitTimeout`, 5 seconds by default. If that read fails, `afterVersions(..)` throws
+  `DcbSnapshotInvalidException`. A `withVersions()` read can return events without versions if the store can still
+  read them with a token from the same point in time.
 - `resumeFromMarkerVersions(false)` turns resuming off. No read or append reports versions, `afterVersions(..)` throws,
   and the store logs a warning at start. `s`, `epoch` and `mv` are still written, so turning it back on is safe.
-- Inside a session or transaction of yours, such as Spring's `@Transactional` or a native ambient session, a read
-  reports no versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`. Your transaction may still abort,
-  and versions that counted its increments would skip the append that takes those versions next. Read the boundary in
-  full there.
+- Inside your transaction a read reports no versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`,
+  unless you set `asFirstOperationOfTransaction()`. Only set it before writing to the boundary in that transaction.
+  If the transaction rolls back, a later append can reuse its marker versions.
 
 The upgrade needs no manual step, provided nothing replaces the document of an event a 0.35 node wrote. That rules out
 a 0.34 node's `updateEvent`, a 0.34 tool, or your own code replacing event documents, during a rolling upgrade, after a
@@ -2458,36 +2467,28 @@ as `maxPoolSize` reach the query at once, each one waits for a connection that n
 then fails after about `markerVersionsCommitTimeout`, and its append is refused. On a load-balanced deployment, set
 `maxPoolSize` above the number of conditional appends you run at the same time.
 
-A condition can also miss a matching event when the read's token covers that event and the read's events don't hold it.
-On any deployment, a read whose events are behind its token can do this, for
-example when a read preference or a read concern sends the events read to a lagging secondary or to an older snapshot. A
-token also doesn't depend on a read's limit, skip or position range, so after such a read a condition doesn't fail for a
-matching event the read left out. 0.34.0 has the gap this paragraph describes too, except that it refused the append
-when the read caught only some of the event's markers, or when a later event moved a marker of the criteria, even one
-that didn't match. On 0.34.0 a failover can cause it as well, when it loses a position reservation made below majority.
-So can a rollback of your transaction on the Spring and reactor stores, when the store's own transaction manager uses
-the same database factory as yours and its transaction is set to `REQUIRES_NEW` or `NOT_SUPPORTED`. The event then
-commits above the last reserved position. 0.35.0 reserves positions outside every transaction and waits for majority on
-the reservation, as [the next section](#an-append-on-mongodb-waits-for-majority-on-its-position-reservation) says.
+### MongoDB transaction and read settings
 
-Through a mongos, a read without `withVersions()` reads the markers and the events in separate operations, which can
-reach different shards. Outside a transaction or session of yours, the store reads the markers, the position counter
-and the events in a causally consistent session of its own. When the markers read sees a marker that a matching event
-moved, the events read waits for that event's commit on the shard that holds the events, and returns the event. I tested
-that only with no read concern or read preference set, so that the reads go to the primary. With one set on the client,
-the database, the template or in a Spring store's query options, the read may still miss the event.
+A decision read uses one MongoDB snapshot to see the markers, counter and events at the same point in time. Outside your transaction the store opens
+a read-only transaction on the primary. Inside your MongoDB transaction the read sees its own appends and uses the
+counter as of its snapshot. The store rejects a token from that transaction before reserving a position if you try
+to use it after the transaction ends or in another transaction. Run the read, decision and append again together.
 
-Such a read can take as long as that commit. A marker in its token that's on the shard holding the events can still be
-from before the event.
+- Start caller-owned transactions with primary read preference and snapshot read concern. Through mongos, use
+  majority write concern as well. The native transaction executor and both Spring Boot starters supply these
+  defaults. Set them on any transaction manager you supply for this path.
+- Keep the Spring DCB event query on the primary. Remove any read concern other than snapshot and turn off partial
+  results in its query options. The store fails the read when settings prevent it from supplying a decision snapshot.
+- Call a direct reactive DCB append outside a synchronization-only Spring scope, or open a MongoDB transaction on
+  the event store's database factory before calling it. A scope opened with `SUPPORTS` can have synchronization
+  active without a transaction. The store refuses the append before reserving a position in that scope.
+- Build the Spring store on a template whose database factory can join the transaction managed by Spring. A template
+  made with `withSession(..)` can hide the session from the store. A decision read with an unverifiable session fails.
+- Use a decision read for an append. A catch-up replay can still use its own read settings and position bounds.
+  The store refuses its token if those settings cannot provide a decision snapshot.
 
-The store doesn't make a read in a transaction or session of yours wait, as before. On the Spring stores it reads the markers, the
-counter and the events in that session, and so does one in a transaction that `SpringTransactionExecutor` or
-`SpringReactiveTransactionExecutor` opened. That includes a read while transaction synchronization is active, since the
-template then reads in the session bound there, or binds one. On `MongoEventStore`, a read with a session bound in
-`ClientSessionHolder`, as `NativeMongoTransactionExecutor` binds one, reads the markers and the counter outside that
-session and only the events in it, as 0.34.0 did. No test checks whether such a read can miss the event. A read with `withVersions()`
-doesn't miss it when its stream reports `markerVersions()`, because it read the markers and the events in one snapshot
-transaction. On a replica set the read is the same as before.
+The token does not record a read's limit, skip or position range. A condition can pass for an event those options
+excluded.
 
 If you delete marker documents from the `_dcb_checkpoints` collection, delete one only in a transaction that also
 finds no event with its tag or type, and not during a rolling upgrade. On a sharded cluster, run that transaction at
@@ -2538,12 +2539,8 @@ committed with it. It now commits on its own, before the append writes its event
 - In a Spring scope of yours with no transaction, a read through the store's template can bind a MongoDB session to
   that scope. A stream `write` or a DCB append in that session no longer retries a conflict, since the conflict aborted
   the session's transaction. It fails at once, as in your transaction.
-- On a replica set, with transaction synchronization active, as it is by default, a read in your transaction reports, in
-  `lastSequencePosition()`, the head as of the first operation in your transaction's MongoDB session on the store's
-  database factory. It also returns your transaction's own appends, and those it started after that operation are at
-  positions above that head. If you keep that position and read after it later, you get those events again. On a sharded
-  cluster, unless your transaction reads at read concern snapshot, the shards aren't guaranteed to be read from one
-  snapshot, so the head and the events can come from different points in time.
+- A DCB read in your transaction can return your own appends at positions above `lastSequencePosition()`, which
+  reports the counter as of its snapshot. A later read after that position can return those events again.
 - An append joins your transaction when that's a Spring-managed MongoDB transaction on the template's database
   factory, and the `TransactionTemplate` or `TransactionalOperator` you give the store, if any, keeps the default
   propagation, `REQUIRED`.
@@ -5475,6 +5472,30 @@ failed until you cancel it and subscribe again, and that replay delivers every e
 store. A history too large to replay while the writers fill the buffer needs a larger `maxBufferedEvents` in its
 `CatchupThenLiveOptions`.
 
+## A write to a stopped blocking catch-up subscription throws
+
+A blocking `CatchupThenPushSubscriptionModel` over the in-memory event store gets every write through the store's
+listener. In 0.34.0 a write that reached a subscription whose catch-up had been stopped before it went live returned
+normally, and the subscription dropped the live event. The next replay read the event from the store and applied it,
+but a projection that records its appends never recorded that write's append, so `waitUntilApplied` for it timed out.
+
+The write now throws once the store has committed the event, with a message that says the subscription was stopped
+before it went live. A `PushObserver` is told `NOT_DELIVERABLE` for that event, where 0.34.0 told it `DEFERRED`. A
+write to the in-memory event store can throw this way:
+
+* while the subscription waits 100, 200 and 400 ms to retry a catch-up that failed on an interrupted thread,
+* after it gave those retries up, until `resumeSubscription(id)` or `start(true)` replays again,
+* right after `resumeSubscription(id)` or `start(true)`, until the replay that call starts has begun.
+
+A write made while the model is stopped, or while the subscription is paused, doesn't reach the subscription and still
+returns normally, as in 0.34.0. When the model reads from that same in-memory event store, no write throws this way,
+since the subscription then reads each write from the store itself.
+
+Don't retry a write that threw this way, since the store already has the event and a retry stores it twice. The
+subscription's next replay delivers the event. If a listener of yours feeds several models in turn, the throw from one
+of them stops the models after it from getting the write, so call each one in its own `try` and rethrow once all of them
+have had it.
+
 ## A blocking catch-up stopped while it delivers what it held ends there
 
 A blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `DomainEventFeed` delivers the live events it
@@ -5494,7 +5515,9 @@ A blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `Domai
 applied, so a recording projection can write down the append the event came from. In 0.34.0 a throw from that call for
 an event held during the catch-up failed the whole catch-up, so it wrote no marker and refused every later event. Now
 the throw fails that event alone. A feed's `acceptAndWait(..)` for it throws, and a subscription logs a warning. The
-catch-up delivers the rest, goes live and writes its marker.
+catch-up delivers the rest, goes live and writes its marker. A recording projection keeps the append the event came
+from and records it on its next delivery or `pollForClear()` call, so a `waitUntilApplied(..)` for it answers `true`
+once that write succeeds.
 
 There is no code to change, unless an application relied on a recording failure to fail the catch-up. A projection
 that has to stop on such a failure now sees it through the `acceptAndWait(..)` that throws, or through the warning
@@ -5815,6 +5838,48 @@ events get a type of their own. The events already stored under the shared type 
 
 There is no OpenRewrite recipe, since the fix depends on where your event classes live and what is already stored.
 
+## Activation calls from another blocking catch-up's callback can run after it returns
+
+When each of two blocking feeds called `catchUp()` or `goLive()` on the other while applying an event, both calls could wait forever. Each feed waited for the other to finish applying its event. The target now queues the request. When the outermost callback on that thread returns, it submits its requests. Each target runs the requests on a virtual thread in the order it receives them, including requests from successive callbacks. Other targets can run while one target is busy.
+
+This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `DomainEventFeed.catchUp(id)`, `catchUpAll()` and `goLive(id)`. A callback can return from the call before the target reads its marker, replays or goes live. If you need the target to finish a replay before doing more work, call it from outside the callback and continue after the call returns. Keep that call outside any lock the target needs to apply an event.
+
+A `goLive()` or `goLive(id)` on a target that has no request queued, no replay or delivery of held events running and no events held goes live before the call returns, so the callback can deliver to the target right after it. A `goLive()` made while the last request queued for the target is a `goLive()` adds nothing to the queue. A call that finds 1000 requests already queued for its target throws an `IllegalStateException` and queues nothing, which fails the event the callback was applying.
+
+See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+
+## A catch-up subscription on an in-memory event store reads the store itself
+
+In 0.34.0 an event written to an `InMemoryEventStore` while a caught-up blocking `CatchupThenPushSubscriptionModel` subscription was stopped or paused was stored and never handled. Neither `start(true)` nor `resumeSubscription` brought it back, since the subscription took its events only from what the store's listener routed while it ran.
+
+When the store is built with the push feed as its listener, as in `new InMemoryEventStore(feed::accept)`, and the model is built on that same store, each subscription reads the store itself once its catch-up is done. It keeps the position of the last event it handled and handles the events after it in position order, so an event written while it was stopped or paused is handled once it runs again. A reader that wraps the store, or a store whose listener doesn't reach the push feed, keeps the 0.34.0 behaviour.
+
+This changes the following for a subscription that reads the store:
+
+| What | 0.34.0 | 0.35.0 |
+|---|---|---|
+| When the handler runs | On the writing thread, before the write returns | On a thread of its own, and the write doesn't wait for it, so it can run before or after the write returns |
+| A handler that throws after the catch-up | The write throws, and the event is never handled | The write returns, and the event is handled again 100 ms later at the earliest, doubling up to 10 seconds, while the events after it wait. The subscription looks for work every 500 ms, so a retry can come up to 500 ms after its delay |
+| A handler that throws during the catch-up | The catch-up fails, and the subscription handles nothing more until it's cancelled and subscribed again | The same |
+| Two events with the same id and source in two streams | The second can be taken for a repeat of the first and not handled | The handler gets both |
+| `stop`, `pauseSubscription`, `cancelSubscription` or `shutdown` while the handler handles an event written after the catch-up | Returns without waiting for the handler, which can still run afterwards | The same |
+| `deleteAll`, `deleteEventStream`, `deleteEvent`, `delete` and `updateEvent` on the store | Change the store | Throw `IllegalStateException` before they change anything |
+| `accept` or `acceptOrDefer` on the push feed | Routes the event | Throws `IllegalStateException` |
+| A catch-up-complete marker for the subscription id | Skips the replay | The replay reads the whole history |
+| A `PushObserver` on the push feed | Told about each event the write routes | Told `DELIVERED` once the handler has handled an event the subscription reads after its catch-up. Can be told `DEFERRED`, or nothing, at the write when a running subscription is replaced and its filter matches an event written meanwhile. It isn't told when the handler gets such an event during the catch-up. |
+
+Building the model calls the store's listener once with an empty list. A listener that does more than call the push feed sees that call too.
+
+What to do:
+
+1. Replace a check that expects the handler's effect as soon as the write returns with a wait, for example with Awaitility.
+2. Cancel the subscription, or shut the model down, before you call one of the five store operations above.
+3. Feed events to such a push feed only through the store. To feed the push feed yourself as well, build the model on a reader that isn't that store.
+4. Make a handler that can throw after it has changed something safe to run twice for the same event.
+5. Keep a `DataFieldReader` given to the store or to the push feed from calling the store or a subscription model. A call from the store's reader can deadlock, and a write to the store from the push feed's reader can make the write it runs inside throw.
+
+`InMemorySubscriptionModel`, and a subscription made directly on a `PushSubscriptionModel`, still handle only the events written while they run. See [#1599](https://github.com/johanhaleby/occurrent/issues/1599).
+
 ## A blocking catch-up waits for its live feed before it replays
 
 A blocking `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a blocking `DomainEventFeed` or
@@ -5952,22 +6017,48 @@ again.
 
 ### How to recover from a refused build
 
-A model or feed refuses every later call for as long as it lives. Create a new model or feed, or restart the
-application, and build every source on it before its catch-up starts.
+A model or feed refuses every later call for as long as it lives.
 
-Then get back the events stored since the catch-up read the event store. The queue of a refused RabbitMQ source has
-only what was published after it was bound, and a subscription whose catch-up marker is stored doesn't replay. When
-the catch-up hadn't stored its marker yet, the restart replays the history on its own. Otherwise stop every instance,
-delete the stored marker and start again, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-describes. The catch-up then replays the whole history, so the handler gets events it already handled again. When
-the read model can't take an event twice, delete its data first, as the rebuild steps in
-[How to recover](#how-to-recover) say. Replaying only the events the late source missed is
-[#1634](https://github.com/johanhaleby/occurrent/issues/1634).
+A catch-up paired with its event store reads an `InMemoryEventStore`, which keeps no history across a restart of the
+application. The steps below are for a catch-up that isn't paired with its event store.
+
+To get back the events stored since the catch-up read the event store, do this in order, and start the application
+last. The queue of a refused RabbitMQ source has only what was published after it was bound.
+
+1. Stop every instance.
+2. Change the application so that every source is built before its catch-up starts.
+3. When the read model can't take an event twice, delete its data, as the rebuild steps in
+   [How to recover](#how-to-recover) say.
+4. When the catch-up has stored its marker, delete the marker, as
+   [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
+   describes.
+5. Start the application. The catch-up replays its matching history, so the handler gets events it already handled
+   again.
+
+Replaying only the events the late source missed is [#1634](https://github.com/johanhaleby/occurrent/issues/1634).
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since a recipe can't change the order in which an
 application builds its sources. See
 [ADR 191](../architecture/decisions/0191-a-live-feed-ready-after-a-catch-up-read-is-refused.md).
+
+## Two RabbitMQ helpers that only the sources use move to an internal package
+
+`RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move from `org.occurrent.broker.rabbitmq.blocking` to
+`org.occurrent.broker.rabbitmq.blocking.internal`. Only the RabbitMQ sources and the sink use them, and a type that only
+the module's own code calls belongs in an internal package. That package isn't part of the public API, so these types
+can change in any release. Four more helpers the sources share, `RabbitMqTeardown`, `RabbitMqConsumerRecovery`,
+`RabbitMqSourceListenerCalls` and `RabbitMqConfirmPublisher`, live there too, and none of them was public in 0.34.0.
+
+### Who is affected
+
+Code that imports `RabbitMqDeliveryWorker` or `RabbitMqDeliveryFailureAction` stops compiling. Code that builds a source
+or a sink through its builder is unaffected.
+
+### What to do
+
+Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0. It changes each import and each fully
+qualified reference. Without the recipe, change the import to the `internal` package, and better, stop depending on
+the type.
 
 ## A RabbitMQ build hands its retry the source whose ready was accepted
 
@@ -6133,8 +6224,8 @@ With the client's automatic connection recovery, which is on by default, the sou
 
 Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination. `DEFERRED` and `UNAVAILABLE` still use the poll to return deliveries to the queue.
 
-### RabbitMQ and reactor autoconfiguration helpers move to internal packages
+### `PositionOrderedEventStores` moves to an internal package
 
-`RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move to `org.occurrent.broker.rabbitmq.blocking.internal`. `PositionOrderedEventStores` moves to `org.occurrent.springboot.reactor.internal`. Applications using the source builders or Spring Boot starter need no changes.
+`PositionOrderedEventStores` moves to `org.occurrent.springboot.reactor.internal`. Applications using the reactor Spring Boot starter need no changes.
 
-If your code imports one of these types, `org.occurrent.UpgradeToOccurrent_0_35` rewrites the import. The internal packages are outside the supported API.
+If your code imports it, `org.occurrent.UpgradeToOccurrent_0_35` rewrites the import. The internal package is outside the supported API.

@@ -17,6 +17,10 @@
 
 package org.occurrent.springboot.mongo.reactor;
 
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
 import org.bson.BsonTimestamp;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.typemapper.CloudEventTypeMapper;
@@ -147,7 +151,12 @@ public class OccurrentReactiveMongoAutoConfiguration<E> {
     @ConditionalOnMissingBean(ReactiveMongoTransactionManager.class)
     @ConditionalOnProperty(name = "occurrent.event-store.enabled", havingValue = "true", matchIfMissing = true)
     public ReactiveMongoTransactionManager reactiveMongoTransactionManager(ReactiveMongoDatabaseFactory dbFactory) {
-        return new CommitRetryingReactiveMongoTransactionManager(dbFactory);
+        TransactionOptions options = TransactionOptions.builder()
+                .readPreference(ReadPreference.primary())
+                .readConcern(ReadConcern.SNAPSHOT)
+                .writeConcern(WriteConcern.MAJORITY)
+                .build();
+        return new CommitRetryingReactiveMongoTransactionManager(dbFactory, options);
     }
 
     @Bean

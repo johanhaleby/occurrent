@@ -65,22 +65,23 @@ public interface AppliedAppendRecorder extends CatchupListener {
      * <p>
      * The default here does nothing and blocks on nothing. Both recording wrappers do block, on their own lock and
      * on {@link AppliedAppendStore#clear(String)}, and neither calls {@link AppliedAppendStore#recordApplied} here,
-     * since this hook writes back nothing that was waiting for the clear.
+     * since this hook writes back no append that is waiting. {@link #pollForClear()} does.
      */
     default void retryPendingClear() {
     }
 
     /**
-     * Retries an owed clear, writes whatever was waiting for it, and reports whether one is still owed. What a poller
-     * calls on a schedule, and what keeps a clear moving for a projection that has gone quiet: without it, a clear
-     * that failed while a catch-up ran would only be retried by the next delivery, and a projection that receives
-     * none would never record again. The default no-op, returning {@code false}, is for a caller that never polls.
+     * Retries an owed clear, writes whatever was waiting for it or for a {@link AppliedAppendStore#recordApplied}
+     * that threw, and reports whether a clear is still owed or an append is still waiting. What a poller calls on a
+     * schedule, and what keeps a projection that has gone quiet recording. Without it, a clear that failed while a
+     * catch-up ran would only be retried by the next delivery, and a projection that receives none would never record
+     * again. The same goes for an append whose write threw on the last event of that append when nobody offers the
+     * event again. The default no-op, returning {@code false}, is for a caller that never polls.
      * <p>
      * The default here does nothing and blocks on nothing, so what follows is about the two recording wrappers,
      * which are what a poller is normally given. Both block. Each waits for its own lock, which a delivery that is
      * recording holds across its store call, and then calls {@link AppliedAppendStore#clear(String)} for a clear
-     * that is owed and {@link AppliedAppendStore#recordApplied} once for every append that was waiting on that
-     * clear. So schedule one on a thread reserved for blocking work. On the reactor stack that means
+     * that is owed and {@link AppliedAppendStore#recordApplied} once for every append that is waiting. So schedule one on a thread reserved for blocking work. On the reactor stack that means
      * {@code Schedulers.boundedElastic()} or another such thread, and never an event loop.
      */
     default boolean pollForClear() {

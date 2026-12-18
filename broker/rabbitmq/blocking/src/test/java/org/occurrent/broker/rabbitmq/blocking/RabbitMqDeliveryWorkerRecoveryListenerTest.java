@@ -20,22 +20,31 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
+import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.then;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -219,6 +228,45 @@ class RabbitMqDeliveryWorkerRecoveryListenerTest {
             // Then
             assertThat(finished).as("the delivery had finished when stop threw").isTrue();
             assertThat(thrown).isSameAs(failure);
+        }
+    }
+
+    // The client swaps the open replacement in before it calls the recovery-started listeners, so in between the
+    // channel answers open and only the tag read off the dying channel at shutdown fences its deliveries
+    @Nested
+    @DisplayName("when the client's own recovering channel shut down and its replacement is open but the recovery has not started")
+    class When_the_replacement_is_open_before_the_recovery_starts {
+
+        @Test
+        void only_a_tag_above_the_last_one_the_dying_channel_issued_is_attempted() {
+            // Given
+            AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+            RecoveryAwareChannelN dying = mock(RecoveryAwareChannelN.class);
+            // Tags 4 and 5 came on the dying channel, which numbered from offset 3, so the replacement starts at 6
+            given(dying.getActiveDeliveryTagOffset()).willReturn(3L);
+            given(dying.getMaxSeenDeliveryTag()).willReturn(2L);
+            given(channel.getDelegate()).willReturn(dying);
+            given(channel.isOpen()).willReturn(true);
+            RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("shutdown-cutoff-test", "queue",
+                    LoggerFactory.getLogger(RabbitMqDeliveryWorkerRecoveryListenerTest.class), RabbitMqDeliveryFence.forChannel(channel));
+            worker.discardOnRecovery(channel);
+            ArgumentCaptor<ShutdownListener> shutdownListener = ArgumentCaptor.forClass(ShutdownListener.class);
+            then(channel).should().addShutdownListener(shutdownListener.capture());
+            shutdownListener.getValue().shutdownCompleted(new ShutdownSignalException(true, false, null, channel));
+            given(channel.getDelegate()).willReturn(mock(RecoveryAwareChannelN.class));
+            List<Long> attempted = new CopyOnWriteArrayList<>();
+
+            // When
+            try {
+                worker.submit(5L, () -> attempted.add(5L));
+                worker.submit(6L, () -> attempted.add(6L));
+                await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+            } finally {
+                worker.stop(Duration.ofSeconds(1));
+            }
+
+            // Then
+            assertThat(attempted).containsExactly(6L);
         }
     }
 

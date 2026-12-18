@@ -21,7 +21,9 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
+import com.rabbitmq.client.LongString;
 import com.rabbitmq.client.NoOpMetricsCollector;
+import com.rabbitmq.client.impl.LongStringHelper;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
@@ -33,6 +35,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,12 +46,16 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.awaitility.Awaitility.await;
 
 class RabbitMqCloudEventSourceInboundMapperTest extends RabbitMqTestSupport {
 
     private static final Duration POLL_INTERVAL = Duration.ofMillis(50);
     private static final String ROUTING_KEY = "orders.placed";
+    private static final long PUBLISHED_TIMESTAMP_MILLIS = 1_700_000_000_000L;
+    private static final String PUBLISHED_LONG_STRING = "published-long-string";
+    private static final byte[] PUBLISHED_BYTES = "published-bytes".getBytes(StandardCharsets.UTF_8);
 
     /**
      * Issue #1433: another publisher sends a JSON body with the stream id and version as application headers, one of
@@ -356,6 +363,79 @@ class RabbitMqCloudEventSourceInboundMapperTest extends RabbitMqTestSupport {
                 .withExtension("streamid", String.valueOf(properties.getHeaders().get("streamId")))
                 .withExtension("streamversion", ((Number) properties.getHeaders().get("streamVersion")).longValue())
                 .build();
+    }
+
+    @Test
+    void a_mapper_that_changes_its_arguments_in_place_and_returns_an_event_leaves_the_message_parked_after_a_handler_failure_with_what_was_published() throws Exception {
+        assertTheParkedMessageIsWhatWasPublished(mapperChangingItsArgumentsInPlace(false));
+    }
+
+    @Test
+    void a_mapper_that_changes_its_arguments_in_place_and_then_throws_leaves_the_parked_message_with_what_was_published() throws Exception {
+        assertTheParkedMessageIsWhatWasPublished(mapperChangingItsArgumentsInPlace(true));
+    }
+
+    private void assertTheParkedMessageIsWhatWasPublished(RabbitMqInboundMapper mapper) throws Exception {
+        String queue = declareAndBindQueue();
+        String parkingQueue = declareParkingQueue();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> {
+            throw new IllegalStateException("the handler fails");
+        });
+
+        try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection(), model, queue)
+                .declareTopology(false)
+                .pollInterval(POLL_INTERVAL)
+                .onDeliveryFailure(DeliveryFailurePolicy.PARK)
+                .parkingDestination(RabbitMqDestination.of(exchange, "parked"))
+                .inboundMapper(mapper)
+                .build()) {
+            publishMessageWithValuesAMapperCanChange("order-7");
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(parkingQueue)).isEqualTo(1));
+            GetResponse parked = adminChannel.basicGet(parkingQueue, true);
+            assertThat(parked).isNotNull();
+            assertSoftly(softly -> {
+                softly.assertThat(parked.getProps().getTimestamp()).as("timestamp").isEqualTo(new Date(PUBLISHED_TIMESTAMP_MILLIS));
+                softly.assertThat(parked.getProps().getHeaders().get("longStringHeader")).as("LongString header").hasToString(PUBLISHED_LONG_STRING);
+                softly.assertThat(parked.getProps().getHeaders().get("byteArrayHeader")).as("byte[] header").isEqualTo(PUBLISHED_BYTES);
+                softly.assertThat(parked.getBody()).as("body").isEqualTo(publishedBody("order-7"));
+            });
+        }
+        assertAcknowledged(queue);
+    }
+
+    private static RabbitMqInboundMapper mapperChangingItsArgumentsInPlace(boolean thenThrow) {
+        return (properties, body) -> {
+            CloudEvent event = plainPublisherMapper().toCloudEvent(properties, body.clone());
+            properties.getTimestamp().setTime(0);
+            ((LongString) properties.getHeaders().get("longStringHeader")).getBytes()[0] = 'X';
+            ((byte[]) properties.getHeaders().get("byteArrayHeader"))[0] = 'X';
+            body[0] = 'X';
+            if (thenThrow) {
+                throw new IllegalStateException("cannot map this message");
+            }
+            return event;
+        };
+    }
+
+    private static byte[] publishedBody(String streamId) {
+        return ("{\"orderId\":\"" + streamId + "\"}").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void publishMessageWithValuesAMapperCanChange(String streamId) throws Exception {
+        Map<String, Object> headers = new HashMap<>();
+        headers.put("streamId", streamId);
+        headers.put("streamVersion", 3);
+        headers.put("longStringHeader", LongStringHelper.asLongString(PUBLISHED_LONG_STRING));
+        headers.put("byteArrayHeader", PUBLISHED_BYTES.clone());
+        BasicProperties properties = new BasicProperties.Builder()
+                .contentType("application/json")
+                .messageId("message-" + streamId)
+                .timestamp(new Date(PUBLISHED_TIMESTAMP_MILLIS))
+                .headers(headers)
+                .build();
+        adminChannel.basicPublish(exchange, ROUTING_KEY, properties, publishedBody(streamId));
     }
 
     private void publishDefaultMappableMessage(String streamId) throws Exception {

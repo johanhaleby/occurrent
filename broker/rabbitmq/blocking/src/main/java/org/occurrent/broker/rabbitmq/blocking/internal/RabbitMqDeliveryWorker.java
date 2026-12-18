@@ -20,10 +20,11 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import org.jspecify.annotations.Nullable;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.slf4j.Logger;
 
 import java.time.Duration;
@@ -34,7 +35,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static java.util.Objects.requireNonNull;
 
@@ -51,15 +51,15 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * One thread per source keeps deliveries handled one at a time, in the order the broker sent them. The broker sends
  * no more than the source's {@code prefetchCount} unacknowledged deliveries to one consumer, the source starts a new
- * consumer only once {@link #isIdle()}, and once the channel shuts down, {@link #discardIssuedBy(Channel)} and
- * {@link #discardOnRecovery(Channel)} make sure no delivery from the channel that died is started. So the queue in
- * front of the thread holds about {@code prefetchCount} deliveries from the current channel, however many pauses or
- * recoveries happen while a handler is blocked. Only about, since {@link #isIdle()} counts what this worker has been
- * handed, and a delivery the client has taken but not yet handed over is not counted when a consumer starts.
+ * consumer only once {@link #isIdle()}, and once its channel shuts down, the fence makes sure no delivery from the
+ * channel that died is started. So the queue in front of the thread holds about {@code prefetchCount} deliveries from
+ * the current channel, however many pauses or recoveries happen while a handler is blocked. Only about, since
+ * {@link #isIdle()} counts what this worker has been handed, and a delivery the client has taken but not yet handed
+ * over is not counted when a consumer starts.
  * <p>
- * A delivery this worker never starts, because {@link #stopAcceptingWork()} or {@link #stop(Duration)} ran first or a
- * recovery dropped it, is left unacknowledged. RabbitMQ puts every unacknowledged delivery on a closed channel back on
- * the queue, and the source closes its channel right after either call, so nothing is lost.
+ * A delivery this worker never starts, because the fence refused it, the source stopped or its channel shut down say,
+ * is left unacknowledged. RabbitMQ puts every unacknowledged delivery on a closed channel back on the queue, and the
+ * source closes its channel when it stops, so nothing is lost.
  */
 public final class RabbitMqDeliveryWorker {
 
@@ -67,7 +67,7 @@ public final class RabbitMqDeliveryWorker {
     private final Logger log;
     private final ThreadPoolExecutor executor;
     private final AtomicInteger unfinishedDeliveries = new AtomicInteger();
-    private final AtomicLong discardUpToDeliveryTag = new AtomicLong();
+    private final RabbitMqDeliveryFence fence;
     private volatile @Nullable Thread thread;
     private volatile boolean stopped;
     private final List<Runnable> recoveryListenerRemovals = new ArrayList<>();
@@ -78,9 +78,22 @@ public final class RabbitMqDeliveryWorker {
      * @param log        The source's own logger.
      */
     public RabbitMqDeliveryWorker(String threadName, String queue, Logger log) {
+        this(threadName, queue, log, RabbitMqDeliveryFence.withoutShutdownCount());
+    }
+
+    /**
+     * @param threadName The name of the worker thread, so a thread dump shows which source a stuck handler belongs to.
+     * @param queue      The queue the source consumes from, only used in log messages.
+     * @param log        The source's own logger.
+     * @param fence      Read once before each delivery starts, and a delivery it refuses is not started. The source
+     *                   reports its stop and its channel's shutdowns to it, and the listeners
+     *                   {@link #discardOnRecovery(Channel)} adds raise its cutoff.
+     */
+    public RabbitMqDeliveryWorker(String threadName, String queue, Logger log, RabbitMqDeliveryFence fence) {
         requireNonNull(threadName, "threadName cannot be null");
         this.queue = requireNonNull(queue, "queue cannot be null");
         this.log = requireNonNull(log, "log cannot be null");
+        this.fence = requireNonNull(fence, "fence cannot be null");
         this.executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), runnable -> {
             Thread workerThread = new Thread(runnable, threadName);
             workerThread.setDaemon(true);
@@ -93,28 +106,30 @@ public final class RabbitMqDeliveryWorker {
      * Queues {@code work} for the worker thread and returns without waiting for it. Called from the RabbitMQ client's
      * consumer callback.
      *
-     * A delivery from a channel a recovery has already replaced is dropped here rather than queued, and so is one
-     * arriving after {@link #stopAcceptingWork()}. Both stay unacknowledged, and the channel the source closes next
-     * puts them back on the queue.
+     * A delivery the fence already refuses is dropped here rather than queued, one from a channel that shut down or
+     * arriving after the source stopped, say, and so is one arriving after {@link #stopAcceptingWork()}. Each stays
+     * unacknowledged, and RabbitMQ puts it back on the queue when its channel closes.
      * <p>
      * That drop is covered by {@code RabbitMqDomainEventSourceRecoveryDiscardTest}. The recheck after the queueing is
-     * not, and that test passes without it. It covers only a recovery starting between the two, which would otherwise
-     * hold one delivery here until the handler ahead of it finishes. Nothing is acknowledged wrongly either way.
+     * not, and that test passes without it. It covers only a shutdown between the two, which would otherwise hold one
+     * delivery here until the handler ahead of it finishes. Nothing is acknowledged wrongly either way, since the
+     * worker reads the fence again before it starts the delivery.
      *
      * @param deliveryTag The delivery {@code work} handles.
      * @param work        Handles the delivery, including acknowledging it, and deals with its own failures. Anything
      *                    escaping it ends this worker's thread, which the executor then replaces.
      */
     public void submit(long deliveryTag, Runnable work) {
-        if (deliveryTag <= discardUpToDeliveryTag.get()) {
-            // A callback from a channel a recovery has already replaced. Dropped here rather than queued, so one that
-            // arrives while a handler is blocked does not wait in memory until that handler finishes.
-            log.debug("Dropping delivery tag {} on queue \"{}\", it came from a channel that has been replaced. " +
-                    "RabbitMQ delivers it again on the recovered channel.", deliveryTag, queue);
+        long shutdownsAtArrival = fence.shutdownsSoFar();
+        if (fence.isFenced(deliveryTag, shutdownsAtArrival)) {
+            // Dropped here rather than queued, so one that arrives while a handler is blocked does not wait in memory
+            // until that handler finishes
+            log.debug("Dropping delivery tag {} on queue \"{}\", the source stopped or the channel it came from shut " +
+                    "down. RabbitMQ delivers it again.", deliveryTag, queue);
             return;
         }
         unfinishedDeliveries.incrementAndGet();
-        DeliveryTask task = new DeliveryTask(deliveryTag, work);
+        DeliveryTask task = new DeliveryTask(deliveryTag, shutdownsAtArrival, work);
         try {
             executor.execute(task);
         } catch (RejectedExecutionException e) {
@@ -124,30 +139,33 @@ public final class RabbitMqDeliveryWorker {
                     "and closing the channel puts it back on the queue.", deliveryTag, queue);
             return;
         }
-        // A recovery starting between the check above and the queueing would otherwise keep the task here, so take it
-        // back. One already running is dropped by run() instead. No test covers these three lines, see the javadoc.
-        if (deliveryTag <= discardUpToDeliveryTag.get() && executor.getQueue().remove(task)) {
+        // A shutdown between the check above and the queueing would otherwise keep the task here, so take it back. One
+        // already running is dropped by run() instead. No test covers these three lines, see the javadoc.
+        if (fence.isFenced(deliveryTag, shutdownsAtArrival) && executor.getQueue().remove(task)) {
             unfinishedDeliveries.decrementAndGet();
         }
     }
 
     /**
-     * Makes sure that no delivery from a channel that died is started once an automatic recovery of {@code channel}
-     * has begun. Does nothing for any other channel.
+     * Makes sure that no delivery from a channel that shut down is started, on the client's own channel of a
+     * connection with automatic recovery. Does nothing for any other channel.
      * <p>
      * RabbitMQ has already put every unacknowledged delivery from the dead channel back on the queue, and the
-     * recovered channel delivers each of them again. Without this a handler blocked across several recoveries would
-     * find a copy of the same message waiting for it from every one of them.
+     * recovered channel delivers each of them again. Without this a handler would start on a delivery whose
+     * acknowledgement can't reach the broker, and one blocked across several recoveries would find a copy of the same
+     * message waiting for it from every one of them.
      * <p>
-     * The client calls this after it has created the replacement channel and before it registers the source's
-     * consumer on it again. The replacement numbers its deliveries after every tag the dead channel issued, and that
-     * last tag is read off the replacement here, so a callback from the dead channel that only reaches this worker
-     * later is dropped too, while nothing from the replacement ever is. A channel that is not the client's own
-     * {@code AutorecoveringChannel} over a {@code RecoveryAwareChannelN} gives no such guarantee about its tags, so
-     * for it nothing is dropped and a blocked handler may see the same message again after a recovery.
+     * When the channel shuts down, the last tag it issued is read off the dying channel and raised on the fence, and
+     * every delivery at or below it still waiting here is dropped. The channel reports each delivery to the client
+     * before the client calls the consumer, so a callback from the dead channel that only reaches this worker later is
+     * dropped too. A recovery numbers the deliveries of the replacement after that tag, so nothing from the
+     * replacement ever is. The same tag is read again off the replacement when a recovery starts, after the client
+     * has created the replacement and before it registers the source's consumer on it. A channel that is not the
+     * client's own {@code AutorecoveringChannel} over a {@code RecoveryAwareChannelN} gives no such guarantee about its
+     * tags, and the source's own shutdown listener feeds the fence for it instead.
      * <p>
-     * The listener stays on the channel until {@link #stopAcceptingWork()} or {@link #stop(Duration)} runs, which
-     * removes it. After that this adds none.
+     * The listeners stay on the channel until {@link #stopAcceptingWork()} or {@link #stop(Duration)} runs, which
+     * removes them. After that this adds none.
      */
     public void discardOnRecovery(Channel channel) {
         if (channel instanceof Recoverable recoverable) {
@@ -163,31 +181,23 @@ public final class RabbitMqDeliveryWorker {
                 public void handleRecovery(Recoverable recoverable) {
                 }
             };
+            // Runs with the dying channel as the delegate, unless another thread's recovery already replaced it
+            ShutdownListener shutdownListener = cause -> {
+                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying) {
+                    discardUpTo(dying.getActiveDeliveryTagOffset() + dying.getMaxSeenDeliveryTag());
+                }
+            };
             synchronized (recoveryListenerRemovals) {
                 if (stopped) {
                     return;
                 }
                 recoverable.addRecoveryListener(listener);
                 recoveryListenerRemovals.add(() -> recoverable.removeRecoveryListener(listener));
+                if (channel instanceof AutorecoveringChannel) {
+                    channel.addShutdownListener(shutdownListener);
+                    recoveryListenerRemovals.add(() -> channel.removeShutdownListener(shutdownListener));
+                }
             }
-        }
-    }
-
-    /**
-     * Makes sure that no delivery {@code channel} has issued so far is started. The source calls this from its
-     * shutdown listener on {@code channel}, before it counts the shutdown, so a callback that reads the new count is
-     * dropped here too.
-     * <p>
-     * The client runs a channel's shutdown listeners on the thread that reads from the connection, the same thread
-     * that records each delivery's tag before it queues the callback, and before a recovery begins. So the last tag
-     * the channel that died issued is known here, a callback the client queued before the shutdown and runs after it
-     * is dropped, and a recovered channel numbers its deliveries after that tag. Does nothing for a channel that is
-     * not the client's own {@code AutorecoveringChannel} over a {@code RecoveryAwareChannelN}, the same as
-     * {@link #discardOnRecovery(Channel)}.
-     */
-    public void discardIssuedBy(Channel channel) {
-        if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN delegate) {
-            discardUpTo(delegate.getActiveDeliveryTagOffset() + delegate.getMaxSeenDeliveryTag());
         }
     }
 
@@ -206,7 +216,7 @@ public final class RabbitMqDeliveryWorker {
     }
 
     private void discardUpTo(long deliveryTag) {
-        discardUpToDeliveryTag.accumulateAndGet(deliveryTag, Math::max);
+        fence.raiseCutoff(deliveryTag);
         int discarded = 0;
         // Removing through the queue itself, since the worker may take a task between reading it and removing it.
         for (Runnable task : executor.getQueue().toArray(new Runnable[0])) {
@@ -216,13 +226,14 @@ public final class RabbitMqDeliveryWorker {
         }
         unfinishedDeliveries.addAndGet(-discarded);
         if (discarded > 0) {
-            log.debug("Dropped the deliveries on queue \"{}\" still waiting for the worker when their channel " +
-                    "shut down. RabbitMQ delivers them again on the recovered channel.", queue);
+            log.debug("Dropped the deliveries on queue \"{}\" still waiting for the worker when their channel shut " +
+                    "down. RabbitMQ delivers them again on the recovered channel.", queue);
         }
     }
 
-    private void run(long deliveryTag, Runnable work) {
-        if (stopped || deliveryTag <= discardUpToDeliveryTag.get()) {
+    // The one read of the fence before the delivery starts, with nothing that can block between it and the work
+    private void run(long deliveryTag, long shutdownsAtArrival, Runnable work) {
+        if (fence.isFenced(deliveryTag, shutdownsAtArrival)) {
             return;
         }
         work.run();
@@ -256,6 +267,7 @@ public final class RabbitMqDeliveryWorker {
         synchronized (recoveryListenerRemovals) {
             stopped = true;
         }
+        fence.stop();
         executor.shutdown();
         removeRecoveryListeners();
     }
@@ -306,17 +318,19 @@ public final class RabbitMqDeliveryWorker {
 
     private final class DeliveryTask implements Runnable {
         private final long deliveryTag;
+        private final long shutdownsAtArrival;
         private final Runnable work;
 
-        private DeliveryTask(long deliveryTag, Runnable work) {
+        private DeliveryTask(long deliveryTag, long shutdownsAtArrival, Runnable work) {
             this.deliveryTag = deliveryTag;
+            this.shutdownsAtArrival = shutdownsAtArrival;
             this.work = work;
         }
 
         @Override
         public void run() {
             try {
-                RabbitMqDeliveryWorker.this.run(deliveryTag, work);
+                RabbitMqDeliveryWorker.this.run(deliveryTag, shutdownsAtArrival, work);
             } finally {
                 unfinishedDeliveries.decrementAndGet();
             }

@@ -18,16 +18,10 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Delivery;
-import com.rabbitmq.client.LongString;
-import com.rabbitmq.client.impl.LongStringHelper;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Date;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.locks.Lock;
 import java.util.function.LongConsumer;
@@ -79,45 +73,14 @@ public final class RabbitMqLocalRetries {
          * this copy doesn't change what the next attempt or a parked delivery gets.
          */
         public BasicProperties attemptProperties() {
-            BasicProperties properties = delivery.getProperties();
-            Date timestamp = properties.getTimestamp();
-            Map<String, Object> headers = properties.getHeaders();
-            return properties.builder()
-                    .timestamp(timestamp == null ? null : new Date(timestamp.getTime()))
-                    .headers(headers == null ? null : copyTable(headers))
-                    .build();
+            return RabbitMqDeliveredBytes.copyOf(delivery.getProperties());
         }
 
         /**
          * A copy of the delivered body for one attempt, for the same reason as {@link #attemptProperties()}.
          */
         public byte[] attemptBody() {
-            return delivery.getBody().clone();
-        }
-
-        // The mutable types the client reads a header value as. Every other one it reads is immutable
-        private static Map<String, Object> copyTable(Map<String, Object> table) {
-            Map<String, Object> copy = new HashMap<>(table.size());
-            table.forEach((name, value) -> copy.put(name, copyValue(value)));
-            return copy;
-        }
-
-        @SuppressWarnings("unchecked")
-        private static @Nullable Object copyValue(@Nullable Object value) {
-            if (value instanceof LongString longString) {
-                return LongStringHelper.asLongString(longString.getBytes().clone());
-            } else if (value instanceof byte[] bytes) {
-                return bytes.clone();
-            } else if (value instanceof Date date) {
-                return new Date(date.getTime());
-            } else if (value instanceof Map<?, ?> table) {
-                return copyTable((Map<String, Object>) table);
-            } else if (value instanceof List<?> array) {
-                List<@Nullable Object> copy = new ArrayList<>(array.size());
-                array.forEach(element -> copy.add(copyValue(element)));
-                return copy;
-            }
-            return value;
+            return RabbitMqDeliveredBytes.copyOf(delivery.getBody());
         }
     }
 

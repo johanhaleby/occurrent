@@ -26,12 +26,7 @@ recipeList:
   - org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35
   - org.occurrent.MoveAttemptNotMade_0_35
   - org.occurrent.MoveSpringBootCommonTypesToInternal_0_35
-  - org.openrewrite.java.ChangeType:
-      oldFullyQualifiedTypeName: org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryWorker
-      newFullyQualifiedTypeName: org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker
-  - org.openrewrite.java.ChangeType:
-      oldFullyQualifiedTypeName: org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction
-      newFullyQualifiedTypeName: org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction
+  - org.occurrent.MoveRabbitMqInternalTypes_0_35
   - org.openrewrite.java.ChangeType:
       oldFullyQualifiedTypeName: org.occurrent.springboot.reactor.PositionOrderedEventStores
       newFullyQualifiedTypeName: org.occurrent.springboot.reactor.internal.PositionOrderedEventStores
