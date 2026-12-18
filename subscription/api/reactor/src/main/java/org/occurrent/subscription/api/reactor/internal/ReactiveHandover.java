@@ -341,6 +341,11 @@ public final class ReactiveHandover<T, K> {
     // forgets the marker and decides the cause. Set before the marker is forgotten, so a catch-up can tell not to
     // write it back.
     private final AtomicReference<@Nullable Failing> failureStarted = new AtomicReference<>();
+    // The first failure of a payload answered once it was queued, also one that comes after a failed catch-up took
+    // failureStarted. Set before the marker is forgotten, so a payload from other code and a catch-up are refused
+    // from that moment, whichever failure came first, rather than folded into a view that lacks that payload while
+    // the forget runs.
+    private final AtomicReference<@Nullable Throwable> queuedDeliveryFailure = new AtomicReference<>();
     // Set once the first failure has forgotten the marker, and kept until this handover fails for good, which it does
     // once nothing taken in is left to deliver.
     private final AtomicReference<@Nullable Failing> failing = new AtomicReference<>();
@@ -644,7 +649,9 @@ public final class ReactiveHandover<T, K> {
      * delivers live and the source whose catch-up failed to {@link Source#forgetCaughtUp() forget the marker}, then
      * refuses every payload that does not come from its own code with that failure, delivers every payload it has
      * taken in and every payload its own code feeds it meanwhile, and once none is left fails for good with that
-     * failure. A failed catch-up also answers each
+     * failure. A failed payload answered once queued refuses those payloads from the moment it fails, while the
+     * marker can still be stored, and {@link #refusesPermanently()} is true from then on. A failed catch-up also
+     * answers each
      * payload from other code still waiting with its failure, and does not deliver those. Each payload answered
      * {@code true} gets its delivery attempt. A catch-up that finds no marker replays from the beginning. An attempt to
      * forget that takes longer than 5 seconds counts as failed. A forget that still fails after 3 retries is logged,
@@ -719,10 +726,25 @@ public final class ReactiveHandover<T, K> {
     }
 
     // Why a payload is refused before it is taken in, or null when it is not. A handover that is failing still takes
-    // in what its own code feeds it, and delivers it before it fails for good.
+    // in what its own code feeds it, and delivers it before it fails for good. A failed payload answered once queued
+    // refuses the rest from the moment it fails, before its marker forget has run.
     private @Nullable Throwable refusalCause(boolean ownCode) {
         Throwable failure = terminalError.get();
-        return failure != null || ownCode ? failure : failingCause();
+        if (failure != null || ownCode) {
+            return failure;
+        }
+        Throwable failing = failingCause();
+        return failing != null ? failing : queuedDeliveryFailureCause();
+    }
+
+    // The cause a refusal names once a payload answered once queued failed, the first failure of this handover
+    private @Nullable Throwable queuedDeliveryFailureCause() {
+        Throwable queued = queuedDeliveryFailure.get();
+        if (queued == null) {
+            return null;
+        }
+        Failing started = failureStarted.get();
+        return started == null ? queued : started.cause();
     }
 
     private @Nullable Throwable failingCause() {
@@ -1125,7 +1147,7 @@ public final class ReactiveHandover<T, K> {
      * precisely because it only ever goes from false to true.
      */
     public boolean refusesPermanently() {
-        return terminalError.get() != null || failing.get() != null;
+        return terminalError.get() != null || failing.get() != null || queuedDeliveryFailure.get() != null;
     }
 
     /**
@@ -1273,14 +1295,15 @@ public final class ReactiveHandover<T, K> {
         // A handover that is failing has forgotten its marker and is about to fail for good, so a catch-up that
         // replayed now would write the marker back and report a handover live that refuses every event. A caller
         // that asks for a catch-up once a catch-up failed for good still gets one, which is what it asked for. One
-        // that asks once a payload answered once queued failed does not. The view lacks that payload, and a replay
+        // that asks once a payload answered once queued failed does not, also when a failed catch-up came first. The
+        // view lacks that payload, and a replay
         // into the same view would either skip it after a marker the forget could not delete or fold the rest of the
         // history again on top of what it already holds.
         // Read before failureStarted, so a failure that starts after this point is never mistaken for one this call
         // was made after, and the checks below refuse it.
         Throwable failedForGoodBefore = terminalError.get();
         Failing current = failureStarted.get();
-        if (current != null && (failedForGoodBefore == null || current.queuedDeliveryFailed())) {
+        if (current != null && (failedForGoodBefore == null || queuedDeliveryFailure.get() != null)) {
             return Mono.error(refusal(current.cause()));
         }
         // Counted from here until it goes live, is stopped or fails, so stopIfNotCatchingUp() lets this catch-up
@@ -2118,10 +2141,13 @@ public final class ReactiveHandover<T, K> {
     }
 
     // Only one payload is delivered at a time, so no second failure of a queued payload can arrive while the first is
-    // forgetting the marker. The marker is forgotten before anything is refused, so the forget has run before any
-    // caller sees the refusal.
+    // forgetting the marker. A payload from other code is refused from the moment queuedDeliveryFailure is set, while
+    // the forget can still be running, since one taken in then would be folded into a view that lacks this payload
+    // and acknowledged. A caller that sees the refusal can therefore see the marker still stored, which is why the
+    // recovery is a new id or no marker storage.
     private Mono<Void> failingFrom(K dedupKey, Throwable error) {
         Failing cause = new Failing(error, true);
+        queuedDeliveryFailure.compareAndSet(null, error);
         if (!failureStarted.compareAndSet(null, cause)) {
             log.error("A payload of this {} with de-dup key {} failed to be delivered while it was delivering what it "
                     + "had taken in before failing for good. Its caller was told it was taken in. The rest is still "

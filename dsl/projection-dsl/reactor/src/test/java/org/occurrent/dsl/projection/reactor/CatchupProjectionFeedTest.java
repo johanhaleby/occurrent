@@ -41,6 +41,7 @@ import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
@@ -1342,6 +1343,41 @@ class CatchupProjectionFeedTest {
         }
     }
 
+    @Test
+    void an_event_offered_while_a_failed_fed_event_still_deletes_the_marker_is_refused_and_never_folded() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        CountDownLatch deleting = new CountDownLatch(1);
+        Sinks.Empty<Void> delete = Sinks.empty();
+        CheckpointStorage marker = markerWhoseDeleteIs(new InMemoryCheckpointStorage(), () -> {
+            deleting.countDown();
+            return delete.asMono();
+        });
+        AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+        Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+            case "2" -> feedRef.get().acceptAndWait(new Counted("c"));
+            case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+            default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
+        feedRef.set(feed);
+        StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
+        try {
+            StepVerifier.create(feed.acceptAndWait(new Counted("2")))
+                    .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for c"))
+                    .verify(ofSeconds(5));
+            awaitLatch(deleting);
+
+            CompletableFuture<RoutingOutcome> three = feed.acceptOrDefer(new Counted("3")).toFuture();
+
+            assertThat(three).as("3, not waited for since an event taken in queues behind the held delete").isCompletedExceptionally();
+            assertThatAQueuedFailureRefuses(Mono.fromFuture(three), "fold failed for c");
+        } finally {
+            delete.tryEmitEmpty();
+        }
+
+        assertThat(folded).containsExactly("1");
+    }
+
     // The feed goes live, and the fold of "2" feeds "c" and is held there. A catch-up then asks for the turn, and its
     // replay is held at "1", so "2" is answered deferred while the replay holds live delivery back. "c" fails once the
     // replay has ended, after the answer to "2" went out, so its failure reaches no caller. The held replay reads the
@@ -1408,8 +1444,8 @@ class CatchupProjectionFeedTest {
 
     private static final String PROBE = "probe";
 
-    // Offers an event the fold ignores until the feed refuses it, since the feed starts refusing only once the failure
-    // has forgotten the marker, which runs after the failure was handed to a caller.
+    // Offers an event the fold ignores until the feed refuses it, since the fed event's delivery and its failure need
+    // not have run when the call that fed it returns
     private static void awaitRefusingLaterEvents(CatchupProjectionFeed<Counted> feed, String failure) {
         await().atMost(ofSeconds(5)).untilAsserted(() -> assertThatAQueuedFailureRefuses(feed.acceptAndWait(new Counted(PROBE)), failure));
     }
@@ -1424,6 +1460,10 @@ class CatchupProjectionFeedTest {
     }
 
     private static CheckpointStorage markerWhoseDeleteFails(InMemoryCheckpointStorage stored) {
+        return markerWhoseDeleteIs(stored, () -> Mono.error(new IllegalStateException("marker delete failed")));
+    }
+
+    private static CheckpointStorage markerWhoseDeleteIs(InMemoryCheckpointStorage stored, java.util.function.Supplier<Mono<Void>> delete) {
         return new CheckpointStorage() {
             @Override
             public Mono<Checkpoint> read(String subscriptionId) {
@@ -1442,12 +1482,12 @@ class CatchupProjectionFeedTest {
 
             @Override
             public Mono<Void> delete(String subscriptionId) {
-                return Mono.error(new IllegalStateException("marker delete failed"));
+                return Mono.defer(delete);
             }
 
             @Override
             public Mono<Void> delete(String subscriptionId, CheckpointWriteCondition condition) {
-                return Mono.error(new IllegalStateException("marker delete failed"));
+                return Mono.defer(delete);
             }
         };
     }
