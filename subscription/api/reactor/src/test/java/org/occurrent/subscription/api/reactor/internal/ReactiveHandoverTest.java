@@ -3342,6 +3342,47 @@ class ReactiveHandoverTest {
         assertThat(log).containsExactly("L1");
     }
 
+    // The refusal check that runs before the dedup key passed while the key of X was read. The forget is released
+    // before X is checked, since a payload taken in queues behind it and would never be answered while it is held.
+    @Test
+    void a_payload_from_outside_whose_dedup_key_is_read_while_a_fed_payload_fails_is_refused_and_never_folded() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        CountDownLatch readingKeyOfX = new CountDownLatch(1);
+        CountDownLatch releaseKeyOfX = new CountDownLatch(1);
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(log, Map.of("L1", self -> self.accept("bad1")), payload -> {
+            if (payload.equals("X")) {
+                readingKeyOfX.countDown();
+                awaitLatchQuietly(releaseKeyOfX);
+            }
+            return payload;
+        });
+        Sinks.Empty<Void> forget = Sinks.empty();
+        FakeSource source = source(List.of(), true);
+        source.forgetWaitsFor = forget.asMono();
+        StepVerifier.create(handover.catchUp(source)).expectNext(true).verifyComplete();
+        try {
+            CompletableFuture<Boolean> x = handover.acceptReportingDelivery("X").subscribeOn(Schedulers.boundedElastic()).toFuture();
+            assertThat(readingKeyOfX.await(5, TimeUnit.SECONDS)).as("reading the key of X").isTrue();
+            StepVerifier.create(handover.accept("L1"))
+                    .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
+                    .verify(Duration.ofSeconds(5));
+            awaitRefusesPermanently(handover);
+
+            releaseKeyOfX.countDown();
+            forget.tryEmitEmpty();
+
+            assertThat(catchThrowable(() -> x.get(5, TimeUnit.SECONDS)))
+                    .as("X")
+                    .hasCauseInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                    .hasRootCauseMessage("fold failed for bad1");
+        } finally {
+            releaseKeyOfX.countDown();
+            forget.tryEmitEmpty();
+        }
+
+        assertThat(log).containsExactly("L1");
+    }
+
     // Not waited for, since a payload taken in queues behind the held forget
     private static void assertThatRefusedFor(CompletableFuture<?> offered, String call, String failure) {
         assertThat(offered).as(call).isCompletedExceptionally();
@@ -5153,6 +5194,11 @@ class ReactiveHandoverTest {
     // fed it only when it is delivered after that one. A payload starting with "bad" fails its fold.
     private static ReactiveHandover<String, String> handoverWhoseFoldFeedsItself(
             List<String> log, Map<String, Function<ReactiveHandover<String, String>, Mono<?>>> feedsBack) {
+        return handoverWhoseFoldFeedsItself(log, feedsBack, payload -> payload);
+    }
+
+    private static ReactiveHandover<String, String> handoverWhoseFoldFeedsItself(
+            List<String> log, Map<String, Function<ReactiveHandover<String, String>, Mono<?>>> feedsBack, Function<String, String> dedupKey) {
         AtomicReference<ReactiveHandover<String, String>> self = new AtomicReference<>();
         ReactiveHandover<String, String> handover = ReactiveHandover.create(payload -> {
             if (payload.startsWith("bad")) {
@@ -5161,7 +5207,7 @@ class ReactiveHandoverTest {
             Mono<Void> folded = Mono.fromRunnable(() -> log.add(payload));
             Function<ReactiveHandover<String, String>, Mono<?>> feedBack = feedsBack.get(payload);
             return feedBack == null ? folded : Mono.defer(() -> feedBack.apply(self.get())).then(folded);
-        }, payload -> payload, CatchupThenLiveOptions.defaults(), "test payload");
+        }, dedupKey, CatchupThenLiveOptions.defaults(), "test payload");
         self.set(handover);
         return handover;
     }

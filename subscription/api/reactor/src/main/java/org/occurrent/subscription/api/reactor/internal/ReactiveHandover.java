@@ -946,16 +946,20 @@ public final class ReactiveHandover<T, K> {
         // turn, so the two have to agree.
         boolean bufferFull;
         boolean replayRuns;
+        Throwable refusedBy;
         synchronized (admission) {
             if (ack.dropped()) {
                 // A stop or a replay answered it between its registration and here, so its caller offers it again.
                 return false;
             }
+            // Read again under admission, where a failed payload answered once queued publishes its failure, since
+            // the check before the de-dup key function can run before that failure and this admission after it
+            refusedBy = refusalCause(ack.answeredOnceQueued());
             // Read under admission, where a replay that pauses live delivery claims what was admitted before it, so
             // a payload that may not wait for a replay is either refused here or claimed there
-            replayRuns = ack.neverWaitsForReplay() && liveDeliveryPaused();
-            bufferFull = !replayRuns && liveBacklog.get() >= maxBufferedEvents;
-            if (replayRuns || bufferFull) {
+            replayRuns = refusedBy == null && ack.neverWaitsForReplay() && liveDeliveryPaused();
+            bufferFull = refusedBy == null && !replayRuns && liveBacklog.get() >= maxBufferedEvents;
+            if (refusedBy != null || replayRuns || bufferFull) {
                 // Claimed while admission is held, where a stop or a replay claims too, so neither can answer it as
                 // well.
                 ack.settle();
@@ -966,6 +970,10 @@ public final class ReactiveHandover<T, K> {
                 registerIfFedByOwnCode(ack, stamped);
                 pendingOffers.add(new PendingOffer<>(stamped, ack, System.nanoTime() + CONCURRENT_EMISSION_RETRY_WINDOW.toNanos()));
             }
+        }
+        if (refusedBy != null) {
+            refuse(ack, refusal(refusedBy));
+            return false;
         }
         if (replayRuns) {
             answerNotDelivered(ack, Outcome.NOT_LIVE);
@@ -2147,7 +2155,10 @@ public final class ReactiveHandover<T, K> {
     // recovery is a new id or no marker storage.
     private Mono<Void> failingFrom(K dedupKey, Throwable error) {
         Failing cause = new Failing(error, true);
-        queuedDeliveryFailure.compareAndSet(null, error);
+        synchronized (admission) {
+            // Under admission, so an offer from other code is either admitted before this failure or refused after it
+            queuedDeliveryFailure.compareAndSet(null, error);
+        }
         if (!failureStarted.compareAndSet(null, cause)) {
             log.error("A payload of this {} with de-dup key {} failed to be delivered while it was delivering what it "
                     + "had taken in before failing for good. Its caller was told it was taken in. The rest is still "
