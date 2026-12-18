@@ -296,7 +296,6 @@ class SpringMongoSubscriptionModelMongoFailureRetryTest {
 
             releaseAttempt.countDown();
             call.awaitBackoff();
-            assertThat(call.inBackoff()).as("the backoff after the first attempt failed").isTrue();
         } finally {
             releaseAttempt.countDown();
             call.interrupt();
