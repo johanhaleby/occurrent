@@ -193,7 +193,8 @@ import static java.util.Objects.requireNonNull;
  * queue to the feed, at any {@link Builder#prefetchCount(int)}. The later ones wait unmapped behind the held one, and
  * the feed gets them in the order the broker sent them once the held one is acknowledged. A held delivery is one that
  * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked, and one the feed
- * answered {@link RoutingOutcome#DEFERRED} for. When the held delivery and everything behind it go back to the
+ * answered {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE} for. When the held delivery and
+ * everything behind it go back to the
  * broker, the source first cancels its consumer, waits until the client reports the cancel, then negatively
  * acknowledges them with requeue in the order they arrived, and only then registers a new consumer.
  * <p>

@@ -6304,7 +6304,7 @@ A delivery is held when:
 
 * it fails under `DeliveryFailurePolicy.REDELIVER`
 * parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked
-* the model answers `DEFERRED` or `UNAVAILABLE`, or the feed answers `DEFERRED`
+* the model or the feed answers `DEFERRED` or `UNAVAILABLE`
 
 The source offers a held delivery to the model or the feed again on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park that fails with an unknown outcome, a publish that timed out say, stops the source, since a retry could park a second copy.
 
