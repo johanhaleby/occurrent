@@ -170,7 +170,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -180,6 +180,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             Subscription subscription = model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(() -> answer(answer)), deliveredTo(delivered));
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             subscription.waitUntilStarted().block(TIMEOUT);
             written.add(feed.write());
 
@@ -205,7 +206,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         Feed feed = handsOver ? new NamedFeed(true) : new Feed();
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -217,6 +218,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                     .block(TIMEOUT));
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
             written.add(feed.write());
 
@@ -315,11 +317,13 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             // When
             feed.readFails = read.equals("fails");
             feed.answersNothing = read.equals("empty");
+            feed.readHeld = read.equals("fails");
             Subscription subscription = model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
             feed.readFails = false;
             feed.answersNothing = false;
             List<Long> written = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
             written.add(feed.write());
 
@@ -1435,8 +1439,8 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         }
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
-        model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
         feed.readHeld = true;
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.dynamic(StartAt::now), deliveredTo(delivered));
 
         try {
             // When
@@ -1516,7 +1520,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         // Given
         HeldDeleteStorage storage = new HeldDeleteStorage();
         NamedFeed feed = new NamedFeed(false);
-        feed.answerDelay = Duration.ofMillis(300);
+        feed.readHeld = true;
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         model.cancelSubscription(SUBSCRIPTION_ID);
         List<String> delivered = new CopyOnWriteArrayList<>();
@@ -1527,6 +1531,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
             Mono.fromRunnable(() -> model.start(true)).subscribeOn(Schedulers.parallel()).block(TIMEOUT);
             List<Long> writtenAfterTheStart = new ArrayList<>(List.of(feed.write()));
             storage.releaseDelete.countDown();
+            feed.releaseReads();
             writtenAfterTheStart.add(feed.write());
 
             // Then
