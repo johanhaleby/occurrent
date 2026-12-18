@@ -16,6 +16,9 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,10 +30,13 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 /**
  * {@link RabbitMqHeldWindow#returnHeld(Runnable, java.util.function.LongConsumer, java.util.function.LongConsumer)} in
@@ -223,6 +229,63 @@ class RabbitMqHeldWindowTest {
         window.returnHeld(() -> order.add("after snapshot"), tag -> order.add("returned " + tag), tag -> order.add("returned " + tag));
 
         assertThat(order).containsExactly("after snapshot", "returned 1", "returned 2");
+    }
+
+    @Test
+    void a_delivery_that_arrives_while_the_window_drains_waits_behind_the_one_the_drain_held() throws Exception {
+        List<Long> handled = new CopyOnWriteArrayList<>();
+        AtomicInteger e1Attempts = new AtomicInteger();
+        AtomicInteger e2Attempts = new AtomicInteger();
+        CountDownLatch e1RetryEntered = new CountDownLatch(1);
+        CountDownLatch releaseE1Retry = new CountDownLatch(1);
+        RabbitMqHeldWindow drained = new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), () -> 0,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, System::nanoTime, delivery -> {
+            long tag = delivery.tag();
+            handled.add(tag);
+            if (tag == 1) {
+                if (e1Attempts.incrementAndGet() == 1) {
+                    return RabbitMqHeldWindow.Outcome.FAILED;
+                }
+                e1RetryEntered.countDown();
+                awaitLatch(releaseE1Retry);
+            }
+            if (tag == 2 && e2Attempts.incrementAndGet() == 1) {
+                return RabbitMqHeldWindow.Outcome.HELD;
+            }
+            return RabbitMqHeldWindow.Outcome.TERMINAL;
+        }, (delivery, deliveryCount) -> {
+        });
+        Consumer consumer = drained.consumer(tag -> {
+        });
+        deliver(consumer, 1);
+        deliver(consumer, 2);
+        deliver(consumer, 3);
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        assertThat(handled).as("handled with e1 held").containsExactly(1L);
+
+        drained.reconcile();
+        assertThat(e1RetryEntered.await(5, TimeUnit.SECONDS)).as("e1 offered again").isTrue();
+        deliver(consumer, 4);
+        releaseE1Retry.countDown();
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        assertThat(handled).as("handled with e2 held by the drain").containsExactly(1L, 1L, 2L);
+
+        drained.reconcile();
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        assertThat(handled).as("handled once e2 succeeded").containsExactly(1L, 1L, 2L, 2L, 3L, 4L);
+    }
+
+    private static void deliver(Consumer consumer, long tag) throws IOException {
+        consumer.handleDelivery("consumer-1", new Envelope(tag, false, "", "queue"), new BasicProperties(), new byte[0]);
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     private List<Long> returnedByTheNextPass() {
