@@ -2335,9 +2335,11 @@ class ReactiveHandoverTest {
             return payload.equals("R2") ? Mono.defer(() -> self.get().catchUp(nested)).then() : Mono.<Void>empty();
         }, payload -> payload, CatchupThenLiveOptions.defaults(), "test payload");
         self.set(handover);
-        // Counted down from historyDone(), since the fold gets its answer before the nested catch-up reads its marker
-        // again on its turn. That read says caught up, and only the position it stores matters, so the replay runs.
-        nested.onHistoryDone = nestedDone::countDown;
+        // Counted down from the marker write, the last thing the nested catch-up does that the test reads. The fold gets
+        // its answer before the nested catch-up reads its marker again on its turn. That read says caught up, and only
+        // the position it stores matters, so the replay runs. historyDone() comes before the marker write on another
+        // thread, so counting down there let the test read the marker count too early.
+        nested.onMarkCaughtUp = nestedDone::countDown;
         FakeSource outer = source(List.of("R1", "R2", "R3"), false);
         outer.onMarkCaughtUp = () -> {
             order.add("outer marks caught up");
