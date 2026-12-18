@@ -6017,19 +6017,25 @@ again.
 
 ### How to recover from a refused build
 
-A model or feed refuses every later call for as long as it lives. Create a new model or feed, or restart the
-application, and build every source on it before its catch-up starts.
+A model or feed refuses every later call for as long as it lives. Create a new model or feed, or, for a catch-up that
+isn't paired with its event store, restart the application, and build every source on it before its catch-up starts.
 
-Then get back the events stored since the catch-up read the event store. The queue of a refused RabbitMQ source has
-only what was published after it was bound. Do this in order, and start the application last.
+A catch-up paired with its event store reads an `InMemoryEventStore`, so stopping the application loses the history.
+To recover, keep the application running, create a new model over the same store and build every source on it before
+its catch-up starts. The catch-up on the new model replays the store's matching history whether or not its marker is
+stored.
+
+For a catch-up that isn't paired with its event store, get back the events stored since the catch-up read the event
+store. The queue of a refused RabbitMQ source has only what was published after it was bound. Do this in order, and
+start the application last.
 
 1. Stop every instance.
 2. Change the application so that every source is built before its catch-up starts.
 3. When the read model can't take an event twice, delete its data, as the rebuild steps in
    [How to recover](#how-to-recover) say.
-4. For a catch-up that isn't paired with its event store and has stored its marker, delete the marker, as
+4. When the catch-up has stored its marker, delete the marker, as
    [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-   describes. A catch-up paired with its event store replays without that.
+   describes.
 5. Start the application. The catch-up replays its matching history, so the handler gets events it already handled
    again.
 
