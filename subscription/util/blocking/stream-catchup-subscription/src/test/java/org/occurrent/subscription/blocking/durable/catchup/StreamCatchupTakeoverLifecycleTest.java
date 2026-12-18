@@ -357,6 +357,38 @@ class StreamCatchupTakeoverLifecycleTest {
 
     @Test
     @Timeout(60)
+    void a_lost_empty_live_start_of_a_replay_from_an_origin_past_zero_pauses_the_subscription_without_a_takeover() {
+        // Given
+        liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap));
+        CopyOnWriteArrayList<String> saved = new CopyOnWriteArrayList<>();
+        storage = savesRecordedIn(saved);
+        create(true);
+        NameDefined writtenAfterTheLoss = nameDefined("writtenAfterTheLoss");
+
+        // When
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(1, new StringBasedCheckpoint(""), 1, 3)), action());
+        boolean reportedTheLoss = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.lostLiveStarts.isEmpty() && logged.events.stream().anyMatch(event -> event.getLevel().isGreaterOrEqual(ch.qos.logback.classic.Level.WARN)));
+        write(writtenAfterTheLoss);
+
+        // Then
+        assertThat(reportedTheLoss).as("the loss was reported").isTrue();
+        String lost = liveModel.lostLiveStarts.getFirst().asString();
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(received).as("delivered after the loss").doesNotContain(writtenAfterTheLoss));
+        assertAll(
+                () -> assertThat(lost).as("the live start that was lost").isEmpty(),
+                () -> assertThat(saved).as("stored for a replay").noneMatch(checkpoint -> checkpoint.startsWith("position:1;v:2;origin:1;replayTo:3")),
+                () -> assertThat(logged.events).as("logged").noneMatch(event -> event.getFormattedMessage().contains("replays again from")),
+                () -> assertThat(logged.events).as("logged").anyMatch(event -> event.getLevel() == ch.qos.logback.classic.Level.ERROR
+                        && event.getFormattedMessage().contains("no longer has the history to resume catch-up subscription " + ID + " from " + lost + ",")
+                        && event.getFormattedMessage().contains("so the subscription is paused and delivers nothing more")),
+                () -> assertThat(catchup.isPaused(ID)).as("paused").isTrue(),
+                () -> assertThat(catchup.isRunning(ID)).as("running").isFalse(),
+                () -> assertThat(catchThrowable(() -> catchup.resumeSubscription(ID))).as("thrown by a resume").isInstanceOf(CatchupCannotResumeException.class)
+        );
+    }
+
+    @Test
+    @Timeout(60)
     void a_takeover_of_a_catch_up_whose_start_resolves_to_nothing_for_the_durable_model_repositions_the_live_model_and_stores_nothing() {
         // Given
         liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap));
