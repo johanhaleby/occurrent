@@ -86,6 +86,19 @@ class CatchupLifecycleOracleTest {
     }
 
     @Example
+    void a_resume_that_found_the_id_cancelled_is_rejected_when_another_resume_would_have_to_fall_between_its_model_start_and_its_claim_of_the_id() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(
+                List.of(call(Kind.RESUME, "b")),
+                List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.SUBSCRIBE, "c"), call(Kind.PAUSE, "c"), call(Kind.RESUME, "c"), call(Kind.CANCEL, "b"))));
+        String ok = CatchupLifecycleSpec.OK;
+        List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.UNKNOWN), List.of(ok, ok, ok, ok, ok, ok));
+        Timing resumeOverlappingAll = timing(new long[]{1}, new long[]{100}, new long[]{2, 4, 6, 8, 10, 12}, new long[]{3, 5, 7, 9, 11, 13});
+        Observed runningWithCResumed = new Observed(true, Map.of("b", false, "c", true), Map.of("b", false, "c", false));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, resumeOverlappingAll, runningWithCResumed, Set.of("b", "c")))
+                .as("c can only be paused after the resume started the model, and the second resume waits for the model lock the first one holds").isFalse();
+    }
+
+    @Example
     void a_run_in_which_a_resume_returned_ok_and_the_model_ends_stopped_with_no_stop_after_it_is_rejected() {
         Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.RESUME, "b"))));
         List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK));
@@ -93,6 +106,36 @@ class CatchupLifecycleOracleTest {
         Observed stoppedWithBRunning = new Observed(false, Map.of("b", true), Map.of("b", false));
         assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, inOrder, stoppedWithBRunning, Set.of("b")))
                 .as("a resume that returned ok started the model, and nothing stopped it again").isFalse();
+    }
+
+    @Example
+    void a_resume_that_failed_after_its_model_start_is_accepted_when_the_cancel_of_its_id_and_a_subscribe_fell_between_its_read_of_the_id_and_its_model_start() {
+        LifecycleCall resumeFailingAfterTheModelStarted = new LifecycleCall(Kind.RESUME, "a", StartFailure.AFTER_EFFECT);
+        Scenario scenario = new Scenario(false, 0, 0, List.of(
+                List.of(call(Kind.STOP, null)),
+                List.of(call(Kind.SUBSCRIBE, "a"), call(Kind.CANCEL, "a"), call(Kind.SUBSCRIBE, "b")),
+                List.of(call(Kind.SUBSCRIBE, "a"), resumeFailingAfterTheModelStarted, call(Kind.SUBSCRIBE, "b"))));
+        String duplicate = CatchupLifecycleSpec.DUPLICATE;
+        String ok = CatchupLifecycleSpec.OK;
+        List<List<String>> outcomes = List.of(List.of(ok), List.of(duplicate, ok, ok), List.of(ok, CatchupLifecycleSpec.INJECTED, duplicate));
+        Timing resumeOverlappingTheOtherThreadsCalls = new Timing(
+                List.of(new long[]{1}, new long[]{5, 7, 9}, new long[]{3, 5, 13}),
+                List.of(new long[]{2}, new long[]{6, 8, 10}, new long[]{4, 12, 14}));
+        Observed modelRunningWithBParked = new Observed(true, Map.of("a", false, "b", false), Map.of("a", false, "b", true));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, resumeOverlappingTheOtherThreadsCalls, modelRunningWithBParked, Set.of("a", "b")))
+                .as("the resume reads a parked, the other thread cancels a and parks b, and the resume then starts the model and throws").isTrue();
+    }
+
+    @Example
+    void a_resume_that_failed_after_its_model_start_is_rejected_when_its_id_was_never_parked_or_paused_while_the_model_was_stopped() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(
+                call(Kind.SUBSCRIBE, "a"), call(Kind.STOP, null), call(Kind.CANCEL, "a"), new LifecycleCall(Kind.RESUME, "a", StartFailure.AFTER_EFFECT))));
+        String ok = CatchupLifecycleSpec.OK;
+        List<List<String>> outcomes = List.of(List.of(ok, ok, ok, CatchupLifecycleSpec.INJECTED));
+        Timing inOrder = new Timing(List.of(new long[]{1, 3, 5, 7}), List.of(new long[]{2, 4, 6, 8}));
+        Observed modelRunningWithNothingLeft = new Observed(true, Map.of("a", false), Map.of("a", false));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, inOrder, modelRunningWithNothingLeft, Set.of("a")))
+                .as("a resume of a cancelled id gives unknown, so it cannot have started the model").isFalse();
     }
 
     private static final LifecycleCall SUBSCRIBE_A = call(Kind.SUBSCRIBE, "a");
