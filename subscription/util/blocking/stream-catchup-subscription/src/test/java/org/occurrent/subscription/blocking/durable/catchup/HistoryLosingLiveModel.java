@@ -88,6 +88,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     final AtomicInteger startCalls = new AtomicInteger();
     final List<String> restartedFromNow = new CopyOnWriteArrayList<>();
     final List<Checkpoint> lossesReported = new CopyOnWriteArrayList<>();
+    final AtomicInteger shutdownCalls = new AtomicInteger();
 
     // Positions the live model has no history back to, so a subscription opened or resumed there reports the loss
     HistoryLosingLiveModel withoutHistoryBack(Checkpoint checkpoint) {
@@ -330,6 +331,11 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
                 return running.containsKey(subscriptionId);
             }
         };
+    }
+
+    @Override
+    public void shutdown() {
+        shutdownCalls.incrementAndGet();
     }
 
     @Override

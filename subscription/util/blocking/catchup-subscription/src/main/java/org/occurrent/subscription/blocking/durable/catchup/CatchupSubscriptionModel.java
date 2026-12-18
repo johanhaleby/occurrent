@@ -1069,6 +1069,12 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * such as a {@code stop()} waiting for a replay whose checkpoint storage doesn't answer, it shuts the live delegate
      * down once without the lock, and once this and that wait have both run for ten seconds, it hands the rest over
      * and throws the same way.
+     * <p>
+     * When the live delegate lost the history from the live start a catch-up handed over, and a child answered that it
+     * replays the subscription again, this stores where that replay would start from in place of the lost live start.
+     * From any thread other than the ones above, it waits for that
+     * save for at most ten seconds once the live delegate is shut down, and throws {@link IllegalStateException} naming
+     * the subscription when the save throws or doesn't return in time.
      */
     @PreDestroy
     @Override
