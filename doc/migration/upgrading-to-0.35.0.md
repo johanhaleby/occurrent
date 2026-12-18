@@ -3517,18 +3517,22 @@ checkpoint, the model sends MongoDB the same token again.
 
 `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
-A 280 that comes after empty batches resumes from the later position, not at the token's time. Say one transaction
-writes a matching event and then the event of the resume token, and the subscription's filter excludes the token's
-event. MongoDB passes over the matching event while it looks for the token, returns empty batches with a later resume
-token, and answers 280 only when another matching event arrives.
+A 280 that comes after empty batches may or may not reopen at the token's time. Say one transaction writes a matching
+event and then the event of the resume token, and the subscription's filter excludes the token's event. MongoDB passes
+over the matching event while it looks for the token, returns empty batches with a later resume token, and answers 280
+only when another matching event arrives.
 
-The model has moved the subscription's position to that later token by then, so the 280 goes to the `RetryStrategy`, or
-on the reactor to its backoff, and the retry resumes from the later token. The matching event is not delivered, and no
-event the subscription was owed is lost. A resume from a token promises only the events after it, the matching event is
-before the token, and MongoDB drops it too when it finds the token. A restart under a changed filter owes the same.
+Whether the 280 reopens at the token's time depends on whether the model had moved the subscription's position to a
+later token by then. A blocking subscription moves it at the first empty batch whose token differs from the one it
+opened at. A reactor subscription moves it only when it looked at two empty replies in the same wait, so a 280 that
+follows a single empty reply still finds the original token as the position. A reactor subscription that can't read the
+driver's cursor never moves it on an empty batch.
 
-Only a 280 before the change stream returned anything reopens at the token's time, and that delivers the events at that
-time which come before the token as a side effect.
+When the position had moved, the 280 goes to the `RetryStrategy`, or on the reactor to its backoff, and the retry
+resumes from the later token without the matching event. When it hadn't, the 280 reopens at the token's time and
+delivers the matching event as a side effect. No event the subscription was owed is lost either way. A resume from a
+token promises only the events after it, the matching event is before the token, and MongoDB drops it too when it finds
+the token. A restart under a changed filter owes the same.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
 
