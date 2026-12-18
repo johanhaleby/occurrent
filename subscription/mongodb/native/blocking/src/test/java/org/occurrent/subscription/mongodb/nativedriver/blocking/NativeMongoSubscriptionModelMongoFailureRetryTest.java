@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
+import org.occurrent.retry.internal.RetryExecution;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -49,8 +50,10 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -276,6 +279,34 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
         assertThat(started("aggregate")).isEqualTo(1);
     }
 
+    @Test
+    void a_timed_wait_inside_the_first_attempt_is_not_a_backoff() throws InterruptedException {
+        CountDownLatch releaseAttempt = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        AsyncCall<String> call = AsyncCall.start(RetryExecution.executeWithRetry(() -> {
+            if (attempts.incrementAndGet() == 1) {
+                try {
+                    releaseAttempt.await(5, TimeUnit.MINUTES);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            throw new IllegalStateException("attempt " + attempts.get() + " failed");
+        }, throwable -> true, RetryStrategy.fixed(Duration.ofMinutes(5))));
+        try {
+            await().atMost(Duration.ofSeconds(30)).until(call::isTimedWaiting);
+
+            assertThat(call.inBackoff()).as("a timed wait inside the first attempt").isFalse();
+
+            releaseAttempt.countDown();
+            call.awaitBackoff();
+            assertThat(call.inBackoff()).as("the backoff after the first attempt failed").isTrue();
+        } finally {
+            releaseAttempt.countDown();
+            call.interrupt();
+        }
+    }
+
     private NativeMongoSubscriptionModel modelWith(RetryStrategy retryStrategy) {
         if (subscriptionModel != null) {
             subscriptionModel.shutdown();
@@ -314,10 +345,19 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
             return async;
         }
 
-        // The retry strategy sleeps in RetryExecution, so a thread that is asleep there has had its first attempt fail
+        // RetryExecution is on the stack for a whole attempt too, so only its backoff sleep shows the first attempt has failed
+        boolean inBackoff() {
+            return thread.getState() == Thread.State.TIMED_WAITING
+                    && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getClassName().endsWith("RetryExecution")
+                    && frame.getMethodName().equals("sleepObservingShutdown"));
+        }
+
+        boolean isTimedWaiting() {
+            return thread.getState() == Thread.State.TIMED_WAITING;
+        }
+
         void awaitBackoff() {
-            await().atMost(Duration.ofSeconds(30)).until(() -> thread.getState() == Thread.State.TIMED_WAITING
-                    && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getClassName().endsWith("RetryExecution")));
+            await().atMost(Duration.ofSeconds(30)).until(this::inBackoff);
         }
 
         void interrupt() {
