@@ -208,6 +208,32 @@ class ReactorCatchupRunBoundHistoryLossTest {
         );
     }
 
+    @Test
+    void a_restart_drops_the_takeover_a_pause_the_wrapped_model_refused_held_paused() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        wrapped.startResumesPausedSubscriptions = true;
+        catchup.pauseSubscription(ID);
+
+        // When the subscription is stopped and started again, and what runs after the wrapped model's pause runs
+        catchup.stop();
+        catchup.start(true);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then the stale takeover pauses nothing again and starts no replay
+        assertAll(
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse()
+        );
+        reads.tryEmitEmpty();
+    }
+
     private HistoryLossHandling.TakeOver report(Run run) {
         HistoryLossHandling handling = requireNonNull(wrapped.runBound).handleHistoryLoss(ID, liveStart, run);
         assertThat(handling).as("what the catch-up answers the report").isInstanceOf(HistoryLossHandling.TakeOver.class);
