@@ -32,9 +32,12 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,6 +48,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -60,6 +64,7 @@ class RabbitMqDomainEventSourceLocalRetryTest {
     private final AtomicInteger failures = new AtomicInteger();
     private final CountDownLatch handlerEntered = new CountDownLatch(1);
     private final CountDownLatch allowHandlerToFinish = new CountDownLatch(1);
+    private final Set<String> cancelledByBroker = ConcurrentHashMap.newKeySet();
     private Consumer consumer;
     private RabbitMqDomainEventSource<Object> source;
     private boolean cancelInsideFirstRegistration;
@@ -67,6 +72,13 @@ class RabbitMqDomainEventSourceLocalRetryTest {
     @BeforeEach
     void createSource() throws Exception {
         when(channel.isOpen()).thenReturn(true);
+        // ChannelN removes a consumer on the broker's cancel, so cancelling its tag again fails
+        doAnswer(call -> {
+            if (cancelledByBroker.contains(call.<String>getArgument(0))) {
+                throw new IOException("Unknown consumerTag");
+            }
+            return null;
+        }).when(channel).basicCancel(anyString());
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(call -> register(call.getArgument(2)));
         var failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
@@ -86,10 +98,18 @@ class RabbitMqDomainEventSourceLocalRetryTest {
     private String register(Consumer registered) throws Exception {
         boolean first = consumer == null;
         consumer = registered;
+        String tag = first ? TAG : "consumer-2";
+        // The client dispatches ConsumeOk before basicConsume returns, and a cancel can only follow it
+        consumer.handleConsumeOk(tag);
         if (first && cancelInsideFirstRegistration) {
-            consumer.handleCancel(TAG);
+            brokerCancels(TAG);
         }
-        return first ? TAG : "consumer-2";
+        return tag;
+    }
+
+    private void brokerCancels(String tag) throws IOException {
+        cancelledByBroker.add(tag);
+        consumer.handleCancel(tag);
     }
 
     @AfterEach
@@ -125,7 +145,7 @@ class RabbitMqDomainEventSourceLocalRetryTest {
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         assertThat(handled.get()).isZero();
 
-        consumer.handleCancel(TAG);
+        brokerCancels(TAG);
         await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
             poll();
             verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
@@ -146,7 +166,7 @@ class RabbitMqDomainEventSourceLocalRetryTest {
         deliver("in-flight", 1);
         assertThat(handlerEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
-        consumer.handleCancel(TAG);
+        brokerCancels(TAG);
         deliver("late", 2);
         allowHandlerToFinish.countDown();
 

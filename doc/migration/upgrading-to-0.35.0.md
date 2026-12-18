@@ -6318,6 +6318,8 @@ The new `stopAtDeliveryCount(int)` on the builder, `occurrent.broker.rabbitmq.so
 
 Set `stopAtDeliveryCount` to at most the queue's delivery limit minus 1. The channel close that stops the source counts as one more return. On a quorum queue with a delivery limit of 2, a `stopAtDeliveryCount` of 2 let the broker delete the held deliveries when the source stopped, and a `stopAtDeliveryCount` of 1 kept all of them.
 
+The source declares no queue arguments, so it can't read the queue's delivery limit, whether an `x-delivery-limit` argument or a policy sets it, and doesn't check `stopAtDeliveryCount` against it. Keep `stopAtDeliveryCount` below the limit yourself. With a limit at or below it, the broker deletes or dead-letters the held deliveries when a window goes back, before the source stops.
+
 When the application pauses the subscription, the source returns the held deliveries the same way as when the window passes. Closing the channel, a connection drop included, puts every unacknowledged delivery back on the queue.
 
 With the client's automatic connection recovery, which is on by default, the source starts no attempt of a delivery once the channel that delivered it has closed, and RabbitMQ delivers it again on the recovered channel. A custom `RabbitMqInboundMapper` gets its own copy of the properties, their headers and the body on every attempt, so a change it makes to them doesn't reach the next attempt or a parked delivery.

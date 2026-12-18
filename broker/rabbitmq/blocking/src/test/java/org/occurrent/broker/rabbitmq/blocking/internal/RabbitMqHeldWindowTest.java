@@ -342,6 +342,49 @@ class RabbitMqHeldWindowTest {
         assertThat(twoConsumers.mayRegister()).as("may register once the window went back").isTrue();
     }
 
+    @Test
+    void a_shutdown_callback_of_the_old_channel_dispatched_after_recovery_does_not_release_the_recovered_consumers_window() throws Exception {
+        AtomicLong channelShutdowns = new AtomicLong(1);
+        List<Long> handled = new CopyOnWriteArrayList<>();
+        RabbitMqHeldWindow recovering = new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), channelShutdowns::get,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, System::nanoTime, delivery -> {
+            handled.add(delivery.tag());
+            return RabbitMqHeldWindow.Outcome.HELD;
+        }, (delivery, deliveryCount) -> {
+        });
+        Consumer consumer = recovering.consumer(tag -> {
+        });
+        consumer.handleConsumeOk("T");
+        channelShutdowns.incrementAndGet();
+        consumer.handleConsumeOk("T");
+        deliver(consumer, "T", 1);
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        assertThat(handled).as("handled with d1 held").containsExactly(1L);
+
+        consumer.handleShutdownSignal("T", new ShutdownSignalException(false, false, null, "old channel"));
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        deliver(consumer, "T", 2);
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        assertThat(handled).as("handled after the old channel's shutdown callback ran").containsExactly(1L);
+    }
+
+    @Test
+    void a_consumer_whose_shutdown_callback_was_lost_does_not_block_registration_once_the_channel_generation_moved_on() {
+        AtomicLong channelShutdowns = new AtomicLong(1);
+        RabbitMqHeldWindow lost = new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), channelShutdowns::get,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, System::nanoTime,
+                delivery -> RabbitMqHeldWindow.Outcome.TERMINAL, (delivery, deliveryCount) -> {
+        });
+        lost.consumer(tag -> {
+        }).handleConsumeOk("T");
+        assertThat(lost.mayRegister()).as("may register while T is live on the current channel").isFalse();
+
+        channelShutdowns.incrementAndGet();
+
+        assertThat(lost.mayRegister()).as("may register after the channel generation moved on without a callback for T").isTrue();
+    }
+
     private static void deliver(Consumer consumer, long tag) throws IOException {
         deliver(consumer, "consumer-1", tag);
     }

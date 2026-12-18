@@ -522,9 +522,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 if (tag != null && (!shouldConsume || heldWindow.returnDue())) {
                     consumerRecovery.retire(tag);
                 }
+                // Cancels a consumer this source holds no tag for, after a broker cancel or a basicConsume that threw
+                consumerRecovery.retireUntracked(heldWindow.liveConsumers());
                 // A cancel that throws ends the poll, and the next poll cancels again
                 long cancelsBefore = consumerRecovery.cancelsSent();
-                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel);
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel, heldWindow::unknownToClient);
                 boolean cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
                 if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
                     return;
@@ -1280,6 +1282,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * minus 1, since that close counts as one more return. On a queue with a delivery limit of 2, a count of 2
          * let the broker delete the held deliveries when the stop closed the channel, and a count of 1 kept all of
          * them. A classic queue sets no {@code x-delivery-count}, so this never stops a source on one.
+         * <p>
+         * This source declares no queue arguments, so it can't read the queue's delivery limit, whether an
+         * {@code x-delivery-limit} argument or a policy sets it, and doesn't check this count against it. With a limit at
+         * or below this count, the broker deletes or dead-letters the held deliveries when a window goes back, before
+         * this source stops.
          */
         public Builder<E> stopAtDeliveryCount(int stopAtDeliveryCount) {
             if (stopAtDeliveryCount < 1) {

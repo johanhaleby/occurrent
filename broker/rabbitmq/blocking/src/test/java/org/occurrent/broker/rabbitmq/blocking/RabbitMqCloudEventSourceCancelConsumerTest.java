@@ -27,7 +27,9 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
+import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
@@ -48,8 +50,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +63,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -141,7 +147,8 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         ready.set(false);
         poll();
         // A consumer the channel no longer knows has already ended through the client's own callback
-        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
+        channelShutDown();
+        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG,new ShutdownSignalException(false, false, null, channel)));
 
         ready.set(true);
         poll();
@@ -182,7 +189,8 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         ready.set(false);
         poll();
         // The lost channel ended the consumer under its old tag, and topology recovery registers the same consumer again
-        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
+        channelShutDown();
+        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG,new ShutdownSignalException(false, false, null, channel)));
         consumerListener.consumerRecovered(CONSUMER_TAG, RECOVERED_CONSUMER_TAG);
         consumerOf(0).handleConsumeOk(RECOVERED_CONSUMER_TAG);
         recoveryListener.handleRecovery(connection);
@@ -277,6 +285,63 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         });
     }
 
+    /**
+     * The client installs the consumer and dispatches {@code ConsumeOk} before {@code basicConsume} returns, so a
+     * reply that is processed but then fails to reach the caller leaves a consumer the source has no tag for.
+     */
+    @Test
+    void a_consumer_whose_basic_consume_result_was_lost_to_the_source_is_cancelled_by_the_poll() throws Exception {
+        Channel lostReply = mock(Channel.class);
+        Map<String, com.rabbitmq.client.Consumer> installed = new ConcurrentHashMap<>();
+        AtomicInteger consumes = new AtomicInteger();
+        when(lostReply.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenAnswer(invocation -> {
+            com.rabbitmq.client.Consumer consumer = invocation.getArgument(2);
+            if (consumes.incrementAndGet() == 1) {
+                installed.put("A", consumer);
+                consumer.handleConsumeOk("A");
+                throw new IOException("reply lost");
+            }
+            installed.put("B", consumer);
+            consumer.handleConsumeOk("B");
+            return "B";
+        });
+        doAnswer(invocation -> {
+            String tag = invocation.getArgument(0);
+            com.rabbitmq.client.Consumer consumer = installed.remove(tag);
+            if (consumer == null) {
+                throw new IOException("Unknown consumerTag");
+            }
+            consumer.handleCancelOk(tag);
+            return null;
+        }).when(lostReply).basicCancel(anyString());
+        RabbitMqDeliveryFence lostReplyFence = RabbitMqDeliveryFence.withoutShutdownCount();
+        RabbitMqDeliveryWorker lostReplyWorker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-queue-lost-reply", "queue",
+                LoggerFactory.getLogger(RabbitMqCloudEventSourceCancelConsumerTest.class), lostReplyFence);
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> { });
+        RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(lostReply, DeliveryFailurePolicy.REDELIVER, null, null,
+                LoggerFactory.getLogger(RabbitMqCloudEventSourceCancelConsumerTest.class));
+        RabbitMqCloudEventSource lostReplySource = new RabbitMqCloudEventSource(model, lostReply, "queue", 1, Duration.ofSeconds(1), failureAction,
+                subscriptionId -> true, Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(),
+                lostReplyFence, lostReplyWorker);
+        try {
+            Method reconcileConsumption = RabbitMqCloudEventSource.class.getDeclaredMethod("reconcileConsumption");
+            reconcileConsumption.setAccessible(true);
+            for (int i = 0; i < 4; i++) {
+                try {
+                    reconcileConsumption.invoke(lostReplySource);
+                } catch (java.lang.reflect.InvocationTargetException pollFailure) {
+                    // How the poll treats the lost reply is not what this test asserts
+                }
+                await().atMost(FIVE_SECONDS).until(lostReplyWorker::isIdle);
+            }
+
+            verify(lostReply).basicCancel("A");
+        } finally {
+            lostReplySource.close();
+        }
+    }
+
     private List<ILoggingEvent> cancelLines() {
         return logged.list.stream()
                 .filter(event -> event.getFormattedMessage().contains("cancel the consumer"))
@@ -292,6 +357,12 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     private void endConsumer(Consumer<com.rabbitmq.client.Consumer> ending) throws Exception {
         ending.accept(consumerOf(0));
         await().atMost(FIVE_SECONDS).until(worker::isIdle);
+    }
+
+    // The client calls the shutdown listeners of the channel, which count one more generation of it
+    private void channelShutDown() {
+        ShutdownListener listener = captured(ShutdownListener.class, captor -> verify(channel).addShutdownListener(captor.capture()));
+        listener.shutdownCompleted(new ShutdownSignalException(true, false, null, mock(Connection.class)));
     }
 
     private void poll() throws ReflectiveOperationException {

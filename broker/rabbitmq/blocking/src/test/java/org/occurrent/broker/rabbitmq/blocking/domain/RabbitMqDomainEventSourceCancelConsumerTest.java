@@ -29,7 +29,9 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
+import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.RecoveryListener;
+import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
@@ -143,6 +145,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         ready.set(false);
         poll();
         // A consumer the channel no longer knows has already ended through the client's own callback
+        channelShutDown();
         endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
 
         ready.set(true);
@@ -184,6 +187,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         ready.set(false);
         poll();
         // The lost channel ended the consumer under its old tag, and topology recovery registers the same consumer again
+        channelShutDown();
         endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
         consumerListener.consumerRecovered(CONSUMER_TAG, RECOVERED_CONSUMER_TAG);
         consumerOf(0).handleConsumeOk(RECOVERED_CONSUMER_TAG);
@@ -294,6 +298,12 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     private void endConsumer(Consumer<com.rabbitmq.client.Consumer> ending) throws Exception {
         ending.accept(consumerOf(0));
         await().atMost(FIVE_SECONDS).until(worker::isIdle);
+    }
+
+    // The client calls the shutdown listeners of the channel, which count one more generation of it
+    private void channelShutDown() {
+        ShutdownListener listener = captured(ShutdownListener.class, captor -> verify(channel).addShutdownListener(captor.capture()));
+        listener.shutdownCompleted(new ShutdownSignalException(true, false, null, mock(Connection.class)));
     }
 
     private void poll() throws ReflectiveOperationException {

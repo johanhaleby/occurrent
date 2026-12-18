@@ -259,7 +259,17 @@ public final class RabbitMqConsumerRecovery {
      * @throws IOException The failure of a cancel after which the consumer may still be registered.
      */
     public boolean cancelRetired(Channel channel) throws IOException {
+        return cancelRetired(channel, tag -> {
+        });
+    }
+
+    /**
+     * {@link #cancelRetired(Channel)}, calling {@code unknownToClient} with no lock held for every retired consumer the
+     * client has no consumer for.
+     */
+    public boolean cancelRetired(Channel channel, java.util.function.Consumer<String> unknownToClient) throws IOException {
         requireNonNull(channel, "channel cannot be null");
+        requireNonNull(unknownToClient, "unknownToClient cannot be null");
         List<String> toCancel;
         long before;
         synchronized (lock) {
@@ -305,6 +315,9 @@ public final class RabbitMqConsumerRecovery {
             }
             if (failure != null) {
                 log.debug("Cancelling consumer \"{}\" on queue \"{}\" failed, and the client no longer has it.", tag, queue, failure);
+                if (isUnknownToClient(failure)) {
+                    unknownToClient.accept(tag);
+                }
             }
         }
         synchronized (lock) {
@@ -334,8 +347,32 @@ public final class RabbitMqConsumerRecovery {
         if (failure instanceof ShutdownSignalException) {
             return true;
         }
-        return failure instanceof IOException
-                && (UNKNOWN_CONSUMER_TAG.equals(failure.getMessage()) || failure.getCause() instanceof ShutdownSignalException);
+        return isUnknownToClient(failure) || failure instanceof IOException && failure.getCause() instanceof ShutdownSignalException;
+    }
+
+    private static boolean isUnknownToClient(Throwable failure) {
+        return failure instanceof IOException && UNKNOWN_CONSUMER_TAG.equals(failure.getMessage());
+    }
+
+    /**
+     * Retires every consumer in {@code live} that the source neither holds nor has retired, so the next
+     * {@link #cancelRetired(Channel)} cancels it. One whose {@code basicConsume} failed after the client had registered
+     * it is such a consumer. Does nothing while a recovery or a registration runs, since either can report a consumer
+     * before the source holds its tag.
+     */
+    public void retireUntracked(Set<String> live) {
+        requireNonNull(live, "live cannot be null");
+        synchronized (lock) {
+            if (isRecovering() || consuming) {
+                return;
+            }
+            String held = consumerTag.get();
+            for (String tag : live) {
+                if (!tag.equals(held)) {
+                    retired.add(tag);
+                }
+            }
+        }
     }
 
     // Under lock. By value, since a tag the client decodes from a frame can equal the held one without being the same

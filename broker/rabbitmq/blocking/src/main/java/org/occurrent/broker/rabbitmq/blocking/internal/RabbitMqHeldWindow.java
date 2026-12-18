@@ -26,7 +26,9 @@ import org.jspecify.annotations.Nullable;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
@@ -46,13 +48,17 @@ import static java.util.Objects.requireNonNull;
  * order on the same worker task, and a delivery that is held there becomes the new head with the rest still behind it.
  * <p>
  * The window goes back to the broker only once no consumer of the source is registered, so nothing returned can reach
- * a consumer of this source behind a later delivery. Every consumer ends with exactly one of {@code handleCancelOk},
- * {@code handleCancel} or {@code handleShutdownSignal}, and the client calls those after every delivery it sent that
- * consumer before. The end is handed to the worker behind those deliveries, so when it runs, every delivery of that
- * consumer is in the window or settled. With no consumer left, the window becomes one batch in tag order, which the
- * poll negatively acknowledges with requeue one at a time. A new consumer is registered only after that.
+ * a consumer of this source behind a later delivery. A consumer on the current channel ends with its
+ * {@code handleCancelOk}, or with its {@code handleCancel} once a cancel of the poll's shows the client no longer has
+ * it, and the client calls those after every delivery it sent that consumer before. The end is handed to the worker
+ * behind those deliveries, so when it runs, every delivery of that consumer is in the window or settled. With no
+ * consumer left, the window becomes one batch in tag order, which the poll negatively acknowledges with requeue one at
+ * a time. A new consumer is registered only after that.
  * <p>
  * A channel shutdown drops the window and the batch, since the broker has already put all of them back on the queue.
+ * It also ends every consumer of that channel, by counting one more generation rather than through
+ * {@code handleShutdownSignal}, which the client can call after a recovery registered the same tag again, or not at
+ * all.
  * A delivery held with an unknown outcome is never returned and never offered again. The source stops, or the
  * connection drops, and either one puts it back on the queue with everything behind it.
  * <p>
@@ -148,7 +154,11 @@ public final class RabbitMqHeldWindow {
         }
     }
 
-    private enum ConsumerState {LIVE, ENDED}
+    // CANCELLED may be an old channel's cancel, so it ends only once a cancel shows the client has no such consumer
+    private enum ConsumerState {LIVE, CANCELLED, ENDED}
+
+    private record ConsumerEntry(ConsumerState state, long channelShutdowns) {
+    }
 
     private final RabbitMqDeliveryWorker worker;
     private final RabbitMqDeliveryFence fence;
@@ -162,8 +172,10 @@ public final class RabbitMqHeldWindow {
     private @Nullable Head head;
     private final ArrayDeque<ReceivedDelivery> behindHead = new ArrayDeque<>();
     private final ArrayDeque<Return> returning = new ArrayDeque<>();
-    // Keeps ended tags until the next registration, since the poll can record a tag after the worker has ended it
-    private final Map<String, ConsumerState> consumers = new HashMap<>();
+    // Every callback keeps this true. A consumer that can still deliver on the current channel is LIVE or CANCELLED in
+    // the current channel generation, and the window goes back and a consumer is registered only while none is. Keeps
+    // ended tags until the next registration, since the poll can record a tag after the worker has ended it.
+    private final Map<String, ConsumerEntry> consumers = new HashMap<>();
 
     /**
      * @param window              How long a held delivery is offered again before the window goes back to the
@@ -194,7 +206,7 @@ public final class RabbitMqHeldWindow {
             @Override
             public void handleConsumeOk(String consumerTag) {
                 synchronized (RabbitMqHeldWindow.this) {
-                    consumers.putIfAbsent(consumerTag, ConsumerState.LIVE);
+                    consumers.put(consumerTag, new ConsumerEntry(ConsumerState.LIVE, channelShutdowns.getAsLong()));
                 }
             }
 
@@ -203,15 +215,21 @@ public final class RabbitMqHeldWindow {
                 ended(consumerTag);
             }
 
+            // Ends nothing, since an old channel's cancel can run after a recovery registered the same tag again
             @Override
             public void handleCancel(String consumerTag) {
                 brokerCancelled.accept(consumerTag);
-                ended(consumerTag);
+                synchronized (RabbitMqHeldWindow.this) {
+                    ConsumerEntry entry = consumers.get(consumerTag);
+                    if (entry != null && entry.state() == ConsumerState.LIVE) {
+                        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.CANCELLED, entry.channelShutdowns()));
+                    }
+                }
             }
 
+            // Ends nothing, since the client can call it after a recovery registered the same tag again, or never
             @Override
             public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
-                ended(consumerTag);
             }
 
             @Override
@@ -241,11 +259,48 @@ public final class RabbitMqHeldWindow {
      * the consumers that ended before it, since the poll registers one at a time.
      */
     public synchronized void registered(String consumerTag) {
-        if (consumers.get(consumerTag) == ConsumerState.ENDED) {
-            return;
+        long shutdowns = channelShutdowns.getAsLong();
+        consumers.entrySet().removeIf(e -> !e.getKey().equals(consumerTag) && !isLive(e.getValue(), shutdowns));
+        consumers.putIfAbsent(consumerTag, new ConsumerEntry(ConsumerState.LIVE, shutdowns));
+    }
+
+    /**
+     * The consumers that can still deliver on the current channel, for the poll to cancel the ones it holds no tag
+     * for, such as one whose {@code basicConsume} failed after the client had registered it.
+     */
+    public synchronized Set<String> liveConsumers() {
+        long shutdowns = channelShutdowns.getAsLong();
+        Set<String> live = new LinkedHashSet<>();
+        consumers.forEach((tag, entry) -> {
+            if (isLive(entry, shutdowns)) {
+                live.add(tag);
+            }
+        });
+        return live;
+    }
+
+    /**
+     * Called by the poll when a cancel showed the client has no consumer with this tag. Ends it only after its
+     * {@code handleCancel} ran, since every delivery the client sent before that has reached the worker by then. A
+     * consumer that is still LIVE has a {@code handleCancelOk} or {@code handleCancel} on its way.
+     */
+    public void unknownToClient(String consumerTag) {
+        synchronized (this) {
+            ConsumerEntry entry = consumers.get(consumerTag);
+            if (entry == null || entry.state() != ConsumerState.CANCELLED) {
+                return;
+            }
         }
-        consumers.values().removeIf(state -> state == ConsumerState.ENDED);
-        consumers.put(consumerTag, ConsumerState.LIVE);
+        ended(consumerTag);
+    }
+
+    private static boolean isLive(ConsumerEntry entry, long channelShutdowns) {
+        return entry.state() != ConsumerState.ENDED && entry.channelShutdowns() == channelShutdowns;
+    }
+
+    private boolean anyLive() {
+        long shutdowns = channelShutdowns.getAsLong();
+        return consumers.values().stream().anyMatch(entry -> isLive(entry, shutdowns));
     }
 
     private void ended(String consumerTag) {
@@ -255,8 +310,8 @@ public final class RabbitMqHeldWindow {
     // On the worker, after every delivery the client sent that consumer
     private synchronized void end(String consumerTag) {
         clearIfChannelClosed();
-        consumers.put(consumerTag, ConsumerState.ENDED);
-        if (head == null || head.outcome == Outcome.UNCERTAIN || consumers.containsValue(ConsumerState.LIVE)) {
+        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.ENDED, channelShutdowns.getAsLong()));
+        if (head == null || head.outcome == Outcome.UNCERTAIN || anyLive()) {
             return;
         }
         long shutdowns = channelShutdowns.getAsLong();
@@ -376,7 +431,7 @@ public final class RabbitMqHeldWindow {
      */
     public synchronized boolean mayRegister() {
         clearIfChannelClosed();
-        return head == null && behindHead.isEmpty() && returning.isEmpty() && !consumers.containsValue(ConsumerState.LIVE);
+        return head == null && behindHead.isEmpty() && returning.isEmpty() && !anyLive();
     }
 
     /**
