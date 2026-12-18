@@ -179,13 +179,16 @@ final class CatchupLifecycleSpec {
      * made ahead of that call.
      */
     static boolean accepts(Scenario scenario, List<List<String>> outcomes, Timing timing, Observed observed, Set<String> ids) {
-        return accepts(scenario.threads(), outcomes, timing, observed, ids, initial(), new int[scenario.threads().size()], new HashSet<>());
+        return accepts(scenario.threads(), outcomes, timing, observed, ids, initial(), new int[scenario.threads().size()], new HashSet<>(), NO_PENDING_RESUME);
     }
 
+    private static final int NO_PENDING_RESUME = -1;
+
+    /** pendingResume is the thread of a resume that started the model and has not yet claimed its id again, or NO_PENDING_RESUME */
     private static boolean accepts(List<List<LifecycleCall>> threads, List<List<String>> outcomes, Timing timing, Observed observed, Set<String> ids, State state, int[] positions,
-                                   Set<String> failed) {
+                                   Set<String> failed, int pendingResume) {
         // The real-time order depends on the positions only, so the key stays complete
-        String key = java.util.Arrays.toString(positions) + state;
+        String key = java.util.Arrays.toString(positions) + state + pendingResume;
         if (failed.contains(key)) {
             return false;
         }
@@ -197,22 +200,26 @@ final class CatchupLifecycleSpec {
                     continue;
                 }
                 LifecycleCall call = threads.get(t).get(positions[t]);
+                if (pendingResume != NO_PENDING_RESUME && t != pendingResume && isModelWide(call)) {
+                    continue;
+                }
                 Step step = apply(state, call);
                 if (step.outcome().equals(outcomes.get(t).get(positions[t]))) {
                     positions[t]++;
-                    boolean accepted = accepts(threads, outcomes, timing, observed, ids, step.next(), positions, failed);
+                    boolean accepted = accepts(threads, outcomes, timing, observed, ids, step.next(), positions, failed, t == pendingResume ? NO_PENDING_RESUME : pendingResume);
                     positions[t]--;
                     if (accepted) {
                         return true;
                     }
                 }
                 // The code starts a stopped model as a step of its own, with the claim on the id released, and then claims
-                // the id again, so a cancel can land between the two. The call is not consumed, so the resume always
-                // follows its start.
-                if (call.kind() == LifecycleCall.Kind.RESUME && call.failure() == StartFailure.NONE && !state.running()) {
+                // the id again. A resume runs alone against start, stop and shutdown, so only per-subscription calls of
+                // other threads, a cancel for one, fit between the two steps. The call is not consumed, so the resume
+                // always follows its start.
+                if (pendingResume == NO_PENDING_RESUME && call.kind() == LifecycleCall.Kind.RESUME && call.failure() == StartFailure.NONE && !state.running()) {
                     Phase phase = state.subscriptions().get(call.id());
                     if (phase == Phase.PARKED || phase == Phase.PAUSED) {
-                        if (accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed)) {
+                        if (accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed, t)) {
                             return true;
                         }
                     }
@@ -220,7 +227,7 @@ final class CatchupLifecycleSpec {
             }
         }
         for (State next : replaysFinishing(state)) {
-            if (accepts(threads, outcomes, timing, observed, ids, next, positions, failed)) {
+            if (accepts(threads, outcomes, timing, observed, ids, next, positions, failed, pendingResume)) {
                 return true;
             }
         }
@@ -229,6 +236,13 @@ final class CatchupLifecycleSpec {
         }
         failed.add(key);
         return false;
+    }
+
+    private static boolean isModelWide(LifecycleCall call) {
+        return switch (call.kind()) {
+            case START_TRUE, START_FALSE, STOP -> true;
+            default -> false;
+        };
     }
 
     /** False when the first call another thread has not applied yet returned before this thread's next call was made */

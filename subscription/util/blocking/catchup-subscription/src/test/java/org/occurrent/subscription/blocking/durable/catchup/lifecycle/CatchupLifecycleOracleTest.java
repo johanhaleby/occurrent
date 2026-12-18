@@ -73,6 +73,19 @@ class CatchupLifecycleOracleTest {
     }
 
     @Example
+    void a_resume_that_found_the_id_cancelled_is_rejected_when_a_stop_would_have_to_fall_between_its_model_start_and_its_claim_of_the_id() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(
+                List.of(call(Kind.RESUME, "b")),
+                List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.SUBSCRIBE, "c"), call(Kind.PAUSE, "c"), call(Kind.STOP, null), call(Kind.CANCEL, "b"))));
+        String ok = CatchupLifecycleSpec.OK;
+        List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.UNKNOWN), List.of(ok, ok, ok, ok, ok, ok));
+        Timing resumeOverlappingAll = timing(new long[]{1}, new long[]{100}, new long[]{2, 4, 6, 8, 10, 12}, new long[]{3, 5, 7, 9, 11, 13});
+        Observed stoppedWithCPaused = new Observed(false, Map.of("b", false, "c", false), Map.of("b", false, "c", true));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, resumeOverlappingAll, stoppedWithCPaused, Set.of("b", "c")))
+                .as("c can only be paused after the resume started the model, and the resume runs alone against the second stop").isFalse();
+    }
+
+    @Example
     void a_run_in_which_a_resume_returned_ok_and_the_model_ends_stopped_with_no_stop_after_it_is_rejected() {
         Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.RESUME, "b"))));
         List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK));
