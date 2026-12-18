@@ -127,6 +127,23 @@ class CatchupLifecycleOracleTest {
     }
 
     @Example
+    void a_resume_that_found_the_id_cancelled_is_accepted_when_the_cancel_of_its_id_and_a_subscribe_fell_between_its_read_of_the_id_and_its_model_start() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(
+                List.of(call(Kind.STOP, null)),
+                List.of(call(Kind.SUBSCRIBE, "a"), call(Kind.CANCEL, "a"), call(Kind.SUBSCRIBE, "b")),
+                List.of(call(Kind.SUBSCRIBE, "a"), call(Kind.RESUME, "a"), call(Kind.SUBSCRIBE, "b"))));
+        String duplicate = CatchupLifecycleSpec.DUPLICATE;
+        String ok = CatchupLifecycleSpec.OK;
+        List<List<String>> outcomes = List.of(List.of(ok), List.of(duplicate, ok, ok), List.of(ok, CatchupLifecycleSpec.UNKNOWN, duplicate));
+        Timing resumeOverlappingTheOtherThreadsCalls = new Timing(
+                List.of(new long[]{1}, new long[]{5, 7, 9}, new long[]{3, 5, 13}),
+                List.of(new long[]{2}, new long[]{6, 8, 10}, new long[]{4, 12, 14}));
+        Observed modelRunningWithBParked = new Observed(true, Map.of("a", false, "b", false), Map.of("a", false, "b", true));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, resumeOverlappingTheOtherThreadsCalls, modelRunningWithBParked, Set.of("a", "b")))
+                .as("the resume reads a parked, the other thread cancels a and parks b, and the resume then starts the model and finds a gone").isTrue();
+    }
+
+    @Example
     void a_resume_that_failed_after_its_model_start_is_rejected_when_its_id_was_never_parked_or_paused_while_the_model_was_stopped() {
         Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(
                 call(Kind.SUBSCRIBE, "a"), call(Kind.STOP, null), call(Kind.CANCEL, "a"), new LifecycleCall(Kind.RESUME, "a", StartFailure.AFTER_EFFECT))));

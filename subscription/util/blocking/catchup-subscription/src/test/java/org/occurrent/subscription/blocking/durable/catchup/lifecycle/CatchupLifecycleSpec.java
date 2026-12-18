@@ -186,7 +186,7 @@ final class CatchupLifecycleSpec {
 
     /**
      * pendingResume is the thread of a resume that started the model and has not yet claimed its id again, or NO_PENDING.
-     * readResume is the thread of an AFTER_EFFECT resume that has read its parked or paused id on a stopped model and has
+     * readResume is the thread of an AFTER_EFFECT or NONE resume that has read its parked or paused id on a stopped model and has
      * not yet started the model, or NO_PENDING.
      */
     private static boolean accepts(List<List<LifecycleCall>> threads, List<List<String>> outcomes, Timing timing, Observed observed, Set<String> ids, State state, int[] positions,
@@ -211,10 +211,16 @@ final class CatchupLifecycleSpec {
                     continue;
                 }
                 if (t == readResume) {
-                    // The resume read its id and gave the claim back. It can only go on with the start of the model, which throws
-                    // after its effect, so nothing changes but the model running. The id may have been cancelled meanwhile, and
-                    // no resume half follows
-                    if (outcomes.get(t).get(positions[t]).equals(INJECTED)) {
+                    // The resume read its id and gave the claim back. It can only go on with the start of the model. The id may
+                    // have been cancelled or replaced meanwhile
+                    if (call.failure() == StartFailure.NONE) {
+                        // The start succeeds, and the resume claims its id again as a step of its own, the resume half. The call
+                        // is not consumed, so the resume half always follows the start, with other threads' model-lock calls held
+                        if (accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed, t, NO_PENDING)) {
+                            return true;
+                        }
+                    } else if (outcomes.get(t).get(positions[t]).equals(INJECTED)) {
+                        // The start throws after its effect, so nothing changes but the model running, and no resume half follows
                         positions[t]++;
                         boolean accepted = accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed, pendingResume, NO_PENDING);
                         positions[t]--;
@@ -233,26 +239,16 @@ final class CatchupLifecycleSpec {
                         return true;
                     }
                 }
-                // An AFTER_EFFECT resume on a stopped model reads its id, parked or paused, and only later starts the model, as
-                // a step of its own with the claim on the id released. Between the two, other threads' subscribe, cancel and
-                // pause can take effect, so the id may be gone by the start. The read needs a parked or paused id, or the
+                // A resume on a stopped model, AFTER_EFFECT or NONE, reads its id, parked or paused, and only later starts the
+                // model, as a step of its own with the claim on the id released. The resume holds the model lock across the
+                // read, the start and, for NONE, the resume half, so start, stop and resume of other threads wait for it. Only
+                // the calls that take just the per-subscription claim (subscribe, cancel, pause) fit between the steps, so the
+                // id may be gone, or taken by another subscribe, by the start. The read needs a parked or paused id, or the
                 // resume could not start the model. The call is not consumed, so the start always follows the read.
-                if (pendingResume == NO_PENDING && readResume == NO_PENDING && call.kind() == LifecycleCall.Kind.RESUME && call.failure() == StartFailure.AFTER_EFFECT && !state.running()) {
+                if (pendingResume == NO_PENDING && readResume == NO_PENDING && call.kind() == LifecycleCall.Kind.RESUME && (call.failure() == StartFailure.AFTER_EFFECT || call.failure() == StartFailure.NONE) && !state.running()) {
                     Phase phase = state.subscriptions().get(call.id());
                     if (phase == Phase.PARKED || phase == Phase.PAUSED) {
                         if (accepts(threads, outcomes, timing, observed, ids, state, positions, failed, pendingResume, t)) {
-                            return true;
-                        }
-                    }
-                }
-                // The code starts a stopped model as a step of its own, with the claim on the id released, and then claims
-                // the id again. The resume holds the model lock across both steps, so start, stop and resume of other
-                // threads wait for it. Only the calls that take just the per-subscription claim (subscribe, cancel, pause)
-                // fit between the two steps, a cancel for one. The call is not consumed, so the resume always follows its start.
-                if (pendingResume == NO_PENDING && readResume == NO_PENDING && call.kind() == LifecycleCall.Kind.RESUME && call.failure() == StartFailure.NONE && !state.running()) {
-                    Phase phase = state.subscriptions().get(call.id());
-                    if (phase == Phase.PARKED || phase == Phase.PAUSED) {
-                        if (accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed, t, readResume)) {
                             return true;
                         }
                     }
