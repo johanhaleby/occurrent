@@ -269,10 +269,14 @@ or above X's position before X's write commits, so A's replay passes that positi
 event of its own waiting, so it stores H.
 
 X is waited when W's caller waits for W's answer and that answer has not gone out, which `waitingParent(..)` in
-`ReactiveHandover` decides. A waited X that fails goes to `partEnded(..)` and fails only W's answer. One that nothing
-waits for goes to `failingFrom(..)`. On B's handover's first failure that makes it start failing and ask the source to
-forget the marker through `forgetCaughtUp()`, in up to 4 attempts with a timeout on each, and a later failed delivery
-asks for nothing.
+`ReactiveHandover` decides. Whether or not X is waited, a failed X goes to `failingFrom(..)` before anything else. A
+waited X then goes on to `partEnded(..)` as well, which fails W's answer when it is still open. W's answer can have
+gone out before X failed, as `acceptIfLive(..)` answers W not live while a second replay holds live delivery back, and
+W's caller can have given up on it, so failing only W's answer would leave X failed with nothing to show for it. On
+B's handover's first failure `failingFrom(..)` makes it start failing and ask the source to forget the marker through
+`forgetCaughtUp()`, in up to 4 attempts with a timeout on each, and a later failed delivery asks for nothing. A
+handover that started failing this way also refuses every later catch-up, after it failed for good too, so neither
+`catchUp()` nor `goLive()` on the same feed folds the rest of the history again into a view that lacks X.
 
 Each row of the table says whether a later start can skip X, and when. A start skips X when it reads a stored
 position at or above X's position. H is one, also when the store applies A's write of it after a delete. So is a
@@ -286,9 +290,8 @@ of four. The table says nothing about whether a start that replays X applies it,
 | B's handling of X | `CatchupThenPushSubscriptionModel` | `CatchupProjectionFeed`, `DomainEventFeed` |
 |---|---|---|
 | B's process stops before B delivers X | Yes, while the stored position is H or a later head. This path deletes nothing. | The same. |
-| X fails while W's answer waits for it | Yes, while the stored position is H or a later head. This path deletes nothing and fails only W's answer. | The same, with `acceptAndWait` failing for W. |
-| X fails with nothing waiting for it, after B's handover already started failing | Yes, while the stored position is H or a later head. This path deletes nothing. | The same. |
-| X fails with nothing waiting for it, as B's handover's first failure | Yes, when the store still holds H, or a marker write at or above X's position followed the delete. The store still holds H when every attempt failed before the delete applied, or when the store acknowledged the delete and then lost it, as a Redis failover can. An attempt that errors or times out can have applied anyway, and a start that then finds no marker replays from the beginning. | Yes, under the same conditions. The feeds keep no set like `markersNotYetDeleted`, so a new feed in B's process skips X under them too. |
+| X fails after B's handover already started failing | Yes, while the stored position is H or a later head. This path deletes nothing. | The same. |
+| X fails as B's handover's first failure, whether W's answer waits for it or not | Yes, when the store still holds H, or a marker write at or above X's position followed the delete. The store still holds H when every attempt failed before the delete applied, or when the store acknowledged the delete and then lost it, as a Redis failover can. An attempt that errors or times out can have applied anyway, and a start that then finds no marker replays from the beginning. | Yes, under the same conditions. The feeds keep no set like `markersNotYetDeleted`, so a new feed in B's process skips X under them too. |
 
 0.34.0 can skip X in these rows too, since its marker made a start skip the replay altogether.
 
@@ -306,8 +309,7 @@ without a broker copy, and the contract above applies to it.
 
 `ReactiveHandover` also keeps asking the source to delete the marker through `Source.forgetCaughtUp()` when it starts
 failing, as in 0.34.0, as a backstop behind that rule. It starts failing on its first failed catch-up or its first
-failed delivery of an event nothing waits for. A failed delivery of an event that something waits for asks for no
-delete, see the table above. It makes the request up to four times and logs when every attempt failed. Two paths of a
+failed delivery of an event its own code fed it, whether or not something waits for that event, see the table above. It makes the request up to four times and logs when every attempt failed. Two paths of a
 catch-up also ask for the delete once the handover has started failing. A catch-up whose marker write completes after
 another failure started it failing asks for the delete of the marker it just wrote. A catch-up that fails on a handover
 that is already failing asks for it again when its marker write may have been sent, since a write that errored can still

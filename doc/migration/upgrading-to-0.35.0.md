@@ -3523,13 +3523,14 @@ checkpoint, the model sends MongoDB the same token again.
 
 `canResumeFrom` probes the time inside a token that MongoDB answers 280 for, where it used to throw the 280.
 
-A 280 that comes after empty batches can still lose an event, as it did on `main` before this change. Say one
-transaction writes a matching event and then the event of the resume token, and the subscription's filter excludes the
-token's event. MongoDB can pass over the matching event while it looks for the token, return empty batches with a later
-resume token, and answer 280 only when another matching event arrives. The model has moved the subscription's position
-to that later token by then, so the 280 comes after a later position and goes to the `RetryStrategy`, or on the reactor
-to its backoff. The retry resumes from the later token, past the matching event, and the event is never delivered.
-[#1672](https://github.com/johanhaleby/occurrent/issues/1672) tracks it.
+A 280 that comes after empty batches skips only events that come before the resume token. Say one transaction writes a
+matching event and then the event of the resume token, and the subscription's filter excludes the token's event.
+MongoDB passes over the matching event while it looks for the token, returns empty batches with a later resume token,
+and answers 280 when another matching event arrives.
+
+A resume from a token never promised the events before it, and MongoDB drops them the same way when it does find the
+token, so the skipped event is not one the subscription was owed. Reopening at the token's time can deliver those earlier events,
+but they are not owed.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
 
@@ -6329,3 +6330,25 @@ and forward `getCloudEventType(Class)` in each class of yours that wraps a `DcbA
 Java and moves explicit type arguments to the `from` call. It doesn't change a record pattern or Kotlin code, and a
 call that already compiles against the 0.35.0 constructor is left as it is. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).
+
+### A RabbitMQ source retries failed deliveries locally
+
+With `DeliveryFailurePolicy.REDELIVER`, both RabbitMQ sources keep a failed delivery without acknowledging it and offer it to their worker on the next poll. Later deliveries can run while the retry waits, subject to the queue's prefetch limit. A retry already running uses the same worker as other deliveries.
+
+By default the poll runs once per second. A retry is eligible on the next poll, about one second after a failure when the poll and worker are free. The [retry code](../../broker/rabbitmq/blocking/src/main/java/org/occurrent/broker/rabbitmq/blocking/internal/RabbitMqLocalRetries.java) submits the original delivery tag without sending a negative acknowledgement, so a local attempt does not count toward RabbitMQ's delivery limit.
+
+The source retries a delivery until `localRetryWindow(Duration)` on the builder has passed since the delivery arrived, 15 minutes by default. Time the delivery spends waiting for the worker counts. After that the source returns the delivery once with a negative acknowledgement and requeue, which counts once toward the delivery limit, and RabbitMQ delivers it again with a new delivery tag and a new window. The source keeps consuming throughout.
+
+Keep the window below the acknowledgement timeout your broker is configured with, `consumer_timeout`, which is 30 minutes by default. Leave room for the longest handler call and one poll interval. RabbitMQ 4.1 and 4.2 close the channel of a delivery left unacknowledged past that timeout, and the source then stops for good. With the Spring Boot starter, set `occurrent.broker.rabbitmq.source.local-retry-window`.
+
+When the application pauses the subscription or the channel or connection closes while a delivery waits for or sits behind a local retry, each waiting delivery may be charged one attempt that 0.34.0 would not have spent. A pause returns failed deliveries with a negative acknowledgement and requeue enabled. Closing the channel can return deliveries that still await acknowledgement.
+
+With the client's automatic connection recovery, which is on by default, the source starts no attempt of a delivery once the channel that delivered it has closed, and RabbitMQ delivers it again on the recovered channel. A custom `RabbitMqInboundMapper` gets its own copy of the properties, their headers and the body on every attempt, so a change it makes to them doesn't reach the next attempt or a parked delivery.
+
+Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination. `DEFERRED` and `UNAVAILABLE` still use the poll to return deliveries to the queue.
+
+### `PositionOrderedEventStores` moves to an internal package
+
+`PositionOrderedEventStores` moves to `org.occurrent.springboot.reactor.internal`. Applications using the reactor Spring Boot starter need no changes.
+
+If your code imports it, `org.occurrent.UpgradeToOccurrent_0_35` rewrites the import. The internal package is outside the supported API.

@@ -214,6 +214,7 @@ final class InterleavingRunner {
         ExclusiveAction.Generation made = call.kind() == LifecycleCall.Kind.SUBSCRIBE ? run.monitor.newGeneration(call.id()) : null;
         run.monitor.begin(call);
         String outcome = "ok";
+        boolean liveWasRunningWhenStartFailed = false;
         run.live.failStartOnThisThread.set(call.failure());
         try {
             invoke(run, call, made);
@@ -226,8 +227,9 @@ final class InterleavingRunner {
             }
         } finally {
             run.live.failStartOnThisThread.set(StartFailure.NONE);
+            liveWasRunningWhenStartFailed = run.live.takeWasRunningWhenStartFailed();
         }
-        run.monitor.end(call, made, outcome.equals("ok"));
+        run.monitor.end(call, made, outcome.equals("ok"), liveWasRunningWhenStartFailed);
         return outcome;
     }
 

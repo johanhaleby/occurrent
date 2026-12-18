@@ -228,9 +228,10 @@ public final class CatchupProjectionFeed<E> {
      * {@link #goLive()}, the feed is failing or has failed, or the live buffer is full. It also errors when an event
      * fed from its fold fails or is refused, with the first such failure. That covers a chain of events each fed from
      * the fold of the one before, which this feed refuses once it is longer than
-     * {@link CatchupThenLiveOptions#maxBufferedEvents()}. The event is then not recorded as folded, so a redelivery
-     * folds it again. Another copy of the event fed while it waits gets the same answer. The listener must not
-     * acknowledge it, and has the broker deliver it again, as {@link RoutingOutcome.Disposition#HOLD} describes.
+     * {@link CatchupThenLiveOptions#maxBufferedEvents()}. The event is then not recorded as folded. Another copy of
+     * the event fed while it waits gets the same answer. The listener must not acknowledge it, as
+     * {@link RoutingOutcome.Disposition#HOLD} describes. An event fed from its fold that fails to fold makes this feed
+     * start failing too, as below, so a redelivery is refused rather than folded again.
      * <p>
      * Called from inside this feed's own code, its fold or a callback such as {@code replayStarted()}, it completes
      * once the event is queued instead, before the event is folded, so that completion is no point to acknowledge at.
@@ -241,7 +242,12 @@ public final class CatchupProjectionFeed<E> {
      * a refusal. What a failure or a refusal of such an event does depends on where it was fed from.
      * <ul>
      *     <li>From the fold of an event a listener waits for, or from {@code alreadyDeliveredByReplay(..)} called for
-     *     such an event, it errors that listener's {@link Mono}, as above.</li>
+     *     such an event, it errors that listener's {@link Mono}, as above, when that listener is still waiting. A
+     *     refusal does nothing more. A failed fold also makes this feed start failing, whether or not anyone was
+     *     still told. That listener can already have been answered, as {@link #acceptIfLive(Object)} answers
+     *     {@code false} while a replay holds the event back, or have stopped waiting, and its broker then holds no
+     *     copy of the event that failed. Only a source that keeps that exact event, the history a replacement
+     *     replays or a delivery path of its own, brings it back.</li>
      *     <li>From the fold of a replayed event, or from {@code replayStarted()} or {@code replayCompleted()} of a
      *     catch-up that replays, or from {@code alreadyDeliveredByReplay(..)} called for an event fed from there, the
      *     event is folded after the history and before the catch-up writes its marker. A
@@ -316,8 +322,9 @@ public final class CatchupProjectionFeed<E> {
      * of the queue, so this never waits for a replay. For the same reason it covers an event whose fold has run when a
      * replay holds back an event fed from that fold. Its id is still recorded as folded once the events fed from its
      * fold are folded, so a redelivery after that completes with {@link RoutingOutcome#DELIVERED} without folding it
-     * again. When its own fold failed, the {@link Mono} errors with that failure instead.
-     * {@link RoutingOutcome#DELIVERED} also covers an event the replay or an earlier delivery already folded, which is
+     * again. When its own fold failed, the {@link Mono} errors with that failure instead. When an event fed from its
+     * fold fails to fold, this feed starts failing whether that answer went out or not, so a redelivery is refused, as
+     * {@link #acceptAndWait(Object)} describes. {@link RoutingOutcome#DELIVERED} also covers an event the replay or an earlier delivery already folded, which is
      * not folded again while its id is among the latest {@link CatchupThenLiveOptions#dedupCacheSize()} ids this feed
      * remembers. An event older than that is folded a second time, and the {@link Mono} completes with
      * {@link RoutingOutcome#DELIVERED} once that fold has completed. An earlier delivery of the same event that is
@@ -393,6 +400,12 @@ public final class CatchupProjectionFeed<E> {
      * A view that calls this for an event a replay delivers asks for another catch-up each time a replay delivers that
      * event again. ADR 179's "What a reactor catch-up start replays" says what such a catch-up replays. A feed built
      * without a {@link CheckpointStorage} for the marker replays the whole history each time, and so without end.
+     * <p>
+     * Once an event fed from code this feed runs failed to fold, during a replay or live, this call errors, also after
+     * the feed failed for good, since the view lacks that event and a replay into it would either skip the event after
+     * a marker that could not be deleted or fold the history again on top of what the view holds. Build a new feed
+     * into an empty view under a new id, or with no {@link CheckpointStorage} for the marker. A catch-up that failed
+     * with no such event failing leaves the feed open to another call once it has failed for good.
      *
      * @return A {@link Mono} that completes when the catch-up replay has finished, the events fed from it have been
      *         folded and the feed has gone live, or, for a call the view makes while this feed is calling it, once the
@@ -489,6 +502,8 @@ public final class CatchupProjectionFeed<E> {
      * Delivery is still at-least-once here, so the view has to tolerate the same event arriving twice. A redelivery
      * of an event this feed already delivered to the view is skipped only while its id is among the latest
      * {@link CatchupThenLiveOptions#dedupCacheSize()} ids this feed remembers.
+     * <p>
+     * Once an event fed from code this feed runs failed to fold, this call errors the way {@link #catchUp()} does.
      *
      * @return A {@link Mono} that completes once the feed is live.
      */

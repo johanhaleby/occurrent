@@ -54,13 +54,18 @@ add_module() {
 }
 
 # A path is skipped only when it is known that no test reads it. The files listed here are that
-# knowledge, and each entry is checked against the test and main sources of every module on every run,
-# so a test that starts reading one of them selects every shard. Markdown anywhere else maps to its
-# module, or selects every shard when it sits outside one (AGENTS.md and doc/ are read by tests).
+# knowledge, and each file entry is checked against the test and main sources of every module on every
+# run, so a test that starts reading one of them selects every shard. An entry that ends in a slash is a
+# directory. Sources name paths under it without opening them, in messages and in URLs, so a search by
+# name would always hit, and check-shard-inputs.sh fails the build for a test that names a path under it
+# which no shard lists. A file under a directory entry that a shard lists as an input selects that shard.
+# Markdown anywhere else maps to its module, or selects every shard when it sits outside one and no
+# shard lists it.
 unread_file="${UNREAD_FILE:-.github/unread-by-tests.txt}"
 unread=()
 while IFS= read -r entry; do
   [[ -z "$entry" || "$entry" == '#'* ]] && continue
+  if [[ "$entry" == */ ]]; then unread+=("$entry"); continue; fi
   rc=0
   git grep -qF -e "$entry" -- ':(glob)**/src/test/**' ':(glob)**/src/main/**' || rc=$?
   [[ $rc -eq 0 ]] && all_shards "a source mentions $entry, listed in $unread_file as read by no test."
@@ -91,7 +96,14 @@ inputs_of() {
 input_names=""
 while IFS= read -r -d '' file; do
   skip=""
-  for entry in ${unread[@]+"${unread[@]}"}; do [[ "$file" == "$entry" ]] && skip=1; done
+  under_unread_dir=""
+  for entry in ${unread[@]+"${unread[@]}"}; do
+    if [[ "$entry" == */ ]]; then
+      [[ "$file" == "$entry"* ]] && under_unread_dir=1
+    else
+      [[ "$file" == "$entry" ]] && skip=1
+    fi
+  done
   declared="$(inputs_of "$file")"
   [[ -n "$skip" && -n "$declared" ]] && all_shards "$file is listed in $unread_file as read by no test and as an input of a shard in $shards_file."
   [[ -n "$skip" ]] && continue
@@ -100,14 +112,32 @@ while IFS= read -r -d '' file; do
   [[ "$(basename "$file")" == "pom.xml" ]] && all_shards "$file is a pom.xml."
   dir="$(dirname "$file")"
   while [[ "$dir" != "." && ! -f "$dir/pom.xml" ]]; do dir="$(dirname "$dir")"; done
-  [[ "$dir" == "." ]] && all_shards "$file is outside every module."
+  if [[ "$dir" == "." ]]; then
+    # Outside every module, so only a shard that lists the file as an input needs it, or none when it is under a directory no test reads.
+    [[ -n "$declared" || -n "$under_unread_dir" ]] && continue
+    all_shards "$file is outside every module."
+  fi
   grep -q '<packaging>pom</packaging>' "$dir/pom.xml" && all_shards "$file sits in the aggregator $dir, not in a module with code."
   add_module "$dir"
 done <"$changed_files"
 
+# Turns a list of shard names, one per line, into the selection.
+select_named() {
+  local names_json selected
+  names_json="$(printf '%s' "$1" | jq -R . | jq -sc 'map(select(. != ""))')"
+  selected="$(jq -c --argjson names "$names_json" '[.[] | select(.name as $n | $names | index($n))]' "$shards_file")"
+  summary "Selected shards: $(jq -r 'map(.name) | join(", ")' <<<"$selected")"
+  emit "$selected"
+}
+
 if [[ ${#changed_modules[@]} -eq 0 ]]; then
-  summary "Only files that no test reads changed since $base, so no test shard runs."
-  emit '[]'
+  if [[ -z "${input_names//$'\n'/}" ]]; then
+    summary "Only files that no test reads changed since $base, so no test shard runs."
+    emit '[]'
+  else
+    summary "No module changed since $base, only files that a shard lists as an input."
+    select_named "$input_names"
+  fi
   exit 0
 fi
 
@@ -177,7 +207,4 @@ for dir in ${outside_reactor[@]+"${outside_reactor[@]}"}; do
 done
 
 shard_names+="$input_names"
-names_json="$(printf '%s' "$shard_names" | jq -R . | jq -sc 'map(select(. != ""))')"
-selected="$(jq -c --argjson names "$names_json" '[.[] | select(.name as $n | $names | index($n))]' "$shards_file")"
-summary "Selected shards: $(jq -r 'map(.name) | join(", ")' <<<"$selected")"
-emit "$selected"
+select_named "$shard_names"

@@ -16,7 +16,6 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.AMQP.BasicProperties;
@@ -26,6 +25,7 @@ import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 

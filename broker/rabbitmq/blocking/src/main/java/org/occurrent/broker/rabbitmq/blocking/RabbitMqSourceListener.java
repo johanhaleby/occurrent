@@ -52,7 +52,8 @@ public interface RabbitMqSourceListener {
 
     /**
      * A delivery went to the source's {@link DeliveryFailurePolicy}. Called before the policy is applied, so
-     * {@link #parked(String)} or {@link #redelivered(String)} follows when that works. Neither follows for a delivery
+     * With {@code REDELIVER}, a local retry can report another failure for the same delivery.
+     * {@link #parked(String)} or {@link #redelivered(String)} reports a delivery sent to the broker. Neither follows for a delivery
      * that fails after {@code close()} stopped waiting for the source's deliveries, which the broker puts back on the
      * queue once the channel closes.
      *

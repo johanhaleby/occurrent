@@ -123,6 +123,13 @@ public class RabbitMqBrokerProperties {
         private Duration closeTimeout = Duration.ofSeconds(30);
 
         /**
+         * {@code RabbitMqCloudEventSource.Builder#localRetryWindow(Duration)} and
+         * {@code RabbitMqDomainEventSource.Builder#localRetryWindow(Duration)}. Fifteen minutes by default, matching
+         * those builders' own default. Keep it below the {@code consumer_timeout} your broker is configured with.
+         */
+        private Duration localRetryWindow = Duration.ofMinutes(15);
+
+        /**
          * {@code RabbitMqCloudEventSource.Builder#declareTopology(boolean)} and
          * {@code RabbitMqDomainEventSource.Builder#declareTopology(boolean)}. {@code true} by default, matching
          * those builders' own default. Set to {@code false} for a deployment whose platform team owns the queue
@@ -162,6 +169,14 @@ public class RabbitMqBrokerProperties {
 
         public void setCloseTimeout(Duration closeTimeout) {
             this.closeTimeout = closeTimeout;
+        }
+
+        public Duration getLocalRetryWindow() {
+            return localRetryWindow;
+        }
+
+        public void setLocalRetryWindow(Duration localRetryWindow) {
+            this.localRetryWindow = localRetryWindow;
         }
 
         public boolean isDeclareTopology() {

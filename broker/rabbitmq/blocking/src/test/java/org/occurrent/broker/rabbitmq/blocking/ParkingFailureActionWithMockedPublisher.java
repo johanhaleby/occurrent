@@ -17,9 +17,9 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConfirmPublisher;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import com.rabbitmq.client.Channel;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.slf4j.LoggerFactory;
 
 import static org.mockito.Mockito.mock;

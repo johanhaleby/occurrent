@@ -36,6 +36,7 @@ import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.RoutingOutcome;
 
 import java.io.IOException;
 import java.net.URI;
@@ -49,10 +50,14 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
 
@@ -562,11 +567,19 @@ class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
     @Test
     void a_release_whose_metrics_collector_throws_after_the_nack_stops_the_source_and_sends_no_second_nack() throws Exception {
         String queue = declareAndBindQueue(TestOrderPlaced.class.getName());
-        DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
-        feed.register("proj", event -> {
-            throw new IllegalStateException("fails every time");
-        }, Filter.type(TestOrderPlaced.class.getName()));
-        feed.goLive("proj");
+        var failed = new CountDownLatch(1);
+        var ready = new AtomicBoolean(true);
+        @SuppressWarnings("unchecked")
+        DomainEventFeed<TestOrderPlaced> feed = mock(DomainEventFeed.class);
+        when(feed.hasProjection()).thenReturn(true);
+        when(feed.isReadyForLiveDelivery()).thenAnswer(call -> ready.get());
+        when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(call -> {
+            failed.countDown();
+            if (ready.get()) {
+                throw new IllegalStateException("handler failed");
+            }
+            return RoutingOutcome.DEFERRED;
+        });
         NackRecorder metricsCollector = new NackRecorder();
         ConnectionFactory connectionFactory = new ConnectionFactory();
         connectionFactory.setUri(amqpUrl());
@@ -579,6 +592,8 @@ class RabbitMqDomainEventSourceTest extends RabbitMqTestSupport {
                      .build()) {
             publish(TestOrderPlaced.class.getName(), "id-1", "order-1");
 
+            assertThat(failed.await(5, TimeUnit.SECONDS)).isTrue();
+            ready.set(false);
             await().atMost(Duration.ofSeconds(5)).until(() -> !metricsCollector.nackedDeliveryTags.isEmpty());
             long firstNacked = metricsCollector.nackedDeliveryTags.get(0);
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isEqualTo(1));

@@ -25,7 +25,9 @@ import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -73,6 +75,9 @@ public final class RabbitMqConsumerRecovery {
     private final LongSupplier nanoTime;
     private final Object lock = new Object();
     private boolean detached;
+    private @Nullable Registration registration;
+    private boolean consuming;
+    private final Set<String> cancelledWhileConsuming = new LinkedHashSet<>();
     private @Nullable Runnable removal;
     // Raised when a recovery starts and again when it ends, so it is odd while one runs, and a change across a call to
     // the channel means a recovery overlapped that call. Under lock.
@@ -134,7 +139,7 @@ public final class RabbitMqConsumerRecovery {
             if (detached || removal != null) {
                 return;
             }
-            Registration created = new Registration();
+            Registration created = new Registration(recovering, channel);
             recovering.addRecoveryListener(created);
             try {
                 recovering.addConsumerRecoveryListener(created);
@@ -143,6 +148,7 @@ public final class RabbitMqConsumerRecovery {
                 new RabbitMqTeardown(e).run(() -> recovering.removeRecoveryListener(created));
                 throw e;
             }
+            registration = created;
             // Both removals run, also when the first throws.
             removal = () -> new RabbitMqTeardown(null)
                     .run(() -> recovering.removeRecoveryListener(created))
@@ -158,6 +164,7 @@ public final class RabbitMqConsumerRecovery {
         Runnable toRun;
         synchronized (lock) {
             detached = true;
+            registration = null;
             toRun = removal;
             removal = null;
         }
@@ -179,23 +186,52 @@ public final class RabbitMqConsumerRecovery {
         requireNonNull(basicConsume, "basicConsume cannot be null");
         long before;
         synchronized (lock) {
-            if (isRecovering()) {
+            if (isRecovering() || consuming || consumerTag.get() != null || !retired.isEmpty()) {
                 return;
             }
             before = recoveryCount;
+            consuming = true;
         }
-        String tag = basicConsume.consume();
-        synchronized (lock) {
-            if (recoveryCount == before) {
-                consumerTag.set(tag);
-                return;
+
+        String tag;
+        try {
+            tag = basicConsume.consume();
+        } catch (Throwable failure) {
+            synchronized (lock) {
+                consuming = false;
+                cancelledWhileConsuming.clear();
             }
-            // A recovery that started mid-call can replay this tag on the same channel, which makes the broker close
-            // the connection (issue 1354). Cancelling the tag cancels the consumer that ends up holding it
-            retired.add(tag);
+            throw failure;
         }
-        log.debug("A connection recovery under queue \"{}\" started while consumer \"{}\" was being registered. This "
-                + "source cancels that consumer and registers a new one on its next polls.", queue, tag);
+
+        synchronized (lock) {
+            boolean cancelled = cancelledWhileConsuming.contains(tag);
+            consuming = false;
+            cancelledWhileConsuming.clear();
+            if (recoveryCount == before && !cancelled) {
+                consumerTag.set(tag);
+            } else {
+                retired.add(tag);
+                if (recoveryCount != before && registration != null) {
+                    retired.addAll(registration.recordedOnChannel());
+                }
+            }
+        }
+    }
+
+    /**
+     * Records a broker cancellation, including one received before the registration call returns.
+     */
+    public void brokerCancelled(String tag) {
+        requireNonNull(tag, "tag cannot be null");
+        synchronized (lock) {
+            if (replaceHeldTag(tag, null)) {
+                retired.add(tag);
+            }
+            if (consuming) {
+                cancelledWhileConsuming.add(tag);
+            }
+        }
     }
 
     /**
@@ -241,6 +277,10 @@ public final class RabbitMqConsumerRecovery {
         }
         for (String tag : toCancel) {
             synchronized (lock) {
+                if (registration != null && registration.recordedOnAnotherChannel(tag)) {
+                    retired.remove(tag);
+                    continue;
+                }
                 cancelsSent++;
             }
             Throwable failure = null;
@@ -372,6 +412,32 @@ public final class RabbitMqConsumerRecovery {
     }
 
     private final class Registration implements RecoveryListener, ConsumerRecoveryListener {
+        private final AutorecoveringConnection connection;
+        private final Channel channel;
+
+        private Registration(AutorecoveringConnection connection, Channel channel) {
+            this.connection = connection;
+            this.channel = channel;
+        }
+
+        private Set<String> recordedOnChannel() {
+            var recorded = connection.getRecordedConsumers();
+            Set<String> tags = new LinkedHashSet<>();
+            synchronized (recorded) {
+                recorded.forEach((tag, consumer) -> {
+                    if (consumer.getChannel() == channel) {
+                        tags.add(tag);
+                    }
+                });
+            }
+            return tags;
+        }
+
+        private boolean recordedOnAnotherChannel(String tag) {
+            RecordedConsumer recorded = connection.getRecordedConsumers().get(tag);
+            return recorded != null && recorded.getChannel() != channel;
+        }
+
         // The tag the source held when the recovery started, and whether the client re-registered it since. Under lock.
         private @Nullable String tagAtStart;
         private boolean reRegistered;
@@ -390,8 +456,10 @@ public final class RabbitMqConsumerRecovery {
 
         @Override
         public void consumerRecovered(String oldConsumerTag, String newConsumerTag) {
-            // The listener is connection wide, so this is also called for every other consumer on the connection.
             synchronized (lock) {
+                if (recordedOnAnotherChannel(newConsumerTag)) {
+                    return;
+                }
                 if (replaceHeldTag(oldConsumerTag, newConsumerTag)) {
                     reRegistered = true;
                 } else if (retired.remove(oldConsumerTag)) {
@@ -415,6 +483,12 @@ public final class RabbitMqConsumerRecovery {
                     // The client keeps its record of the consumer, and the callbacks with it, until a cancel removes it
                     retired.add(tag);
                     cleared = tag;
+                }
+                String held = consumerTag.get();
+                for (String recorded : recordedOnChannel()) {
+                    if (!recorded.equals(held)) {
+                        retired.add(recorded);
+                    }
                 }
             }
             if (cleared != null) {

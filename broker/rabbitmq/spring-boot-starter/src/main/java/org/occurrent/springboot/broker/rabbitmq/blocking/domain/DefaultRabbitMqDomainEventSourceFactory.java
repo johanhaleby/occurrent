@@ -62,6 +62,7 @@ class DefaultRabbitMqDomainEventSourceFactory implements RabbitMqDomainEventSour
                 .pollInterval(sourceProperties.getPollInterval())
                 .prefetchCount(sourceProperties.getPrefetchCount())
                 .closeTimeout(sourceProperties.getCloseTimeout())
+                .localRetryWindow(sourceProperties.getLocalRetryWindow())
                 .retryStrategy(buildRetryStrategy(queue, sourceProperties.getRetry()));
         DestinationResolver<RabbitMqDestination> resolver = resolverProvider.getIfAvailable();
         if (resolver != null) {

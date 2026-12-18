@@ -27,3 +27,6 @@ recipeList:
   - org.occurrent.MoveAttemptNotMade_0_35
   - org.occurrent.MoveSpringBootCommonTypesToInternal_0_35
   - org.occurrent.MoveRabbitMqInternalTypes_0_35
+  - org.openrewrite.java.ChangeType:
+      oldFullyQualifiedTypeName: org.occurrent.springboot.reactor.PositionOrderedEventStores
+      newFullyQualifiedTypeName: org.occurrent.springboot.reactor.internal.PositionOrderedEventStores

@@ -34,10 +34,12 @@ import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.slf4j.LoggerFactory;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.MonoSink;
 import reactor.core.publisher.Signal;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
@@ -70,6 +72,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(30)
@@ -2855,16 +2858,13 @@ class ReactiveHandoverTest {
         assertThat(loggedWhenAnswered.get()).containsExactly("L1", "N1");
     }
 
-    // L1 is not recorded as delivered while N1 failed, so its redelivery folds it again, and the fixed N1 with it.
+    // The source holds no copy of N1 to deliver again, so folding L1 again would leave the view without N1 for good.
     @Test
-    void a_fed_payload_whose_fold_fails_fails_the_answer_of_the_payload_that_fed_it_and_that_payload_is_folded_again_when_redelivered() {
+    void a_fed_payload_whose_fold_fails_fails_the_answer_of_the_payload_that_fed_it_and_that_payload_is_refused_when_redelivered() {
         List<String> log = new CopyOnWriteArrayList<>();
-        AtomicBoolean n1Fails = new AtomicBoolean(true);
         ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
             case "L1" -> self.accept("N1").then(Mono.fromRunnable(() -> log.add("L1")));
-            case "N1" -> Mono.delay(Duration.ofMillis(20)).then(Mono.defer(() -> n1Fails.get()
-                    ? Mono.<Void>error(new IllegalStateException("fold failed for N1"))
-                    : Mono.fromRunnable(() -> log.add("N1"))));
+            case "N1" -> Mono.delay(Duration.ofMillis(20)).then(Mono.<Void>error(new IllegalStateException("fold failed for N1")));
             default -> Mono.fromRunnable(() -> log.add(payload));
         });
         StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
@@ -2872,16 +2872,10 @@ class ReactiveHandoverTest {
         StepVerifier.create(handover.accept("L1"))
                 .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("fold failed for N1"))
                 .verify(Duration.ofSeconds(5));
-        assertThat(handover.refusesPermanently()).isFalse();
+        awaitRefusesPermanently(handover);
+
+        assertThatAQueuedFailureRefuses(handover.accept("L1"), "fold failed for N1");
         assertThat(log).containsExactly("L1");
-
-        n1Fails.set(false);
-        StepVerifier.create(handover.accept("L1")).expectComplete().verify(Duration.ofSeconds(5));
-        assertThat(log).containsExactly("L1", "L1", "N1");
-
-        StepVerifier.create(handover.accept("L1")).expectComplete().verify(Duration.ofSeconds(5));
-        assertThat(log).containsExactly("L1", "L1", "N1");
-        assertThat(handover.refusesPermanently()).isFalse();
     }
 
     // The fold swallows the refusal of N2, which the cap leaves no room for while L1 and N1 are still counted, so it
@@ -2953,7 +2947,8 @@ class ReactiveHandoverTest {
                 .hasRootCauseInstanceOf(IllegalStateException.class)
                 .hasRootCauseMessage("fold failed for N1");
         assertThat(log).containsExactly("L1");
-        assertThat(handover.refusesPermanently()).isFalse();
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L1"), "fold failed for N1");
     }
 
     // Each payload in the chain holds back the answer of the one before it, so a chain the cap does not stop would
@@ -2973,7 +2968,8 @@ class ReactiveHandoverTest {
                         .hasMessage(HandoverMessages.fedChainTooLong("test payload", 3)))
                 .verify(Duration.ofSeconds(5));
 
-        assertThat(handover.refusesPermanently()).isFalse();
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L2"), HandoverMessages.fedChainTooLong("test payload", 3));
     }
 
     @Test
@@ -3281,6 +3277,119 @@ class ReactiveHandoverTest {
         assertThat(failing.forgetCaughtUpCallCount()).isEqualTo(1);
         assertThat(live.forgetCaughtUpCallCount()).isEqualTo(1);
         assertThatALaterPayloadIsRefusedFor(handover, "bad3");
+    }
+
+    // The failed replay starts the failure, so bad1 failing afterwards does not decide its cause, and the view still
+    // lacks bad1 once the handover has failed for good.
+    @Test
+    void a_payload_a_live_fold_fed_back_that_fails_after_a_replay_waiting_for_that_fold_failed_refuses_a_catch_up_once_the_handover_failed_for_good() throws Exception {
+        CountDownLatch foldingL1 = new CountDownLatch(1);
+        CountDownLatch releaseL1 = new CountDownLatch(1);
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(new CopyOnWriteArrayList<>(), Map.of("L1", self ->
+                self.accept("bad1").then(Mono.fromRunnable(() -> {
+                    foldingL1.countDown();
+                    awaitQuietly(releaseL1);
+                }))));
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+        CompletableFuture<Void> l1 = handover.accept("L1").subscribeOn(Schedulers.boundedElastic()).toFuture();
+        assertThat(foldingL1.await(5, TimeUnit.SECONDS)).isTrue();
+        CountDownLatch replayWaiting = new CountDownLatch(1);
+        FakeSource failing = source(List.of("bad3"), false);
+        failing.onCaughtUpChecked = replayWaiting::countDown;
+        CompletableFuture<Boolean> replay = handover.catchUp(failing).toFuture();
+        assertThat(replayWaiting.await(5, TimeUnit.SECONDS)).isTrue();
+        releaseL1.countDown();
+        assertThat(catchThrowable(() -> replay.get(5, TimeUnit.SECONDS))).hasRootCauseMessage("fold failed for bad3");
+        assertThat(catchThrowable(() -> l1.get(5, TimeUnit.SECONDS))).as("L1").hasRootCauseMessage("fold failed for bad1");
+        FakeSource later = source(List.of("R1"), false);
+
+        Throwable refused = catchThrowable(() -> handover.catchUp(later).block(Duration.ofSeconds(5)));
+
+        assertAll(
+                () -> assertThat(refused).isInstanceOf(ReactiveHandover.PreDispatchRefusalException.class).hasRootCauseMessage("fold failed for bad3"),
+                () -> assertThat(later.replayCallCount).as("replays").isZero());
+    }
+
+    // The forget can take four attempts of five seconds each. A payload taken in meanwhile would be folded into a view
+    // that lacks bad1, and its caller would acknowledge it.
+    @Test
+    void a_payload_from_outside_offered_while_a_failed_fed_payload_still_forgets_the_marker_is_refused_and_never_folded() {
+        List<String> log = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(log, Map.of("L1", self -> self.accept("bad1")));
+        Sinks.Empty<Void> forget = Sinks.empty();
+        FakeSource source = source(List.of(), true);
+        source.forgetWaitsFor = forget.asMono();
+        StepVerifier.create(handover.catchUp(source)).expectNext(true).verifyComplete();
+        try {
+            StepVerifier.create(handover.accept("L1"))
+                    .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
+                    .verify(Duration.ofSeconds(5));
+            await().atMost(Duration.ofSeconds(5)).until(() -> source.forgetCaughtUpCallCount() == 1);
+
+            CompletableFuture<Boolean> reported = handover.acceptReportingDelivery("X1").toFuture();
+            CompletableFuture<Void> accepted = handover.accept("X2").toFuture();
+            CompletableFuture<Boolean> ifLive = handover.acceptIfLive("X3").toFuture();
+
+            assertAll(
+                    () -> assertThat(handover.refusesPermanently()).as("refuses permanently").isTrue(),
+                    () -> assertThatRefusedFor(reported, "acceptReportingDelivery", "fold failed for bad1"),
+                    () -> assertThatRefusedFor(accepted, "accept", "fold failed for bad1"),
+                    () -> assertThatRefusedFor(ifLive, "acceptIfLive", "fold failed for bad1"));
+        } finally {
+            forget.tryEmitEmpty();
+        }
+
+        assertThat(log).containsExactly("L1");
+    }
+
+    // The refusal check that runs before the dedup key passed while the key of X was read. The forget is released
+    // before X is checked, since a payload taken in queues behind it and would never be answered while it is held.
+    @Test
+    void a_payload_from_outside_whose_dedup_key_is_read_while_a_fed_payload_fails_is_refused_and_never_folded() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        CountDownLatch readingKeyOfX = new CountDownLatch(1);
+        CountDownLatch releaseKeyOfX = new CountDownLatch(1);
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(log, Map.of("L1", self -> self.accept("bad1")), payload -> {
+            if (payload.equals("X")) {
+                readingKeyOfX.countDown();
+                awaitLatchQuietly(releaseKeyOfX);
+            }
+            return payload;
+        });
+        Sinks.Empty<Void> forget = Sinks.empty();
+        FakeSource source = source(List.of(), true);
+        source.forgetWaitsFor = forget.asMono();
+        StepVerifier.create(handover.catchUp(source)).expectNext(true).verifyComplete();
+        try {
+            CompletableFuture<Boolean> x = handover.acceptReportingDelivery("X").subscribeOn(Schedulers.boundedElastic()).toFuture();
+            assertThat(readingKeyOfX.await(5, TimeUnit.SECONDS)).as("reading the key of X").isTrue();
+            StepVerifier.create(handover.accept("L1"))
+                    .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
+                    .verify(Duration.ofSeconds(5));
+            awaitRefusesPermanently(handover);
+
+            releaseKeyOfX.countDown();
+            forget.tryEmitEmpty();
+
+            assertThat(catchThrowable(() -> x.get(5, TimeUnit.SECONDS)))
+                    .as("X")
+                    .hasCauseInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                    .hasRootCauseMessage("fold failed for bad1");
+        } finally {
+            releaseKeyOfX.countDown();
+            forget.tryEmitEmpty();
+        }
+
+        assertThat(log).containsExactly("L1");
+    }
+
+    // Not waited for, since a payload taken in queues behind the held forget
+    private static void assertThatRefusedFor(CompletableFuture<?> offered, String call, String failure) {
+        assertThat(offered).as(call).isCompletedExceptionally();
+        assertThat(catchThrowable(offered::join))
+                .as(call)
+                .hasCauseInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                .hasRootCauseMessage(failure);
     }
 
     @Test
@@ -3751,8 +3860,10 @@ class ReactiveHandoverTest {
         }
     }
 
+    // The answer to L1 went out before bad1 failed, so the failure reaches no caller and the source holds no copy of
+    // bad1 to deliver again.
     @Test
-    void accept_if_live_whose_fold_fed_a_payload_that_fails_is_folded_again_when_offered_after_the_replay_that_held_live_delivery_back() throws Exception {
+    void accept_if_live_whose_fold_fed_a_payload_that_fails_after_it_was_answered_not_live_is_refused_when_offered_again() throws Exception {
         LiveFoldWithSecondReplay scenario = new LiveFoldWithSecondReplay("bad1");
         try {
             scenario.startWithTheSecondReplayHolding();
@@ -3762,15 +3873,147 @@ class ReactiveHandoverTest {
             assertThat(scenario.l1).as("L1 while R2 is held").succeedsWithin(Duration.ofSeconds(3)).isEqualTo(false);
             scenario.releaseR2.countDown();
             assertThat(scenario.secondReplay).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
-            assertThat(scenario.handover.acceptIfLive("B").block(Duration.ofSeconds(5))).as("the barrier behind bad1").isTrue();
-            assertThat(scenario.log).containsExactly("L1", "R2", "B");
+            awaitRefusesPermanently(scenario.handover);
 
-            assertThat(scenario.handover.acceptIfLive("L1").block(Duration.ofSeconds(5))).isTrue();
-            assertThat(scenario.log).as("bad1 failed, so L1 is folded when offered again").containsExactly("L1", "R2", "B", "L1");
-            assertThat(scenario.handover.refusesPermanently()).isFalse();
+            assertThatAQueuedFailureRefuses(scenario.handover.acceptIfLive("L1"), "fold failed for bad1");
+            assertThat(scenario.log).as("L1 is not folded again").containsExactly("L1", "R2");
         } finally {
             scenario.releaseAll();
         }
+    }
+
+    // A catch-up into the same view would either skip bad1 after a marker the forget could not delete or fold the
+    // history again on top of L1.
+    @Test
+    void a_fed_payload_that_fails_after_the_payload_that_fed_it_was_answered_not_live_refuses_a_catch_up_asked_for_once_the_handover_failed_for_good() throws Exception {
+        LiveFoldWithSecondReplay scenario = new LiveFoldWithSecondReplay("bad1");
+        try (CapturedLog captured = new CapturedLog()) {
+            scenario.startWithTheSecondReplayHolding();
+            scenario.releaseL1.countDown();
+            assertThat(scenario.l1).as("L1 while R2 is held").succeedsWithin(Duration.ofSeconds(3)).isEqualTo(false);
+            scenario.releaseR2.countDown();
+            assertThat(scenario.secondReplay).succeedsWithin(Duration.ofSeconds(5)).isEqualTo(true);
+            awaitRefusesPermanently(scenario.handover);
+            FakeSource later = source(List.of("R3"), false);
+
+            assertThatAQueuedFailureRefuses(scenario.handover.catchUp(later), "fold failed for bad1");
+
+            assertAll(
+                    () -> assertThat(later.replayCallCount).as("replays").isZero(),
+                    () -> assertThat(scenario.log).containsExactly("L1", "R2"),
+                    () -> assertThat(captured.errors()).anySatisfy(error -> assertThat(error.getFormattedMessage())
+                            .startsWith("A payload of this test payload with de-dup key bad1 failed to be delivered after its caller was told it was taken in.")));
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    @Test
+    void a_fed_payload_that_fails_while_the_payload_that_fed_it_waits_answers_that_payload_once_with_its_own_failure() {
+        List<Signal<Void>> l1Signals = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(new CopyOnWriteArrayList<>(), Map.of(
+                "L1", self -> self.accept("bad1")));
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+
+        handover.accept("L1").doOnEach(l1Signals::add).subscribe(ignored -> {}, ignored -> {});
+
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L2"), "fold failed for bad1");
+        assertThat(l1Signals).singleElement()
+                .satisfies(signal -> assertThat(signal.getThrowable())
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("fold failed for bad1"));
+    }
+
+    @Test
+    void a_payload_whose_own_fold_fails_after_feeding_one_that_fails_too_errors_with_its_own_failure_and_the_handover_fails_for_good() {
+        ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
+            case "L1" -> self.accept("bad1").then(Mono.error(new IllegalStateException("fold failed for L1")));
+            case "bad1" -> Mono.error(new IllegalArgumentException("fold failed for bad1"));
+            default -> Mono.empty();
+        });
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+
+        StepVerifier.create(handover.accept("L1"))
+                .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("fold failed for L1"))
+                .verify(Duration.ofSeconds(5));
+
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L1"), "fold failed for bad1");
+    }
+
+    @Test
+    void a_fed_payload_that_fails_after_the_caller_of_the_payload_that_fed_it_cancelled_fails_the_handover_for_good() {
+        List<String> log = new CopyOnWriteArrayList<>();
+        CountDownLatch foldingN1 = new CountDownLatch(1);
+        CountDownLatch releaseN1 = new CountDownLatch(1);
+        ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
+            case "L1" -> self.accept("N1").then(Mono.fromRunnable(() -> log.add("L1")));
+            case "N1" -> Mono.fromRunnable(() -> {
+                foldingN1.countDown();
+                awaitQuietly(releaseN1);
+                throw new IllegalStateException("fold failed for N1");
+            });
+            default -> Mono.fromRunnable(() -> log.add(payload));
+        });
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+        try {
+            Disposable l1 = handover.accept("L1").subscribeOn(Schedulers.boundedElastic()).subscribe(ignored -> {}, ignored -> {});
+            assertThat(countsDownWithin(foldingN1, Duration.ofSeconds(5))).as("N1 folding").isTrue();
+
+            l1.dispose();
+            releaseN1.countDown();
+
+            awaitRefusesPermanently(handover);
+            assertThatAQueuedFailureRefuses(handover.accept("L1"), "fold failed for N1");
+            assertThat(log).containsExactly("L1");
+        } finally {
+            releaseN1.countDown();
+        }
+    }
+
+    // A copy of L1 offered from outside while L1 waits for what its fold fed, and for what that fed in turn.
+    @Test
+    void a_fed_payload_two_levels_below_a_payload_and_its_copy_fails_both_with_its_failure_and_fails_the_handover_for_good() throws Exception {
+        AtomicReference<CompletableFuture<Boolean>> copy = new AtomicReference<>();
+        ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
+            case "L1" -> Mono.defer(() -> {
+                copy.set(offeredFromOutside(() -> self.acceptIfLive("L1")));
+                return self.accept("C1");
+            });
+            case "C1" -> self.accept("G1");
+            case "G1" -> Mono.error(new IllegalStateException("fold failed for G1"));
+            default -> Mono.empty();
+        });
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+
+        StepVerifier.create(handover.accept("L1"))
+                .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("fold failed for G1"))
+                .verify(Duration.ofSeconds(5));
+
+        assertThat(catchThrowable(() -> copy.get().get(5, TimeUnit.SECONDS)))
+                .as("the copy")
+                .hasRootCauseInstanceOf(IllegalStateException.class)
+                .hasRootCauseMessage("fold failed for G1");
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L2"), "fold failed for G1");
+    }
+
+    // The view a failed catch-up replayed into goes with it, so a catch-up asked for later may replay into a new one.
+    @Test
+    void a_catch_up_asked_for_once_a_failed_catch_up_failed_the_handover_for_good_still_replays() {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handover(delivered);
+        FakeSource failing = source(List.of("H1"), false);
+        failing.replayFailure = new IllegalStateException("replay boom");
+        StepVerifier.create(handover.catchUp(failing))
+                .expectErrorSatisfies(error -> assertThat(error).hasMessage("replay boom"))
+                .verify(Duration.ofSeconds(5));
+        assertThat(handover.refusesPermanently()).isTrue();
+
+        StepVerifier.create(handover.catchUp(source(List.of("R1"), false))).expectNext(true).verifyComplete();
+
+        assertThat(delivered).containsExactly("R1");
     }
 
     // L1 is offered and held, with a payload fed from its fold queued behind it. The replay of R2 then asks for the
@@ -3850,12 +4093,9 @@ class ReactiveHandoverTest {
                 .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalArgumentException.class).hasMessage("fold failed for bad1"))
                 .verify(Duration.ofSeconds(5));
 
-        assertThat(handover.refusesPermanently()).isFalse();
-        assertThat(log).containsExactly("L1");
-        StepVerifier.create(handover.accept("L1"))
-                .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
-                .verify(Duration.ofSeconds(5));
-        assertThat(log).as("L1 was not recorded as delivered, so it is folded again").containsExactly("L1", "L1");
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L1"), "fold failed for bad1");
+        assertThat(log).as("L1 is not folded again").containsExactly("L1");
     }
 
     // The call is made on a timer thread after the fold has handed its work off, so it is offered from outside. Its
@@ -3952,7 +4192,7 @@ class ReactiveHandoverTest {
     }
 
     // bad1 fails, and Y behind it and Z that Y's fold feeds are folded anyway. The catch-up fails with the failure of
-    // bad1, so the next catch-up replays the history that feeds them again.
+    // bad1.
     @Test
     void a_payload_a_replayed_fold_feeds_that_fails_fails_the_catch_up_after_the_rest_are_folded_and_writes_no_marker() {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -3977,6 +4217,66 @@ class ReactiveHandoverTest {
                         .hasMessage(HandoverMessages.catchUpFailed("test payload"))
                         .hasRootCauseMessage("fold failed for bad1"))
                 .verify(Duration.ofSeconds(5));
+    }
+
+    // The failed catch-up has failed the handover for good by the time it errors, which is when a later catch-up after
+    // a failed replay of the history replays again. The view lacks bad1, so a replay into it is refused instead.
+    @Test
+    void a_payload_a_replayed_fold_feeds_that_fails_refuses_a_later_catch_up_once_the_handover_failed_for_good() {
+        List<String> log = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handoverWhoseFoldFeedsItself(log, Map.of("R1", self -> self.accept("bad1")));
+        StepVerifier.create(handover.catchUp(source(List.of("R1"), false)))
+                .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for bad1"))
+                .verify(Duration.ofSeconds(5));
+        FakeSource later = source(List.of("R2"), false);
+
+        StepVerifier.create(handover.catchUp(later))
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                        .hasRootCauseMessage("fold failed for bad1"))
+                .verify(Duration.ofSeconds(5));
+
+        assertAll(
+                () -> assertThat(later.replayCallCount).as("replays").isZero(),
+                () -> assertThat(log).containsExactly("R1"));
+    }
+
+    // A probe taken in before the pause is answered only once it is folded, behind F1, so the probe is not waited for
+    private static boolean answeredFalseAtOnce(CompletableFuture<Boolean> probe) {
+        return probe.isDone() && !probe.isCompletedExceptionally() && !probe.join();
+    }
+
+    // The catch-up has its turn and waits in the pause for the live fold of F1, which L1's fold fed, when that fold
+    // fails. acceptIfLive answers false once the pause is in place, which is how the test knows the catch-up waits there.
+    @Test
+    void a_catch_up_waiting_for_the_live_fold_of_a_fed_payload_that_fails_never_starts_its_replay() throws Exception {
+        List<String> log = new CopyOnWriteArrayList<>();
+        CountDownLatch foldingF1 = new CountDownLatch(1);
+        Sinks.Empty<Void> releaseF1 = Sinks.empty();
+        ReactiveHandover<String, String> handover = handoverFolding(CatchupThenLiveOptions.defaults(), (self, payload) -> switch (payload) {
+            case "L1" -> self.accept("F1").then(Mono.fromRunnable(() -> log.add("L1")));
+            case "F1" -> releaseF1.asMono()
+                    .doOnSubscribe(subscription -> foldingF1.countDown())
+                    .then(Mono.error(new IllegalArgumentException("fold failed for F1")));
+            default -> Mono.fromRunnable(() -> log.add(payload));
+        });
+        StepVerifier.create(handover.catchUp(source(List.of(), true))).expectNext(true).verifyComplete();
+        try {
+            handover.accept("L1").subscribe(queued -> {}, error -> {});
+            assertThat(foldingF1.await(5, TimeUnit.SECONDS)).as("folding F1").isTrue();
+            FakeSource source = source(List.of("R1"), false);
+
+            CompletableFuture<Boolean> replay = handover.catchUp(source).subscribeOn(Schedulers.boundedElastic()).toFuture();
+            await().atMost(Duration.ofSeconds(5)).until(() -> answeredFalseAtOnce(handover.acceptIfLive("probe").toFuture()));
+            releaseF1.tryEmitEmpty();
+
+            assertThat(catchThrowable(() -> replay.get(5, TimeUnit.SECONDS))).as("the catch-up").hasRootCauseMessage("fold failed for F1");
+            assertAll(
+                    () -> assertThat(source.replayStartedCallCount).as("replays started").isZero(),
+                    () -> assertThat(log).as("folded").doesNotContain("R1"));
+        } finally {
+            releaseF1.tryEmitEmpty();
+        }
     }
 
     // Each payload in the chain is fed by the fold of the one before it, and the chain ends at N100 so that a handover
@@ -4572,7 +4872,8 @@ class ReactiveHandoverTest {
                 .verify(Duration.ofSeconds(5));
 
         assertThat(loggedWhenAnswered.get()).containsExactly("L1", "Y");
-        assertThat(handover.refusesPermanently()).isFalse();
+        awaitRefusesPermanently(handover);
+        assertThatAQueuedFailureRefuses(handover.accept("L2"), "fold failed for bad1");
     }
 
     // The callback feeds a payload whose fold fails and swallows what it gets back, so the catch-up is the only one left
@@ -4632,6 +4933,21 @@ class ReactiveHandoverTest {
                 .expectErrorSatisfies(error -> assertThat(error)
                         .isInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
                         .hasRootCauseMessage("fold failed for " + failedPayload))
+                .verify(Duration.ofSeconds(5));
+    }
+
+    // The flag flips once the failure has forgotten the marker, which runs after the failure was handed to a caller.
+    private static void awaitRefusesPermanently(ReactiveHandover<String, String> handover) {
+        await().atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(handover.refusesPermanently()).as("refuses permanently").isTrue());
+    }
+
+    private static void assertThatAQueuedFailureRefuses(Mono<?> call, String failure) {
+        StepVerifier.create(call)
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(ReactiveHandover.PreDispatchRefusalException.class)
+                        .hasMessage(HandoverMessages.queuedEventFailed("test payload"))
+                        .hasRootCauseMessage(failure))
                 .verify(Duration.ofSeconds(5));
     }
 
@@ -4938,6 +5254,11 @@ class ReactiveHandoverTest {
     // fed it only when it is delivered after that one. A payload starting with "bad" fails its fold.
     private static ReactiveHandover<String, String> handoverWhoseFoldFeedsItself(
             List<String> log, Map<String, Function<ReactiveHandover<String, String>, Mono<?>>> feedsBack) {
+        return handoverWhoseFoldFeedsItself(log, feedsBack, payload -> payload);
+    }
+
+    private static ReactiveHandover<String, String> handoverWhoseFoldFeedsItself(
+            List<String> log, Map<String, Function<ReactiveHandover<String, String>, Mono<?>>> feedsBack, Function<String, String> dedupKey) {
         AtomicReference<ReactiveHandover<String, String>> self = new AtomicReference<>();
         ReactiveHandover<String, String> handover = ReactiveHandover.create(payload -> {
             if (payload.startsWith("bad")) {
@@ -4946,7 +5267,7 @@ class ReactiveHandoverTest {
             Mono<Void> folded = Mono.fromRunnable(() -> log.add(payload));
             Function<ReactiveHandover<String, String>, Mono<?>> feedBack = feedsBack.get(payload);
             return feedBack == null ? folded : Mono.defer(() -> feedBack.apply(self.get())).then(folded);
-        }, payload -> payload, CatchupThenLiveOptions.defaults(), "test payload");
+        }, dedupKey, CatchupThenLiveOptions.defaults(), "test payload");
         self.set(handover);
         return handover;
     }
@@ -5503,6 +5824,7 @@ class ReactiveHandoverTest {
         private RuntimeException caughtUpFailure;
         private RuntimeException forgetFailure;
         private boolean forgetNeverCompletes;
+        private Mono<Void> forgetWaitsFor;
         private Runnable onMarkCaughtUp;
         private Runnable onReplayStarted;
         private Runnable onReplayCompleted;
@@ -5529,6 +5851,9 @@ class ReactiveHandoverTest {
                 forgetCaughtUpCallCount.incrementAndGet();
                 if (forgetNeverCompletes) {
                     return Mono.never();
+                }
+                if (forgetWaitsFor != null) {
+                    return forgetWaitsFor;
                 }
                 return forgetFailure == null ? Mono.empty() : Mono.error(forgetFailure);
             });

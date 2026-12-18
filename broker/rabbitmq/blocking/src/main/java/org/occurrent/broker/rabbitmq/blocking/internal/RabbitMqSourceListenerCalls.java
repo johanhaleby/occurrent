@@ -19,6 +19,8 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

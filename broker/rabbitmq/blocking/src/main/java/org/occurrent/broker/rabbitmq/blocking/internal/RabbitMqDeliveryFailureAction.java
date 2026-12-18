@@ -30,6 +30,8 @@ import com.rabbitmq.client.impl.AMQChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.Logger;
 
@@ -138,9 +140,8 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     }
 
     /**
-     * {@link #create(Connection, Channel, DeliveryFailurePolicy, RabbitMqDestination, Logger)}, with a listener that
-     * {@link #apply(long, BasicProperties, byte[])} and {@link #redeliverFailure(long)} tell when a delivery is parked
-     * or redelivered.
+     * Internal factory for the CloudEvent and domain event sources. It shares their listener for parking and
+     * returning deliveries.
      */
     public static RabbitMqDeliveryFailureAction create(Connection connection, Channel consumeChannel, DeliveryFailurePolicy policy,
                                                          @Nullable RabbitMqDestination parkingDestination, Logger log,

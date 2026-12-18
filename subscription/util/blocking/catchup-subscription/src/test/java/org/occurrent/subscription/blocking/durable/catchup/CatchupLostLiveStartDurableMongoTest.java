@@ -25,10 +25,12 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import io.cloudevents.CloudEvent;
+import org.assertj.core.api.ListAssert;
 import org.bson.Document;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -75,6 +77,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.awaitility.core.ConditionTimeoutException;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -84,16 +87,22 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -242,7 +251,15 @@ class CatchupLostLiveStartDurableMongoTest {
         write(eventStore, replay, afterHandOver);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
         assertAll(
-                () -> assertThat(received).as("the event written between the final check and the open of the change stream").filteredOn(writtenInTheGap::equals).hasSize(1),
+                () -> {
+                    ListAssert<DomainEvent> gapEvent = assertThat(received).as("the event written between the final check and the open of the change stream" + (replay == Replay.TIME
+                            ? ", which can arrive twice since a time based live start rounds down to the second" : "")).filteredOn(writtenInTheGap::equals);
+                    if (replay == Replay.TIME) {
+                        gapEvent.hasSizeGreaterThanOrEqualTo(1);
+                    } else {
+                        gapEvent.hasSize(1);
+                    }
+                },
                 () -> assertThat(received).as("the history").containsAll(history),
                 () -> assertThat(received).as("the event written after the hand over").filteredOn(afterHandOver::equals).hasSize(1),
                 () -> assertThat(catchupStarts).as("the catch-up started once for each replay").hasSize(2),
@@ -253,6 +270,216 @@ class CatchupLostLiveStartDurableMongoTest {
                         .isSubsetOf(lostLiveStart.asString(), liveStartHandedOver.asString())
         );
     }
+
+    enum Start {WRAPPED_MODEL, CATCHUP_MODEL}
+
+    static Stream<Arguments> everyStartCombination() {
+        return Stream.of(Driver.values()).flatMap(driver -> Stream.of(Replay.values()).flatMap(replay -> Stream.of(true, false).flatMap(restart ->
+                Stream.of(Start.values()).map(start -> Arguments.of(driver, replay, restart, start)))));
+    }
+
+    // The takeover's final check arms the failpoint again and writes an event after the new live start. A start(true)
+    // of the durable model comes just before the takeover resumes the subscription at that live start, and resumes it
+    // where the live start was lost, which the failpoint then fails once more. Every event written meanwhile arrives
+    // at least once, since a subscription resumed where the history was lost can deliver what the takeover's replay
+    // delivers too.
+    @ParameterizedTest(name = "{0}, {1} replay, restartOnHistoryLost={2}, start(true) of the {3}")
+    @MethodSource("everyStartCombination")
+    void a_start_that_resumes_a_lost_live_start_just_before_the_takeover_resumes_the_subscription_skips_nothing(Driver driver, Replay replay, boolean restartOnHistoryLost, Start start) throws Exception {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
+        SpringMongoEventStore eventStore = eventStoreAndLiveModel(connectionString, driver, replay, restartOnHistoryLost);
+        MongoTemplate template = new MongoTemplate(client, requireNonNull(connectionString.getDatabase()));
+        List<DomainEvent> history = List.of(nameDefined("event1"), nameDefined("event2"));
+        history.forEach(event -> write(eventStore, replay, event));
+        NameDefined writtenInTheGap = nameDefined("writtenInTheGap");
+        NameDefined afterTheNewLiveStart = nameDefined("afterTheNewLiveStart");
+        CountDownLatch readBeforeTheTurnReturned = new CountDownLatch(1);
+        AtomicLong longestReadBeforeTheTurnNanos = new AtomicLong();
+        CheckpointStorage sharedStorage = notingTheReadsBeforeTheTurnOfAStart(new SpringMongoCheckpointStorage(template, "storage"), readBeforeTheTurnReturned, longestReadBeforeTheTurnNanos);
+        durable = new DurableSubscriptionModel((CheckpointAwareSubscriptionModel) liveModel, sharedStorage);
+        AtomicInteger repliesWhenTheStartReturned = new AtomicInteger(-1);
+        AtomicReference<@Nullable Future<?>> startOfTheCatchupModel = new AtomicReference<>();
+        AtomicReference<@Nullable Thread> startingThread = new AtomicReference<>();
+        AtomicBoolean startWaitedForTheTakeover = new AtomicBoolean();
+        AtomicBoolean startReadBeforeTheTurnReturned = new AtomicBoolean();
+        ExecutorService startThread = Executors.newSingleThreadExecutor();
+        try {
+            ArmsTheFailpointAfterTheFinalCheck armed = new ArmsTheFailpointAfterTheFinalCheck(durable, () -> armsTheFailpointAfterWriting(eventStore, replay, writtenInTheGap),
+                    () -> armsTheFailpointAfterWriting(eventStore, replay, afterTheNewLiveStart), () -> {
+                if (start == Start.WRAPPED_MODEL) {
+                    durable.start(true);
+                    // The start returns when the change stream it opened has failed, so it was the failpoint armed after the second final check that failed it
+                    repliesWhenTheStartReturned.set(historyLostReplies.get());
+                } else {
+                    // On a thread of its own, since the takeover thread holds what the start waits for
+                    startOfTheCatchupModel.set(startThread.submit(() -> {
+                        startingThread.set(Thread.currentThread());
+                        catchup.start(true);
+                    }));
+                    // Signalled by the storage, not polled for. The probe then looks only for the wait for the lock
+                    startReadBeforeTheTurnReturned.set(awaitsTheReadBeforeTheTurn(readBeforeTheTurnReturned, startOfTheCatchupModel));
+                    startWaitedForTheTakeover.set(startReadBeforeTheTurnReturned.get() && awaitsThatTheStartWaitsInside(startingThread, startOfTheCatchupModel));
+                }
+            });
+            CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(sharedStorage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
+            catchup = switch (replay) {
+                case POSITION, TIME -> new CatchupSubscriptionModel(armed, eventStore, config);
+                case DCB -> new CatchupSubscriptionModel(armed, eventStore, DcbCriteria.tags(Tag.parse("name:1")), config);
+            };
+            CopyOnWriteArrayList<DomainEvent> received = new CopyOnWriteArrayList<>();
+
+            Subscription started = catchup.subscribe(SUBSCRIPTION_ID, replay == Replay.TIME ? StartAtTime.beginningOfTime() : StartAt.checkpoint(GlobalCheckpoint.of(0)), toDomainEvents(received));
+
+            assertThat(started.waitUntilStarted(Duration.ofSeconds(45))).as("started").isTrue();
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertAll(
+                    () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(2),
+                    () -> assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("running").isTrue(),
+                    () -> assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("paused").isFalse(),
+                    () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart)));
+            if (start == Start.CATCHUP_MODEL) {
+                Future<?> startMade = requireNonNull(startOfTheCatchupModel.get(), "the start was made while the takeover resumed the subscription");
+                assertThat(startReadBeforeTheTurnReturned).as("the read of the resume state the start(true) of the catch-up model makes before its turn returned before the takeover resumed the subscription").isTrue();
+                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting on the handover lock inside CatchupSubscriptionModel.start when the takeover resumed the subscription. If it had returned or never got there, it ran outside the takeover, for example because its read of the resume state missed the lifecycle deadline (the longest such read took "
+                        + TimeUnit.NANOSECONDS.toMillis(longestReadBeforeTheTurnNanos.get()) + " ms of the 10000 ms it is given) and the resume was deferred until after its turn").isTrue();
+                assertThat(catchThrowable(() -> startMade.get(30, TimeUnit.SECONDS))).as("what the start of the catch-up model threw").isNull();
+            }
+            NameDefined afterHandOver = nameDefined("afterHandOver");
+            write(eventStore, replay, afterHandOver);
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
+            assertAll(
+                    () -> assertThat(armed.firstResumePosition).as("the position the takeover first resumed the subscription at, which is the live start it read before it wrote the event after it, and not the lost live start or the present")
+                            .isNotNull().isEqualTo(armed.liveStartOfTheSecondFinalCheck),
+                    () -> assertThat(repliesWhenTheStartReturned.get()).as("the replies that said the oplog lost the history when the start returned, which is the second when it resumed the subscription at the lost live start before the takeover resumed it")
+                            .isEqualTo(start == Start.WRAPPED_MODEL ? 2 : -1),
+                    () -> assertThat(received).as("the event written between the final check and the open of the change stream").contains(writtenInTheGap),
+                    () -> assertThat(received).as("the history").containsAll(history),
+                    () -> assertThat(received).as("the event written after the hand over").contains(afterHandOver),
+                    () -> assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("running").isTrue(),
+                    () -> assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("paused").isFalse()
+            );
+        } finally {
+            startThread.shutdownNow();
+        }
+    }
+
+    // Fails the next change stream open once with 286, and writes an event between the live start and that open
+    private void armsTheFailpointAfterWriting(SpringMongoEventStore eventStore, Replay replay, DomainEvent event) {
+        client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIPTION_APP)));
+        write(eventStore, replay, event);
+        waitsUntilTheServerClockIsInALaterSecondThanTheWrite();
+    }
+
+    // A change stream opened at the present then opens in a later second than the one the event was written in, which
+    // MongoDB rounds a time down to. So only a resume at the position the takeover keeps can deliver the event
+    private void waitsUntilTheServerClockIsInALaterSecondThanTheWrite() {
+        AtomicLong secondOfTheFirstRead = new AtomicLong(Long.MIN_VALUE);
+        try {
+            // The first read is made inside the polled condition, which Awaitility runs on a thread of its own, so the deadline bounds a reply that never comes
+            await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20)).untilAsserted(() -> {
+                long second = secondOfTheServerClock();
+                secondOfTheFirstRead.compareAndSet(Long.MIN_VALUE, second);
+                assertThat(second).as("the second the server's clock shows, after the one the event was written in").isGreaterThan(secondOfTheFirstRead.get());
+            });
+        } catch (ConditionTimeoutException e) {
+            throw new AssertionError("the server's clock did not show a later second than the one the event was written in within ten seconds", e);
+        }
+    }
+
+    private long secondOfTheServerClock() {
+        Date localTime = client.getDatabase("admin").runCommand(new Document("hello", 1)).get("localTime", Date.class);
+        return Math.floorDiv(requireNonNull(localTime, "hello answered no localTime").getTime(), 1000L);
+    }
+
+    // Answers whether the start has read the resume state of its subscriptions from the checkpoint storage, which the
+    // storage signals when the read returns. The start returns the read to production within LIFECYCLE_WAIT (ten
+    // seconds), or defers the resume until after its turn, where it doesn't wait for the lock. The latch is waited on,
+    // not polled for. The only poll is the check whether a start that never reads has already returned, which ends the wait
+    private static boolean awaitsTheReadBeforeTheTurn(CountDownLatch returned, AtomicReference<@Nullable Future<?>> start) {
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        try {
+            while (System.nanoTime() < giveUpAt) {
+                if (returned.await(50, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+                Future<?> submitted = start.get();
+                if (submitted != null && submitted.isDone()) {
+                    return returned.getCount() == 0;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return false;
+    }
+
+    // Answers whether the thread the start runs on got to wait for the lock the thread that called this holds, once the
+    // read before its turn has returned. That wait is a timed lock attempt inside CatchupSubscriptionModel and the
+    // handover lock is private, so the only way to see the start parked on it is the state and stack of its thread, which
+    // is what is polled here. A start that waits for the lock under the model lock gives up after LIFECYCLE_WAIT, which
+    // bounds how long it can be seen, and a start that has already returned stops the wait at once, since it ran outside
+    // the takeover
+    private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread, AtomicReference<@Nullable Future<?>> start) {
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10 + 5);
+        while (System.nanoTime() < giveUpAt) {
+            Thread startThread = thread.get();
+            if (startThread != null && startWaitsForTheTurn(startThread.getState(), startThread.getStackTrace())) {
+                return true;
+            }
+            Future<?> submitted = start.get();
+            if (submitted != null && submitted.isDone()) {
+                return false;
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // The start the takeover must overlap is parked in startInTurn, in the resume of its subscription that waits for the
+    // handover lock the takeover holds. A start(true) first reads the resume state of its subscriptions in
+    // readBeforeTheTurn, which can park on those reads, and that is before the turn and not the wait this looks for
+    static boolean startWaitsForTheTurn(Thread.State state, StackTraceElement[] stack) {
+        return state != Thread.State.RUNNABLE
+                && Arrays.stream(stack).anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("start"))
+                && Arrays.stream(stack).anyMatch(frame -> frame.getClassName().equals(CatchupSubscriptionModel.class.getName()) && frame.getMethodName().equals("startInTurn"))
+                && Arrays.stream(stack).anyMatch(frame -> frame.getMethodName().equals("lockHandover"))
+                && Arrays.stream(stack).noneMatch(frame -> frame.getMethodName().equals("readBeforeTheTurn"));
+    }
+
+    @Test
+    void the_probe_of_the_start_accepts_the_wait_for_the_handover_lock_and_not_the_read_before_the_turn_or_a_running_thread() {
+        String catchup = CatchupSubscriptionModel.class.getName();
+        String abstractModel = "org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel";
+        StackTraceElement[] readingBeforeTheTurn = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel + "$StartResumes", "readBeforeTheTurn", "AbstractCatchupSubscriptionModel.java", 1380),
+                new StackTraceElement(catchup, "lambda$start$0", "CatchupSubscriptionModel.java", 460),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1530),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        StackTraceElement[] waitingForTheHandoverLock = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel, "lockHandover", "AbstractCatchupSubscriptionModel.java", 4434),
+                new StackTraceElement(catchup, "resumeAlone", "CatchupSubscriptionModel.java", 726),
+                new StackTraceElement(catchup, "startInTurn", "CatchupSubscriptionModel.java", 503),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1543),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        StackTraceElement[] waitingBeforeTheTurnBody = {
+                new StackTraceElement("jdk.internal.misc.Unsafe", "park", "Unsafe.java", -2),
+                new StackTraceElement(abstractModel, "runAfterTheHandedCalls", "AbstractCatchupSubscriptionModel.java", 6300),
+                new StackTraceElement(abstractModel, "runInTurn", "AbstractCatchupSubscriptionModel.java", 1543),
+                new StackTraceElement(catchup, "start", "CatchupSubscriptionModel.java", 458)};
+        assertAll(
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, readingBeforeTheTurn)).as("parked in the read before the turn").isFalse(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, waitingBeforeTheTurnBody)).as("parked before the body of the turn ran").isFalse(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.TIMED_WAITING, waitingForTheHandoverLock)).as("parked waiting for the handover lock in the turn").isTrue(),
+                () -> assertThat(startWaitsForTheTurn(Thread.State.RUNNABLE, waitingForTheHandoverLock)).as("running").isFalse());
+    }
+
 
     @ParameterizedTest(name = "{0}, restartOnHistoryLost={1}, {2} storage")
     @MethodSource("everyDriverAndStorage")
@@ -434,18 +661,69 @@ class CatchupLostLiveStartDurableMongoTest {
         });
     }
 
+    @Test
+    void the_poll_of_the_start_answers_false_for_a_start_that_returned_without_waiting_for_the_handover_lock() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            AtomicReference<@Nullable Thread> thread = new AtomicReference<>();
+            AtomicReference<@Nullable Future<?>> start = new AtomicReference<>();
+            Future<?> returned = executor.submit(() -> thread.set(Thread.currentThread()));
+            start.set(returned);
+            returned.get(10, TimeUnit.SECONDS);
+            assertThat(awaitsThatTheStartWaitsInside(thread, start)).as("a start that returned without waiting for the handover lock").isFalse();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    // Notes the reads a start(true) makes of the resume state before its turn, which production makes on virtual threads
+    // of this name, and counts down once the first of them has returned, whatever it returned
+    private static CheckpointStorage notingTheReadsBeforeTheTurnOfAStart(CheckpointStorage storage, CountDownLatch firstReadReturned, AtomicLong longestReadNanos) {
+        return (CheckpointStorage) Proxy.newProxyInstance(CheckpointStorage.class.getClassLoader(), new Class<?>[]{CheckpointStorage.class}, (proxy, method, args) -> {
+            boolean readBeforeTheTurn = method.getName().equals("read") && Thread.currentThread().getName().equals("occurrent-catchup-start-read");
+            long began = System.nanoTime();
+            try {
+                return method.invoke(storage, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            } finally {
+                if (readBeforeTheTurn) {
+                    longestReadNanos.accumulateAndGet(System.nanoTime() - began, Math::max);
+                    firstReadReturned.countDown();
+                }
+            }
+        });
+    }
+
     private static final class ArmsTheFailpointAfterTheFinalCheck implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, HistoryLossReportingSubscriptions {
         private final CheckpointAwareSubscriptionModel delegate;
         private final Runnable afterTheFirstFinalCheck;
+        private final @Nullable Runnable afterTheSecondFinalCheck;
+        private final @Nullable Runnable beforeTheFirstResumeAtAPosition;
+        private final AtomicInteger checksPassed = new AtomicInteger();
+        private final AtomicBoolean resumedAtAPosition = new AtomicBoolean();
         private final AtomicBoolean armed = new AtomicBoolean();
         private volatile @Nullable Checkpoint armedFor;
         final List<Checkpoint> probes = new CopyOnWriteArrayList<>();
+        // The live start the second final check passed, read before the task that writes after it runs
+        volatile @Nullable String liveStartOfTheSecondFinalCheck;
+        // The position the first resume at a position passed to the delegate, which is the takeover's resume of the subscription
+        volatile @Nullable String firstResumePosition;
         private volatile @Nullable Consumer<String> afterEachTakeOverAnswer;
         private final Map<HistoryLossListener, HistoryLossListener> addedToTheDelegate = new ConcurrentHashMap<>();
 
         private ArmsTheFailpointAfterTheFinalCheck(CheckpointAwareSubscriptionModel delegate, Runnable afterTheFirstFinalCheck) {
+            this(delegate, afterTheFirstFinalCheck, null, null);
+        }
+
+        // With the second task, it runs once after the second resume check that passes, and the first resume at a
+        // position runs the third before it resumes the subscription
+        private ArmsTheFailpointAfterTheFinalCheck(CheckpointAwareSubscriptionModel delegate, Runnable afterTheFirstFinalCheck, @Nullable Runnable afterTheSecondFinalCheck,
+                                                   @Nullable Runnable beforeTheFirstResumeAtAPosition) {
             this.delegate = delegate;
             this.afterTheFirstFinalCheck = afterTheFirstFinalCheck;
+            this.afterTheSecondFinalCheck = afterTheSecondFinalCheck;
+            this.beforeTheFirstResumeAtAPosition = beforeTheFirstResumeAtAPosition;
         }
 
         @Override
@@ -457,9 +735,13 @@ class CatchupLostLiveStartDurableMongoTest {
             }
             boolean canResume = delegate.canResumeFrom(checkpoint);
             probes.add(checkpoint);
+            int passed = canResume ? checksPassed.incrementAndGet() : 0;
             if (canResume && armed.compareAndSet(false, true)) {
                 armedFor = checkpoint;
                 afterTheFirstFinalCheck.run();
+            } else if (passed == 2 && afterTheSecondFinalCheck != null) {
+                liveStartOfTheSecondFinalCheck = checkpoint.asString();
+                afterTheSecondFinalCheck.run();
             }
             return canResume;
         }
@@ -573,6 +855,10 @@ class CatchupLostLiveStartDurableMongoTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            if (beforeTheFirstResumeAtAPosition != null && resumedAtAPosition.compareAndSet(false, true)) {
+                firstResumePosition = startAt instanceof StartAt.StartAtCheckpoint atCheckpoint ? atCheckpoint.checkpoint.asString() : String.valueOf(startAt);
+                beforeTheFirstResumeAtAPosition.run();
+            }
             return RepositionableSubscriptions.findIn(delegate)
                     .orElseThrow(() -> new UnsupportedOperationException(delegate.getClass().getSimpleName() + " is not repositionable"))
                     .resumeSubscription(subscriptionId, startAt);

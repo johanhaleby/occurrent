@@ -26,10 +26,10 @@ import io.cloudevents.CloudEvent;
  * An exception the mapper throws, or a {@code null} it returns, is handled as a failed delivery by the source's
  * delivery failure policy.
  * <p>
- * The mapper must not modify {@code properties} or {@code body}. They are the delivery itself, and a parked delivery
- * is published from them. A source calls its mapper from its own worker thread, one delivery at a time, but the
- * Spring Boot starter starts every source builder it hands out with the same mapper bean, so a mapper must be safe to
- * call from several threads.
+ * A source gives the mapper its own copy of the properties, their headers and the body on every attempt, so a change
+ * the mapper makes to them reaches neither a later attempt nor a parked delivery. A source calls its mapper from its
+ * own worker thread, one delivery at a time, but the Spring Boot starter starts every source builder it hands out with
+ * the same mapper bean, so a mapper must be safe to call from several threads.
  */
 @FunctionalInterface
 public interface RabbitMqInboundMapper {

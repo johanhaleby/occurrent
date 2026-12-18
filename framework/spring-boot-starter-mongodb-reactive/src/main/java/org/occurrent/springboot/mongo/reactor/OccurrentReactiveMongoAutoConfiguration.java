@@ -63,7 +63,7 @@ import org.occurrent.springboot.reactor.ComposedCatchupModel;
 import org.occurrent.springboot.reactor.DefaultReactiveSnapshotStoreProvider;
 import org.occurrent.springboot.reactor.OccurrentReactiveAnnotationConfiguration;
 import org.occurrent.springboot.reactor.OccurrentReactorBeanNames;
-import org.occurrent.springboot.reactor.PositionOrderedEventStores;
+import org.occurrent.springboot.reactor.internal.PositionOrderedEventStores;
 import org.occurrent.subscription.api.reactor.*;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.spring.reactor.ReactorCheckpointStorage;

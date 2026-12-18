@@ -28,7 +28,9 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
    the token, the time and the likely cause. A 280 after the change stream returned an event or a later position goes
    to the `RetryStrategy`, or on the reactor to its backoff, as in 0.34.0.
 2. The time is the token's exact time and not one increment later. The other events of the token's own write share that
-   time and are delivered again, which is at-least-once delivery as in ADR 59.
+   time. Those the subscription already delivered are delivered again, which is at-least-once delivery as in ADR 59.
+   Those that come before the token, and that a changed filter or a token from elsewhere never delivered to this
+   subscription, can reach it for the first time.
 3. `MongoCommons.clusterTimeOf` reads the time from `_data`, a hex string whose first byte is `0x82` and whose next 8
    bytes are the seconds and the increment, big-endian. A token that isn't that, or has zero seconds, gets no time.
 4. If the model can't read the cluster time in a refused token, the subscription stops with an
@@ -71,13 +73,13 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
 ## Consequences
 
 - When a change stream reopens at a refused token's time, it can read matching events at or after that time.
-  This can recover events when a filter changed or the token belongs to another collection.
-- A 280 that comes after empty batches can still lose a matching event, as it did on `main` before this change. One
-  transaction writes a matching event and then the event of the token, and the filter excludes the token's event.
-  MongoDB can pass over the matching event while it looks for the token, return empty batches with a later resume token,
-  and answer 280 only when another matching event arrives. The model has moved the position to that later token by
-  then, the 280 comes after a later position and goes to the `RetryStrategy`, and the retry resumes past the matching
-  event. #1672 tracks it.
+  When a filter changed or the token belongs to another collection, that includes events before the token which the
+  subscription was never owed. Delivering them is a side effect of the reopening and not something to rely on.
+- A 280 that comes after empty batches skips only events that come before the token. One transaction writes a matching
+  event and then the event of the token, and the filter excludes the token's event. MongoDB passes over the matching
+  event while it looks for the token, returns empty batches with a later resume token, and answers 280 when another
+  matching event arrives. A resume from a token never promised the events before it, and MongoDB drops them the same
+  way when it does find the token, so the skipped event is not one the subscription was owed.
 - The events written at exactly the token's time can reach an action twice.
 - The model depends on the layout of a field MongoDB doesn't document. A server that changes it makes the token
   unreadable, and the subscription then stops with the error in decision 4 instead of guessing. The decoder is checked

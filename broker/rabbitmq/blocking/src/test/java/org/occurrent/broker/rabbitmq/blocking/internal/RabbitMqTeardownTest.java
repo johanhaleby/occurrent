@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.broker.rabbitmq.blocking;
+package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 import org.junit.jupiter.api.Test;

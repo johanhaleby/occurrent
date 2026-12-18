@@ -59,6 +59,7 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.condition.Condition.eq;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -501,6 +502,60 @@ class DomainEventFeedTest {
                 .expectErrorSatisfies(e -> assertThat(e).isInstanceOf(IllegalStateException.class).hasMessageContaining("Catch-up failed"))
                 .verify(Duration.ofSeconds(5));
         assertThat(repo).isEmpty();
+    }
+
+    @Test
+    void an_event_fed_from_a_fold_that_fails_makes_the_feed_refuse_a_redelivery_of_the_event_that_fed_it_and_a_new_event() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        DomainEventFeed<Counted> feed = feedWhoseEventFedFromTheFoldOfTwoFailed(folded);
+
+        assertAll(
+                () -> assertThatAQueuedFailureRefuses(feed.acceptOrDefer(new Counted("2")), "fold failed for c"),
+                () -> assertThatAQueuedFailureRefuses(feed.acceptOrDefer(new Counted("3")), "fold failed for c"),
+                () -> assertThat(folded).containsExactly("1", "2"));
+    }
+
+    // The view lacks "c", so replaying into it again would fold the history on top of what it holds
+    @Test
+    void an_event_fed_from_a_fold_that_fails_makes_the_feed_refuse_a_catch_up_and_going_live() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        DomainEventFeed<Counted> feed = feedWhoseEventFedFromTheFoldOfTwoFailed(folded);
+
+        assertAll(
+                () -> assertThatAQueuedFailureRefuses(feed.catchUp("counter"), "fold failed for c"),
+                () -> assertThatAQueuedFailureRefuses(feed.catchUpAll(), "fold failed for c"),
+                () -> assertThatAQueuedFailureRefuses(feed.goLive("counter"), "fold failed for c"),
+                () -> assertThat(folded).containsExactly("1", "2"));
+    }
+
+    private static final String PROBE = "probe";
+
+    // The fold of "2" feeds "c", whose fold fails. Returned once the feed refuses an event the fold ignores, since the
+    // feed starts refusing only once the failure has forgotten the marker, which runs after "2" was answered.
+    private static DomainEventFeed<Counted> feedWhoseEventFedFromTheFoldOfTwoFailed(List<String> folded) {
+        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
+        Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+            case "2" -> Mono.defer(() -> feed.acceptAndWait(new Counted("c"))).then(Mono.fromRunnable(() -> folded.add("2")));
+            case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+            case PROBE -> Mono.empty();
+            default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+        };
+        feed.register("counter", fold, Filter.all());
+        StepVerifier.create(feed.catchUp("counter")).expectComplete().verify(Duration.ofSeconds(5));
+        StepVerifier.create(feed.acceptAndWait(new Counted("2")))
+                .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("fold failed for c"))
+                .verify(Duration.ofSeconds(5));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThatAQueuedFailureRefuses(feed.acceptAndWait(new Counted(PROBE)), "fold failed for c"));
+        return feed;
+    }
+
+    private static void assertThatAQueuedFailureRefuses(Mono<?> call, String failure) {
+        StepVerifier.create(call)
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessage(HandoverMessages.queuedEventFailed("projection feed"))
+                        .hasRootCauseMessage(failure))
+                .verify(Duration.ofSeconds(5));
     }
 
     @Test

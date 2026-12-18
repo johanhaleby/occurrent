@@ -15,9 +15,8 @@
  */
 
 /**
- * Internal to the RabbitMQ sources. What {@code RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource}
- * share while they are built. The types are public only because the two sources live in different packages. This
- * package is not API, and it can change in any release without notice.
+ * Helpers shared across the RabbitMQ blocking packages.
+ * This package is outside the supported API and can change in any release.
  */
 @NullMarked
 package org.occurrent.broker.rabbitmq.blocking.internal;
