@@ -3524,15 +3524,19 @@ only when another matching event arrives.
 
 Whether the 280 reopens at the token's time depends on whether the model had moved the subscription's position to a
 later token by then. A blocking subscription moves it at the first empty batch whose token differs from the one it
-opened at. A reactor subscription moves it only when it looked at two empty replies in the same wait, so a 280 that
-follows a single empty reply still finds the original token as the position. A reactor subscription that can't read the
-driver's cursor never moves it on an empty batch.
+opened at. A reactor subscription moves it only once a later poll of the cursor confirms a token that differs from the
+one it opened at, so a 280 that arrives before that still finds the original token as the position. A reactor
+subscription that can't read the driver's cursor never moves it on an empty reply.
 
-When the position had moved, the 280 goes to the `RetryStrategy`, or on the reactor to its backoff, and the retry
-resumes from the later token without the matching event. When it hadn't, the 280 reopens at the token's time and
-delivers the matching event as a side effect. No event the subscription was owed is lost either way. A resume from a
-token promises only the events after it, the matching event is before the token, and MongoDB drops it too when it finds
-the token. A restart under a changed filter owes the same.
+When the position had moved, the 280 goes to the `RetryStrategy`, or on the reactor to its backoff, and a retry that
+the strategy allows resumes from the later token without the matching event. When it hadn't, the 280 reopens at the
+token's time and delivers the matching event as a side effect. No event the subscription was owed is lost either way. A
+resume from a token promises only the events after it, the matching event is before the token, and MongoDB drops it
+too when it finds the token. A restart under a changed filter owes the same.
+
+With `RetryStrategy.none()` or an exhausted retry budget, a blocking subscription whose position had moved stops and
+logs that it gave up. The later matching event that triggered the 280 is delivered when the subscription is paused
+and resumed, since it starts again from the later position.
 
 ## A subscription whose resume token is gone stops instead of restarting from now
 

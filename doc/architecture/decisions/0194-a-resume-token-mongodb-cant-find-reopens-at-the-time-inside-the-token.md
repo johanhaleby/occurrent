@@ -79,11 +79,16 @@ The token holds the cluster time of its event. MongoDB doesn't document that, an
   One transaction writes a matching event and then the event of the token, and the filter excludes the token's event.
   MongoDB passes over the matching event while it looks for the token, returns empty batches with a later resume token,
   and answers 280 only when another matching event arrives. A blocking run has moved the position at the first empty
-  batch whose token differs from the one it opened at, and a reactor run once it looked at two empty replies in the
-  same wait. When the position had moved, the 280 goes to the `RetryStrategy` and the retry resumes past the matching
-  event. When it hadn't, the 280 reopens at the token's time and delivers the matching event as a side effect. No owed
-  event is lost either way, since a resume from a token promises only the events after it and MongoDB drops the matching
-  event too when it finds the token. A restart under a changed filter owes the same (ADR 179).
+  batch whose token differs from the one it opened at. A reactor run moves it once a later poll of the cursor confirms
+  a token that differs from the one it opened at, and a reactor run that can't read the cursor never moves it on an
+  empty reply. When the position had moved, the 280 goes to the `RetryStrategy` and a retry the strategy allows resumes
+  past the matching event. When it hadn't, the 280 reopens at the token's time and delivers the matching event as a
+  side effect. No owed event is lost either way, since a resume from a token promises only the events after it and
+  MongoDB drops the matching event too when it finds the token. A restart under a changed filter owes the same (ADR
+  179).
+- With `RetryStrategy.none()` or an exhausted retry budget, a blocking run whose position had moved stops and logs that
+  it gave up. The later matching event that triggered the 280 is delivered when the subscription is paused and resumed,
+  since it starts again from the later position.
 - The events written at exactly the token's time can reach an action twice.
 - The model depends on the layout of a field MongoDB doesn't document. A server that changes it makes the token
   unreadable, and the subscription then stops with the error in decision 4 instead of guessing. The decoder is checked
