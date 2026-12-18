@@ -95,6 +95,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -292,12 +293,15 @@ class CatchupLostLiveStartDurableMongoTest {
         history.forEach(event -> write(eventStore, replay, event));
         NameDefined writtenInTheGap = nameDefined("writtenInTheGap");
         NameDefined afterTheNewLiveStart = nameDefined("afterTheNewLiveStart");
-        CheckpointStorage sharedStorage = new SpringMongoCheckpointStorage(template, "storage");
+        CountDownLatch readBeforeTheTurnReturned = new CountDownLatch(1);
+        AtomicLong longestReadBeforeTheTurnNanos = new AtomicLong();
+        CheckpointStorage sharedStorage = notingTheReadsBeforeTheTurnOfAStart(new SpringMongoCheckpointStorage(template, "storage"), readBeforeTheTurnReturned, longestReadBeforeTheTurnNanos);
         durable = new DurableSubscriptionModel((CheckpointAwareSubscriptionModel) liveModel, sharedStorage);
         AtomicInteger repliesWhenTheStartReturned = new AtomicInteger(-1);
         AtomicReference<@Nullable Future<?>> startOfTheCatchupModel = new AtomicReference<>();
         AtomicReference<@Nullable Thread> startingThread = new AtomicReference<>();
         AtomicBoolean startWaitedForTheTakeover = new AtomicBoolean();
+        AtomicBoolean startReadBeforeTheTurnReturned = new AtomicBoolean();
         ExecutorService startThread = Executors.newSingleThreadExecutor();
         try {
             ArmsTheFailpointAfterTheFinalCheck armed = new ArmsTheFailpointAfterTheFinalCheck(durable, () -> armsTheFailpointAfterWriting(eventStore, replay, writtenInTheGap),
@@ -312,7 +316,9 @@ class CatchupLostLiveStartDurableMongoTest {
                         startingThread.set(Thread.currentThread());
                         catchup.start(true);
                     }));
-                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread, startOfTheCatchupModel));
+                    // Signalled by the storage, not polled for. The probe then looks only for the wait for the lock
+                    startReadBeforeTheTurnReturned.set(awaitsTheReadBeforeTheTurn(readBeforeTheTurnReturned, startOfTheCatchupModel));
+                    startWaitedForTheTakeover.set(startReadBeforeTheTurnReturned.get() && awaitsThatTheStartWaitsInside(startingThread, startOfTheCatchupModel));
                 }
             });
             CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(sharedStorage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
@@ -332,13 +338,17 @@ class CatchupLostLiveStartDurableMongoTest {
                     () -> assertThat(received).as("the event written after the live start the takeover hands over to").contains(afterTheNewLiveStart)));
             if (start == Start.CATCHUP_MODEL) {
                 Future<?> startMade = requireNonNull(startOfTheCatchupModel.get(), "the start was made while the takeover resumed the subscription");
-                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting on the handover lock inside CatchupSubscriptionModel.start when the takeover resumed the subscription. If it had returned or never got there, it ran outside the takeover, for example because its read of the resume state missed the lifecycle deadline and the resume was deferred until after its turn").isTrue();
+                assertThat(startReadBeforeTheTurnReturned).as("the read of the resume state the start(true) of the catch-up model makes before its turn returned before the takeover resumed the subscription").isTrue();
+                assertThat(startWaitedForTheTakeover).as("the start(true) of the catch-up model was waiting on the handover lock inside CatchupSubscriptionModel.start when the takeover resumed the subscription. If it had returned or never got there, it ran outside the takeover, for example because its read of the resume state missed the lifecycle deadline (the longest such read took "
+                        + TimeUnit.NANOSECONDS.toMillis(longestReadBeforeTheTurnNanos.get()) + " ms of the 10000 ms it is given) and the resume was deferred until after its turn").isTrue();
                 assertThat(catchThrowable(() -> startMade.get(30, TimeUnit.SECONDS))).as("what the start of the catch-up model threw").isNull();
             }
             NameDefined afterHandOver = nameDefined("afterHandOver");
             write(eventStore, replay, afterHandOver);
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
             assertAll(
+                    () -> assertThat(armed.firstResumePosition).as("the position the takeover first resumed the subscription at, which is the live start it read before it wrote the event after it, and not the lost live start or the present")
+                            .isNotNull().isEqualTo(armed.liveStartOfTheSecondFinalCheck),
                     () -> assertThat(repliesWhenTheStartReturned.get()).as("the replies that said the oplog lost the history when the start returned, which is the second when it resumed the subscription at the lost live start before the takeover resumed it")
                             .isEqualTo(start == Start.WRAPPED_MODEL ? 2 : -1),
                     () -> assertThat(received).as("the event written between the final check and the open of the change stream").contains(writtenInTheGap),
@@ -381,13 +391,36 @@ class CatchupLostLiveStartDurableMongoTest {
         return Math.floorDiv(requireNonNull(localTime, "hello answered no localTime").getTime(), 1000L);
     }
 
-    // Answers whether the thread the start runs on got to wait for the lock the thread that called this holds. The start
-    // first reads the resume state of its subscriptions from the checkpoint storage, which production lets take up to
-    // LIFECYCLE_WAIT (ten seconds), and a read that misses that makes the start defer the resume until after its turn,
-    // where no such wait exists. The deadline is therefore that read deadline plus the time the wait takes to show, and
-    // a start that has already returned stops the wait at once, since it ran outside the takeover
+    // Answers whether the start has read the resume state of its subscriptions from the checkpoint storage, which the
+    // storage signals when the read returns. The start returns the read to production within LIFECYCLE_WAIT (ten
+    // seconds), or defers the resume until after its turn, where it doesn't wait for the lock. The latch is waited on,
+    // not polled for. The only poll is the check whether a start that never reads has already returned, which ends the wait
+    private static boolean awaitsTheReadBeforeTheTurn(CountDownLatch returned, AtomicReference<@Nullable Future<?>> start) {
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        try {
+            while (System.nanoTime() < giveUpAt) {
+                if (returned.await(50, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+                Future<?> submitted = start.get();
+                if (submitted != null && submitted.isDone()) {
+                    return returned.getCount() == 0;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return false;
+    }
+
+    // Answers whether the thread the start runs on got to wait for the lock the thread that called this holds, once the
+    // read before its turn has returned. That wait is a timed lock attempt inside CatchupSubscriptionModel and the
+    // handover lock is private, so the only way to see the start parked on it is the state and stack of its thread, which
+    // is what is polled here. A start that waits for the lock under the model lock gives up after LIFECYCLE_WAIT, which
+    // bounds how long it can be seen, and a start that has already returned stops the wait at once, since it ran outside
+    // the takeover
     private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread, AtomicReference<@Nullable Future<?>> start) {
-        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10 + 20);
+        long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10 + 5);
         while (System.nanoTime() < giveUpAt) {
             Thread startThread = thread.get();
             if (startThread != null && startWaitsForTheTurn(startThread.getState(), startThread.getStackTrace())) {
@@ -628,6 +661,40 @@ class CatchupLostLiveStartDurableMongoTest {
         });
     }
 
+    @Test
+    void the_poll_of_the_start_answers_false_for_a_start_that_returned_without_waiting_for_the_handover_lock() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            AtomicReference<@Nullable Thread> thread = new AtomicReference<>();
+            AtomicReference<@Nullable Future<?>> start = new AtomicReference<>();
+            Future<?> returned = executor.submit(() -> thread.set(Thread.currentThread()));
+            start.set(returned);
+            returned.get(10, TimeUnit.SECONDS);
+            assertThat(awaitsThatTheStartWaitsInside(thread, start)).as("a start that returned without waiting for the handover lock").isFalse();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    // Notes the reads a start(true) makes of the resume state before its turn, which production makes on virtual threads
+    // of this name, and counts down once the first of them has returned, whatever it returned
+    private static CheckpointStorage notingTheReadsBeforeTheTurnOfAStart(CheckpointStorage storage, CountDownLatch firstReadReturned, AtomicLong longestReadNanos) {
+        return (CheckpointStorage) Proxy.newProxyInstance(CheckpointStorage.class.getClassLoader(), new Class<?>[]{CheckpointStorage.class}, (proxy, method, args) -> {
+            boolean readBeforeTheTurn = method.getName().equals("read") && Thread.currentThread().getName().equals("occurrent-catchup-start-read");
+            long began = System.nanoTime();
+            try {
+                return method.invoke(storage, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            } finally {
+                if (readBeforeTheTurn) {
+                    longestReadNanos.accumulateAndGet(System.nanoTime() - began, Math::max);
+                    firstReadReturned.countDown();
+                }
+            }
+        });
+    }
+
     private static final class ArmsTheFailpointAfterTheFinalCheck implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, HistoryLossReportingSubscriptions {
         private final CheckpointAwareSubscriptionModel delegate;
         private final Runnable afterTheFirstFinalCheck;
@@ -638,6 +705,10 @@ class CatchupLostLiveStartDurableMongoTest {
         private final AtomicBoolean armed = new AtomicBoolean();
         private volatile @Nullable Checkpoint armedFor;
         final List<Checkpoint> probes = new CopyOnWriteArrayList<>();
+        // The live start the second final check passed, read before the task that writes after it runs
+        volatile @Nullable String liveStartOfTheSecondFinalCheck;
+        // The position the first resume at a position passed to the delegate, which is the takeover's resume of the subscription
+        volatile @Nullable String firstResumePosition;
         private volatile @Nullable Consumer<String> afterEachTakeOverAnswer;
         private final Map<HistoryLossListener, HistoryLossListener> addedToTheDelegate = new ConcurrentHashMap<>();
 
@@ -669,6 +740,7 @@ class CatchupLostLiveStartDurableMongoTest {
                 armedFor = checkpoint;
                 afterTheFirstFinalCheck.run();
             } else if (passed == 2 && afterTheSecondFinalCheck != null) {
+                liveStartOfTheSecondFinalCheck = checkpoint.asString();
                 afterTheSecondFinalCheck.run();
             }
             return canResume;
@@ -784,6 +856,7 @@ class CatchupLostLiveStartDurableMongoTest {
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
             if (beforeTheFirstResumeAtAPosition != null && resumedAtAPosition.compareAndSet(false, true)) {
+                firstResumePosition = startAt instanceof StartAt.StartAtCheckpoint atCheckpoint ? atCheckpoint.checkpoint.asString() : String.valueOf(startAt);
                 beforeTheFirstResumeAtAPosition.run();
             }
             return RepositionableSubscriptions.findIn(delegate)

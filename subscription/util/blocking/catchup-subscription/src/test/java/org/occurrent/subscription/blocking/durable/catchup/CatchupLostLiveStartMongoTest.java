@@ -276,7 +276,7 @@ class CatchupLostLiveStartMongoTest {
                         startingThread.set(Thread.currentThread());
                         catchup.start(true);
                     }));
-                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread));
+                    startWaitedForTheTakeover.set(awaitsThatTheStartWaitsInside(startingThread, startOfTheCatchupModel));
                 }
             });
             catchup = switch (replay) {
@@ -302,6 +302,8 @@ class CatchupLostLiveStartMongoTest {
             write(eventStore, replay, afterHandOver);
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(received).as("received after the hand over").contains(afterHandOver));
             assertAll(
+                    () -> assertThat(armed.firstResumePosition).as("the position the takeover first resumed the subscription at, which is the live start it read before it wrote the event after it, and not the lost live start or the present")
+                            .isNotNull().isEqualTo(armed.liveStartOfTheSecondFinalCheck),
                     () -> assertThat(repliesWhenTheStartReturned.get()).as("the replies that said the oplog lost the history when the start returned, which is the second when it resumed the subscription at the lost live start before the takeover resumed it")
                             .isEqualTo(start == Start.WRAPPED_MODEL ? 2 : -1),
                     () -> assertThat(received).as("the event written between the final check and the open of the change stream").contains(writtenInTheGap),
@@ -345,13 +347,21 @@ class CatchupLostLiveStartMongoTest {
     }
 
     // Answers whether the thread the start runs on got to wait for the model's lifecycle turn, which it does for the lock
-    // the thread that called this holds. Gives up after ten seconds, since a start that never gets there ran outside the window
-    private static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread) {
+    // the thread that called this holds. With no checkpoint storage, the read of the resume state the start makes before
+    // its turn asks nothing but memory, so the only thing the test can't hold is the wait for the handover lock itself.
+    // That is a timed lock attempt inside production code on a private lock, so the only way to see it is the state and
+    // stack of the thread, which is polled. A start that waits for the lock under the model lock gives up after ten
+    // seconds, which bounds how long it can be seen, and one that has already returned stops the wait at once, since it ran outside the window
+    static boolean awaitsThatTheStartWaitsInside(AtomicReference<@Nullable Thread> thread, AtomicReference<@Nullable Future<?>> start) {
         long giveUpAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < giveUpAt) {
             Thread startThread = thread.get();
             if (startThread != null && startWaitsForTheTurn(startThread.getState(), startThread.getStackTrace())) {
                 return true;
+            }
+            Future<?> submitted = start.get();
+            if (submitted != null && submitted.isDone()) {
+                return false;
             }
             try {
                 Thread.sleep(10);
@@ -404,6 +414,21 @@ class CatchupLostLiveStartMongoTest {
     }
 
 
+    @Test
+    void the_poll_of_the_start_answers_false_for_a_start_that_returned_without_waiting_for_the_handover_lock() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            AtomicReference<@Nullable Thread> thread = new AtomicReference<>();
+            AtomicReference<@Nullable Future<?>> start = new AtomicReference<>();
+            Future<?> returned = executor.submit(() -> thread.set(Thread.currentThread()));
+            start.set(returned);
+            returned.get(10, TimeUnit.SECONDS);
+            assertThat(awaitsThatTheStartWaitsInside(thread, start)).as("a start that returned without waiting for the handover lock").isFalse();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private static final class ArmsTheFailpointAfterTheFinalCheck implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions {
         private final CheckpointAwareSubscriptionModel delegate;
         private final Runnable afterTheFirstFinalCheck;
@@ -414,6 +439,10 @@ class CatchupLostLiveStartMongoTest {
         private final AtomicBoolean armed = new AtomicBoolean();
         private volatile @Nullable Checkpoint armedFor;
         final List<Checkpoint> probes = new CopyOnWriteArrayList<>();
+        // The live start the second final check passed, read before the task that writes after it runs
+        volatile @Nullable String liveStartOfTheSecondFinalCheck;
+        // The position the first resume at a position passed to the delegate, which is the takeover's resume of the subscription
+        volatile @Nullable String firstResumePosition;
 
         private ArmsTheFailpointAfterTheFinalCheck(CheckpointAwareSubscriptionModel delegate, Runnable afterTheFirstFinalCheck) {
             this(delegate, afterTheFirstFinalCheck, null, null);
@@ -443,6 +472,7 @@ class CatchupLostLiveStartMongoTest {
                 armedFor = checkpoint;
                 afterTheFirstFinalCheck.run();
             } else if (passed == 2 && afterTheSecondFinalCheck != null) {
+                liveStartOfTheSecondFinalCheck = checkpoint.asString();
                 afterTheSecondFinalCheck.run();
             }
             return canResume;
@@ -506,6 +536,7 @@ class CatchupLostLiveStartMongoTest {
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
             if (beforeTheFirstResumeAtAPosition != null && resumedAtAPosition.compareAndSet(false, true)) {
+                firstResumePosition = startAt instanceof StartAt.StartAtCheckpoint atCheckpoint ? atCheckpoint.checkpoint.asString() : String.valueOf(startAt);
                 beforeTheFirstResumeAtAPosition.run();
             }
             return RepositionableSubscriptions.findIn(delegate)
