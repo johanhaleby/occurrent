@@ -1153,6 +1153,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         pausedSubscriptions.put(subscriptionId, internalSubscription);
         Run run = internalSubscription.run;
         internalSubscription.run = null;
+        if (run != null) {
+            run.detach();
+        }
         return run;
     }
 
@@ -1297,6 +1300,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             if (internalSubscription != null) {
                 run = internalSubscription.run;
                 internalSubscription.run = null;
+                if (run != null) {
+                    run.detach();
+                }
             }
             pausedSubscriptions.remove(subscriptionId);
         }
@@ -1323,6 +1329,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             runningSubscriptions.values().forEach(internalSubscription -> {
                 if (internalSubscription.run != null) {
                     runs.add(internalSubscription.run);
+                    internalSubscription.run.detach();
                     internalSubscription.run = null;
                 }
             });
@@ -1450,7 +1457,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // with the dynamic position still in place
         void changeStreamOpened(Run run) {
             synchronized (run) {
-                if (run.isOpen()) {
+                if (run.notClosed()) {
                     OpenedAt openedAt = run.openedAt();
                     if (openedAt != null) {
                         MongoCommons.recordWhereItOpened(openedAt, (expected, next) -> run.compareAndMove(currentStartAt, expected, next));
@@ -1519,6 +1526,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         private final Sinks.Empty<Void> ended = Sinks.empty();
         private final Disposable.Swap reads = Disposables.swap();
         private boolean open = true;
+        private boolean detached;
         private int stepsUnderWay;
         private boolean hasEnded;
         private volatile @Nullable OpenedAt openedAt;
@@ -1531,8 +1539,18 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             return ended.asMono();
         }
 
+        // False once the model detached the run from its subscription, under the model's monitor, which a pause, a
+        // cancel and a shutdown do before they close the run outside it
         @Override
         public synchronized boolean isOpen() {
+            return open && !detached;
+        }
+
+        synchronized void detach() {
+            detached = true;
+        }
+
+        private synchronized boolean notClosed() {
             return open;
         }
 
@@ -1549,7 +1567,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // Not for a run a pause or a cancel closed before its change stream was subscribed to, since that subscription
         // has to be resumed or subscribed again before it reads
         void opened() {
-            if (isOpen()) {
+            if (notClosed()) {
                 started.tryEmitEmpty();
             }
         }
