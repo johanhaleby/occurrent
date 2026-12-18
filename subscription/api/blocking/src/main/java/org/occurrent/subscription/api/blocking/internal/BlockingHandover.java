@@ -1458,13 +1458,24 @@ public final class BlockingHandover<T, K> {
     private boolean awaitLiveDeliveriesUnderLock() {
         while (!inFlight.isEmpty() || replayCallbacksRunning > 0 || draining || replayTurnHeld) {
             try {
-                lock.wait();
+                awaitNotification(lock);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
             }
         }
         return true;
+    }
+
+    // Assumes lock is held. Object.wait() returns normally with the interrupt flag still set when a notify moves the
+    // waiter off the wait set before the interrupt does, which the Java language specification allows. Entering the
+    // same wait on that thread would throw, so this throws for it too, and a wait the thread was interrupted in never
+    // reads as an uninterrupted one.
+    static void awaitNotification(Object lock) throws InterruptedException {
+        lock.wait();
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException();
+        }
     }
 
     // Assumes lock is held. Releases it while it waits for the catch-up holding the replay turn now to return or
@@ -1474,7 +1485,7 @@ public final class BlockingHandover<T, K> {
         long runningReplay = replayTurnsTaken;
         while (replayTurnHeld && replayTurnsTaken == runningReplay) {
             try {
-                lock.wait();
+                awaitNotification(lock);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -1488,7 +1499,7 @@ public final class BlockingHandover<T, K> {
     private boolean awaitDrainUnderLock() {
         while (draining) {
             try {
-                lock.wait();
+                awaitNotification(lock);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -1500,7 +1511,7 @@ public final class BlockingHandover<T, K> {
     private boolean awaitActivationTurnUnderLock(BooleanSupplier stillWanted) {
         while ((replayTurnHeld || draining) && stillWanted.getAsBoolean()) {
             try {
-                lock.wait();
+                awaitNotification(lock);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;

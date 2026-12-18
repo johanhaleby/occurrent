@@ -6215,6 +6215,10 @@ same subscription id waits for it. That holds for the replay that runs again, fo
 of the id after a cancel, on any route of one `ReactorCatchupSubscriptionModel`. The `stop()`, `start(..)`,
 `resumeSubscription(id)` and `cancelSubscription(id)` calls return without waiting for the call.
 
+Over `ReactorMongoSubscriptionModel`, directly or wrapped by `ReactorDurableSubscriptionModel`, the change stream that a
+`start(true)` or a `resumeSubscription(id)` opens again reads nothing until that call has ended and every checkpoint
+write an earlier run of the id started has ended.
+
 Three things change for code that runs on these models:
 
 1. **No cancel of a started call.** A stop, a pause, a cancel or a shutdown no longer cancels the `Mono` an action
