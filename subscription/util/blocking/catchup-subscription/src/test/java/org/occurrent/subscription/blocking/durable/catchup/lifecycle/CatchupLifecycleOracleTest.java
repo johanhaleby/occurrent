@@ -60,6 +60,28 @@ class CatchupLifecycleOracleTest {
         assertThat(CatchupLifecycleSpec.apply(paused.next(), call(Kind.PAUSE, "a")).outcome()).isEqualTo(CatchupLifecycleSpec.NOT_RUNNING);
     }
 
+    @Example
+    void a_resume_that_found_the_id_cancelled_is_accepted_when_the_model_start_of_the_resume_came_before_the_cancel() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(
+                List.of(call(Kind.RESUME, "b")),
+                List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.CANCEL, "b"))));
+        List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.UNKNOWN), List.of(CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK));
+        Timing resumeOverlappingAll = timing(new long[]{1}, new long[]{8}, new long[]{2, 4, 6}, new long[]{3, 5, 7});
+        Observed modelRunningWithNothingLeft = new Observed(true, Map.of("b", false), Map.of("b", false));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, resumeOverlappingAll, modelRunningWithNothingLeft, Set.of("b")))
+                .as("the resume starts the stopped model, the cancel lands, and the resume then finds the id gone").isTrue();
+    }
+
+    @Example
+    void a_run_in_which_a_resume_returned_ok_and_the_model_ends_stopped_with_no_stop_after_it_is_rejected() {
+        Scenario scenario = new Scenario(false, 0, 0, List.of(List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "b"), call(Kind.RESUME, "b"))));
+        List<List<String>> outcomes = List.of(List.of(CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK, CatchupLifecycleSpec.OK));
+        Timing inOrder = new Timing(List.of(new long[]{1, 3, 5}), List.of(new long[]{2, 4, 6}));
+        Observed stoppedWithBRunning = new Observed(false, Map.of("b", true), Map.of("b", false));
+        assertThat(CatchupLifecycleSpec.accepts(scenario, outcomes, inOrder, stoppedWithBRunning, Set.of("b")))
+                .as("a resume that returned ok started the model, and nothing stopped it again").isFalse();
+    }
+
     private static final LifecycleCall SUBSCRIBE_A = call(Kind.SUBSCRIBE, "a");
     private static final LifecycleCall PAUSE_A = call(Kind.PAUSE, "a");
     private static final LifecycleCall RESUME_A = call(Kind.RESUME, "a");

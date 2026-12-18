@@ -219,7 +219,6 @@ final class InterleavingRunner {
         try {
             invoke(run, call, made);
         } catch (Throwable e) {
-            liveWasRunningWhenStartFailed = run.live.isRunning();
             outcome = e.getClass().getSimpleName();
             if (!(e instanceof RuntimeException)) {
                 run.notes.add(call + " threw " + e);
@@ -228,6 +227,7 @@ final class InterleavingRunner {
             }
         } finally {
             run.live.failStartOnThisThread.set(StartFailure.NONE);
+            liveWasRunningWhenStartFailed = run.live.takeWasRunningWhenStartFailed();
         }
         run.monitor.end(call, made, outcome.equals("ok"), liveWasRunningWhenStartFailed);
         return outcome;

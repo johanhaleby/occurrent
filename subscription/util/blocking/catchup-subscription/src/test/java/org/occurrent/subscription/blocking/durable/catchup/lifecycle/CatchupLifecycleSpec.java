@@ -206,6 +206,17 @@ final class CatchupLifecycleSpec {
                         return true;
                     }
                 }
+                // The code starts a stopped model as a step of its own, with the claim on the id released, and then claims
+                // the id again, so a cancel can land between the two. The call is not consumed, so the resume always
+                // follows its start.
+                if (call.kind() == LifecycleCall.Kind.RESUME && call.failure() == StartFailure.NONE && !state.running()) {
+                    Phase phase = state.subscriptions().get(call.id());
+                    if (phase == Phase.PARKED || phase == Phase.PAUSED) {
+                        if (accepts(threads, outcomes, timing, observed, ids, state.running(true), positions, failed)) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         for (State next : replaysFinishing(state)) {
