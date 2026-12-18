@@ -15,6 +15,7 @@
  */
 package org.occurrent.broker.rabbitmq.blocking;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;

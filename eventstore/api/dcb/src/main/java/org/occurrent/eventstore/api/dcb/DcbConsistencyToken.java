@@ -18,8 +18,10 @@ package org.occurrent.eventstore.api.dcb;
 
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.eventstore.api.dcb.internal.DcbConsistencyTokenAccess.Provenance;
 
 import java.util.Map;
+import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 
@@ -43,6 +45,10 @@ import static java.util.Objects.requireNonNull;
  * and don't assume the token holds nothing else. A token value saved under Occurrent 0.34 isn't valid on 0.35, so read again
  * instead.
  * <p>
+ * A token from a read in a caller's MongoDB transaction can be used only in that transaction. The store throws
+ * {@link IllegalStateException} before reserving a position if the transaction has ended or the append runs in another
+ * transaction. Read again before deciding what to append in a new transaction.
+ * <p>
  * It's a separate type from the {@link DcbEventStream#lastSequencePosition() sequence position} so the two can't be
  * mixed up. The position is a value of the store's position counter, which doesn't protect an append on its own.
  */
@@ -52,11 +58,14 @@ public final class DcbConsistencyToken {
     private final DcbCriteria criteria;
     private final long version;
     private final Map<String, MarkerObservation> markers;
+    private final @Nullable Provenance provenance;
 
-    private DcbConsistencyToken(DcbCriteria criteria, long version, Map<String, MarkerObservation> markers) {
+    private DcbConsistencyToken(DcbCriteria criteria, long version, Map<String, MarkerObservation> markers,
+                                @Nullable Provenance provenance) {
         this.criteria = criteria;
         this.version = version;
         this.markers = markers;
+        this.provenance = provenance;
     }
 
     /**
@@ -107,7 +116,19 @@ public final class DcbConsistencyToken {
         if (version < 0) {
             throw new IllegalArgumentException("Consistency token version cannot be negative");
         }
-        return new DcbConsistencyToken(criteria, version, Map.copyOf(markers));
+        return new DcbConsistencyToken(criteria, version, Map.copyOf(markers), null);
+    }
+
+    /**
+     * Returns a copy with the provenance recorded by the store that performed the read.
+     *
+     * @throws IllegalStateException if the token already has provenance
+     */
+    private DcbConsistencyToken withProvenance(Provenance provenance) {
+        if (this.provenance != null) {
+            throw new IllegalStateException("The consistency token already has provenance");
+        }
+        return new DcbConsistencyToken(criteria, version, markers, requireNonNull(provenance, "Provenance cannot be null"));
     }
 
     /**
@@ -136,8 +157,15 @@ public final class DcbConsistencyToken {
     }
 
     /**
-     * Tokens whose criteria aren't the same, or whose versions or markers differ, aren't equal. Two criteria are the same when they
-     * hold the same set of alternatives, as {@link DcbAppendCondition} describes.
+     * The provenance recorded by the store that performed the read, or {@code null} if the store supplied none.
+     */
+    private @Nullable Provenance provenance() {
+        return provenance;
+    }
+
+    /**
+     * Tokens are equal when their criteria, versions, markers and provenance are equal. Two criteria are the same
+     * when they hold the same set of alternatives, as {@link DcbAppendCondition} describes.
      */
     @Override
     public boolean equals(@Nullable Object o) {
@@ -147,12 +175,14 @@ public final class DcbConsistencyToken {
         if (!(o instanceof DcbConsistencyToken other)) {
             return false;
         }
-        return version == other.version && markers.equals(other.markers) && DcbCriteriaIdentity.same(criteria, other.criteria);
+        return version == other.version && markers.equals(other.markers) && Objects.equals(provenance, other.provenance)
+                && DcbCriteriaIdentity.same(criteria, other.criteria);
     }
 
     @Override
     public int hashCode() {
-        return 31 * (31 * DcbCriteriaIdentity.hash(criteria) + Long.hashCode(version)) + markers.hashCode();
+        return 31 * (31 * (31 * DcbCriteriaIdentity.hash(criteria) + Long.hashCode(version)) + markers.hashCode())
+                + Objects.hashCode(provenance);
     }
 
     @Override

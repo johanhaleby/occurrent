@@ -61,6 +61,13 @@ change stream position they are copies after.
    [ADR 179](0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md) says so too, and that a
    new subscription id is how to rebuild. A stored event the new filter doesn't match never arrives on the change
    stream, so it stays in every checkpoint the subscription stores, within the 64 KiB of item 5.
+
+   When the new filter doesn't match the event of the stored resume token, MongoDB refuses the token with error 280
+   and the change stream opens at the cluster time inside the token, as
+   [ADR 194](0194-a-resume-token-mongodb-cant-find-reopens-at-the-time-inside-the-token.md) decides. It then also
+   delivers the events at that time before the token that the new filter matches, so an event the subscription already
+   handled can come again. The 280 moves neither the position nor the stored events, so the change stream still skips
+   the stored events, which all come after the token.
 4. **What the change stream does with it.** `ReactorMongoSubscriptionModel` decides inside the step that delivers an
    event. A copy of a stored event is not delivered, the position moves past it, and the event is removed from the set.
    Any other event is stored with the set as it was before its action ran, and so is a quiet position. Once the set is

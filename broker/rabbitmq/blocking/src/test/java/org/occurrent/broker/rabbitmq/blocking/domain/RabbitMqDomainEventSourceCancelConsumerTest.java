@@ -16,6 +16,8 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -35,8 +37,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqConsumerRecovery;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqDeliveryFailureAction;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
@@ -141,12 +141,16 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_cancel_that_fails_with_a_runtime_exception_is_made_again_before_the_next_poll_that_should_consume_registers_another() throws Exception {
+    void a_cancel_that_fails_with_a_runtime_exception_is_made_again_by_the_next_poll_and_the_poll_after_registers_another() throws Exception {
         doThrow(new IllegalStateException("thrown by a TrafficListener")).doNothing().when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
         poll();
 
         ready.set(true);
+        poll();
+
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+
         poll();
 
         InOrder inOrder = inOrder(channel);
@@ -197,13 +201,18 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
      * another.
      */
     @Test
-    void a_consumer_the_broker_cancelled_is_cancelled_by_the_next_poll_which_then_registers_another() throws Exception {
+    void a_consumer_the_broker_cancelled_is_cancelled_by_the_next_poll_and_the_poll_after_registers_another() throws Exception {
         ArgumentCaptor<CancelCallback> cancelCallback = ArgumentCaptor.forClass(CancelCallback.class);
         verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), cancelCallback.capture());
         // The channel no longer has a consumer the broker cancelled
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
 
         cancelCallback.getValue().handle(new String(CONSUMER_TAG));
+        poll();
+
+        verify(channel).basicCancel(CONSUMER_TAG);
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+
         poll();
 
         InOrder inOrder = inOrder(channel);

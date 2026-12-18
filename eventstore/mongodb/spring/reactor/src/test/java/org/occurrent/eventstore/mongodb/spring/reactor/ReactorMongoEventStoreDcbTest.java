@@ -37,7 +37,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
-import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import org.springframework.transaction.support.DefaultTransactionDefinition;
@@ -99,7 +99,7 @@ class ReactorMongoEventStoreDcbTest {
         mongoClient = MongoClients.create(connectionString);
         databaseName = requireNonNull(connectionString.getDatabase());
         mongoTemplate = new ReactiveMongoTemplate(mongoClient, databaseName);
-        transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())));
+        transactionManager = new ReactiveMongoTransactionManager(mongoTemplate.getMongoDatabaseFactory(), DcbTokenProvenance.snapshotReadOptions());
         eventStore = storeWith(STREAM, DCB);
     }
 
@@ -455,7 +455,7 @@ class ReactorMongoEventStoreDcbTest {
     private ReactorMongoEventStore storeThatFailsFirstInsert(AtomicInteger inserts) {
         // Reuse the client and database this test class already connected to, so the failing template and the
         // caller-owned transaction genuinely share one database.
-        ReactiveMongoTemplate failingTemplate = new ReactiveMongoTemplate(mongoClient, databaseName) {
+        ReactiveMongoTemplate failingTemplate = new ReactiveMongoTemplate(mongoTemplate.getMongoDatabaseFactory()) {
             @Override
             public <T> Flux<T> insert(java.util.Collection<? extends T> batchToSave, String collectionName) {
                 if ("events".equals(collectionName) && inserts.incrementAndGet() == 1) {

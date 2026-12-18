@@ -1,0 +1,244 @@
+package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
+
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
+import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
+import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
+import org.occurrent.subscription.blocking.durable.catchup.StartAtTime;
+import org.occurrent.subscription.blocking.durable.catchup.StreamCatchupSubscriptionModel;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.ControllableLiveModel.FailNextStart;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.ControllableLiveModel.InjectedStartFailure;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.StartFailure;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
+import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.GatedHistory.cloudEvent;
+
+/**
+ * A start(true) whose live model throws after it started leaves the model running and throws what the live model threw.
+ * Either catch-up model also resumes the paused subscriptions it holds, which a model with checkpoint storage does
+ * one at a time (1701). When the live start throws before it took effect, either model stops again and resumes
+ * nothing.
+ */
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Timeout(60)
+class CatchupLifecycleStartThatThrowsTest {
+
+    private static final String A = "a";
+    private static final Duration BOUND = Duration.ofSeconds(25);
+
+    private final StorageThatCanHoldARead storage = new StorageThatCanHoldARead();
+    private final ControllableLiveModel live = new ControllableLiveModel();
+    private final GatedHistory history = new GatedHistory(cloudEvent("1"), cloudEvent("2"));
+    private SubscriptionModel model;
+
+    private SubscriptionModel modelOf(boolean composite) {
+        DurableSubscriptionModel durable = new DurableSubscriptionModel(live, storage);
+        CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage));
+        model = composite ? new CatchupSubscriptionModel(durable, history, config) : new StreamCatchupSubscriptionModel(durable, history, config);
+        return model;
+    }
+
+    @AfterEach
+    void shut_down() {
+        storage.release();
+        model.shutdown();
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_that_throws_after_the_live_model_started_resumes_a_subscription_made_through_the_model_that_a_stop_left_paused_and_throws_what_the_live_model_threw(boolean composite) {
+        // Given a subscription whose replay has handed over and whose position is stored, and a model that was stopped
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.stop();
+        assertThat(model.isPaused(A)).as("whether a is held paused after the stop").isTrue();
+
+        // When the live model starts and then throws
+        Throwable thrown = startTrueThatThrowsAfterTheLiveModelStarted(model);
+
+        // Then start(true) still reports the live model's failure, and the model and the subscription run
+        assertThat(thrown).isInstanceOf(InjectedStartFailure.class);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs").isTrue();
+            assertThat(model.isRunning(A)).as("whether a runs").isTrue();
+        });
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_that_throws_after_the_live_model_started_resumes_a_subscription_made_through_the_model_that_a_pause_left_paused_in_a_model_that_was_stopped(boolean composite) {
+        // Given a subscription that was paused while the model ran, and a model that was stopped after it
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.pauseSubscription(A);
+        model.stop();
+        assertThat(model.isPaused(A)).as("whether a is held paused").isTrue();
+
+        // When the live model starts and then throws
+        Throwable thrown = startTrueThatThrowsAfterTheLiveModelStarted(model);
+
+        // Then start(true) still reports the live model's failure, and the model and the subscription run
+        assertThat(thrown).isInstanceOf(InjectedStartFailure.class);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs").isTrue();
+            assertThat(model.isRunning(A)).as("whether a runs").isTrue();
+        });
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_whose_live_start_throws_once_before_it_took_effect_leaves_the_model_stopped_and_resumes_nothing_with_it(boolean composite) {
+        // Given a subscription whose replay has handed over and whose position is stored, and a model that was stopped
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.stop();
+        assertThat(model.isPaused(A)).as("whether a is held paused after the stop").isTrue();
+        int startsBefore = live.starts.get();
+
+        // When start(true) is made, and the live model's start throws before it took effect, that once only
+        InjectedStartFailure failure = new InjectedStartFailure("the live start failed before it took effect");
+        live.failNextStart.set(new FailNextStart(StartFailure.BEFORE_EFFECT, failure));
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws that failure, and nothing started the live model again, which a resume would, every
+        // resume this start runs having run before it threw
+        assertThat(thrown).as("what start(true) threw").isSameAs(failure);
+        assertThat(live.starts.get() - startsBefore).as("the starts of the live model since the given").isEqualTo(1);
+        assertThat(model.isRunning()).as("whether the model runs").isFalse();
+        assertThat(model.isRunning(A)).as("whether a runs").isFalse();
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_whose_live_start_throws_before_it_took_effect_in_a_model_whose_live_model_already_runs_leaves_the_model_and_the_subscription_running_and_throws_what_the_live_model_threw(boolean composite) {
+        // Given a subscription whose replay has handed over and whose position is stored, a model that was stopped, and
+        // a start(false), which started the live model again
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.stop();
+        model.start(false);
+        assertThat(live.isRunning()).as("whether the live model runs before the start(true)").isTrue();
+
+        // When start(true) is made, and the live model's start throws before it took effect
+        live.failStartOnThisThread.set(StartFailure.BEFORE_EFFECT);
+        Throwable thrown;
+        try {
+            thrown = catchThrowable(() -> model.start(true));
+        } finally {
+            live.failStartOnThisThread.set(StartFailure.NONE);
+        }
+
+        // Then start(true) throws that failure, and the model and the subscription run, as after a start(true) that returned
+        assertThat(thrown).as("what start(true) threw").isInstanceOf(InjectedStartFailure.class);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs").isTrue();
+            assertThat(model.isRunning(A)).as("whether a runs").isTrue();
+        });
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_whose_live_start_and_the_resume_it_left_until_after_its_turn_throw_the_same_failure_throws_that_failure(boolean composite) throws Exception {
+        // Given a subscription that starts live, which a stop left paused, a storage that holds back its read before the
+        // turn of the start, and a live model whose start, after it took effect, and every resume of a throw the same
+        // failure. Nothing stored for a, so its resume resumes it in the live model on the resuming thread
+        SubscriptionModel model = modelOf(composite);
+        model.subscribe(A, null, StartAt.now(), event -> {
+        });
+        await().atMost(Duration.ofSeconds(10)).until(() -> model.isRunning(A));
+        model.stop();
+        assertThat(model.isPaused(A)).as("whether a is held paused after the stop").isTrue();
+        storage.hold(A);
+        InjectedStartFailure failure = new InjectedStartFailure("the live start and the resume of a failed");
+        live.failNextStart.set(new FailNextStart(StartFailure.AFTER_EFFECT, failure));
+        live.beforeResume = () -> {
+            throw failure;
+        };
+
+        // When start(true) is made, and its wait for the read expires, which is when the live model runs again
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), runnable -> {
+            Thread thread = new Thread(runnable, "start-of-the-model");
+            thread.setDaemon(true);
+            thread.start();
+        });
+        assertThat(storage.awaitEntered()).as("whether the start read the storage for a").isTrue();
+        await().atMost(BOUND).untilAsserted(() -> assertThat(live.isRunning()).as("whether the live model runs, which it does once the turn of the start has begun").isTrue());
+
+        // And the read answers, so the resume of a left until after the turn goes on
+        storage.release();
+
+        // Then start(true) throws that failure itself
+        Throwable thrown = catchThrowable(() -> start.get(BOUND.toSeconds(), TimeUnit.SECONDS));
+        assertThat(thrown).as("what the start threw").isInstanceOf(ExecutionException.class);
+        assertThat(thrown.getCause()).as("what start(true) threw").isSameAs(failure);
+    }
+
+    private void givenHandedOverAndStored(SubscriptionModel model) {
+        model.subscribe(A, StartAtTime.beginningOfTime(), event -> {
+        });
+        await().atMost(Duration.ofSeconds(10)).until(() -> model.isRunning(A) && storage.exists(A));
+    }
+
+    private Throwable startTrueThatThrowsAfterTheLiveModelStarted(SubscriptionModel model) {
+        live.failStartOnThisThread.set(StartFailure.AFTER_EFFECT);
+        try {
+            return catchThrowable(() -> model.start(true));
+        } finally {
+            live.failStartOnThisThread.set(StartFailure.NONE);
+        }
+    }
+
+    /**
+     * Holds back every read of a subscription, once held, until it is released
+     */
+    private static final class StorageThatCanHoldARead extends InMemoryCheckpointStorage {
+        private volatile @Nullable String held;
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        void hold(String subscriptionId) {
+            held = subscriptionId;
+        }
+
+        boolean awaitEntered() throws InterruptedException {
+            return entered.await(20, TimeUnit.SECONDS);
+        }
+
+        void release() {
+            released.countDown();
+        }
+
+        @Override
+        public @Nullable Checkpoint read(String subscriptionId) {
+            if (subscriptionId.equals(held)) {
+                entered.countDown();
+                try {
+                    released.await(40, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.read(subscriptionId);
+        }
+    }
+}

@@ -11,6 +11,7 @@ import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -18,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
 
@@ -71,13 +73,15 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         assertThat(cancelFailure).as("the cancel whose marker delete failed").hasMessage("The marker store is unavailable");
         assertThat(model.isRunning("projection")).as("the subscription a cancel whose marker delete failed was asked to cancel runs").isTrue();
         store.write("stream", List.of(event("3")));
-        assertThat(first).as("events delivered to the subscription whose cancel failed").containsExactly("1", "2", "3");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(first).as("events delivered to the subscription whose cancel failed").containsExactly("1", "2", "3"));
 
         model.cancelSubscription("projection");
         List<String> afterTheCancel = new CopyOnWriteArrayList<>();
         model.subscribe("projection", null, StartAt.subscriptionModelDefault(), e -> afterTheCancel.add(e.getId())).waitUntilStarted();
         store.write("stream", List.of(event("4")));
-        assertThat(afterTheCancel).as("events delivered to the subscription made after the cancel that was tried again").containsExactly("1", "2", "3", "4");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(afterTheCancel).as("events delivered to the subscription made after the cancel that was tried again").containsExactly("1", "2", "3", "4"));
     }
 
     private static CloudEvent event(String id) {

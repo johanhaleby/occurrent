@@ -46,7 +46,9 @@ fi
 
 # ---- What JDKs does CI actually build and test with? ------------------------
 # Space-separated list of major version numbers, e.g. "21 25".
-ci_jdk=$(grep -oE 'java:[[:space:]]*\[[^]]*\]' "$maven_yml" | head -1 | grep -oE '[0-9]+' | sort -un | tr '\n' ' ')
+# The matrix is an expression that picks one list for a branch push and another for main, so take
+# every bracketed list on the java: line. The union is what some CI run builds with.
+ci_jdk=$(grep -E '^[[:space:]]*java:[[:space:]]' "$maven_yml" | head -1 | grep -oE '\[[^]]*\]' | grep -oE '[0-9]+' | sort -un | tr '\n' ' ')
 ci_jdk=${ci_jdk% }
 
 if [ -z "$ci_jdk" ]; then

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+/** Occurrent implementation types and methods outside the supported public API. */
 @NullMarked
 package org.occurrent.subscription.api.blocking.internal;
 

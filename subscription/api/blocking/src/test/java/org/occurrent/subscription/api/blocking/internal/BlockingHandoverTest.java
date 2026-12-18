@@ -630,10 +630,12 @@ class BlockingHandoverTest {
         stopped.stopAfter(1);
         handover.catchUp(stopped);
 
-        // Not applied, so accept(..) must not return as if it were. Refused as not applied rather than as a failed
-        // catch-up, and the handover does not refuse for good, which is what lets a shared feed keep serving its other
-        // projections.
-        assertThat(handover.acceptReportingDelivery("L1")).isFalse();
+        // Not applied, so neither accept(..) nor acceptReportingDelivery(..) may return as if it were. Refused as not
+        // applied rather than as a failed catch-up, and the handover does not refuse for good, which is what lets a
+        // shared feed keep serving its other projections.
+        assertThat(catchThrowable(() -> handover.acceptReportingDelivery("L1")))
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .hasMessage(HandoverMessages.stoppedBeforeBuffered(NOUN));
         Throwable thrownByAccept = catchThrowable(() -> handover.accept("L1"));
         assertThat(thrownByAccept)
                 .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
@@ -641,6 +643,27 @@ class BlockingHandoverTest {
         assertThat(handover.refusesPermanently()).isFalse();
         // Dropped rather than buffered, since nothing is coming to drain it.
         assertThat(delivered).containsExactly("R1");
+    }
+
+    @Test
+    void a_payload_fed_without_waiting_to_a_stopped_handover_is_refused_for_that_handover_alone_and_kept_by_neither_buffer_nor_delivery() {
+        List<String> delivered = new ArrayList<>();
+        BlockingHandover<String, String> handover = handover(delivered);
+        FakeSource stopped = source(List.of("R1", "R2"), false);
+        stopped.stopAfter(1);
+        handover.catchUp(stopped);
+
+        Throwable thrown = catchThrowable(() -> handover.acceptReportingDelivery("L1"));
+
+        assertThat(thrown)
+                .isInstanceOfSatisfying(BlockingHandover.PreDispatchRefusalException.class, refusal -> {
+                    assertThat(refusal.refusedCallTo(handover)).as("refused by this handover").isTrue();
+                    assertThat(refusal.refusedCallTo(handover(new ArrayList<>()))).as("refused by another handover").isFalse();
+                })
+                .hasMessage(HandoverMessages.stoppedBeforeBuffered(NOUN));
+        assertThat(handover.refusesPermanently()).isFalse();
+        assertThat(handover.catchUp(source(List.of(), true))).as("the next catch-up goes live").isTrue();
+        assertThat(delivered).as("the refused payload was neither buffered for that catch-up nor delivered").containsExactly("R1");
     }
 
     @Test
@@ -4258,7 +4281,8 @@ class BlockingHandoverTest {
 
         assertThat(delivered).as("only what it delivered before it was stopped").containsExactly("B1");
         assertThat(handover.isReadyForLiveDelivery()).isFalse();
-        assertThat(handover.acceptReportingDelivery("L1")).as("a payload fed after the stop is not buffered").isFalse();
+        assertThat(catchThrowable(() -> handover.acceptReportingDelivery("L1"))).as("a payload fed after the stop is refused, not buffered")
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
         assertThat(handover.catchUp(source(List.of(), true))).isTrue();
         assertThat(delivered).as("the next catch-up delivers the kept payloads in order, once").containsExactly("B1", "B2", "B3");
         assertThat(handover.isReadyForLiveDelivery()).isTrue();
@@ -5206,6 +5230,9 @@ class BlockingHandoverTest {
         List<String> liveLog = new CopyOnWriteArrayList<>();
         CountDownLatch drainFolding = new CountDownLatch(1);
         CountDownLatch liveFolding = new CountDownLatch(1);
+        CountDownLatch liveReplayMarked = new CountDownLatch(1);
+        FakeSource liveHistory = source(List.of("H1"), false);
+        liveHistory.onMarkCaughtUp = liveReplayMarked::countDown;
         AtomicReference<BlockingHandover<String, String>> draining = new AtomicReference<>();
         AtomicReference<BlockingHandover<String, String>> live = new AtomicReference<>();
         AtomicReference<Boolean> answeredToLiveFold = new AtomicReference<>();
@@ -5214,7 +5241,7 @@ class BlockingHandoverTest {
             drainingLog.add(payload);
             drainFolding.countDown();
             awaitLatch(liveFolding);
-            answeredToDrainFold.set(live.get().catchUp(source(List.of("H1"), false)));
+            answeredToDrainFold.set(live.get().catchUp(liveHistory));
         }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN));
         live.set(BlockingHandover.create(payload -> {
             liveLog.add(payload);
@@ -5236,6 +5263,7 @@ class BlockingHandoverTest {
             assertThat(answeredToLiveFold.get()).as("what the catch-up from the live fold returned").isTrue();
             assertThat(answeredToDrainFold.get()).as("what the replay asked for from the drain's fold returned").isTrue();
             assertThat(draining.get().isReadyForLiveDelivery()).isTrue();
+            assertThat(liveReplayMarked.await(5, TimeUnit.SECONDS)).as("the requested live replay completed").isTrue();
             assertThat(live.get().isReadyForLiveDelivery()).isTrue();
             assertThat(drainingLog).containsExactly("X1");
             assertThat(liveLog).containsExactly("L1", "H1");
@@ -5655,19 +5683,124 @@ class BlockingHandoverTest {
         assertThat(thrown.getSuppressed()).as("what was suppressed on it").containsExactly(startFailure);
     }
 
-    // A caught-up catch-up from another handover's code that is made right after a stop ended the drain finds no drain
-    // left to leave going live to. So when it returns true the handover is live, rather than stopped behind its answer.
     @Test
-    void a_catch_up_from_another_handovers_code_after_a_stop_in_the_middle_of_a_round_leaves_the_handover_live_when_it_returns_true() {
-        assertThatACatchUpFromAnotherHandoversCodeAfterAStopLeavesTheHandoverLiveWhenItReturnsTrue(List.of("B1", "B2"));
+    void a_replay_requested_by_one_callback_runs_before_live_activation_requested_by_the_next() throws Exception {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> target = handover(delivered);
+        assertThat(target.acceptReportingDelivery("live")).isTrue();
+        CountDownLatch readingMarker = new CountDownLatch(1);
+        CountDownLatch releaseMarker = new CountDownLatch(1);
+        CountDownLatch liveActivationStarted = new CountDownLatch(1);
+        FakeSource history = source(List.of("history"), false);
+        history.onIsAlreadyCaughtUp = () -> {
+            readingMarker.countDown();
+            awaitLatch(releaseMarker);
+        };
+        FakeSource liveOnly = source(List.of(), true);
+        liveOnly.onIsAlreadyCaughtUp = liveActivationStarted::countDown;
+        BlockingHandover<String, String> caller = BlockingHandover.create(
+                payload -> assertThat(target.catchUp(payload.equals("replay") ? history : liveOnly)).isTrue(),
+                payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        assertThat(caller.catchUp(source(List.of(), true))).isTrue();
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<?> callbacks = executor.submit(() -> {
+            caller.accept("replay");
+            awaitLatch(readingMarker);
+            caller.accept("go-live");
+        });
+        try {
+            assertThat(callbacks).as("both requesting callbacks returned").succeedsWithin(Duration.ofSeconds(5));
+            assertThat(liveActivationStarted.await(300, TimeUnit.MILLISECONDS))
+                    .as("live activation started while the earlier request was reading its marker").isFalse();
+        } finally {
+            releaseMarker.countDown();
+            executor.shutdownNow();
+        }
+
+        awaitLatch(liveActivationStarted);
+        awaitReady(target);
+        assertThat(delivered).containsExactly("history", "live");
     }
 
     @Test
-    void a_catch_up_from_another_handovers_code_after_a_stop_at_the_empty_buffer_leaves_the_handover_live_when_it_returns_true() {
-        assertThatACatchUpFromAnotherHandoversCodeAfterAStopLeavesTheHandoverLiveWhenItReturnsTrue(List.of());
+    void a_catch_up_from_another_handovers_code_takes_the_handover_live_after_a_stop_in_the_middle_of_a_round() {
+        assertThatACatchUpFromAnotherHandoverTakesTheStoppedHandoverLive(List.of("B1", "B2"));
     }
 
-    private static void assertThatACatchUpFromAnotherHandoversCodeAfterAStopLeavesTheHandoverLiveWhenItReturnsTrue(List<String> buffered) {
+    @Test
+    void a_catch_up_from_another_handovers_code_takes_the_handover_live_after_a_stop_at_the_empty_buffer() {
+        assertThatACatchUpFromAnotherHandoverTakesTheStoppedHandoverLive(List.of());
+    }
+
+    @Test
+    void cancelling_a_live_only_activation_releases_it_while_another_replay_is_still_held() throws Exception {
+        CountDownLatch foldingHistory = new CountDownLatch(1);
+        CountDownLatch releaseHistory = new CountDownLatch(1);
+        AtomicBoolean keepReplaying = new AtomicBoolean(true);
+        AtomicBoolean activationWanted = new AtomicBoolean(true);
+        FakeSource history = source(List.of("H1"), false);
+        history.keepReplayingWhen = keepReplaying::get;
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            foldingHistory.countDown();
+            awaitLatch(releaseHistory);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        FutureTask<Boolean> replay = new FutureTask<>(() -> handover.catchUp(history));
+        FutureTask<Boolean> activation = new FutureTask<>(() -> handover.goLiveWhile(activationWanted::get));
+        Thread.ofVirtual().start(replay);
+        try {
+            awaitLatch(foldingHistory);
+            Thread worker = Thread.ofVirtual().start(activation);
+            awaitWaiting(worker);
+
+            activationWanted.set(false);
+            handover.stopIfNotCatchingUp();
+
+            assertThat(activation.get(5, TimeUnit.SECONDS)).isFalse();
+            assertThat(replay.isDone()).isFalse();
+            keepReplaying.set(false);
+        } finally {
+            releaseHistory.countDown();
+        }
+
+        assertThat(replay.get(5, TimeUnit.SECONDS)).isFalse();
+        assertThat(handover.isReadyForLiveDelivery()).isFalse();
+    }
+
+    @Test
+    void cancelling_a_live_only_drain_stops_it_even_when_its_fold_asks_to_go_live() throws Exception {
+        CountDownLatch foldAskedToGoLive = new CountDownLatch(1);
+        CountDownLatch releaseFold = new CountDownLatch(1);
+        AtomicBoolean activationWanted = new AtomicBoolean(true);
+        AtomicReference<BlockingHandover<String, String>> target = new AtomicReference<>();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, String> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("first")) {
+                assertThat(target.get().catchUp(source(List.of(), true))).isTrue();
+                foldAskedToGoLive.countDown();
+                awaitLatch(releaseFold);
+            }
+            delivered.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+        target.set(handover);
+        handover.acceptReportingDelivery("first");
+        handover.acceptReportingDelivery("second");
+        FutureTask<Boolean> activation = new FutureTask<>(() -> handover.goLiveWhile(activationWanted::get));
+        Thread.ofVirtual().start(activation);
+        try {
+            awaitLatch(foldAskedToGoLive);
+            activationWanted.set(false);
+            handover.stopIfNotCatchingUp();
+        } finally {
+            releaseFold.countDown();
+        }
+
+        assertThat(activation.get(5, TimeUnit.SECONDS)).isFalse();
+        assertThat(delivered).containsExactly("first");
+        assertThat(handover.isReadyForLiveDelivery()).isFalse();
+    }
+
+    private static void assertThatACatchUpFromAnotherHandoverTakesTheStoppedHandoverLive(List<String> buffered) {
         List<String> delivered = new CopyOnWriteArrayList<>();
         BlockingHandover<String, String> handover = handover(delivered);
         buffered.forEach(handover::acceptReportingDelivery);
@@ -5699,12 +5832,10 @@ class BlockingHandoverTest {
             softly.assertThat(hookRan).as("the drain was stopped").isTrue();
             softly.assertThat(callEnded).as("the catch-up from another handover's code ended within the bound").isTrue();
             softly.assertThat(thrownFromOtherCode.get()).as("what the catch-up from another handover's code threw").isNull();
-            softly.assertThat(returnedFromOtherCode.get() == Boolean.TRUE && !handover.isReadyForLiveDelivery())
-                    .as("the catch-up from another handover's code returned true and left the handover not live").isFalse();
-            if (returnedFromOtherCode.get() == Boolean.TRUE) {
-                softly.assertThat(delivered).as("every payload the stop put back, delivered once").containsExactlyElementsOf(buffered);
-            }
+            softly.assertThat(returnedFromOtherCode.get()).as("the deferred catch-up was accepted").isTrue();
         });
+        awaitReady(handover);
+        assertThat(delivered).as("every payload the stop put back, delivered once").containsExactlyElementsOf(buffered);
     }
 
     // A drain that fails records the failure in the lock section that ends it, so a caught-up catch-up from outside

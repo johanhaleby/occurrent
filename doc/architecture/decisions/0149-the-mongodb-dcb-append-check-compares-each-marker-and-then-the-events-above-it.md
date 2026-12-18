@@ -157,14 +157,9 @@ the command makes creating the store fail, as the store's own initialization alr
 server. A wrong "no" costs a refusal the sum check would also make, and a wrong "yes" would let a matching append
 through.
 
-This doesn't make a plain read through a mongos safe. With the markers on one shard and the events on another, a token
-can hold E's markers while the read misses E, and then no marker moves and the append passes. The sum check has the same
-hole, so it isn't new. A read with `withVersions()` whose stream reports versions ran in a snapshot transaction, and in the
-same probe it blocked during the window and the append was refused. A stream that reports none may have come from a
-plain read, and then has the hole. In that probe, holding E's commit for 9 seconds made the read give up on its snapshot
-after 5 seconds, report no versions and let the append pass. ADR 148 has the other reasons a read reports none.
-[ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md) makes a plain read through a mongos outside a session of the caller's wait for E's
-commit on the events' shard, at the default read concern and read preference.
+The append check cannot detect an event that the caller's read omitted when its token already contains that event's
+marker. [ADR 176](0176-a-plain-dcb-read-through-a-mongos-reads-in-a-causally-consistent-session-of-its-own.md)
+requires one snapshot for the events and token, including when a read does not report marker versions.
 
 ### Why a matching event can't get through
 
@@ -182,36 +177,22 @@ Take a matching event E committed after the read loaded the markers, which it do
   no longer exists is allowed and isn't required.
 
 E's position never enters the argument, so it holds while positions are reserved outside the transaction, a lost reservation
-included. The fifth assumption below covers an E the token already holds.
+included. The position reservation below covers an E the token already holds.
 
 The first two cases need the transaction to read the markers and the events from one snapshot. On a replica set,
 MongoDB's documentation says only that a transaction at read concern local "might observe" a snapshot taken when it
 opened. A probe on a single-node replica set at the D2 branch saw one snapshot across both collections. That's the
 assumption, and on a sharded cluster the store doesn't make it.
 
-The markers of a plain read aren't one snapshot on a replica set either, since a find can yield between documents. A
-probe that forced a yield got a token with one marker from before E and one from after it, and step 3 can pass that token
-where the sum check refused it. That's sound when the read's events hold E, because the caller then decides with E in
-hand. A read of the whole boundary from the primary at read concern local holds E, because it takes the position and the
-events after the token. The assumptions below say when a read doesn't.
+The argument also assumes that nothing replaces the document of an event a 0.35 node wrote. A 0.34
+`updateEvent` during a rolling upgrade can remove an event's `mv` and let the append pass. It also assumes the event
+read is at the same point in time as its marker read and that a token from a caller's transaction is reused only in
+that transaction. ADR 176 requires both.
 
-The argument also assumes the following. First, nothing replaces the document of an event a 0.35 node wrote, which ADR
-148 also needs. The sum check doesn't read events, so this is new for an ordinary conditional append, also with
-`resumeFromMarkerVersions(false)`. A 0.34 `updateEvent` during a rolling upgrade can remove an event's `mv`, and the
-query then passes a token that the sum check refused. Second, a marker version a token holds isn't rolled back and then
-given to another append under the same epoch. With no tear the sum check has the same hole, and a torn token can pass
-here where the sum refused it. A plain read takes the token at the collection's default read concern, so a failover that
-rolls back an increment written at w:1 can break that. So can a token read inside a transaction after that transaction's
-own append, when the transaction then rolls back. Third, a read's events aren't behind its markers, by member or by read
-concern. The Spring and reactor stores apply `queryOptions` to the events read and not to the marker read, so
-`withReadPreference(secondary())` breaks this, and so does read concern majority with the secondaries stalled. A native
-store built on a collection with its own read preference does the same, and it reads a token outside a caller's session
-and the events inside it. In a probe on the Spring store, a torn marker read on the primary and a secondary that hadn't
-applied E passed a token the sum check refused. With no tear these reads keep the sum equal, so the sum check has the
-same hole, and the tear is a rarer path beside it. Fourth, the read returned the whole boundary. A read with `limit`,
+The argument assumes the read returned the whole boundary. A read with `limit`,
 `skip` or a position bound may not return E, and in a probe a torn token from a read with `limit`, `skip` or
 `upToPosition` passed where the sum check refused it. With no tear the same read passes on the sum too, because the
-token doesn't depend on the window, as `DcbReadOptions` says. Fifth, no position reservation was lost. A store reserves
+token doesn't depend on the read's bounds, as `DcbReadOptions` says. The argument also assumes no position reservation was lost. A store reserves
 an append's positions with an update of the counter, and every store runs that update outside any transaction, also
 when the append joins a caller's transaction. The update waits for write concern majority. It takes the write concern
 of the database the store uses, which falls back to the client's, and sets `w` to majority and `wtimeout` to

@@ -51,7 +51,7 @@ public final class ManualStartPushSources {
 
     /**
      * Record the startup work for {@code id}, to run once {@link #start(String)} or {@link #startAll()} is called.
-     * The work reports whether it brought the push source up, and answers false when it refused because the
+     * The work reports whether it accepted the start request, and answers false when it refused because the
      * application context has begun closing. Called by the annotation processor while registering a withheld push
      * source, not normally by application code.
      *
@@ -71,6 +71,7 @@ public final class ManualStartPushSources {
     /**
      * Start the push source registered under {@code id}. Does nothing if it was already started, or if nothing is
      * withheld under that id.
+     * A call from a blocking feed callback queues activation of a domain feed until the outermost callback returns.
      */
     public void start(String id) {
         Objects.requireNonNull(id, "id cannot be null");
@@ -79,6 +80,7 @@ public final class ManualStartPushSources {
 
     /**
      * Start every push source still withheld, in the order each was registered.
+     * Domain feed activations requested from a blocking feed callback count as started once queued.
      *
      * @return the ids this call started, in that order, empty if none were withheld. An id another caller claimed
      * first is left out, as is one refused because the application context has begun closing, so the list says what
@@ -94,8 +96,7 @@ public final class ManualStartPushSources {
         return List.copyOf(started);
     }
 
-    // True when this call claimed the id and the work it ran brought the push source up. False when the id was
-    // already started, was never withheld, or the work refused because the context is closing.
+    // True when this call claimed the id and its startup action accepted the request.
     private boolean startAndReport(String id) {
         final BooleanSupplier startup;
         synchronized (pending) {

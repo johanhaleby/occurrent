@@ -402,8 +402,14 @@ public final class CatchupProjectionFeed<E> {
      * waits once the fold has returned. So a feeder that delivers events with {@link #acceptAndWait(Object)} without
      * having called {@link #liveFeedReady()} waits in that call until it does. See ADR 189.
      * <p>
-     * Runs on the calling thread. A caller that wants it off that thread runs it on a thread it owns, and calls
-     * {@link #stopCatchUp()} to bring it back down. Before it replays, it waits for every event this feed is still
+     * A call from another blocking catch-up's callback queues the request without reading this feed's marker or
+     * changing its readiness. The request runs on a virtual thread after the outermost callback on the calling thread
+     * returns. This feed runs requests in the order callbacks submit them as they return. A failure is logged and handled as a failure
+     * of the requested activation. A call that finds 1000 requests already queued for this feed throws an
+     * {@link IllegalStateException} and queues nothing.
+     * <p>
+     * Outside a callback, this runs on the calling thread. A caller that wants the replay on another thread runs it
+     * on a thread it owns and can stop it with {@link #stopCatchUp()}. Before it replays, it waits for every event this feed is still
      * applying to the view and for a catch-up already running, so don't call it while holding a lock that the view takes, as
      * {@link #goLive()} describes. When the thread is interrupted during that wait, or during the wait of a call that
      * finds its marker written, the call throws an {@link IllegalStateException}, replays nothing and leaves the thread
@@ -470,12 +476,18 @@ public final class CatchupProjectionFeed<E> {
      * without a {@link CheckpointStorage} for that marker replays without end.
      */
     public void catchUp() {
-        catchUp(() -> true);
+        catchUp(this, () -> true);
     }
 
-    // Package-private: DomainEventFeed passes whether its registration is still wanted, see CatchUpWanted
-    void catchUp(BooleanSupplier stillWanted) {
+    // DomainEventFeed supplies its queue key and whether its registration is still wanted.
+    void catchUp(Object target, BooleanSupplier stillWanted) {
         long stopsWhenAsked = stops.get();
+        if (!handover.deferForeignActivation(target, () -> catchUp(stopsWhenAsked, stillWanted))) {
+            catchUp(stopsWhenAsked, stillWanted);
+        }
+    }
+
+    private void catchUp(long stopsWhenAsked, BooleanSupplier stillWanted) {
         // Asked after the count is taken, so code that withdraws the registration before it stops the feed never has its
         // stop missed. Either the withdrawal is seen here or the stop is newer than the count
         if (!stillWanted.getAsBoolean()) {
@@ -587,8 +599,8 @@ public final class CatchupProjectionFeed<E> {
      * events are not in the local event store, so there is nothing to replay. No completion marker is written, since
      * nothing was replayed, so a later {@link #catchUp()} still replays the full history.
      * <p>
-     * A call while {@link #catchUp()} is still replaying, or while this feed delivers the events it held or writes its
-     * marker, returns only once that catch-up has ended and this feed is live, unless another replay has started
+     * Outside a callback, a call while {@link #catchUp()} is still replaying, draining or writing its marker
+     * returns once that catch-up has ended and this feed is live, unless another replay has started
      * since. When a catch-up on
      * this feed failed while it waited, it throws an {@link IllegalStateException} whose cause is a catch-up failure
      * recorded while it waited. An interrupt ends the wait early and stays on the thread. A call the view makes while
@@ -600,17 +612,23 @@ public final class CatchupProjectionFeed<E> {
      * the view, and applying it waits for the lock, so neither returns. Release the lock before the call, or make the
      * call from another thread without waiting for it while you hold the lock.
      * <p>
-     * A call from inside the fold, view or handler of another blocking feed or catch-up subscription that comes while
-     * the replay runs waits until that catch-up has ended, as above. One that comes after the replay has ended, while
-     * this feed delivers the events it held or writes its marker, returns without waiting, and this feed goes live
-     * once the delivery ends. So {@link #acceptOrDefer(Object)} can still return {@link RoutingOutcome#DEFERRED} right
-     * after it, and a failure of that catch-up is not thrown to it.
+     * From another blocking catch-up's callback, a call goes live before it returns when this feed has no request
+     * queued, no replay or delivery of held events running, and no events held. Otherwise it queues the request the
+     * way {@link #catchUp()} does, and the feed can still be offline when the call returns. A call made while the last
+     * request queued for this feed is a {@code goLive()} adds nothing to the queue.
      * <p>
      * Delivery is still at-least-once here, so the view has to tolerate the same event arriving twice. A redelivery
      * of an event this feed already delivered to the view is skipped only while its id is among the latest
      * {@link CatchupThenLiveOptions#dedupCacheSize()} ids this feed remembers.
      */
     public void goLive() {
+        goLive(this);
+    }
+
+    void goLive(Object target) {
+        if (handover.deferForeignGoLive(target, () -> goLive(target))) {
+            return;
+        }
         handover.catchUp(new BlockingHandover.Source<>() {
             @Override
             public boolean isAlreadyCaughtUp() {
@@ -627,6 +645,10 @@ public final class CatchupProjectionFeed<E> {
                 throw new AssertionError("isAlreadyCaughtUp() is true, so nothing here was caught up to mark.");
             }
         });
+    }
+
+    boolean goLiveWhile(BooleanSupplier stillWanted) {
+        return handover.goLiveWhile(stillWanted);
     }
 
     /**

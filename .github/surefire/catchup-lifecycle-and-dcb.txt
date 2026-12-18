@@ -1,0 +1,5 @@
+# Surefire exclude patterns for the catchup-blocking shard in maven.yml. They leave out the
+# catchup-subscription test classes that the catchup-lifecycle-blocking shard runs with -Dtest, so
+# keep this pattern and that one naming the same classes. An excludes file adds to Surefire's default
+# includes and excludes instead of replacing them, which -Dtest would do.
+%regex[.*/(lifecycle/[^/]*|Dcb[^/]*)]
