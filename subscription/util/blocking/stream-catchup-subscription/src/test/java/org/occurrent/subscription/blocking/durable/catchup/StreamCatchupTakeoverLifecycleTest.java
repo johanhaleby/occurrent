@@ -306,22 +306,53 @@ class StreamCatchupTakeoverLifecycleTest {
 
     @Test
     @Timeout(60)
-    void a_takeover_of_a_replay_from_an_origin_past_zero_stores_where_it_replays_again_from_in_the_marked_form() {
+    void a_lost_live_start_of_a_replay_from_the_beginning_is_taken_over_and_delivers_what_was_written_in_between_without_pausing_the_subscription() {
+        // Given
+        liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap));
+        create(true);
+
+        // When
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
+        boolean delivered = waitUpTo(Duration.ofSeconds(10), () -> received.contains(writtenInTheGap) && !catchup.isCatchingUp(ID));
+
+        // Then
+        assertThat(delivered).as("the event written in between, delivered by the takeover").isTrue();
+        assertAll(
+                () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("running").isTrue(),
+                () -> assertThat(logged.events).as("errors logged").noneMatch(event -> event.getLevel() == ch.qos.logback.classic.Level.ERROR)
+        );
+    }
+
+    @Test
+    @Timeout(60)
+    void a_lost_live_start_of_a_replay_from_an_origin_past_zero_pauses_the_subscription_without_a_takeover() {
         // Given
         liveModel = new LiveStartLosingSubscriptionModel(inMemorySubscriptionModel, true, false, () -> write(writtenInTheGap));
         CopyOnWriteArrayList<String> saved = new CopyOnWriteArrayList<>();
         storage = savesRecordedIn(saved);
         create(true);
+        NameDefined writtenAfterTheLoss = nameDefined("writtenAfterTheLoss");
 
         // When
         catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(1, new StringBasedCheckpoint("live start the replay read"), 1, 3)), action());
-        boolean storedTheOrigin = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.lostLiveStarts.isEmpty()
-                && saved.stream().anyMatch(checkpoint -> checkpoint.startsWith("position:1;") && checkpoint.endsWith(liveModel.lostLiveStarts.getFirst().asString())));
+        boolean reportedTheLoss = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.lostLiveStarts.isEmpty() && logged.events.stream().anyMatch(event -> event.getLevel().isGreaterOrEqual(ch.qos.logback.classic.Level.WARN)));
+        write(writtenAfterTheLoss);
 
         // Then
-        assertThat(storedTheOrigin).as("stored the origin with the lost live start").isTrue();
-        assertThat(saved).as("stored by the catch-up")
-                .contains(CatchupCheckpoints.format(1, 1, 1, liveModel.lostLiveStarts.getFirst()));
+        assertThat(reportedTheLoss).as("the loss was reported").isTrue();
+        String lost = liveModel.lostLiveStarts.getFirst().asString();
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(received).as("delivered after the loss").doesNotContain(writtenAfterTheLoss));
+        assertAll(
+                () -> assertThat(saved).as("stored for a replay").noneMatch(checkpoint -> checkpoint.startsWith("position:1;v:2;origin:1;replayTo:1")),
+                () -> assertThat(logged.events).as("logged").noneMatch(event -> event.getFormattedMessage().contains("replays again from")),
+                () -> assertThat(logged.events).as("logged").anyMatch(event -> event.getLevel() == ch.qos.logback.classic.Level.ERROR
+                        && event.getFormattedMessage().contains("no longer has the history to resume catch-up subscription " + ID + " from " + lost + ",")
+                        && event.getFormattedMessage().contains("so the subscription is paused and delivers nothing more")),
+                () -> assertThat(catchup.isPaused(ID)).as("paused").isTrue(),
+                () -> assertThat(catchup.isRunning(ID)).as("running").isFalse(),
+                () -> assertThat(catchThrowable(() -> catchup.resumeSubscription(ID))).as("thrown by a resume").isInstanceOf(CatchupCannotResumeException.class)
+        );
     }
 
     @Test

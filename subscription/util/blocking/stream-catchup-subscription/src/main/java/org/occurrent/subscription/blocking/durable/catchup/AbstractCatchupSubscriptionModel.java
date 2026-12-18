@@ -3255,7 +3255,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Asked by the live delegate, on the thread that found the history lost and without its lock. A subscription this
     // model didn't make is left to the live delegate. A loss of exactly the live start the last replay handed over
-    // replays again, and any other loss pauses the subscription for good.
+    // replays again when that replay started at the beginning, and any other loss pauses the subscription for good.
     private HistoryLossHandling takeOverIfHandedOverAt(String subscriptionId, Checkpoint lostFrom) {
         Subscribed subscription = subscribed.get(subscriptionId);
         // Made on the live delegate directly, or through another child of the same dispatcher, which answers for it
@@ -3276,7 +3276,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         HandedOver made = handedOver.get(subscriptionId);
         if (made != null && made.owner() == this && !shuttingDown && samePosition(lostFrom, made.liveStart()) && subscribed.get(subscriptionId) == made.subscribed()
-            && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
+            && replaysAgainFromTheBeginning(made) && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
             return HistoryLossHandling.takeOver(() -> {
                 if (made.takingOver().compareAndSet(false, true)) {
                     startTakeOver(subscriptionId, made);
@@ -3360,6 +3360,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // StringBasedCheckpoint where a storage that keeps strings reads it back
     private static boolean samePosition(Checkpoint checkpoint, @Nullable Checkpoint other) {
         return other != null && checkpoint.asString().equals(other.asString());
+    }
+
+    // A replay again from an origin after the beginning would go live from a live start read now, and refuses itself as
+    // liveStartLostAfterTheBeginning describes, so such a loss pauses the subscription as any other loss does
+    private static boolean replaysAgainFromTheBeginning(HandedOver made) {
+        return originAfterTheBeginning(CatchupCheckpoints.parse(made.replayAgainFrom())) == null;
     }
 
     // Set before the live delegate pauses the subscription, so a resume that finds it paused before the takeover has
