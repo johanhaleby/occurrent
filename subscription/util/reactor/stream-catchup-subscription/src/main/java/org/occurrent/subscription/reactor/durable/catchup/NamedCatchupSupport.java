@@ -57,8 +57,6 @@ import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -66,6 +64,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -219,10 +218,13 @@ final class NamedCatchupSupport {
     // that cancel runs after the per-id lock is released and would cancel the subscription the subscribe makes. A resume
     // of such an id that would go to the wrapped model is refused too, see resumeHoldingIdLock.
     private final ConcurrentMap<String, Integer> cancelsUnderWay = new ConcurrentHashMap<>();
-    // How many reopens of each id by a resume or a start(true) have not returned yet, over every record they were counted
-    // on. The wrapped model reopens by id, so a reopen can replace the run of a record put in after it began, and a
-    // proposal of that record waits for it too. Changed under the lock of the id, see reopenEnded.
-    private final ConcurrentMap<String, Integer> reopensUnderWayById = new ConcurrentHashMap<>();
+    // How many start(true)s have not returned yet. The wrapped start reopens every id it holds, including one this model
+    // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
+    private final AtomicInteger startsUnderWay = new AtomicInteger();
+    // How many resumes of each id that went to the wrapped model have not returned yet, whether or not the id had an
+    // owner when they began. The wrapped model reopens by id, so a resume can replace the run of a record put in after it
+    // began. Raised under the lock of the id, see resumeEnded.
+    private final ConcurrentMap<String, Integer> resumesUnderWay = new ConcurrentHashMap<>();
     // What each id's cancelled subscribes can still leave in the wrapped model, see Leftovers
     private final ConcurrentMap<String, Leftovers> leftovers = new ConcurrentHashMap<>();
     // The catch-up route, which the evidence a reconciliation records is bound to, see ADR 192
@@ -1136,11 +1138,10 @@ final class NamedCatchupSupport {
     // resume, a start(true) or a later report of any other run leaves it uncommitted and unapplied. Whether it commits
     // or is applied is decided under the lock of the id, before a resume or a start(true) reopens the subscription in
     // the wrapped model or once that reopen returned, never while one is under way, and a proposal whose run a reopen
-    // replaced before the apply is dropped, since the run that replaced it reports the loss again. A reopen counts
-    // itself on the record it read and ends on that record, so one that outlives its record never ends a reopen of the
-    // record that owns the id since. A proposal still waits for every reopen of the id under way, including one counted
-    // on an earlier record, since the wrapped model reopens by id. A report from a wrapped model that names no run is applied as it comes, since it
-    // names no run to hold the apply against. A takeover once applied launches its replay exactly once, by whichever of
+    // replaced before the apply is dropped, since the run that replaced it reports the loss again. A proposal waits for
+    // every start(true) under way and every resume of the id under way, whether or not the id had an owner when they
+    // began, since the wrapped model reopens by id. A report from a wrapped model that names no run is applied as it
+    // comes, since it names no run to hold the apply against. A takeover once applied launches its replay exactly once, by whichever of
     // this, a resume, a start(true) or the end of a reopen comes first. A pause only holds that replay for the next resume or start(true).
     private void commitTakeOver(String subscriptionId, Owned record, ProposedTakeOver proposal) {
         CatchupState launches = underIdLock(subscriptionId, () -> {
@@ -1214,56 +1215,65 @@ final class NamedCatchupSupport {
         }
     }
 
-    // A start that resumes every subscription drops a proposal whose run is closed, as a resume does, since the wrapped
-    // model reopens the subscription at the same position and the new run reports the loss again. A proposal whose run
-    // is still open keeps its takeover but not a pause asked for before the start, and waits for the end of the reopen,
-    // since the wrapped model can pause that run and the start reopen the subscription before the commit comes. Answers
-    // the record the reopen is counted on, or null for none.
-    private @Nullable Owned reopenForStartBegins(String subscriptionId) {
-        return underIdLock(subscriptionId, () -> {
+    // A start that resumes every subscription keeps a proposal's takeover but not a pause asked for before the start, and
+    // has the proposal wait for the end of the start, since the wrapped model can pause the run and the start reopen
+    // the subscription before the commit comes. Whether the start replaced the run is known only once it returned, so a
+    // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run.
+    private void waitForStart(String subscriptionId) {
+        underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
-            if (record == null) {
-                return null;
-            }
-            ProposedTakeOver proposal = record.proposedTakeOver;
+            ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
             if (proposal != null && !proposal.applied) {
-                if (proposal.run.isOpen()) {
-                    proposal.pauseAsked = false;
-                    proposal.waitsForReopen = true;
-                } else {
-                    record.proposedTakeOver = null;
-                }
+                proposal.pauseAsked = false;
+                proposal.waitsForReopen = true;
             }
-            reopenBegins(subscriptionId, record);
-            return record;
+            return null;
         });
     }
 
-    // Called under the lock of the id, before a resume or a start(true) reopens the id in the wrapped model
-    private void reopenBegins(String subscriptionId, Owned record) {
-        record.reopensUnderWay++;
-        reopensUnderWayById.merge(subscriptionId, 1, Integer::sum);
-    }
-
-    // Called under the lock of the id. Whether the wrapped model may be reopening the id, whichever record the reopen
-    // was counted on.
+    // Called under the lock of the id. Whether the wrapped model may be reopening the id.
     private boolean reopensUnderWay(String subscriptionId) {
-        return reopensUnderWayById.containsKey(subscriptionId);
+        return startsUnderWay.get() > 0 || resumesUnderWay.containsKey(subscriptionId);
     }
 
-    // Lowers the count of reopens under way on the record the reopen counted itself on, whether or not that record still
-    // owns the id, since a cancelled record can own it again, see settleHoldingIdLock, and the count of the id with it.
-    // Once the last reopen of the id returned, decides the proposal of the record that owns the id now, which can be one
-    // put in while a reopen was under way. One whose run the wrapped model no longer holds the subscription at was
-    // replaced by a reopen and is dropped, since the new run reports the loss again. Any other is committed if its
-    // commit came meanwhile, and otherwise waits for it as before.
-    private void reopenEnded(String subscriptionId, Owned record) {
-        CatchupState launches = underIdLock(subscriptionId, () -> {
-            if (record.reopensUnderWay == 0) {
-                return null;
+    // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
+    // when the decision of one throws
+    private void startEnded() {
+        if (startsUnderWay.decrementAndGet() > 0) {
+            return;
+        }
+        Throwable failure = null;
+        for (String subscriptionId : owned.keySet()) {
+            try {
+                decideAfterReopens(subscriptionId);
+            } catch (RuntimeException | Error e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
             }
-            record.reopensUnderWay--;
-            if (reopensUnderWayById.compute(subscriptionId, (id, count) -> count == null || count <= 1 ? null : count - 1) != null) {
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure != null) {
+            throw (RuntimeException) failure;
+        }
+    }
+
+    private void resumeEnded(String subscriptionId) {
+        resumesUnderWay.compute(subscriptionId, (id, count) -> count == null || count <= 1 ? null : count - 1);
+        decideAfterReopens(subscriptionId);
+    }
+
+    // Unless a reopen of the id is still under way, decides the proposal of the record that owns the id now, which can
+    // be one put in while a reopen was under way. One whose run the wrapped model no longer holds the subscription at
+    // was replaced by a reopen and is dropped, since the new run reports the loss again. Any other is committed if its
+    // commit came meanwhile, and otherwise waits for it as before.
+    private void decideAfterReopens(String subscriptionId) {
+        CatchupState launches = underIdLock(subscriptionId, () -> {
+            if (reopensUnderWay(subscriptionId)) {
                 return null;
             }
             Owned owner = owned.get(subscriptionId);
@@ -1395,48 +1405,52 @@ final class NamedCatchupSupport {
     // False when this model was shut down, which starts nothing
     private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically) {
         SubscriptionModel delegate = requireNamed();
-        // The record each reopen is counted on, so its end lowers that count and not one of a record that owns the id since
-        Map<String, Owned> reopening = new HashMap<>();
-        Set<CatchupState> unpaused = Collections.newSetFromMap(new IdentityHashMap<>());
+        // Each pause this start cleared, with the change that cleared it
+        Map<CatchupState, Long> unpaused = new IdentityHashMap<>();
         if (resumeSubscriptionsAutomatically) {
-            // Before the pending pauses are cleared, so a takeover committed meanwhile has its pause cleared with them
-            owned.keySet().forEach(subscriptionId -> {
-                Owned record = reopenForStartBegins(subscriptionId);
-                if (record != null) {
-                    reopening.put(subscriptionId, record);
-                }
-            });
-            // Before the wrapped model starts, since a replay can hand over while it starts and would apply the pause
-            catchingUp.values().forEach(state -> {
-                synchronized (state) {
-                    if (state.pendingPause.getAndSet(false)) {
-                        unpaused.add(state);
-                    }
-                }
-            });
+            // Before the ids are read, so a proposal of an id put in after they were read waits for this start too
+            startsUnderWay.incrementAndGet();
         }
-        // Cleared only once the wrapped model has started, so a start that throws keeps this model stopped and a
-        // parked replay, or one a pause held before its first launch, waits for the next start or resume.
         try {
-            synchronized (startLock) {
-                if (shutdown) {
-                    return false;
-                }
-                delegate.start(resumeSubscriptionsAutomatically);
-                stopped = false;
-            }
-        } catch (RuntimeException | Error e) {
-            // Sets the pauses this start cleared again, so the next start finds them and launches what they held
-            unpaused.forEach(state -> {
-                synchronized (state) {
-                    if (!state.handedOver.get() && !state.cancelled.get()) {
-                        state.pendingPause.set(true);
+            if (resumeSubscriptionsAutomatically) {
+                // Before the pending pauses are cleared, so a takeover committed meanwhile has its pause cleared with them
+                owned.keySet().forEach(this::waitForStart);
+                // Before the wrapped model starts, since a replay can hand over while it starts and would apply the pause
+                catchingUp.values().forEach(state -> {
+                    synchronized (state) {
+                        long cleared = state.pendingPause.clear();
+                        if (cleared != PendingPause.NOT_PENDING) {
+                            unpaused.put(state, cleared);
+                        }
                     }
+                });
+            }
+            // Cleared only once the wrapped model has started, so a start that throws keeps this model stopped and a
+            // parked replay, or one a pause held before its first launch, waits for the next start or resume.
+            try {
+                synchronized (startLock) {
+                    if (shutdown) {
+                        return false;
+                    }
+                    delegate.start(resumeSubscriptionsAutomatically);
+                    stopped = false;
                 }
-            });
-            throw e;
+            } catch (RuntimeException | Error e) {
+                // Sets the pauses this start cleared again, so the next start finds them and launches what they held,
+                // unless a pause or a resume changed one since
+                unpaused.forEach((state, cleared) -> {
+                    synchronized (state) {
+                        if (!state.handedOver.get() && !state.cancelled.get()) {
+                            state.pendingPause.restore(cleared);
+                        }
+                    }
+                });
+                throw e;
+            }
         } finally {
-            reopening.forEach(this::reopenEnded);
+            if (resumeSubscriptionsAutomatically) {
+                startEnded();
+            }
         }
         if (!resumeSubscriptionsAutomatically) {
             return true;
@@ -1447,7 +1461,7 @@ final class NamedCatchupSupport {
                 launched = launch(state, true);
                 // A takeover a pause held before its first launch, which the wrapped model then never launches since
                 // that pause reached it first, launches here as a resume would launch it
-                if (launched == null && unpaused.contains(state)) {
+                if (launched == null && unpaused.containsKey(state)) {
                     launched = launch(state, false);
                 }
             }
@@ -1539,7 +1553,7 @@ final class NamedCatchupSupport {
         // ReactorMongoSubscriptionModel never runs a takeover when this pause reached it before its own pause for that
         // takeover, so that takeover runs once the subscription is resumed. A proposed one stays until a resume drops it,
         // since the pause may have closed the run that reported the loss, or reached a model that paused that run already.
-        // It is marked paused all the same, since the end of a reopen can commit it, see reopenEnded.
+        // It is marked paused all the same, since the end of a reopen can commit it, see decideAfterReopens.
         pauseTakeOverRegisteredSince(subscriptionId);
         pauseTakeOverProposedSince(subscriptionId);
     }
@@ -1582,9 +1596,7 @@ final class NamedCatchupSupport {
             try {
                 return named.resumeSubscription(subscriptionId);
             } finally {
-                if (resumed.reopening() != null) {
-                    reopenEnded(subscriptionId, resumed.reopening());
-                }
+                resumeEnded(subscriptionId);
             }
         }
         // Read before the launch, since a replay it holds and a resume after it give the state a sink of its own
@@ -1604,16 +1616,9 @@ final class NamedCatchupSupport {
     }
 
     // The replay a resume runs, with the launch it runs once the lock of the id is released. A resume that goes to the
-    // wrapped model runs no replay, and has the record it counted its reopen on, if any, so the end of that reopen
-    // lowers the count of that record and not of one that owns the id since.
-    private record Resumed(@Nullable CatchupState state, @Nullable Object launched, @Nullable Owned reopening) {
-        Resumed(CatchupState state, @Nullable Object launched) {
-            this(state, launched, null);
-        }
-
-        static Resumed inWrappedModel(@Nullable Owned reopening) {
-            return new Resumed(null, null, reopening);
-        }
+    // wrapped model runs no replay, and is counted in resumesUnderWay until it returned.
+    private record Resumed(@Nullable CatchupState state, @Nullable Object launched) {
+        static final Resumed IN_WRAPPED_MODEL = new Resumed(null, null);
     }
 
     // Called under the lock of the id. The replay a resume runs, or none when the resume goes to the wrapped model. A
@@ -1660,12 +1665,10 @@ final class NamedCatchupSupport {
         if (cancelsUnderWay.containsKey(subscriptionId)) {
             throw new UnknownSubscriptionException(subscriptionId);
         }
-        // Until reopenEnded, so a loss reported meanwhile waits to see whether this resume replaced the run
-        Owned record = owned.get(subscriptionId);
-        if (record != null) {
-            reopenBegins(subscriptionId, record);
-        }
-        return Resumed.inWrappedModel(record);
+        // Until resumeEnded, so a loss reported meanwhile waits to see whether this resume replaced the run, also one of a
+        // record put in after this resume read none
+        resumesUnderWay.merge(subscriptionId, 1, Integer::sum);
+        return Resumed.IN_WRAPPED_MODEL;
     }
 
     Mono<Void> cancelSubscription(String subscriptionId) {
@@ -1884,7 +1887,7 @@ final class NamedCatchupSupport {
         // subscription the wrapped model holds paused instead of subscribing it
         final @Nullable HandedOver takesOver;
         final AtomicReference<@Nullable Disposable> replaying = new AtomicReference<>();
-        final AtomicBoolean pendingPause = new AtomicBoolean(false);
+        final PendingPause pendingPause = new PendingPause();
         // Set while the replay waits for start(true) or a resume, because stop() interrupted it or it was made while
         // the model was stopped. Such a subscription is paused.
         final AtomicBoolean parked = new AtomicBoolean(false);
@@ -2039,9 +2042,44 @@ final class NamedCatchupSupport {
         // The takeover a report of a lost live start proposed and nothing has committed or dropped yet, changed under
         // the per-id lock
         @Nullable ProposedTakeOver proposedTakeOver;
-        // The resumes and start(true)s that are reopening the subscription in the wrapped model, changed under the
-        // per-id lock
-        int reopensUnderWay;
+    }
+
+    // Whether a pause holds a replay, with a count of the changes to it, so a start(true) that cleared it and then threw
+    // sets it again only if no pause or resume changed it since
+    private static final class PendingPause {
+        static final long NOT_PENDING = -1;
+        private boolean pending;
+        private long changes;
+
+        synchronized boolean get() {
+            return pending;
+        }
+
+        synchronized void set(boolean pending) {
+            this.pending = pending;
+            changes++;
+        }
+
+        synchronized boolean getAndSet(boolean pending) {
+            boolean was = this.pending;
+            set(pending);
+            return was;
+        }
+
+        // Answers the change that cleared the pause, or NOT_PENDING when none was pending
+        synchronized long clear() {
+            if (!pending) {
+                return NOT_PENDING;
+            }
+            set(false);
+            return changes;
+        }
+
+        synchronized void restore(long cleared) {
+            if (changes == cleared) {
+                set(true);
+            }
+        }
     }
 
     // A takeover of the live start made lost, proposed by a report from run. heldPaused is whether the wrapped model
