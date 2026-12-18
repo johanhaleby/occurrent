@@ -36,7 +36,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.invocation.Invocation;
-import org.mockito.invocation.InvocationOnMock;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.RoutingOutcome;
@@ -56,7 +55,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -213,25 +211,22 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     }
 
     /**
-     * The worker stops counting a delivery in its task's {@code finally}, after the handler has failed and the source
-     * has held the delivery. The spied read lets the handler finish and waits for that {@code finally} by waiting for
-     * the real read to answer true.
+     * The spied read holds a deferred delivery just before it answers, which is what a callback running beside the
+     * poll does. A worker's own failed delivery can't stand in for it here, since its hand-off to the local retries
+     * waits for the lock the poll holds across this read.
      */
     @Test
     void a_delivery_held_while_the_poll_reads_whether_the_worker_is_idle_is_returned_before_a_consumer_starts() throws Exception {
-        CountDownLatch handlerMayFinish = new CountDownLatch(1);
-        model.subscribe("sub", cloudEvent -> {
-            awaitOrFail(handlerMayFinish);
-            throw new IllegalStateException("handler failed");
-        });
+        model.subscribe("sub", cloudEvent -> { });
         RabbitMqDeliveryWorker spiedWorker = spy(worker);
+        AtomicBoolean held = new AtomicBoolean();
         doAnswer(invocation -> {
-            handlerMayFinish.countDown();
-            await().atMost(FIVE_SECONDS).until(() -> realIsIdle(invocation));
+            if (held.compareAndSet(false, true)) {
+                source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+            }
             return invocation.callRealMethod();
         }).when(spiedWorker).isIdle();
         source = sourceWith(subscriptionId -> true, spiedWorker);
-        deliver(1L);
 
         poll();
 
@@ -357,31 +352,23 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
 
     /**
      * The mocked broker sends the delivery straight back on the live consumer the moment it is nacked, and the
-     * handler fails it again, so the source is holding it again before the nack returns.
+     * model defers it again, so the source is holding it again before the nack returns.
      */
     @Test
     void a_delivery_that_comes_straight_back_to_a_live_consumer_is_returned_once_per_poll() throws Exception {
-        model.subscribe("sub", cloudEvent -> {
-            throw new IllegalStateException("handler failed");
-        });
-        AtomicReference<DeliverCallback> consumer = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenAnswer(invocation -> {
-            consumer.set(invocation.getArgument(2));
-            return CONSUMER_TAG;
-        });
+        model.subscribe("sub", cloudEvent -> { });
+        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
         AtomicLong lastTag = new AtomicLong(1);
         doAnswer(invocation -> {
             if (brokerRedelivers.get()) {
-                consumer.get().handle(CONSUMER_TAG, delivery(lastTag.incrementAndGet()));
-                await().atMost(FIVE_SECONDS).until(worker::isIdle);
+                source.route(RoutingOutcome.DEFERRED, lastTag.incrementAndGet(), new BasicProperties(), new byte[0]);
             }
             return null;
         }).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         source = sourceWith(subscriptionId -> true);
         poll();
         brokerRedelivers.set(true);
-        consumer.get().handle(CONSUMER_TAG, delivery(lastTag.get()));
-        await().atMost(FIVE_SECONDS).until(worker::isIdle);
+        source.route(RoutingOutcome.DEFERRED, lastTag.get(), new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -448,14 +435,6 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
             }
         }
         return after;
-    }
-
-    private static boolean realIsIdle(InvocationOnMock invocation) {
-        try {
-            return (Boolean) invocation.callRealMethod();
-        } catch (Throwable e) {
-            throw new IllegalStateException(e);
-        }
     }
 
     private static void awaitOrFail(CountDownLatch latch) {

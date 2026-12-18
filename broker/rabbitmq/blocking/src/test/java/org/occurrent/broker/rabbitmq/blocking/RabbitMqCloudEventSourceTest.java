@@ -43,6 +43,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -336,7 +338,9 @@ class RabbitMqCloudEventSourceTest extends RabbitMqTestSupport {
     void a_release_whose_metrics_collector_throws_after_the_nack_stops_the_source_and_sends_no_second_nack() throws Exception {
         String queue = declareAndBindQueue(OrderPlaced.class.getName());
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        CountDownLatch failed = new CountDownLatch(1);
         model.subscribe("sub", cloudEvent -> {
+            failed.countDown();
             throw new IllegalStateException("fails every time");
         });
         NackRecorder metricsCollector = new NackRecorder();
@@ -351,6 +355,8 @@ class RabbitMqCloudEventSourceTest extends RabbitMqTestSupport {
                      .build()) {
             publish(OrderPlaced.class.getName(), "id-1");
 
+            assertThat(failed.await(5, TimeUnit.SECONDS)).isTrue();
+            model.pauseSubscription("sub");
             await().atMost(Duration.ofSeconds(5)).until(() -> !metricsCollector.nackedDeliveryTags.isEmpty());
             long firstNacked = metricsCollector.nackedDeliveryTags.get(0);
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(queueMessageCount(queue)).isEqualTo(1));

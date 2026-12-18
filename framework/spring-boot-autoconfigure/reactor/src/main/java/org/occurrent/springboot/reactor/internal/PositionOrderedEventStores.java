@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.occurrent.springboot.reactor;
+package org.occurrent.springboot.reactor.internal;
 
 import org.jspecify.annotations.Nullable;
 import org.occurrent.eventstore.api.reactor.EventStore;

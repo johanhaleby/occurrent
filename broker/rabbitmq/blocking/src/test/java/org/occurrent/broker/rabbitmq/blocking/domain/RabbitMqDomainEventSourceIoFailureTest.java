@@ -33,8 +33,11 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
@@ -422,9 +425,9 @@ class RabbitMqDomainEventSourceIoFailureTest {
     }
 
     private static void handleDeliveryOrStop(RabbitMqDomainEventSource<Object> source) throws ReflectiveOperationException {
-        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", Delivery.class, long.class);
+        Method method = RabbitMqDomainEventSource.class.getDeclaredMethod("handleDeliveryOrStop", ReceivedDelivery.class);
         method.setAccessible(true);
-        method.invoke(source, delivery(), DELIVERY_TAG);
+        method.invoke(source, new ReceivedDelivery("consumer", delivery(), 0, System.nanoTime()));
     }
 
     private RabbitMqConsumerRecovery consumerRecovery() throws ReflectiveOperationException {

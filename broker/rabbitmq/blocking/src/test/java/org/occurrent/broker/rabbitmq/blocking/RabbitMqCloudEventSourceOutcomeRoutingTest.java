@@ -28,8 +28,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
-import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
 import org.occurrent.subscription.RoutingOutcome.Disposition;
+import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.LoggerFactory;
 
@@ -228,10 +229,10 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
     }
 
     private static void handleDelivery(RabbitMqCloudEventSource source, Delivery delivery) throws Exception {
-        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", Delivery.class);
+        Method method = RabbitMqCloudEventSource.class.getDeclaredMethod("handleDelivery", ReceivedDelivery.class);
         method.setAccessible(true);
         try {
-            method.invoke(source, delivery);
+            method.invoke(source, new ReceivedDelivery("consumer", delivery, 0, System.nanoTime()));
         } catch (InvocationTargetException e) {
             if (e.getTargetException() instanceof Exception exception) {
                 throw exception;
