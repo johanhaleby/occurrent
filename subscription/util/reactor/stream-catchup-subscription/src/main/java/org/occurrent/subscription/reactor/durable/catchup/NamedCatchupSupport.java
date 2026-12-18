@@ -96,6 +96,15 @@ import static java.util.Objects.requireNonNull;
  * paused. Resuming a paused subscription while the model is stopped, whether its replay was interrupted or it had
  * already handed over, runs {@code start(false)} first, so nothing else is resumed. When that start throws, nothing is
  * resumed and the next resume starts the model again. Cancelling or shutting down aborts in-flight replays.
+ * <p>
+ * One call of a subscription's action runs at a time, see {@link ActionSlots}. A stop, a pause, a cancel or a shutdown
+ * stops the replay or the live delivery from starting another call, but a call already running keeps running until its
+ * {@code Mono} terminates, and is no longer cancelled. A replay of the same id, on any route of one model, waits for
+ * that call before it reads, and a live delivery of the id waits for it before it runs the action, while the
+ * life-cycle calls themselves return at once. So an action must end without waiting for its own subscription to
+ * start again. The next call can start on the thread that ended the previous call before Reactor runs that call's
+ * {@code doFinally}, after a stop as in a replay nothing interrupted, so an action must not block on the cleanup of
+ * the call before it. Cleanup the next call needs goes in {@code Mono.usingWhen}.
  * Waiting on a subscription that was cancelled, or whose model was shut down, before its handover fails, since that
  * subscription never started and nothing will start it, and the blocking {@code CancelledSubscription} answers
  * {@code false} for the same cases. Model-wide calls forward to the wrapped model, so give each composition its own
@@ -191,8 +200,12 @@ final class NamedCatchupSupport {
     // The wrapped model when it suppresses the live copies of acknowledged events itself and moves its position past
     // them, and null when this class suppresses them as they arrive
     private final @Nullable AcknowledgingSubscriptions acknowledging;
+    // Shared by every route of a dispatcher, so a call of an id's action that a stop, a pause or a cancel interrupted
+    // still holds that id when a replay, a live delivery or a subscribe on another route asks to run the action
+    private final ActionSlots actionSlots;
 
-    NamedCatchupSupport(CheckpointAwareSubscriptionModel wrapped, Class<?> modelClass, String route) {
+    NamedCatchupSupport(CheckpointAwareSubscriptionModel wrapped, Class<?> modelClass, String route, ActionSlots actionSlots) {
+        this.actionSlots = requireNonNull(actionSlots);
         this.wrapped = requireNonNull(wrapped);
         this.modelClass = requireNonNull(modelClass);
         this.route = requireNonNull(route);
@@ -324,10 +337,12 @@ final class NamedCatchupSupport {
         LiveGate live = new LiveGate();
         // A wrapped model that acknowledges gets the evidence with the live start and suppresses the live copies itself,
         // moving its position past each, see handOver. For any other, the live copy of an event whose action completed
-        // in this line of delivery is dropped here, which moves no position.
+        // in this line of delivery is dropped here, which moves no position. A live call waits for the replay's call
+        // that a stop interrupted, and for any earlier live call the wrapped model's stop or pause interrupted.
         boolean suppressesHere = acknowledging == null;
         Function<CloudEvent, Mono<Void>> liveAction = cloudEvent -> live.apply(() ->
-                livePredicate.test(cloudEvent) && !(suppressesHere && acknowledgements.contains(cloudEvent)) ? action.apply(cloudEvent) : Mono.empty());
+                livePredicate.test(cloudEvent) && !(suppressesHere && acknowledgements.contains(cloudEvent))
+                        ? actionSlots.admit(subscriptionId, () -> true, () -> action.apply(cloudEvent)) : Mono.empty());
 
         // The replay is relaunchable. stop() aborts and parks it, and start(true) or a resume runs this again from the
         // same start position and resolves its live token again. The events acknowledged so far stay acknowledged while
@@ -457,10 +472,14 @@ final class NamedCatchupSupport {
         String subscriptionId = replay.subscriptionId();
         return launched -> {
             // A relaunch reads the history again from the same start position, so it is a different catch-up and
-            // announces itself as one. Sent before the subscribe below, so it precedes anything this launch
-            // delivers.
-            announceCatchupStarted(subscriptionId, state, launched);
-            Disposable replaying = replayThenHandOver(replay, state, launched, notBefore, firstStart, replaysAgain)
+            // announces itself as one. Sent before the replay reads, so it precedes anything this launch delivers, and
+            // once the call of the action that a stop, a pause or a cancel interrupted returned, so what that call
+            // records comes before the announcement. Without such a call both run on this thread before launcher returns.
+            Disposable replaying = actionSlots.drained(subscriptionId)
+                    .thenMany(Flux.defer(() -> {
+                        announceCatchupStarted(subscriptionId, state, launched);
+                        return replayThenHandOver(replay, state, launched, notBefore, firstStart, replaysAgain);
+                    }))
                     .subscribe(unused -> {
                     }, throwable -> {
                         if (HistoryLossMessages.isHistoryLost(throwable) && holdForLostLiveStart(replay, state, launched, takenOver, throwable)) {
@@ -551,7 +570,7 @@ final class NamedCatchupSupport {
         BooleanSupplier keepReplaying = () -> !stopped && isCurrent(state, launched);
         // Also checked for an event the replay read before that, so a launch that a stop, a start or a cancel has
         // replaced starts the action for none of the events it still has queued
-        Function<CloudEvent, Mono<Void>> action = cloudEvent -> keepReplaying.getAsBoolean() ? replay.action().apply(cloudEvent) : Mono.empty();
+        Function<CloudEvent, Mono<Void>> action = cloudEvent -> actionSlots.admit(subscriptionId, keepReplaying, () -> replay.action().apply(cloudEvent));
         return Flux.defer(() -> {
             AtomicReference<PositionCatchupPipeline.ReplayStart> resolved = new AtomicReference<>();
             return pipeline.<Void>inScope(notBefore, firstStart, (replayStart, reader) -> pipeline.replayApplying(reader, replayStart, replay.acknowledgements(), keepReplaying, action,
@@ -629,7 +648,10 @@ final class NamedCatchupSupport {
             return null;
         });
         // With no lock held, since the wrapped model can run a dynamic start of the caller's on this thread
-        Function<CloudEvent, Mono<Void>> liveAction = cloudEvent -> !record.cancelled && livePredicate.test(cloudEvent) ? action.apply(cloudEvent) : Mono.empty();
+        // Through the slot of the id, so a call of an earlier subscription of the id that a cancel interrupted, on any
+        // route, returns before this call runs
+        Function<CloudEvent, Mono<Void>> liveAction = cloudEvent -> livePredicate.test(cloudEvent)
+                ? actionSlots.admit(subscriptionId, () -> !record.cancelled, () -> action.apply(cloudEvent)) : Mono.empty();
         @Nullable Subscription subscription;
         try {
             subscription = cancellable != null

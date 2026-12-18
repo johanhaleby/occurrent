@@ -35,7 +35,9 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -49,7 +51,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Cancelling a subscription whose replay is in flight runs the caller's code, since disposing the replay cancels the
- * Mono its action returned and failing the start of the subscription runs its waiters. When that code cancels another
+ * read of its events and failing the start of the subscription runs its waiters. When that code cancels another
  * subscription through the catch-up model, while another thread cancels that subscription and runs code that cancels
  * the first one, neither cancel may wait for the other forever.
  */
@@ -59,15 +61,17 @@ class ReactorCatchupCancelFromCallerCodeOfAnotherCancelTest {
     private static final Duration DEADLINE = Duration.ofSeconds(5);
 
     @Test
-    void two_cancels_return_when_each_cancels_the_other_subscription_from_the_cancel_hook_of_its_action() {
-        assertBothCancelsReturn((catchup, id, cancelOther) ->
-                catchup.subscribe(id, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                        cloudEvent -> Mono.<Void>never().doOnCancel(cancelOther::run)));
+    void two_cancels_return_when_each_cancels_the_other_subscription_from_the_cancel_hook_of_the_events_it_replays() {
+        assertBothCancelsReturn((catchup, reader, id, cancelOther) -> {
+            reader.runOnCancelOfNextRead(cancelOther);
+            catchup.subscribe(id, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                    cloudEvent -> Mono.never());
+        });
     }
 
     @Test
     void two_cancels_return_when_each_cancels_the_other_subscription_from_a_waiter_of_its_start() {
-        assertBothCancelsReturn((catchup, id, cancelOther) ->
+        assertBothCancelsReturn((catchup, reader, id, cancelOther) ->
                 catchup.subscribe(id, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
                                 cloudEvent -> Mono.never())
                         .waitUntilStarted()
@@ -76,18 +80,19 @@ class ReactorCatchupCancelFromCallerCodeOfAnotherCancelTest {
     }
 
     private interface SubscribingWithCallerCode {
-        void subscribe(ReactorStreamCatchupSubscriptionModel catchup, String id, Runnable cancelOther);
+        void subscribe(ReactorStreamCatchupSubscriptionModel catchup, ImmediateReader reader, String id, Runnable cancelOther);
     }
 
     private static void assertBothCancelsReturn(SubscribingWithCallerCode subscribing) {
         StubWrappedModel wrapped = new StubWrappedModel();
-        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, new ImmediateReader());
+        ImmediateReader reader = new ImmediateReader();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
         CountDownLatch bothInCallerCode = new CountDownLatch(2);
         List<Throwable> callerCodeFailures = new CopyOnWriteArrayList<>();
         for (String[] ids : new String[][]{{"x", "y"}, {"y", "x"}}) {
             String other = ids[1];
             AtomicBoolean ran = new AtomicBoolean();
-            subscribing.subscribe(catchup, ids[0], () -> {
+            subscribing.subscribe(catchup, reader, ids[0], () -> {
                 if (!ran.compareAndSet(false, true)) {
                     return;
                 }
@@ -148,18 +153,29 @@ class ReactorCatchupCancelFromCallerCodeOfAnotherCancelTest {
         return "thread " + thread.getName() + " is " + thread.getState() + " at " + Arrays.stream(thread.getStackTrace()).limit(4).toList();
     }
 
-    // Three events at positions 1 to 3, which the replay reads at once, so it waits in the action of the first
+    // Three events at positions 1 to 3, which the replay reads at once, so it waits in the action of the first. A read
+    // that was given a hook stays open after the third event and runs the hook when the replay cancels it.
     private static final class ImmediateReader implements UnscopedPositionOrderedReader {
+        private final Queue<Runnable> hooks = new ConcurrentLinkedQueue<>();
+
+        void runOnCancelOfNextRead(Runnable hook) {
+            hooks.add(hook);
+        }
+
         @Override
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             long from = range.afterPosition().orElse(0L) + 1;
             long to = Math.min(range.upToPosition().orElse(3L), 3L);
-            return Flux.fromStream(LongStream.rangeClosed(from, to).boxed()
+            Flux<CloudEvent> events = Flux.fromStream(LongStream.rangeClosed(from, to).boxed()
                     .map(position -> CloudEventBuilder.v1()
                             .withId("e" + position)
                             .withSource(URI.create("urn:test"))
                             .withType("type")
                             .build()));
+            return Flux.defer(() -> {
+                Runnable hook = hooks.poll();
+                return hook == null ? events : events.concatWith(Flux.never()).doOnCancel(hook);
+            });
         }
 
         @Override
