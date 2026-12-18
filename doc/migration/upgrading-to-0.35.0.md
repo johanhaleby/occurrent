@@ -6226,6 +6226,10 @@ Three things change for code that runs on these models:
    at-least-once, see [ADR 59](../architecture/decisions/0059-projection-annotation.md).
 2. **An action that never ends holds up its own subscription.** The replay that runs again, and every later call for
    that id, waits for it. Other subscriptions keep receiving events. Give a call that can hang a timeout of its own.
+   When `ReactorDurableSubscriptionModel` wraps the catch-up, as in the reactive MongoDB Spring Boot starter, the call
+   includes the checkpoint save after your action, so a `CheckpointStorage` save that never ends holds up the
+   subscription the same way, also across a pause and a resume. In 0.34.0 a pause cancelled that save, and the resume
+   handed the event to your action again.
 3. **An action must not wait for its own subscription.** An action that waits for the `waitUntilStarted()` of the
    subscription it runs for, after a stop and a start of it, waits for itself. Waiting for a cancel of that
    subscription is fine, since the cancel doesn't wait for the call.
