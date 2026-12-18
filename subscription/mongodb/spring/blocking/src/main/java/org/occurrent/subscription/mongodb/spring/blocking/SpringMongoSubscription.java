@@ -65,7 +65,8 @@ public class SpringMongoSubscription implements Subscription {
      * off, which refuses the subscription as below.
      * <p>
      * Throws the {@link org.occurrent.subscription.UnsupportedStartAtException} when the model refused the
-     * subscription, at its start position or after a loss of its change stream's history. A refusal that comes after
+     * subscription, at its start position, after a loss of its change stream's history, or when MongoDB refuses its
+     * resume token with error 280 and the token holds no time to reopen at. A refusal that comes after
      * this answered {@code true} is thrown from the next call on, since the model no longer runs the subscription. A
      * subscription held paused, because its restart from the present after a loss of history got no position, throws
      * its refusal the same way. A refusal reaches every handle of the subscription, the one {@code subscribe(..)}

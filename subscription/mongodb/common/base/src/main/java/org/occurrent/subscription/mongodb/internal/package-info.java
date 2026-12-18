@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+/**
+ * Shared MongoDB subscription implementation. These types and methods are internal to Occurrent.
+ */
 @NullMarked
 package org.occurrent.subscription.mongodb.internal;
 
