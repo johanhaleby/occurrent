@@ -18,31 +18,67 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.Connection;
 import io.cloudevents.CloudEvent;
+import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.AbstractRabbitMqSourceCallbackOrderContract;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class RabbitMqDomainEventSourceCallbackOrderTest extends AbstractRabbitMqSourceCallbackOrderContract {
+    private final AtomicBoolean projectionRemoved = new AtomicBoolean();
 
     @Override
-    protected AutoCloseable startSource(Connection connection, int prefetchCount) {
+    protected StartedSource startSource(Connection connection, SourceOptions options) {
         @SuppressWarnings("unchecked")
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
-        when(feed.hasProjection()).thenReturn(true);
+        when(feed.hasProjection()).thenAnswer(invocation -> !projectionRemoved.get());
         when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(invocation -> {
             CloudEvent cloudEvent = invocation.getArgument(0);
+            if (projectionRemoved.get()) {
+                return RoutingOutcome.UNAVAILABLE;
+            }
+            if (probe.defers(cloudEvent.getId())) {
+                return RoutingOutcome.DEFERRED;
+            }
             probe.handle(cloudEvent.getId());
             return RoutingOutcome.DELIVERED;
         });
-        return RabbitMqDomainEventSource.builder(connection, feed, queue)
+        RabbitMqDomainEventSource.Builder<Object> builder = RabbitMqDomainEventSource.builder(connection, feed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
-                .prefetchCount(prefetchCount)
-                .build();
+                .prefetchCount(options.prefetchCount())
+                .inboundMapper(options.inboundMapper());
+        if (options.localRetryWindow() != null) {
+            builder.localRetryWindow(options.localRetryWindow());
+        }
+        if (options.stopAtDeliveryCount() != null) {
+            builder.stopAtDeliveryCount(options.stopAtDeliveryCount());
+        }
+        if (options.parkingDestination() != null) {
+            builder.onDeliveryFailure(DeliveryFailurePolicy.PARK).parkingDestination(options.parkingDestination());
+        }
+        RabbitMqDomainEventSource<Object> source = builder.build();
+        return new StartedSource(source, source::status);
+    }
+
+    @Override
+    protected Class<?> sourceClass() {
+        return RabbitMqDomainEventSource.class;
+    }
+
+    @Override
+    protected void pause() {
+        projectionRemoved.set(true);
+    }
+
+    @Override
+    protected void resume() {
+        projectionRemoved.set(false);
     }
 }

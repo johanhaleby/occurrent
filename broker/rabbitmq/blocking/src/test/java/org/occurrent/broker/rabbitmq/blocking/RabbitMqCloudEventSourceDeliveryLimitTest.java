@@ -55,7 +55,7 @@ class RabbitMqCloudEventSourceDeliveryLimitTest extends RabbitMqHeldHeadTestSupp
                 .prefetchCount(2)
                 .inboundMapper(mapper)
                 .build()) {
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d1", "d0"));
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(applied).containsExactly("d0", "d1"));
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(ready(queue)).isZero());
 
             assertThat(mapper.attemptsFor("d0")).as("six failures and the success").hasSize(7);

@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqChannelGeneration;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
@@ -43,8 +44,9 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqTopology;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqAdmissionGate;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqBuildHolder;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow.Outcome;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.filter.Filter;
 import org.occurrent.retry.RetryStrategy;
@@ -57,9 +59,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.Deque;
 import java.util.Set;
-import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -69,7 +69,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -98,8 +97,8 @@ import static java.util.Objects.requireNonNull;
  * feed carries was registered with a {@code data} payload filter this feed has no {@link org.occurrent.filtermatching.DataFieldReader}
  * for, a configuration error that cannot change without a new registration, and the same exception instance is
  * thrown again on every later call. On catching it, this source logs the failure and calls {@link #stopPermanently()},
- * which cancels this source's own consumer, releases every other tag this source is still holding, and closes the
- * consume channel, all under one lock, in that order, see {@link #stopPermanently()}'s own javadoc. <strong>This
+ * which cancels this source's own consumer and closes the consume channel, under one lock, in that order, see
+ * {@link #stopPermanently()}'s own javadoc. <strong>This
  * source never acknowledges or negatively acknowledges the triggering delivery itself</strong>, exactly as
  * {@link UnreadableLiveFilterException}'s own javadoc requires: it is not nacked (which would only redeliver it into
  * the same permanent failure, the retry loop this exists to avoid) and it is not parked (parking would still
@@ -141,11 +140,9 @@ import static java.util.Objects.requireNonNull;
  * behind it, which {@code acceptOrDeferCloudEvent(...)} answers with {@link RoutingOutcome#DEFERRED} rather than
  * {@link RoutingOutcome#DELIVERED} for exactly that reason (see its own javadoc): refused outright rather than
  * buffered, bypassing {@link DeliveryFailurePolicy} regardless of what this source is configured with, so
- * {@code PARK} can never fire for a message that only needs the replay to catch up. A {@code DEFERRED} delivery is
- * also held unacked rather than nacked immediately, the same mechanism {@code RabbitMqCloudEventSource} applies, so
- * with {@link Builder#prefetchCount(int)} left at its default of one, the broker sends nothing further on this
- * consumer until the next poll releases it, bounding a replay to at most one redelivery per
- * {@link Builder#pollInterval(Duration)} rather than saturating the channel for the whole replay. Feeding
+ * {@code PARK} can never fire for a message that only needs the replay to catch up. The source holds a
+ * {@code DEFERRED} delivery unacknowledged and offers it to the feed again once per
+ * {@link Builder#pollInterval(Duration)}, and hands no later delivery to the feed meanwhile. Feeding
  * {@code acceptOrDeferCloudEvent(...)} can still throw {@link IllegalStateException} despite the poll, for the narrow race where the check ran just before the one
  * registration this feed ever accepts. That case, unlike {@link UnreadableLiveFilterException}, applies the
  * configured {@link DeliveryFailurePolicy} like any other failure, since it is transient rather than permanent.
@@ -189,20 +186,29 @@ import static java.util.Objects.requireNonNull;
  * {@link DeliveryFailurePolicy} like any other handler failure.
  * <p>
  * On a permanent refusal this source logs at error once and calls {@link #stopPermanently()}, which cancels the
- * consumer, releases every tag this source is still holding (negatively acknowledged with
- * requeue) and closes the consume channel, all under one lock, in that order. Closing the channel also requeues the
- * triggering delivery itself, along with anything else still unacknowledged on it, so this source never has to
- * acknowledge that delivery tag by hand once a permanent stop has decided to close the channel out from under it.
- * Bypasses {@link DeliveryFailurePolicy} entirely the same way {@link RoutingOutcome#DEFERRED} already does, so
- * every message this permanent stop touches stays visibly on the original queue rather than being parked or committed
- * into the same permanent refusal.
+ * consumer and closes the consume channel, under one lock, in that order. It negatively acknowledges nothing. Closing
+ * the channel puts the triggering delivery and everything else still unacknowledged on it back on the queue, in the
+ * order the broker sent them, so every message the stop touches stays on the original queue rather than being parked.
+ * <p>
+ * <strong>Order.</strong> While this source holds a delivery unacknowledged, it hands no later delivery from the same
+ * queue to the feed, at any {@link Builder#prefetchCount(int)}. The later ones wait unmapped behind the held one, and
+ * the feed gets them in the order the broker sent them once the held one is acknowledged. A held delivery is one that
+ * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked, and one the feed
+ * answered {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE} for. When the held delivery and
+ * everything behind it go back to the
+ * broker, the source first cancels its consumer, waits until the client reports the cancel, then negatively
+ * acknowledges them with requeue in the order they arrived, and only then registers a new consumer.
  * <p>
  * <strong>Retries of failed deliveries.</strong> With {@link DeliveryFailurePolicy#REDELIVER}, a failed delivery stays
- * on the channel without an acknowledgement, and the source offers it to its worker on the next poll. Later deliveries can start while the retry
- * waits, within the configured prefetch limit. When the source retires a consumer, it returns that
- * consumer's waiting retries to the broker. A delivery still failing when {@link Builder#localRetryWindow(Duration)}
- * has passed since it arrived goes back to the broker once, so its delivery tag doesn't outlive the broker's
- * {@code consumer_timeout}, and the broker delivers it again.
+ * on the channel without an acknowledgement, and the source offers it to the feed again on each poll, while later
+ * deliveries wait behind it. A delivery still held when {@link Builder#localRetryWindow(Duration)} has passed since it
+ * arrived goes back to the broker together with everything behind it, so no delivery tag outlives the broker's
+ * {@code consumer_timeout}, and the broker delivers them again in order.
+ * <p>
+ * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
+ * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
+ * a delivery this source holds, or holds behind another, has a count of {@link Builder#stopAtDeliveryCount(int)} or
+ * more, the source logs an error and stops for good, leaving every event on the queue in order.
  * <p>
  * <strong>A delivery tag from before an automatic connection recovery is acted on like any other.</strong> The
  * RabbitMQ client already refuses to act on one for you. Every channel a {@code Recoverable} connection hands out
@@ -276,19 +282,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
 
-    // Appended to (never under consumeLock) by handleDelivery the instant a delivery reports DEFERRED, in place of
-    // nacking it there and then, the same mechanism RabbitMqCloudEventSource uses. See that class's own javadoc on
-    // its equivalent field for the full reasoning. In short: with prefetchCount == 1 (the default) leaving a
-    // DEFERRED delivery unacked is what stops the broker sending anything further on this consumer, so the churn
-    // stops at that instant with no cancel involved at all, and reconcileConsumption releases a snapshot of what
-    // is held, under consumeLock, at the start of every poll, and again only right before it starts a consumer. A
-    // delivery is therefore returned at most once per pollInterval. A deque rather than a single held tag, so a
-    // source configured with prefetchCount above 1 never drops an earlier held tag under a later one, and a
-    // failed release can push a tag back to the front rather than only ever appending to the back.
-    private final Deque<Long> heldDeferredDeliveryTags = new ConcurrentLinkedDeque<>();
-    private final AtomicLong channelShutdowns = new AtomicLong();
-    private final RabbitMqLocalRetries localRetries;
-    private final Deque<Long> heldFailedDeliveryTags = new ConcurrentLinkedDeque<>();
+    private final RabbitMqChannelGeneration channelGeneration;
+    private final RabbitMqHeldWindow heldWindow;
     private volatile boolean permanentlyStopped;
     // Set first thing in close(), which sets permanentlyStopped too, so status() tells the two apart
     private volatile boolean closed;
@@ -358,14 +353,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                                        RabbitMqDeliveryFence fence, RabbitMqDeliveryWorker worker) {
         this(feed, consumeChannel, queue, prefetchCount, pollInterval, failureAction, closeTimeout, inboundMapper, listener,
                 RabbitMqAdmissionGate.admitted(), defaultPollScheduler(queue), fence, worker,
-                RabbitMqLocalRetries.DEFAULT_WINDOW);
+                RabbitMqHeldWindow.DEFAULT_WINDOW, RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT);
     }
 
     private RabbitMqDomainEventSource(DomainEventFeed<E> feed, Channel consumeChannel, String queue, int prefetchCount,
                                       Duration pollInterval, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout,
                                       RabbitMqInboundMapper inboundMapper, RabbitMqSourceListenerCalls listener,
                                       RabbitMqAdmissionGate gate, ScheduledExecutorService scheduler,
-                                      RabbitMqDeliveryFence fence, RabbitMqDeliveryWorker worker, Duration localRetryWindow) {
+                                      RabbitMqDeliveryFence fence, RabbitMqDeliveryWorker worker, Duration localRetryWindow,
+                                      int stopAtDeliveryCount) {
         this.gate = gate;
         this.listener = listener;
         this.inboundMapper = inboundMapper;
@@ -379,8 +375,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.fence = fence;
         this.worker = worker;
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
-        this.localRetries = new RabbitMqLocalRetries(consumeLock, worker, consumerTag::get, channelShutdowns::get,
-                heldFailedDeliveryTags::addLast, localRetryWindow, System::nanoTime);
+        this.channelGeneration = RabbitMqChannelGeneration.of(consumeChannel);
+        this.heldWindow = new RabbitMqHeldWindow(worker, fence, channelGeneration::current, localRetryWindow, stopAtDeliveryCount,
+                System::nanoTime, this::handleDeliveryOrStop, this::stopAtDeliveryLimit);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
     }
@@ -421,7 +418,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // underneath reopens.
     private void onChannelShutdown(ShutdownSignalException cause) {
         fence.channelShutDown();
-        channelShutdowns.incrementAndGet();
+        channelGeneration.channelShutDown();
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
         } else if (failureAction.isClosedForGood(cause)) {
@@ -486,13 +483,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // permanent stop just cancelled once the lock finally freed, feeding a live event straight back into the same
     // permanently refused filter this exists to stop redelivering into.
     //
-    // Every delivery handleDelivery holds unacknowledged is released first, before the feed is read, so a feed that
-    // keeps throwing can't leave a held delivery unanswered until the broker's consumer_timeout closes the channel. A
-    // release whose nack fails stops the source from inside this section, so permanentlyStopped is read again after
-    // each release. Before it starts a consumer the poll reads worker.isIdle() and then releases again, so a delivery
-    // held before that read goes back first and one held after it makes the read false. A poll that cancelled a
-    // consumer starts none, since a delivery sent to that consumer can still reach the worker after basicCancel
-    // returns.
+    // The held delivery is offered to the worker again, and what the held window gave back is returned, before the feed
+    // is read, so a feed that keeps throwing can't keep a returned window from the broker. A release whose nack fails
+    // stops the source from inside this section, so permanentlyStopped is read again after each release. Before it
+    // starts a consumer the poll reads worker.isIdle() and releases again, and it starts none while the held window has
+    // a delivery or a consumer that has not ended. A poll that cancelled a consumer starts none, since a delivery sent
+    // to that consumer can still reach the worker after basicCancel returns.
     private void reconcileConsumption() {
         // Abandoned, or interrupted by the scheduler's shutdown, ends this poll without consuming
         if (!gate.awaitDecision()) {
@@ -523,26 +519,33 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 }
                 boolean shouldConsume = feed.hasProjection() && readyForLiveDelivery;
                 String tag = consumerTag.get();
-                if (!shouldConsume && tag != null) {
+                // A head held for the whole window goes back to the broker with everything behind it, which needs the
+                // consumer cancelled first
+                if (tag != null && (!shouldConsume || heldWindow.returnDue())) {
                     consumerRecovery.retire(tag);
                 }
-                // A cancel that throws ends the poll, and the next poll's first release returns what was held since the
-                // first release. A consumer the cancel did not reach can hand a released delivery straight back
+                // Cancels a consumer this source holds no tag for, after a broker cancel or a basicConsume that threw
+                consumerRecovery.retireUntracked(heldWindow.uncancelledConsumers());
+                // A cancel that throws ends the poll, and the next poll cancels again
                 long cancelsBefore = consumerRecovery.cancelsSent();
-                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel);
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel, heldWindow::cancelReturned,
+                        heldWindow::unknownToClient);
                 boolean cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
-                // With no consumer to start, what was held since the first release waits for the next poll, so a
-                // delivery that comes straight back after the first release is not returned twice in one poll
                 if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
                     return;
                 }
                 // Read before the release, since a task holds its delivery before the worker stops counting it
                 boolean idle = worker.isIdle();
                 releaseHeldDeliveriesOrStop();
-                if (permanentlyStopped || !idle) {
+                // Not before the worker has seen every consumer end and the window that went back with it is released
+                if (permanentlyStopped || !idle || !heldWindow.mayRegister()) {
                     return;
                 }
-                consumerRecovery.consume(() -> consumeChannel.basicConsume(queue, false, this::submitDelivery, this::handleCancel));
+                consumerRecovery.consume(() -> {
+                    String registered = consumeChannel.basicConsume(queue, false, heldWindow.consumer(this::handleCancel));
+                    heldWindow.registered(registered);
+                    return registered;
+                });
             } finally {
                 consumeLock.unlock();
             }
@@ -565,12 +568,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private void releaseHeldDeliveriesOrStop() {
         // Read after each release takes its snapshot, so every tag it finds was held before the read, and a drop counted
         // during the first release can't explain a failure for a tag the second one finds
-        localRetries.reconcile();
+        heldWindow.reconcile();
         AtomicLong dropsBeforeRelease = new AtomicLong();
         Runnable readDrops = () -> dropsBeforeRelease.set(connectionDrops.get());
         try {
-            releaseHeldDeferredDelivery(readDrops);
-            releaseHeldFailedDelivery(readDrops);
+            heldWindow.returnHeld(readDrops, failureAction::redeliver, failureAction::redeliverFailure);
         } catch (Throwable e) {
             boolean lostToConnectionRecovery = failureAction.isLostToConnectionRecovery(e);
             if (nackNotSent(e) && lostToConnectionRecovery) {
@@ -649,63 +651,6 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return true;
     }
 
-    // Nacks (with requeue) a snapshot of what handleDelivery left held, if anything, bypassing DeliveryFailurePolicy
-    // exactly as the DEFERRED branch there always has. Always called under consumeLock, since it issues a
-    // blocking Channel call per held tag. With prefetchCount == 1 (the default), the broker sends nothing further
-    // on this consumer between a delivery being held and this releasing it. Called at the start of every poll, and a
-    // second time only right before the poll starts a consumer, when none is there to send the delivery straight
-    // back, which bounds a DEFERRED delivery to at most one redelivery per poll interval by construction.
-    //
-    // The snapshot size is read once, up front, rather than draining until empty: a nack this loop issues can
-    // cause an immediate redelivery whose DEFERRED handleDelivery call appends a fresh tag to this same deque
-    // while this loop is still running, and draining until empty would nack that fresh tag too, in the same
-    // pass, collapsing the at-most-one-per-poll-interval bound this exists to keep. A tag appended mid-loop waits
-    // for the next poll instead.
-    //
-    // A nack that failed on a closed channel never drops the tag it was for. It goes back to the front, ahead of
-    // whatever this pass has not gotten to yet, and this pass stops rather than trying the next slot. The next poll
-    // retries it while the connection recovers, and stops this source otherwise. Any other failure may come before the
-    // frame is written, from an application's TrafficListener, or after it, from its MetricsCollector, an IOException
-    // that basicNack declares included. The tag is not put back, see releaseHeldDeliveriesOrStop.
-    private void releaseHeldDeferredDelivery(Runnable afterSnapshot) {
-        releaseHeldDeferredDelivery(heldDeferredDeliveryTags, afterSnapshot, failureAction::redeliver);
-    }
-
-    // Releases a REDELIVER-policy failure paced behind heldFailedDeliveryTags, the same mechanism and the same
-    // once-per-poll bound as releaseHeldDeferredDelivery(Runnable) above, see that field's own javadoc.
-    // failureAction.redeliverFailure, not the plain redeliver() heldDeferredDeliveryTags releases through: this
-    // deque holds a genuine failure, and redeliverFailure logs the one warn line that failure needs, where
-    // heldDeferredDeliveryTags' own pacing release (DEFERRED) is not a failure and stays silent.
-    private void releaseHeldFailedDelivery(Runnable afterSnapshot) {
-        releaseHeldDeferredDelivery(heldFailedDeliveryTags, afterSnapshot, failureAction::redeliverFailure);
-    }
-
-    // Package-private and static, parameterized on the deque and the release call, so this source's redelivery
-    // bookkeeping is directly testable with a stub that throws on demand, no real Channel or broker required.
-    // Always called under consumeLock. afterSnapshot runs once the snapshot is taken and before the first release.
-    static void releaseHeldDeferredDelivery(Deque<Long> heldDeferredDeliveryTags, Runnable afterSnapshot, LongConsumer redeliver) {
-        int snapshotCount = heldDeferredDeliveryTags.size();
-        afterSnapshot.run();
-        for (int i = 0; i < snapshotCount; i++) {
-            Long heldDeliveryTag = heldDeferredDeliveryTags.pollFirst();
-            if (heldDeliveryTag == null) {
-                return;
-            }
-            try {
-                redeliver.accept(heldDeliveryTag);
-            } catch (RuntimeException e) {
-                if (nackNotSent(e)) {
-                    // Without it nothing would nack the tag, and at the default prefetchCount of one the broker sends
-                    // the consumer nothing further.
-                    heldDeferredDeliveryTags.offerFirst(heldDeliveryTag);
-                }
-                // Anything else may have been thrown after the nack was sent, and a second nack for the same tag
-                // makes the broker close the channel, so that tag is not put back.
-                throw e;
-            }
-        }
-    }
-
     // How a nack that was not sent fails. AMQChannel.transmit throws it from ensureIsOpen before it writes anything.
     // An IOException, which failureAction wraps in RabbitMqSourceException, doesn't show that. ChannelN.basicNack
     // calls the application's MetricsCollector after it writes the frame, and one written in Kotlin can throw a
@@ -718,10 +663,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         consumerRecovery.brokerCancelled(cancelledConsumerTag);
     }
 
-    // Runs on the client's shared consumer thread, so it only hands the delivery to this source's own worker.
-    private void submitDelivery(String deliveryConsumerTag, Delivery delivery) {
-        var received = localRetries.received(deliveryConsumerTag, delivery);
-        worker.submit(received.tag(), () -> handleDeliveryOrStop(received));
+    // On the worker thread, with no lock held
+    private void stopAtDeliveryLimit(ReceivedDelivery received, long deliveryCount) {
+        if (permanentlyStopped) {
+            return;
+        }
+        log.error("Delivery tag {} on queue \"{}\" is held with an x-delivery-count of {}, the count this source stops "
+                + "at. Stopping this source before the broker's delivery limit deletes it or dead-letters it. Closing the "
+                + "channel puts it back on the queue with everything behind it, in order.",
+                received.tag(), queue, deliveryCount);
+        stopPermanently();
     }
 
     // handleDelivery routes a projection's own RuntimeException and AssertionError through the delivery failure policy,
@@ -736,57 +687,62 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // A failure after this source has already stopped does not stop it again. It is logged at debug when the
     // projection was interrupted or close() has stopped waiting for it, and at warn otherwise, since nothing else
     // reports it then. An interrupt is passed on to the thread. Not rethrown, since rethrowing would only end the
-    // worker thread.
-    private void handleDeliveryOrStop(ReceivedDelivery received) {
+    // worker thread. Each of these leaves the delivery's acknowledgement unknown, so nothing behind it is handled.
+    private Outcome handleDeliveryOrStop(ReceivedDelivery received) {
         long deliveryTag = received.tag();
         // Before the acknowledgement, and after the delivery arrived, see awaitConnectionDrop
         long dropsBeforeAcknowledging = connectionDrops.get();
         try {
-            handleDelivery(received);
+            return handleDelivery(received);
         } catch (Throwable e) {
-            if (permanentlyStopped) {
-                boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                if (interrupted || closeDeadlinePassed()) {
-                    log.debug("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure "
-                            + "policy after close() stopped waiting for it.", deliveryTag, queue, e);
-                } else {
-                    log.warn("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure "
-                            + "policy after this source had stopped. Closing its channel puts that delivery back on the "
-                            + "queue.", deliveryTag, queue, e);
-                }
-                return;
-            }
-            if (failureAction.isLostToConnectionRecovery(e) && e instanceof ShutdownSignalException) {
-                log.warn("The connection under queue \"{}\" dropped before delivery tag {} could be acknowledged or "
-                        + "rejected. RabbitMQ puts it back on the queue, and this source receives it again once a "
-                        + "consumer is registered on the recovered channel.",
-                        queue, deliveryTag, e);
-                return;
-            }
-            if (failureAction.isLostToConnectionRecovery(e)) {
-                log.warn("Acknowledging or rejecting delivery tag {} on queue \"{}\" failed with an IOException, which a "
-                        + "dropped connection throws. Unless the connection drops within a poll interval, this source then "
-                        + "stops and closes the channel, which puts that delivery back on the queue.",
-                        deliveryTag, queue, e);
-                consumeLock.lock();
-                try {
-                    awaitConnectionDrop(dropsBeforeAcknowledging);
-                } finally {
-                    consumeLock.unlock();
-                }
-                return;
-            }
-            log.error("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure policy. "
-                    + "Stopping this source and closing its channel, which puts that delivery back on the queue.",
-                    deliveryTag, queue, e);
-            stopPermanently();
+            reportHandlingFailure(e, deliveryTag, dropsBeforeAcknowledging);
+            return Outcome.UNCERTAIN;
         }
     }
 
-    private void handleDelivery(ReceivedDelivery received) {
+    private void reportHandlingFailure(Throwable e, long deliveryTag, long dropsBeforeAcknowledging) {
+        if (permanentlyStopped) {
+            boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (interrupted || closeDeadlinePassed()) {
+                log.debug("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure "
+                        + "policy after close() stopped waiting for it.", deliveryTag, queue, e);
+            } else {
+                log.warn("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure "
+                        + "policy after this source had stopped. Closing its channel puts that delivery back on the "
+                        + "queue.", deliveryTag, queue, e);
+            }
+            return;
+        }
+        if (failureAction.isLostToConnectionRecovery(e) && e instanceof ShutdownSignalException) {
+            log.warn("The connection under queue \"{}\" dropped before delivery tag {} could be acknowledged or "
+                    + "rejected. RabbitMQ puts it back on the queue, and this source receives it again once a "
+                    + "consumer is registered on the recovered channel.",
+                    queue, deliveryTag, e);
+            return;
+        }
+        if (failureAction.isLostToConnectionRecovery(e)) {
+            log.warn("Acknowledging or rejecting delivery tag {} on queue \"{}\" failed with an IOException, which a "
+                    + "dropped connection throws. Unless the connection drops within a poll interval, this source then "
+                    + "stops and closes the channel, which puts that delivery back on the queue.",
+                    deliveryTag, queue, e);
+            consumeLock.lock();
+            try {
+                awaitConnectionDrop(dropsBeforeAcknowledging);
+            } finally {
+                consumeLock.unlock();
+            }
+            return;
+        }
+        log.error("Handling delivery tag {} on queue \"{}\" failed outside this source's delivery failure policy. "
+                + "Stopping this source and closing its channel, which puts that delivery back on the queue.",
+                deliveryTag, queue, e);
+        stopPermanently();
+    }
+
+    private Outcome handleDelivery(ReceivedDelivery received) {
         Delivery delivery = received.delivery();
         long deliveryTag = received.tag();
         CloudEvent cloudEvent;
@@ -801,8 +757,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
             log.debug("Failed to rebuild a CloudEvent from a message on queue \"{}\", delivery tag {}.", queue, deliveryTag, e);
-            routeFailure(received, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
-            return;
+            return routeFailure(received, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
         }
 
         RoutingOutcome outcome;
@@ -815,7 +770,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     "consumer once the registration is fixed. Register a new DomainEventFeed with a Filter that " +
                     "does not reference the field, or with a DataFieldReader that can read it.", queue, deliveryTag, e);
             stopPermanently();
-            return;
+            return Outcome.UNCERTAIN;
         } catch (RuntimeException | AssertionError e) {
             if (feed.refusesPermanently()) {
                 // The registered projection's own catch-up has permanently failed, so this refusal is never going
@@ -829,7 +784,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                         + "this permanent stop closes, so it stays visible on the queue until the registration's "
                         + "catch-up is fixed and restarted.", queue, deliveryTag, e);
                 stopPermanently();
-                return;
+                return Outcome.UNCERTAIN;
             }
 
             // Either the projection handler itself threw, or the narrow registeredProjection() race the class
@@ -839,43 +794,36 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             // failure policy like any other projection failure. Any other Error stops this source instead, see
             // handleDeliveryOrStop.
             log.debug("The projection registered on queue \"{}\"'s feed failed for delivery tag {}.", queue, deliveryTag, e);
-            routeFailure(received, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
-            return;
+            return routeFailure(received, deliveryTag, delivery.getProperties(), delivery.getBody(), e);
         }
-        route(received, outcome, deliveryTag, delivery.getProperties(), delivery.getBody());
+        return act(received, outcome, deliveryTag, delivery.getProperties(), delivery.getBody());
     }
 
     // Acts on one outcome and reports which of the four dispositions it acted on. Package-private, and returning
     // that disposition rather than nothing, so RabbitMqDomainEventSourceOutcomeRoutingTest can drive all six
-    // outcomes through it with no broker behind it. A switch expression rather than a switch statement because
-    // javac only checks an expression for exhaustiveness, so a statement here would compile clean with a
-    // disposition missing.
+    // outcomes through it with no broker behind it.
     RoutingOutcome.Disposition route(RoutingOutcome outcome, long deliveryTag, BasicProperties properties, byte[] body) {
-        return route(null, outcome, deliveryTag, properties, body);
+        act(null, outcome, deliveryTag, properties, body);
+        return outcome.disposition();
     }
 
-    private RoutingOutcome.Disposition route(@Nullable ReceivedDelivery received, RoutingOutcome outcome,
-                                             long deliveryTag, BasicProperties properties, byte[] body) {
+    // A switch expression rather than a switch statement because javac only checks an expression for exhaustiveness,
+    // so a statement here would compile clean with a disposition missing. received is null only when driven through
+    // route(..) above.
+    private Outcome act(@Nullable ReceivedDelivery received, RoutingOutcome outcome,
+                        long deliveryTag, BasicProperties properties, byte[] body) {
         return switch (outcome.disposition()) {
-            case ACKNOWLEDGE -> {
-                ackNow(deliveryTag);
-                yield RoutingOutcome.Disposition.ACKNOWLEDGE;
-            }
-            case HOLD -> {
-                // Held unacked rather than nacked here, deliberately. Never takes consumeLock here, see
-                // heldDeferredDeliveryTags's own javadoc for the full reasoning. DomainEventFeed#acceptOrDeferCloudEvent
-                // reports DEFERRED for this today, not UNAVAILABLE, per its own javadoc, and both share this
-                // disposition either way.
-                heldDeferredDeliveryTags.add(deliveryTag);
-                yield RoutingOutcome.Disposition.HOLD;
-            }
+            case ACKNOWLEDGE -> ackNow(deliveryTag);
+            // Held unacknowledged, and the poll offers it again, so nothing behind it is applied first and no attempt
+            // counts against a quorum queue's delivery limit. DomainEventFeed#acceptOrDeferCloudEvent reports DEFERRED
+            // for this today, not UNAVAILABLE, per its own javadoc, and both share this disposition either way.
+            case HOLD -> Outcome.HELD;
             case FAIL -> {
                 // DomainEventFeed#acceptOrDeferCloudEvent does not report NOT_DELIVERABLE today, per its own javadoc, so
                 // this branch is what a later one would reach rather than a path a shipped feed takes.
                 log.debug("A message on queue \"{}\", delivery tag {}, could not be delivered. Routing it " +
                         "through the configured delivery failure policy.", queue, deliveryTag);
-                routeFailure(received, deliveryTag, properties, body, null);
-                yield RoutingOutcome.Disposition.FAIL;
+                yield routeFailure(received, deliveryTag, properties, body, null);
             }
             case STOP -> {
                 // Same permanent stop UnreadableLiveFilterException and a permanently failed catch-up get, for a
@@ -887,54 +835,60 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                         + "closes, so it stays visible on the queue until the refusing registration is fixed and "
                         + "restarted.", queue, deliveryTag);
                 stopPermanently();
-                yield RoutingOutcome.Disposition.STOP;
+                yield Outcome.UNCERTAIN;
             }
         };
     }
 
     // Under consumeLock, the lock reconcileConsumption also holds across its own blocking Channel calls, so two
-    // threads never talk to consumeChannel at once. The listener runs after the lock is released.
-    private void ackNow(long deliveryTag) {
+    // threads never talk to consumeChannel at once. The listener runs after the lock is released. Past the close
+    // deadline nothing is acknowledged, and the channel close puts the delivery back on the queue.
+    private Outcome ackNow(long deliveryTag) {
         consumeLock.lock();
         try {
             if (closeDeadlinePassed()) {
-                return;
+                return Outcome.UNCERTAIN;
             }
             failureAction.ack(deliveryTag);
         } finally {
             consumeLock.unlock();
         }
         listener.delivered();
+        return Outcome.TERMINAL;
     }
 
-    private void routeFailure(@Nullable ReceivedDelivery received, long deliveryTag, BasicProperties properties,
-                              byte[] body, @Nullable Throwable failure) {
+    private Outcome routeFailure(@Nullable ReceivedDelivery received, long deliveryTag, BasicProperties properties,
+                                 byte[] body, @Nullable Throwable failure) {
         listener.failed(failure);
         if (failureAction.policy() == DeliveryFailurePolicy.REDELIVER) {
             if (received == null) {
-                heldFailedDeliveryTags.add(deliveryTag);
-            } else {
-                localRetries.retain(received, () -> handleDeliveryOrStop(received));
+                heldWindow.returnLater(deliveryTag, true);
             }
-        } else {
-            consumeLock.lock();
-            try {
-                if (closeDeadlinePassed()) {
-                    return;
-                }
-                failureAction.apply(deliveryTag, properties, body);
-            } finally {
-                consumeLock.unlock();
-            }
+            return Outcome.FAILED;
         }
+        Outcome parked;
+        consumeLock.lock();
+        try {
+            if (closeDeadlinePassed()) {
+                return Outcome.UNCERTAIN;
+            }
+            parked = failureAction.apply(deliveryTag, properties, body);
+        } finally {
+            consumeLock.unlock();
+        }
+        if (parked == Outcome.UNCERTAIN) {
+            log.error("Stopping the source on queue \"{}\", since delivery tag {} may or may not be parked. Closing the "
+                    + "channel puts it back on the queue with everything behind it, in order.", queue, deliveryTag);
+            stopPermanently();
+        }
+        return parked;
     }
 
     /**
-     * Stops the worker from starting another delivery, cancels this source's own consumer, releases every tag this
-     * source is still holding, and closes the channel, in that order, all under the same lock, then stops the coarse
-     * poll for good. Closing the channel here, rather than leaving that to {@link #close()} as an earlier revision did,
-     * is what keeps a permanent stop from leaving an already-held tag stuck. The poll this method also shuts down was
-     * the only thing that would otherwise ever release it. Closing an already-closing or already-closed channel is
+     * Stops the worker from starting another delivery, cancels this source's own consumer, forgets what it holds and
+     * closes the channel, in that order, all under the same lock, then stops the coarse poll for good. The channel close
+     * is what puts a held delivery back on the queue, since the poll this shuts down was the only thing that returned
+     * one. Closing an already-closing or already-closed channel is
      * tolerated the same as {@link #close()} already tolerates it, since an application may still call {@link #close()}
      * afterward. The triggering delivery for {@link UnreadableLiveFilterException} or a permanently refusing feed is
      * never acknowledged or negatively acknowledged by hand. Closing the channel here requeues it anyway, RabbitMQ's
@@ -957,7 +911,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
                 .run(this::cancelConsumerWhileStopping)
-                .run(this::releaseHeldIgnoringFailure)
+                .run(this::forgetHeld)
                 .run(this::closeChannelIgnoringFailure)
                 .run(consumeLock::unlock)
                 .run(scheduler::shutdown)
@@ -979,19 +933,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
     }
 
-    // Best effort, the channel close that follows requeues whatever this could not release.
-    private void releaseHeldIgnoringFailure() {
-        localRetries.releaseAll();
-        try {
-            releaseHeldDeferredDelivery(() -> { });
-        } catch (RuntimeException ignored) {
-            // See above
-        }
-        try {
-            releaseHeldFailedDelivery(() -> { });
-        } catch (RuntimeException ignored) {
-            // See above
-        }
+    // Nacks nothing, since a cancel that failed above can leave the consumer registered for a nack to reach. The channel
+    // close that follows puts every held delivery back on the queue in tag order.
+    private void forgetHeld() {
+        heldWindow.discard();
     }
 
     // Best effort, mirroring close()'s own channel teardown. The channel is going away either way, and an
@@ -1033,12 +978,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
     /**
      * Stops the background poll, cancels this source's consumer if it has one, waits up to
-     * {@link Builder#closeTimeout(Duration)} for a delivery already being handled to finish, releases any
-     * {@code DEFERRED} delivery still held unacked, and closes the {@link Channel} (and, with
-     * {@link DeliveryFailurePolicy#PARK}, the parking sink) this source created. Does not close the
-     * {@link Connection} it was built from. Never releases the one delivery {@code stopPermanently()} is holding for
-     * {@link UnreadableLiveFilterException}, since that tag never enters the held-{@code DEFERRED} queue this
-     * releases in the first place.
+     * {@link Builder#closeTimeout(Duration)} for a delivery already being handled to finish, and closes the
+     * {@link Channel} (and, with {@link DeliveryFailurePolicy#PARK}, the parking sink) this source created. Does not
+     * close the {@link Connection} it was built from.
      * <p>
      * A delivery that arrived but was not yet being handled is not started, and a projection still running after
      * {@code closeTimeout} is interrupted and logged at {@code warn}. Neither was acknowledged, so closing the channel
@@ -1053,10 +995,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
      * that later source has already handled. {@code closeTimeout} bounds how long this waits for a projection and for the lock,
      * not how long the method takes, since closing the channel and the parking sink happens after that deadline.
      * <p>
-     * Releasing a held {@code DEFERRED} delivery here is belt and braces rather than load bearing: closing a
-     * channel with an unacked delivery on it already requeues that delivery at the broker on its own, so skipping
-     * this line would still leave nothing stuck. Doing it explicitly means a delivery this source is holding is
-     * redelivered the instant this method runs rather than whenever the broker notices the channel is gone.
+     * A delivery this source holds unacknowledged, and every delivery waiting behind it, goes back on the queue when the
+     * channel closes, in the order the broker sent them. This method negatively acknowledges none of them.
      * <p>
      * A source closed after its {@link DomainEventFeed#liveFeedReady()} was accepted is not built again by the
      * {@link Builder#build()} that made it. A build that finds its source closed when its retry ends throws instead of
@@ -1098,7 +1038,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                         worker.interruptRunningWork(closeTimeout);
                     }
                 })
-                .run(() -> underLockBefore(deadline, this::releaseHeldIgnoringFailure))
+                .run(this::forgetHeld)
                 .run(this::closeChannelIgnoringIoFailure)
                 .run(failureAction::close)
                 .finish();
@@ -1171,7 +1111,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         private Duration pollInterval = Duration.ofSeconds(1);
         private int prefetchCount = 1;
         private Duration closeTimeout = Duration.ofSeconds(30);
-        private Duration localRetryWindow = RabbitMqLocalRetries.DEFAULT_WINDOW;
+        private Duration localRetryWindow = RabbitMqHeldWindow.DEFAULT_WINDOW;
+        private int stopAtDeliveryCount = RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT;
         private RetryStrategy retryStrategy;
         private RabbitMqInboundMapper inboundMapper = RabbitMqInboundMapper.cloudEventHeaders();
         private RabbitMqSourceListener listener = new RabbitMqSourceListener() {
@@ -1310,20 +1251,51 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
 
         /**
-         * How long this source retries a failed delivery itself under {@link DeliveryFailurePolicy#REDELIVER}, counted
-         * from when the delivery arrived, before it returns the delivery to the broker once. Fifteen minutes by
-         * default. RabbitMQ can close the channel of a delivery left unacknowledged longer than its
-         * {@code consumer_timeout}, 30 minutes by default, and this source stops for good when it does. Keep this
-         * window, plus the longest handler call and one {@link #pollInterval(Duration)}, below the timeout your broker
-         * is configured with. Each return counts once against a quorum queue's delivery limit, and the broker
-         * delivers the message again with a new window.
+         * How long this source offers a held delivery to the projection again itself, counted from when the delivery
+         * arrived, before it returns that delivery to the broker together with every delivery held behind it.
+         * Fifteen minutes by default. A delivery is held when it fails under {@link DeliveryFailurePolicy#REDELIVER},
+         * when its park fails, and while the feed defers it during a catch-up. RabbitMQ can close the channel of a
+         * delivery left unacknowledged longer than its {@code consumer_timeout}, 30 minutes by default, and this source
+         * stops for good when it does. Keep this window, plus the longest handler call and one
+         * {@link #pollInterval(Duration)}, below the timeout your broker is configured with. Each return counts once
+         * against a quorum queue's delivery limit for every delivery in it, and the broker delivers them again in order
+         * with a new window.
+         * <p>
+         * {@link Duration#ZERO} switches the window off, so this source never returns a held delivery and nothing
+         * counts against the delivery limit. Raise the consumer timeout of the queue to match, with the
+         * {@code x-consumer-timeout} queue argument or a {@code consumer-timeout} policy, or the broker closes the
+         * channel after its {@code consumer_timeout}.
          */
         public Builder<E> localRetryWindow(Duration localRetryWindow) {
             requireNonNull(localRetryWindow, "localRetryWindow cannot be null");
-            if (localRetryWindow.toMillis() <= 0) {
-                throw new IllegalArgumentException("localRetryWindow must be at least 1 millisecond, was " + localRetryWindow);
+            if (localRetryWindow.isNegative() || (!localRetryWindow.isZero() && localRetryWindow.toMillis() == 0)) {
+                throw new IllegalArgumentException("localRetryWindow must be zero or at least 1 millisecond, was " + localRetryWindow);
             }
             this.localRetryWindow = localRetryWindow;
+            return this;
+        }
+
+        /**
+         * The {@code x-delivery-count} at which this source stops rather than hold a delivery. Fifteen by default.
+         * A quorum queue counts every return of a delivery, a window this source returns or a channel close, and
+         * deletes or dead-letters the delivery once the count passes the queue's delivery limit, 20 by default. When a
+         * delivery this source holds, or holds behind another, arrives with this count or more, this source logs an
+         * error naming the queue and the count and stops for good. Closing its channel counts once more and puts the
+         * delivery back on the queue with everything behind it, in order. Set it to at most the queue's delivery limit
+         * minus 1, since that close counts as one more return. On a queue with a delivery limit of 2, a count of 2
+         * let the broker delete the held deliveries when the stop closed the channel, and a count of 1 kept all of
+         * them. A classic queue sets no {@code x-delivery-count}, so this never stops a source on one.
+         * <p>
+         * This source declares no queue arguments, so it can't read the queue's delivery limit, whether an
+         * {@code x-delivery-limit} argument or a policy sets it, and doesn't check this count against it. With a limit at
+         * or below this count, the broker deletes or dead-letters the held deliveries when a window goes back, before
+         * this source stops.
+         */
+        public Builder<E> stopAtDeliveryCount(int stopAtDeliveryCount) {
+            if (stopAtDeliveryCount < 1) {
+                throw new IllegalArgumentException("stopAtDeliveryCount must be at least 1, was " + stopAtDeliveryCount);
+            }
+            this.stopAtDeliveryCount = stopAtDeliveryCount;
             return this;
         }
 
@@ -1449,7 +1421,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();
                 RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
                 source = new RabbitMqDomainEventSource<>(feed, channel, queue, prefetchCount, pollInterval, failureAction, closeTimeout,
-                        inboundMapper, listenerCalls, gate, scheduler, fence, defaultWorker(queue, fence), localRetryWindow);
+                        inboundMapper, listenerCalls, gate, scheduler, fence, defaultWorker(queue, fence), localRetryWindow,
+                        stopAtDeliveryCount);
                 source.start(this, destinations, holder);
                 return source;
             } catch (Throwable e) {

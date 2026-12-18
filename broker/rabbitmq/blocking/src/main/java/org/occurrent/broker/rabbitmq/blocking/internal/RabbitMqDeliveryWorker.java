@@ -129,7 +129,7 @@ public final class RabbitMqDeliveryWorker {
             return;
         }
         unfinishedDeliveries.incrementAndGet();
-        DeliveryTask task = new DeliveryTask(deliveryTag, shutdownsAtArrival, work);
+        DeliveryTask task = new DeliveryTask(deliveryTag, shutdownsAtArrival, work, true);
         try {
             executor.execute(task);
         } catch (RejectedExecutionException e) {
@@ -142,6 +142,21 @@ public final class RabbitMqDeliveryWorker {
         // A shutdown between the check above and the queueing would otherwise keep the task here, so take it back. One
         // already running is dropped by run() instead. No test covers these three lines, see the javadoc.
         if (fence.isFenced(deliveryTag, shutdownsAtArrival) && executor.getQueue().remove(task)) {
+            unfinishedDeliveries.decrementAndGet();
+        }
+    }
+
+    /**
+     * Queues {@code work} behind every delivery submitted so far, whatever the fence says, and returns without waiting
+     * for it. For bookkeeping that must see those deliveries first, such as the end of the consumer they came from.
+     * Counts toward {@link #isIdle()} like a delivery, and does nothing once this worker has stopped.
+     */
+    public void submitAfterDeliveries(Runnable work) {
+        unfinishedDeliveries.incrementAndGet();
+        try {
+            // The highest tag, so discardUpTo never drops it
+            executor.execute(new DeliveryTask(Long.MAX_VALUE, 0, work, false));
+        } catch (RejectedExecutionException e) {
             unfinishedDeliveries.decrementAndGet();
         }
     }
@@ -181,10 +196,14 @@ public final class RabbitMqDeliveryWorker {
                 public void handleRecovery(Recoverable recoverable) {
                 }
             };
-            // Runs with the dying channel as the delegate, unless another thread's recovery already replaced it
+            // An open delegate is a replacement, so the client ran this listener late. Its offset is past every tag of
+            // the dying channel and below every tag of its own, and a late old delivery can reach the fence before
+            // handleRecoveryStarted raises the cutoff
             ShutdownListener shutdownListener = cause -> {
-                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying) {
-                    discardUpTo(dying.getActiveDeliveryTagOffset() + dying.getMaxSeenDeliveryTag());
+                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN delegate) {
+                    discardUpTo(delegate.isOpen()
+                            ? delegate.getActiveDeliveryTagOffset()
+                            : delegate.getActiveDeliveryTagOffset() + delegate.getMaxSeenDeliveryTag());
                 }
             };
             synchronized (recoveryListenerRemovals) {
@@ -320,17 +339,23 @@ public final class RabbitMqDeliveryWorker {
         private final long deliveryTag;
         private final long shutdownsAtArrival;
         private final Runnable work;
+        private final boolean fenced;
 
-        private DeliveryTask(long deliveryTag, long shutdownsAtArrival, Runnable work) {
+        private DeliveryTask(long deliveryTag, long shutdownsAtArrival, Runnable work, boolean fenced) {
             this.deliveryTag = deliveryTag;
             this.shutdownsAtArrival = shutdownsAtArrival;
             this.work = work;
+            this.fenced = fenced;
         }
 
         @Override
         public void run() {
             try {
-                RabbitMqDeliveryWorker.this.run(deliveryTag, shutdownsAtArrival, work);
+                if (fenced) {
+                    RabbitMqDeliveryWorker.this.run(deliveryTag, shutdownsAtArrival, work);
+                } else {
+                    work.run();
+                }
             } finally {
                 unfinishedDeliveries.decrementAndGet();
             }

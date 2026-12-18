@@ -17,11 +17,9 @@
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.DeliverCallback;
-import com.rabbitmq.client.Delivery;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
@@ -73,10 +71,10 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class)))
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
-                    deliverCallback.set(invocation.getArgument(2));
+                    consumer.set(invocation.getArgument(2));
                     return "consumer-tag";
                 });
 
@@ -103,17 +101,17 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
             verify((Recoverable) channel).addRecoveryListener(recoveryListener.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
-            // Mockito records the call before the stub's answer runs, so the callback is not necessarily stored yet.
-            await().atMost(Duration.ofSeconds(2)).until(() -> deliverCallback.get() != null);
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+            // Mockito records the call before the stub's answer runs, so the consumer is not necessarily stored yet.
+            await().atMost(Duration.ofSeconds(2)).until(() -> consumer.get() != null);
 
-            deliverCallback.get().handle("consumer-tag", delivery(1, "blocked"));
+            deliver(consumer.get(), 1, "blocked");
             assertThat(firstCallEntered.await(5, TimeUnit.SECONDS)).isTrue();
-            deliverCallback.get().handle("consumer-tag", delivery(2, "queued-before-the-recovery"));
+            deliver(consumer.get(), 2, "queued-before-the-recovery");
 
             recoveryListener.getValue().handleRecoveryStarted((Recoverable) channel);
             // Numbered from 1 again, the way a channel with no offset of its own might number them.
-            deliverCallback.get().handle("consumer-tag", delivery(1, "from-the-recovered-channel"));
+            deliver(consumer.get(), 1, "from-the-recovered-channel");
             releaseFirstCall.countDown();
 
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled)
@@ -140,10 +138,10 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         when(channel.getDelegate()).thenReturn(replacement);
         // The dead channel issued tags 1 to 3, so the replacement numbers its deliveries from 4.
         when(replacement.getActiveDeliveryTagOffset()).thenReturn(3L);
-        AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class)))
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
-                    deliverCallback.set(invocation.getArgument(2));
+                    consumer.set(invocation.getArgument(2));
                     return "consumer-tag";
                 });
 
@@ -170,17 +168,17 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
             verify(channel).addRecoveryListener(recoveryListener.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
-            // Mockito records the call before the stub's answer runs, so the callback is not necessarily stored yet.
-            await().atMost(Duration.ofSeconds(2)).until(() -> deliverCallback.get() != null);
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+            // Mockito records the call before the stub's answer runs, so the consumer is not necessarily stored yet.
+            await().atMost(Duration.ofSeconds(2)).until(() -> consumer.get() != null);
 
-            deliverCallback.get().handle("consumer-tag", delivery(1, "blocked"));
+            deliver(consumer.get(), 1, "blocked");
             assertThat(firstCallEntered.await(5, TimeUnit.SECONDS)).isTrue();
-            deliverCallback.get().handle("consumer-tag", delivery(2, "queued-on-the-dead-channel"));
+            deliver(consumer.get(), 2, "queued-on-the-dead-channel");
 
             recoveryListener.getValue().handleRecoveryStarted(channel);
-            deliverCallback.get().handle("consumer-tag", delivery(3, "late-from-the-dead-channel"));
-            deliverCallback.get().handle("consumer-tag", delivery(4, "from-the-recovered-channel"));
+            deliver(consumer.get(), 3, "late-from-the-dead-channel");
+            deliver(consumer.get(), 4, "from-the-recovered-channel");
             releaseFirstCall.countDown();
 
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).hasSize(2));
@@ -192,13 +190,13 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         }
     }
 
-    private static Delivery delivery(long deliveryTag, String id) {
+    private static void deliver(Consumer consumer, long deliveryTag, String id) throws Exception {
         CloudEvent cloudEvent = CloudEventBuilder.v1()
                 .withId(id)
                 .withSource(URI.create("urn:test"))
                 .withType("t")
                 .build();
         BasicProperties properties = RabbitMqCloudEventMapper.toBasicProperties(cloudEvent, Map.of());
-        return new Delivery(new Envelope(deliveryTag, false, "exchange", "routingKey"), properties, RabbitMqCloudEventMapper.toBody(cloudEvent));
+        consumer.handleDelivery("consumer-tag", new Envelope(deliveryTag, false, "exchange", "routingKey"), properties, RabbitMqCloudEventMapper.toBody(cloudEvent));
     }
 }

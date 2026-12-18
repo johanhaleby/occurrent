@@ -66,6 +66,7 @@ class DefaultRabbitMqCloudEventSourceFactory implements RabbitMqCloudEventSource
                 .prefetchCount(sourceProperties.getPrefetchCount())
                 .closeTimeout(sourceProperties.getCloseTimeout())
                 .localRetryWindow(sourceProperties.getLocalRetryWindow())
+                .stopAtDeliveryCount(sourceProperties.getStopAtDeliveryCount())
                 .retryStrategy(buildRetryStrategy(queue, sourceProperties.getRetry()))
                 .readinessSource(CatchupThenPushReadiness.memoized(applicationContext, model));
         DestinationResolver<RabbitMqDestination> resolver = resolverProvider.getIfAvailable();

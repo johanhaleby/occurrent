@@ -186,6 +186,7 @@ public final class RabbitMqInstrumentedConnection {
         private final List<String> calls = new CopyOnWriteArrayList<>();
         private final Map<String, Throwable> failures = new ConcurrentHashMap<>();
         private final List<Long> acknowledgedTags = new CopyOnWriteArrayList<>();
+        private final List<Long> negativelyAcknowledgedTags = new CopyOnWriteArrayList<>();
         private final AtomicInteger shutdownListenersRegistered = new AtomicInteger();
         private final AtomicInteger shutdownListenersRun = new AtomicInteger();
 
@@ -223,6 +224,9 @@ public final class RabbitMqInstrumentedConnection {
                 }
                 if (name.equals("basicAck")) {
                     acknowledgedTags.add((Long) args[0]);
+                }
+                if (name.equals("basicNack")) {
+                    negativelyAcknowledgedTags.add((Long) args[0]);
                 }
                 return call(delegate, method, args, self);
             };
@@ -266,6 +270,13 @@ public final class RabbitMqInstrumentedConnection {
 
         public List<Long> acknowledgedTags() {
             return List.copyOf(acknowledgedTags);
+        }
+
+        /**
+         * The tags of every {@code basicNack} this channel passed on to the real one, in the order of the calls.
+         */
+        public List<Long> negativelyAcknowledgedTags() {
+            return List.copyOf(negativelyAcknowledgedTags);
         }
 
         /**

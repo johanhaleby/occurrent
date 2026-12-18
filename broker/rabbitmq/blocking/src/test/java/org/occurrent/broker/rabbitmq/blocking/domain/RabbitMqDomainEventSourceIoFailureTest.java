@@ -37,7 +37,7 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
@@ -83,7 +83,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
     @Test
     void a_release_that_fails_with_an_io_exception_keeps_the_source_when_the_channel_closed_for_a_connection_recovery_by_the_next_poll() throws Exception {
         doThrow(new IOException("Connection reset")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
         connectionDropped();
@@ -110,7 +110,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
             recoveryListener.handleRecovery(connection);
             throw new IOException("Connection reset");
         }).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
         waitAPollInterval();
@@ -124,7 +124,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
     void a_release_that_fails_with_an_io_exception_stops_the_source_on_the_next_poll_when_the_channel_is_still_open() throws Exception {
         doThrow(new IOException("thrown by a MetricsCollector written in Kotlin")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         when(channel.isOpen()).thenReturn(true);
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
         verify(channel, never()).close();
@@ -143,7 +143,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
     void a_release_on_a_channel_the_broker_closed_stops_the_source() throws Exception {
         doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel)))
                 .when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -156,7 +156,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
         doThrow(new AlreadyClosedException(new ShutdownSignalException(true, false, null, mock(Connection.class))))
                 .when(plainChannel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         RabbitMqDomainEventSource<Object> plainSource = sourceOn(plainChannel);
-        plainSource.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        plainSource.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll(plainSource);
 
@@ -167,7 +167,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
     void a_release_on_a_channel_closed_by_a_dropped_connection_is_made_again_on_the_next_poll() throws Exception {
         doThrow(new AlreadyClosedException(droppedConnection())).doNothing()
                 .when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
         poll();
@@ -349,7 +349,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
      * The failed delivery arrived after the drop, so the drop can't explain its failure.
      */
     @Test
-    void a_drop_counted_while_releasing_the_deferred_delivery_does_not_explain_a_failure_releasing_the_failed_one() throws Exception {
+    void a_drop_counted_while_releasing_the_first_failed_delivery_does_not_explain_a_failure_releasing_a_later_failed_one() throws Exception {
         doAnswer(invocation -> {
             channelShutDown(droppedConnection());
             source.route(RoutingOutcome.NOT_DELIVERABLE, FAILED_DELIVERY_TAG, new BasicProperties(), new byte[0]);
@@ -357,7 +357,7 @@ class RabbitMqDomainEventSourceIoFailureTest {
         }).when(channel).basicNack(eq(DELIVERY_TAG), anyBoolean(), anyBoolean());
         doThrow(new IOException("Connection reset")).when(channel).basicNack(eq(FAILED_DELIVERY_TAG), anyBoolean(), anyBoolean());
         when(channel.isOpen()).thenReturn(true);
-        source.route(RoutingOutcome.DEFERRED, DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         poll();
         verify(channel, never()).close();

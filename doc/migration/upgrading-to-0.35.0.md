@@ -6341,21 +6341,35 @@ Java and moves explicit type arguments to the `from` call. It doesn't change a r
 call that already compiles against the 0.35.0 constructor is left as it is. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).
 
-### A RabbitMQ source retries failed deliveries locally
+### A RabbitMQ source keeps the order of a queue and retries failed deliveries locally
 
-With `DeliveryFailurePolicy.REDELIVER`, both RabbitMQ sources keep a failed delivery without acknowledging it and offer it to their worker on the next poll. Later deliveries can run while the retry waits, subject to the queue's prefetch limit. A retry already running uses the same worker as other deliveries.
+Both RabbitMQ sources hand no later delivery from a queue to the model or the feed while an earlier one is held unacknowledged, at any `prefetchCount`. In 0.34.0 a source with a `prefetchCount` above 1 applied the later events while a failed one went back to the queue, so they could be applied before it. In 0.35.0 they wait, unmapped, until the held delivery is acknowledged, and are then handled in the order the broker sent them. At the default `prefetchCount` of 1 the order was already kept.
 
-By default the poll runs once per second. A retry is eligible on the next poll, about one second after a failure when the poll and worker are free. The [retry code](../../broker/rabbitmq/blocking/src/main/java/org/occurrent/broker/rabbitmq/blocking/internal/RabbitMqLocalRetries.java) submits the original delivery tag without sending a negative acknowledgement, so a local attempt does not count toward RabbitMQ's delivery limit.
+A delivery is held when:
 
-The source retries a delivery until `localRetryWindow(Duration)` on the builder has passed since the delivery arrived, 15 minutes by default. Time the delivery spends waiting for the worker counts. After that the source returns the delivery once with a negative acknowledgement and requeue, which counts once toward the delivery limit, and RabbitMQ delivers it again with a new delivery tag and a new window. The source keeps consuming throughout.
+* it fails under `DeliveryFailurePolicy.REDELIVER`
+* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked
+* the model or the feed answers `DEFERRED` or `UNAVAILABLE`
+
+The source offers a held delivery to the model or the feed again on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park that fails with an unknown outcome, a publish that timed out say, stops the source, since a retry could park a second copy.
+
+The source holds a delivery until `localRetryWindow(Duration)` on the builder has passed since it arrived, 15 minutes by default. Then it cancels its consumer, waits until the client reports the cancel, returns the held delivery and every delivery behind it with a negative acknowledgement and requeue, in the order they arrived, and registers a new consumer. That return counts once toward the delivery limit of every delivery it returns.
 
 Keep the window below the acknowledgement timeout your broker is configured with, `consumer_timeout`, which is 30 minutes by default. Leave room for the longest handler call and one poll interval. RabbitMQ 4.1 and 4.2 close the channel of a delivery left unacknowledged past that timeout, and the source then stops for good. With the Spring Boot starter, set `occurrent.broker.rabbitmq.source.local-retry-window`.
 
-When the application pauses the subscription or the channel or connection closes while a delivery waits for or sits behind a local retry, each waiting delivery may be charged one attempt that 0.34.0 would not have spent. A pause returns failed deliveries with a negative acknowledgement and requeue enabled. Closing the channel can return deliveries that still await acknowledgement.
+To run without returns, set `localRetryWindow(Duration.ZERO)`, `local-retry-window: 0` with the starter. The source then holds a delivery for as long as it keeps failing, so raise the consumer timeout of the queue to match, with the `x-consumer-timeout` queue argument or a `consumer-timeout` policy. Otherwise the broker closes the channel after `consumer_timeout`.
+
+The new `stopAtDeliveryCount(int)` on the builder, `occurrent.broker.rabbitmq.source.stop-at-delivery-count` with the starter, is 15 by default. A quorum queue counts every return of a delivery in its `x-delivery-count` header and deletes or dead-letters the delivery once the count passes the queue's delivery limit, which RabbitMQ 4.0 and later set to 20 by default. When a held delivery, or one waiting behind it, arrives with a count of `stopAtDeliveryCount` or more, the source logs an `error` naming the queue and the count and stops for good. It sends no negative acknowledgement, and closing its channel puts every delivery back on the queue in order.
+
+Set `stopAtDeliveryCount` to at most the queue's delivery limit minus 1. The channel close that stops the source counts as one more return. On a quorum queue with a delivery limit of 2, a `stopAtDeliveryCount` of 2 let the broker delete the held deliveries when the source stopped, and a `stopAtDeliveryCount` of 1 kept all of them.
+
+The source declares no queue arguments, so it can't read the queue's delivery limit, whether an `x-delivery-limit` argument or a policy sets it, and doesn't check `stopAtDeliveryCount` against it. Keep `stopAtDeliveryCount` below the limit yourself. With a limit at or below it, the broker deletes or dead-letters the held deliveries when a window goes back, before the source stops.
+
+When the application pauses the subscription, the source returns the held deliveries the same way as when the window passes. Closing the channel, a connection drop included, puts every unacknowledged delivery back on the queue.
 
 With the client's automatic connection recovery, which is on by default, the source starts no attempt of a delivery once the channel that delivered it has closed, and RabbitMQ delivers it again on the recovered channel. A custom `RabbitMqInboundMapper` gets its own copy of the properties, their headers and the body on every attempt, so a change it makes to them doesn't reach the next attempt or a parked delivery.
 
-Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination. `DEFERRED` and `UNAVAILABLE` still use the poll to return deliveries to the queue.
+Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination and keep consuming.
 
 ### `PositionOrderedEventStores` moves to an internal package
 
