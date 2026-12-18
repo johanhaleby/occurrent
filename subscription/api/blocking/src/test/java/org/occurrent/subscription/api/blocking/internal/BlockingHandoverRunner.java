@@ -79,17 +79,8 @@ final class BlockingHandoverRunner {
                 overlaps.add("two catch-ups were delivering at once, the second delivering " + payload);
             }
             if (ofACatchUp && !HISTORY.contains(payload) && holdNextDrainDelivery.compareAndSet(true, false)) {
-                catchUps.stream().filter(source -> source.catchUpThread == Thread.currentThread()).forEach(source -> source.toScheduler.release());
-                heldThread.set(Thread.currentThread());
-                try {
-                    if (!drainHold.tryAcquire(5, TimeUnit.SECONDS)) {
-                        notes.add("the held drain was not released within 5 seconds");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    heldThread.set(null);
-                }
+                Thread holder = Thread.currentThread();
+                holdDrainDelivery(heldThread, () -> catchUps.stream().filter(source -> source.catchUpThread == holder).forEach(source -> source.toScheduler.release()), drainHold, notes);
             }
             if (ofACatchUp && !HISTORY.contains(payload) && feedFromNextFold.compareAndSet(true, false)) {
                 try {
@@ -213,6 +204,24 @@ final class BlockingHandoverRunner {
         List<CatchUp> started = replays.stream().map(replay -> new CatchUp(String.valueOf(replay.result().get()), replay.source().cancelledBeforeItReturned)).toList();
         List<Long> drainStarts = catchUps.stream().flatMap(source -> source.drainStartedAt.stream()).toList();
         return new Trace(HISTORY, List.copyOf(delivered), offers, List.copyOf(markerFindings), List.copyOf(notes), replayed, started, drainStarts, List.copyOf(overlaps));
+    }
+
+    /**
+     * Parks the calling thread in the held drain delivery. The thread is published in heldThread before the scheduler is
+     * told it has parked, so a step or an interrupt the scheduler takes next sees it held.
+     */
+    static void holdDrainDelivery(AtomicReference<Thread> heldThread, Runnable tellSchedulerItParked, Semaphore drainHold, List<String> notes) {
+        heldThread.set(Thread.currentThread());
+        tellSchedulerItParked.run();
+        try {
+            if (!drainHold.tryAcquire(5, TimeUnit.SECONDS)) {
+                notes.add("the held drain was not released within 5 seconds");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            heldThread.set(null);
+        }
     }
 
     /**
