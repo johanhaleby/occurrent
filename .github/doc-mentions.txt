@@ -1,0 +1,15 @@
+# Test sources that name a path under doc/ without opening it, one per line.
+# check-shard-inputs.sh fails for a test that names such a path unless the shard that runs the test lists
+# the path as an input in shards.json, or the test is listed here. Each entry below checks the text of a
+# message or of an expected output that points at a document, and none of them opens the document, so a
+# change to the document needs none of their shards. A test that starts to open a document it is listed
+# for has to be taken off this list and the document added as an input, which nothing checks, so look at
+# this list when a test here gains a file read.
+#
+# The message of a store that finds events without a position names the runbooks.
+eventstore/api/common/src/test/java/org/occurrent/eventstore/api/internal/PositionBackfillValidatorTest.java
+eventstore/mongodb/native/src/test/java/org/occurrent/eventstore/mongodb/nativedriver/MongoEventStorePositionTest.java
+eventstore/mongodb/spring/blocking/src/test/java/org/occurrent/eventstore/mongodb/spring/blocking/SpringMongoEventStorePositionTest.java
+eventstore/mongodb/spring/reactor/src/test/java/org/occurrent/eventstore/mongodb/spring/reactor/ReactorMongoEventStorePositionTest.java
+# The expected source after a recipe ran, which holds a TODO that points at the upgrade guide.
+rewrite/src/test/java/org/occurrent/rewrite/MigrateSagaTimerNameTest.java

@@ -3,8 +3,15 @@
 # entry, and selects every shard when one is mentioned, so this list cannot go stale unnoticed.
 # Each entry below was found by none of them when this list was written, and the reason it is safe
 # is given above it. Add a file only after checking the same.
-# AGENTS.md and everything under doc/ are not listed on purpose, tests read them. A README.md inside
-# a module is not listed either, it is a file of that module and selects its shards.
+# AGENTS.md is not listed on purpose, a test looks for it to find the repository root, and it is an
+# input of the framework shard. A README.md inside a module is not listed either, it is a file of that
+# module and selects its shards.
+#
+# An entry that ends in a slash is a directory. Tests do read two files in it, and those are inputs of
+# the shards that run them in shards.json, so a change to one selects that shard. Other tests name
+# paths in it without opening them, and those are listed in doc-mentions.txt. check-shard-inputs.sh
+# fails for a test that names a path under it and is in neither list, so a new read cannot go by.
+doc/
 #
 # The release notes. Nothing mentions the file name, and the prose in a javadoc that says "the
 # changelog" opens no file.
