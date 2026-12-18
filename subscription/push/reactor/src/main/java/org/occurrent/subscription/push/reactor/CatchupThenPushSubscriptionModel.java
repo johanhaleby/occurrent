@@ -127,7 +127,10 @@ import java.util.function.Supplier;
  *     or refusal among them, and {@code acceptOrDefer(..)} reports it as
  *     {@link PushSubscriptionModel#acceptOrDefer(CloudEvent)} describes. An event written more than
  *     {@link CatchupThenLiveOptions#maxBufferedEvents()} levels below the event fed from outside, by a handler
- *     handling an event that was itself written, and so on, is refused.</li>
+ *     handling an event that was itself written, and so on, is refused. A written event that fails to apply also
+ *     starts the subscription failing, as below, whether or not that answer was still open. It can already have
+ *     gone out, as {@code acceptOrDefer(..)} reports an event deferred while a replay holds back what its handler
+ *     wrote, and the broker then holds no copy of the written event to deliver again.</li>
  *     <li>For a replayed event, the written events are applied after the rest of the history and before the
  *     catch-up marker. When one of them fails or is refused, even when the handler swallowed the error, the rest
  *     are still applied, and then the catch-up fails, so {@code waitUntilStarted()} errors and no marker is
@@ -135,7 +138,7 @@ import java.util.function.Supplier;
  *     stop they are applied once the subscription is live, with no further replay when it already was, and after a
  *     failure before the subscription fails for good.</li>
  *     <li>For an event nothing waits for, such as one a stopped replay left to the live feed, a failure to apply
- *     it starts the subscription failing.</li>
+ *     it starts the subscription failing too.</li>
  * </ul>
  * <p>
  * A failing subscription deletes its catch-up marker, refuses every later event that does not come from its handler,

@@ -581,10 +581,18 @@ public final class ReactiveHandover<T, K> {
      * gone out. One offered on another thread after the fold handed work off is offered from outside and answered on
      * its own, the same as on the blocking engine. The live payload from other code at the top is answered once it has
      * been folded and so has every payload fed from its fold, and from theirs in turn, and it errors with the first
-     * failure or refusal among them. Its key is then not recorded as delivered, so offering it again folds it again.
+     * failure or refusal among them while its answer is still open. Its key is then not recorded as delivered.
      * Another copy of it offered from other code while it waits gets the same answer. A chain of payloads each fed
      * from the fold of the one before is refused once it is longer than the live buffer cap, which fails the answer at
      * its top.
+     * <p>
+     * A fed payload whose own delivery fails makes this handover start failing, the way a failed payload nobody waits
+     * for does below, whether or not the answer at the top of its chain is still open. That answer can already have
+     * gone out, as when {@link #acceptIfLive(Object)} answered it not live while a replay held live delivery back, or
+     * its caller can have given up on it, and the source then has no event left to redeliver that would bring the
+     * fed payload back. A copy offered again is refused rather than folded again, and so is a later
+     * {@link #catchUp(Source)}. Recovery needs the fed payload kept where a replacement replays it, the history this
+     * handover replays or a delivery path of its own.
      * <p>
      * Errors rather than completing whenever the payload was not folded, since the caller acknowledges on completion
      * and completing would acknowledge a payload nothing handled. That covers a replay stopped before the handover
@@ -1107,7 +1115,8 @@ public final class ReactiveHandover<T, K> {
 
     /**
      * Whether this engine refuses every live payload from now on and will go on refusing. True once this handover
-     * has started failing, which a failed {@link #catchUp(Source)} and a failed payload nobody waits for both do, see
+     * has started failing, which a failed {@link #catchUp(Source)}, a failed payload nobody waits for and a failed
+     * payload fed from a fold all do, see
      * {@link #acceptReportingDelivery(Object)}, and never false again after that. False while replaying,
      * while buffering, and once live.
      * <p>
@@ -1217,7 +1226,9 @@ public final class ReactiveHandover<T, K> {
      * javadoc for how that relates to the buffered live payloads), emitting {@code true} when the catch-up finished and
      * {@code false} when {@link Source#keepReplaying()} stopped it partway. A failure errors it instead, and so does a
      * call while this handover is failing, see {@link #acceptReportingDelivery(Object)}, without replaying or writing
-     * the marker. Called from code this handover is running, it emits {@code true} without waiting for the replay, see
+     * the marker. Once a payload this handover answered once queued has failed, every later call errors the same way,
+     * also after this handover has failed for good, since the view lacks that payload. Only a catch-up failure leaves
+     * this handover open to a later call. Called from code this handover is running, it emits {@code true} without waiting for the replay, see
      * below.
      * <p>
      * The catch-up does not call {@link Source#markCaughtUp()} while a payload that code this handover runs fed is held
@@ -1261,12 +1272,15 @@ public final class ReactiveHandover<T, K> {
         Objects.requireNonNull(source, "source cannot be null");
         // A handover that is failing has forgotten its marker and is about to fail for good, so a catch-up that
         // replayed now would write the marker back and report a handover live that refuses every event. A caller
-        // that asks for a catch-up once it has failed for good still gets one, which is what it asked for.
+        // that asks for a catch-up once a catch-up failed for good still gets one, which is what it asked for. One
+        // that asks once a payload answered once queued failed does not. The view lacks that payload, and a replay
+        // into the same view would either skip it after a marker the forget could not delete or fold the rest of the
+        // history again on top of what it already holds.
         // Read before failureStarted, so a failure that starts after this point is never mistaken for one this call
         // was made after, and the checks below refuse it.
         Throwable failedForGoodBefore = terminalError.get();
         Failing current = failureStarted.get();
-        if (current != null && failedForGoodBefore == null) {
+        if (current != null && (failedForGoodBefore == null || current.queuedDeliveryFailed())) {
             return Mono.error(refusal(current.cause()));
         }
         // Counted from here until it goes live, is stopped or fails, so stopIfNotCatchingUp() lets this catch-up
@@ -1989,10 +2003,13 @@ public final class ReactiveHandover<T, K> {
         });
     }
 
+    // The payload that fed it is told first. The refusal can fail the fold that fed it on this thread, and that fold's
+    // failure fails this handover for good, which would answer the payload at the top of the chain before this
+    // refusal reached it.
     private void refuse(LiveAck liveAck, Throwable refusal) {
         pendingLiveAcks.remove(liveAck);
-        liveAck.sink().error(refusal);
         tellParent(liveAck, refusal);
+        liveAck.sink().error(refusal);
     }
 
     // A refusal of a payload a replayed fold fed fails that replay's catch-up too, since the fold can swallow it
@@ -2024,12 +2041,18 @@ public final class ReactiveHandover<T, K> {
                 liveAck.folded(folded);
                 awaitingFedPayloads.put(folded, liveAck);
             }
+            // A payload fed from a fold was answered once queued, and the payload that fed it may have been answered
+            // already, deferred, failed or given up on by its caller, so its failure would reach nobody. It fails
+            // this handover for good before it goes up the chain, which still tells a payload whose answer is open.
+            Mono<Void> failingForGood = failure != null && liveAck.answeredOnceQueued()
+                    ? failingFrom(dedupKey, failure)
+                    : Mono.empty();
             // Ending the part first records the failure of its own fold, and a replay pausing live delivery in
             // between cannot answer it not live while its fold is still counted as running
             partEnded(liveAck, failure);
             liveAck.markDeliveryEnded();
             answerNotLiveWhileAReplayRuns(liveAck);
-            return Mono.empty();
+            return failingForGood;
         });
     }
 
@@ -2069,7 +2092,8 @@ public final class ReactiveHandover<T, K> {
     // A payload from acceptIfLive(..) whose own delivery has ended still waits for what its fold fed, and a replay
     // holding live delivery back holds those back too. It never waits for a replay, so it is answered not live then,
     // or with the failure of its own fold, and its caller offers it again. Its key is still counted delivered once
-    // what it fed has been folded, so that copy is skipped, and folded again when one of them failed.
+    // what it fed has been folded, so that copy is skipped. When one of them failed, this handover is failing and
+    // refuses that copy, see ownPartEnded(..).
     private void answerNotLiveWhileAReplayRuns(LiveAck liveAck) {
         if (liveAck.neverWaitsForReplay() && liveAck.deliveryEnded() && liveDeliveryPaused() && liveAck.claimAnswer()) {
             answerWith(liveAck, liveAck.firstFailure(), Outcome.NOT_LIVE);
@@ -2108,8 +2132,9 @@ public final class ReactiveHandover<T, K> {
         log.error("A payload of this {} with de-dup key {} failed to be delivered after its caller was told it was taken "
                 + "in. The {} refuses every other event from now on, delivers what it has already taken in, and then "
                 + "fails for good. Fix the cause, then replace it, a subscription by cancelling it and subscribing "
-                + "again, a projection feed by building a new one. Only a replacement under a new id is sure to replay "
-                + "from the beginning, see the \"Cancel\" section of ADR 179. "
+                + "again, a projection feed by building a new one into an empty view. Only a replacement under a new "
+                + "id, or one that stores no catch-up marker, is sure to replay from the beginning, see the \"Cancel\" "
+                + "section of ADR 179. "
                 + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT + " "
                 + SharedStorageMessages.NEW_ID_WHEN_SEVERAL_INSTANCES_RUN_IT, noun, dedupKey, noun, error);
         Source<T> source = liveSource.get();
