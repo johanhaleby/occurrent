@@ -103,7 +103,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider-example
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
@@ -112,7 +112,8 @@ jobs:
       # The root pom does not list example, so the step above never resolves what the example modules use
       # (javalin, j2html, spring-retry, spring-boot-starter-webmvc and more). The example shard then fetched
       # them from Maven Central and, with the other shards starting at the same time, got 429 Too Many
-      # Requests (#1766). Building example here puts them in the cache the shards restore.
+      # Requests (#1766). Building example here puts them in the cache the shards restore. The cache key ends in -example so that an entry saved
+      # before this step existed is not an exact hit, because an exact hit is never saved again.
       - name: Resolve the example modules' dependencies
         run: mvn $MVN -T1C -DskipTests -f example/pom.xml install
       # `install -DskipTests` never resolves Surefire's JUnit-platform provider, because Surefire fetches it
@@ -170,7 +171,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}-surefire-provider
+          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}-surefire-provider-example
           restore-keys: |
             ${{ runner.os }}-m2deps-java21-
             ${{ runner.os }}-m2deps-
@@ -323,7 +324,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider-example
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
