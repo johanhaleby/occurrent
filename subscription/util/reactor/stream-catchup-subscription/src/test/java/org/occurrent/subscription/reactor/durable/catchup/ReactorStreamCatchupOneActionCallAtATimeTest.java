@@ -49,10 +49,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.LongStream;
@@ -96,6 +98,51 @@ class ReactorStreamCatchupOneActionCallAtATimeTest {
         await().atMost(DEADLINE).untilAsserted(() -> assertThat(calls.entered).as("calls entered once the first call ended").containsExactly("e1", "e1", "e2", "e3"));
         assertThat(calls.mostRunningAtOnce.get()).as("most calls of the action running at once").isEqualTo(1);
         await().atMost(DEADLINE).untilAsserted(() -> assertThat(catchup.isRunning(ID)).as("isRunning(sub) once the replay handed over").isTrue());
+    }
+
+    @Test
+    void a_relaunched_call_that_blocks_on_a_resource_the_previous_call_releases_in_doFinally_gets_it() {
+        WrappedModel wrapped = new WrappedModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, new ImmediateReader());
+        Semaphore permit = new Semaphore(1);
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean firstCall = new AtomicBoolean(true);
+        AtomicReference<@Nullable Boolean> relaunchedCallGotThePermit = new AtomicReference<>();
+        subscribe(catchup, ID, cloudEvent -> {
+            if (!"e1".equals(cloudEvent.getId())) {
+                return Mono.empty();
+            }
+            if (firstCall.compareAndSet(true, false)) {
+                return Mono.fromFuture(() -> CompletableFuture.runAsync(() -> {
+                    permit.acquireUninterruptibly();
+                    inside.countDown();
+                    awaitLatch(release);
+                }, CALLS)).doFinally(signal -> permit.release());
+            }
+            try {
+                boolean got = permit.tryAcquire(2, TimeUnit.SECONDS);
+                relaunchedCallGotThePermit.set(got);
+                if (got) {
+                    permit.release();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return Mono.empty();
+        });
+        awaitLatch(inside);
+        catchup.stop();
+        returnsWithin("start(true)", () -> {
+            catchup.start(true);
+            return null;
+        });
+
+        release.countDown();
+
+        await().atMost(DEADLINE).until(() -> relaunchedCallGotThePermit.get() != null);
+        assertThat(relaunchedCallGotThePermit).as("whether the relaunched call got the permit the previous call releases in doFinally").hasValue(true);
     }
 
     @Test

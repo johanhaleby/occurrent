@@ -19,6 +19,7 @@ package org.occurrent.subscription.reactor.durable.catchup;
 import org.jspecify.annotations.NullMarked;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -48,8 +49,14 @@ final class ActionSlots {
     Mono<Void> drained(String subscriptionId) {
         return Mono.defer(() -> {
             Sinks.Empty<Void> holder = held.get(subscriptionId);
-            return holder == null ? Mono.<Void>empty() : holder.asMono().then(drained(subscriptionId));
+            return holder == null ? Mono.<Void>empty() : afterRelease(holder).then(drained(subscriptionId));
         });
+    }
+
+    // On another thread than the one that ended the holder's call, so a doFinally of that call, which Reactor runs only
+    // once this release returns, isn't held up by a waiter that blocks
+    private static Mono<Void> afterRelease(Sinks.Empty<Void> holder) {
+        return holder.asMono().publishOn(Schedulers.boundedElastic());
     }
 
     /**
@@ -62,7 +69,7 @@ final class ActionSlots {
             Sinks.Empty<Void> mine = Sinks.empty();
             Sinks.Empty<Void> holder = held.putIfAbsent(subscriptionId, mine);
             if (holder != null) {
-                return holder.asMono().then(admit(subscriptionId, admissible, action));
+                return afterRelease(holder).then(admit(subscriptionId, admissible, action));
             }
             // Checked once the slot is ours, so a stop that the check misses finds the call admitted and its successor
             // waits for it
