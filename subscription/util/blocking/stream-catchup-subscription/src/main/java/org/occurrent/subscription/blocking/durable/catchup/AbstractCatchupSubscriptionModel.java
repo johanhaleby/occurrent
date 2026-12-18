@@ -544,9 +544,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param takingOver      Set once the live delegate has paused the subscription for the takeover
      * @param noLive          Whether the live delegate must not run, so a takeover keeps {@code replayAgainFrom} in
      *                        memory and stores nothing
+     * @param fromTheBeginning Whether the replay started at position 0 or the beginning of time, the only replay a
+     *                        takeover can run again without skipping events
      */
     private record HandedOver(AbstractCatchupSubscriptionModel owner, Subscribed subscribed, Checkpoint liveStart, Checkpoint replayAgainFrom, ReplayState replay,
-                              AtomicBoolean takeOverAsked, AtomicBoolean takingOver, boolean noLive) {
+                              AtomicBoolean takeOverAsked, AtomicBoolean takingOver, boolean noLive, boolean fromTheBeginning) {
     }
 
     // The save of the replay origin of a takeover a shutdown kept. saved completes once the save has returned, or once
@@ -3213,7 +3215,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
             if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
                     && subscribed.get(subscriptionId) == made) {
-                handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive));
+                handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
+                        handoverStart.startsAtTheBeginning()));
             }
             return StartAt.checkpoint(position);
         };
@@ -3263,7 +3266,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Asked by the live delegate, on the thread that found the history lost and without its lock. A subscription this
     // model didn't make is left to the live delegate. A loss of exactly the live start the last replay handed over
-    // replays again, and any other loss pauses the subscription for good.
+    // replays again when that replay started at the beginning, and any other loss pauses the subscription for good.
     private HistoryLossHandling takeOverIfHandedOverAt(String subscriptionId, Checkpoint lostFrom) {
         Subscribed subscription = subscribed.get(subscriptionId);
         // Made on the live delegate directly, or through another child of the same dispatcher, which answers for it
@@ -3284,7 +3287,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         HandedOver made = handedOver.get(subscriptionId);
         if (made != null && made.owner() == this && !shuttingDown && samePosition(lostFrom, made.liveStart()) && subscribed.get(subscriptionId) == made.subscribed()
-            && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
+            && made.fromTheBeginning() && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
             return HistoryLossHandling.takeOver(() -> {
                 if (made.takingOver().compareAndSet(false, true)) {
                     startTakeOver(subscriptionId, made);
