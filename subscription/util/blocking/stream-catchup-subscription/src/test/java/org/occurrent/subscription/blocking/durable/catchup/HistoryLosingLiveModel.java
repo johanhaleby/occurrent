@@ -78,6 +78,12 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     };
     private volatile Runnable beforeTheNextSubscribe = () -> {
     };
+    private volatile Runnable beforeTheNextIsPaused = () -> {
+    };
+    private volatile Runnable duringTheNextShutdown = () -> {
+    };
+    private volatile Runnable beforeTheNextHistoryLossListenerRemoval = () -> {
+    };
     private volatile boolean defersTheNextAfterPause;
     private volatile @Nullable Runnable deferredAfterPause;
 
@@ -132,6 +138,24 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     // Runs once, at the start of the next plain resume and before the subscription is resumed
     HistoryLosingLiveModel beforeTheNextResume(Runnable beforeTheNextResume) {
         this.beforeTheNextResume = beforeTheNextResume;
+        return this;
+    }
+
+    // Runs once, at the start of the next isPaused(id), before it answers
+    HistoryLosingLiveModel beforeTheNextIsPaused(Runnable beforeTheNextIsPaused) {
+        this.beforeTheNextIsPaused = beforeTheNextIsPaused;
+        return this;
+    }
+
+    // Runs once, in the next shutdown() and after it has been counted, so a test holds the shutdown there
+    HistoryLosingLiveModel duringTheNextShutdown(Runnable duringTheNextShutdown) {
+        this.duringTheNextShutdown = duringTheNextShutdown;
+        return this;
+    }
+
+    // Runs once, when the next shutdown has kept what it saves and takes this model's listener off, so a test holds it there
+    HistoryLosingLiveModel beforeTheNextHistoryLossListenerRemoval(Runnable beforeTheNextHistoryLossListenerRemoval) {
+        this.beforeTheNextHistoryLossListenerRemoval = beforeTheNextHistoryLossListenerRemoval;
         return this;
     }
 
@@ -336,6 +360,10 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     @Override
     public void shutdown() {
         shutdownCalls.incrementAndGet();
+        Runnable duringThisShutdown = duringTheNextShutdown;
+        duringTheNextShutdown = () -> {
+        };
+        duringThisShutdown.run();
     }
 
     @Override
@@ -345,6 +373,10 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public void removeHistoryLossListener(HistoryLossListener listener) {
+        Runnable beforeThisRemoval = beforeTheNextHistoryLossListenerRemoval;
+        beforeTheNextHistoryLossListenerRemoval = () -> {
+        };
+        beforeThisRemoval.run();
         listeners.remove(listener);
     }
 
@@ -416,6 +448,10 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public boolean isPaused(String subscriptionId) {
+        Runnable beforeThisIsPaused = beforeTheNextIsPaused;
+        beforeTheNextIsPaused = () -> {
+        };
+        beforeThisIsPaused.run();
         return paused.containsKey(subscriptionId);
     }
 }
