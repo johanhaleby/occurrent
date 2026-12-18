@@ -13,7 +13,8 @@
 # points at another module reads nothing. A module split between shards by class needs the input on each
 # of them, because the check cannot tell which half runs the test. A path assembled from pieces is not
 # found by name, so a test that walks up to the repository root has to be listed in
-# .github/root-readers.txt, and the check fails on one that is not.
+# .github/root-readers.txt, and the check fails on one that is not. A path under doc/ that a test names
+# is checked the same way, further down.
 #
 #   SHARDS_FILE the shard map, default .github/shards.json
 set -euo pipefail
@@ -112,7 +113,58 @@ while IFS= read -r walker; do
   fi
 done <<<"$walkers"
 
+# Nothing under doc/ selects a shard unless a shard lists it as an input, see .github/unread-by-tests.txt. A test
+# that names a path under doc/ either reads it, and then the shard that runs the test lists it, or only mentions
+# it, in a message or an expected output, and then the test is listed in .github/doc-mentions.txt. A URL is not
+# a mention, and neither is a line that is a comment. Naming a path is the only way this finds a read, so a test
+# that assembles the path at run time is found as a walker above.
+mentions_file="${DOC_MENTIONS_FILE:-.github/doc-mentions.txt}"
+doc_pattern='(^|[^A-Za-z0-9_./-]|\.\./)doc/[A-Za-z0-9_./-]*'
+doc_reads=0
+drc=0
+doc_found="$(git grep -nE "$doc_pattern" -- ':(glob)**/src/test/**')" || drc=$?
+if [[ $drc -gt 1 ]]; then
+  echo "::error::git grep failed while looking for the doc files named by test sources."
+  exit 1
+fi
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  file="${line%%:*}"
+  rest="${line#*:}"
+  text="${rest#*:}"
+  [[ "$text" =~ ^[[:space:]]*(\*|//|/\*) ]] && continue
+  grep -qxF "$file" "$mentions_file" && continue
+  m="${file%%/src/test/*}"
+  matches=""
+  mrc=0
+  matches="$(grep -oE "$doc_pattern" <<<"$text")" || mrc=$?
+  if [[ $mrc -ne 0 ]]; then
+    echo "::error::$file has a line that git grep matched and grep could not extract a doc path from, so the scan cannot be trusted."
+    status=1
+    continue
+  fi
+  while IFS= read -r match; do
+    path="doc/${match#*doc/}"
+    while [[ "$path" == *. ]]; do path="${path%.}"; done
+    doc_reads=$((doc_reads + 1))
+    unmapped="$(jq -r --arg m "$m" --arg d "$path" '
+      [.[]
+       | select(.paths | split(" ") | any(. as $p | $m == $p or ($m | startswith($p + "/"))))
+       | select(((.inputs // "") | split(" ") | any(. as $p | $p != "" and ($d == $p or ($d | startswith($p + "/"))))) | not)
+       | .name
+      ] | join(" ")' "$shards_file")"
+    owners="$(jq -r --arg m "$m" '[.[] | select(.paths | split(" ") | any(. as $p | $m == $p or ($m | startswith($p + "/"))))] | length' "$shards_file")"
+    if [[ -n "$unmapped" || "$owners" -eq 0 ]]; then
+      echo "::error::$file names $path, and these shards that run $m do not list it under \"inputs\" in .github/shards.json: ${unmapped:-none own $m}. If the test opens the file, list it there, so a change to it selects the shard. If the test only names it in a message or an expected output, list $file in $mentions_file."
+      status=1
+    else
+      echo "$m reads $path: listed under inputs"
+    fi
+  done <<<"$matches"
+done <<<"$doc_found"
+
 if [[ "$status" -eq 0 ]]; then
+  echo "Every doc path that a test names is an input of the shard that runs it, or the test is listed as one that only mentions it ($doc_reads checked)."
   echo "Every module directory that a test names outside its own module is listed as an input of the shard that runs the test ($reads read(s) checked)."
 fi
 exit "$status"

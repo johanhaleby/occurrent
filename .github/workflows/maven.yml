@@ -39,11 +39,12 @@ jobs:
   # Decides which test shards this push needs. A push to main and a manual run take every shard. A push
   # to any other branch takes the shards that hold a changed module or a module that depends on one,
   # asked of Maven's own reactor, and every shard when the change touches a pom.xml, anything under
-  # .github/, a file outside a module or a module no shard claims, or when the merge base with
-  # origin/main or the list of changed files cannot be computed. A shard is also taken when a changed
-  # path is listed as one of its inputs in .github/shards.json, for a test that reads another
-  # module's files. Only the files in .github/unread-by-tests.txt are skipped, and a push that
-  # changes only those runs the build and no test shard. The previous tip of the branch is passed in
+  # .github/, a file outside a module that no shard lists or a module no shard claims, or when the
+  # merge base with origin/main or the list of changed files cannot be computed. A shard is also taken
+  # when a changed path is listed as one of its inputs in .github/shards.json, for a test that reads
+  # another module's files or a file outside every module. Only the files and directories in
+  # .github/unread-by-tests.txt are skipped, and a push that changes only those runs the build and no
+  # test shard. The previous tip of the branch is passed in
   # as well, so a push that reverts part of an earlier one is judged by what it changed too. See
   # .github/scripts/select-ci-shards.sh.
   plan:
@@ -228,6 +229,9 @@ jobs:
       # Maven, so the shard map has to list that module as an input of the shard that runs the test.
       - name: Check every cross-module read in a test is listed as a shard input
         run: bash .github/scripts/check-shard-inputs.sh
+      # A change to a file outside every module selects the shards that read it, and none when no test does.
+      - name: Check the shard selection of the files outside every module
+        run: bash .github/scripts/test-shard-selection.sh
 
   # Stage 2: run each subtree's tests against the pre-built local repo, one shard per runner
   # (isolated Docker daemon). Within a shard, modules stay sequential (no -T). Nothing pins a host
