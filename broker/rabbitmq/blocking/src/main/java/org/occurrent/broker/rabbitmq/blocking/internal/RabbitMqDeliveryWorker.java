@@ -196,9 +196,11 @@ public final class RabbitMqDeliveryWorker {
                 public void handleRecovery(Recoverable recoverable) {
                 }
             };
-            // Runs with the dying channel as the delegate, unless another thread's recovery already replaced it
+            // An open delegate is a replacement whose recovery started after this channel's shutdown, so the client ran
+            // this listener late, and handleRecoveryStarted raises the cutoff past every tag of the dying channel
             ShutdownListener shutdownListener = cause -> {
-                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying) {
+                if (channel instanceof AutorecoveringChannel recovering && recovering.getDelegate() instanceof RecoveryAwareChannelN dying
+                        && !dying.isOpen()) {
                     discardUpTo(dying.getActiveDeliveryTagOffset() + dying.getMaxSeenDeliveryTag());
                 }
             };

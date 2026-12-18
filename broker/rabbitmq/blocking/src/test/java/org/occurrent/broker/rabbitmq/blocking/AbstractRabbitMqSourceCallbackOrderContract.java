@@ -25,10 +25,15 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
+import com.rabbitmq.client.impl.ShutdownNotifierComponent;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -173,6 +178,98 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
                 assertThat(probe.applied).containsExactly("warm-up", "d0", "d1", "d2", "d3", "d4");
                 assertThat(unacknowledged()).isZero();
                 assertThat(consumerCount()).isOne();
+            });
+        }
+    }
+
+    @Test
+    void a_cancel_from_before_recovery_whose_cancel_by_the_poll_returned_keeps_the_failed_delivery_held_until_its_cancel_ok_with_the_delivery_ahead_of_that_behind_it() throws Exception {
+        try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
+             AutoCloseable ignored = startSource(connection, 5)) {
+            AtomicInteger recoveries = countRecoveries(connection);
+            publish("warm-up");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).containsExactly("warm-up"));
+            await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+
+            Gate staleCancel = consumerExecutor.holdNext();
+            deleteQueue();
+            assertThat(staleCancel.awaitEntered()).isTrue();
+            declareQueue();
+            forceCloseAllConnections();
+            await().atMost(TIMEOUT).until(() -> recoveries.get() == 1 && consumerCount() == 1);
+            publish("d0");
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.attempted).contains("d0");
+                assertThat(unacknowledged()).isOne();
+            });
+            await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 1);
+            // d1 and then the handleCancelOk of the poll's cancel wait in one task of the recovered channel
+            Gate cancelOk = consumerExecutor.holdNext();
+            publish("d1");
+            try {
+                assertThat(cancelOk.awaitEntered()).isTrue();
+                staleCancel.release();
+                assertThat(staleCancel.awaitRan()).isTrue();
+                // The client forgets its record of a consumer when a cancel is sent, while the broker went on counting
+                // the cancelled one with d0 and d1 unacknowledged
+                Map<String, RecordedConsumer> recorded = ((AutorecoveringConnection) connection).getRecordedConsumers();
+                await().atMost(TIMEOUT).pollInterval(Duration.ofMillis(1)).until(recorded::isEmpty);
+                await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                    assertThat(recorded).as("consumers registered before the handleCancelOk").isEmpty();
+                    assertThat(ready()).as("returned before the handleCancelOk").isZero();
+                });
+                probe.fail.set(false);
+            } finally {
+                staleCancel.release();
+                cancelOk.release();
+            }
+            assertThat(cancelOk.awaitRan()).isTrue();
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up", "d0", "d1");
+                assertThat(unacknowledged()).isZero();
+                assertThat(consumerCount()).isOne();
+            });
+        }
+    }
+
+    @Test
+    void a_shutdown_listener_of_a_replaced_channel_that_runs_after_the_recovery_keeps_the_failed_delivery_held_with_the_next_one_behind_it() throws Exception {
+        try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
+             StartedSource source = startSource(connection, 5)) {
+            AtomicInteger recoveries = countRecoveries(connection);
+            publish("warm-up");
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up");
+                assertThat(unacknowledged()).isZero();
+            });
+            Channel replaced = ((AutorecoveringChannel) consumeChannelOf(source)).getDelegate();
+
+            forceCloseAllConnections();
+            await().atMost(TIMEOUT).until(() -> recoveries.get() == 1 && consumerCount() == 1);
+            publish("d0");
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.attempted).contains("d0");
+                assertThat(unacknowledged()).isOne();
+            });
+            await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+
+            // The replaced channel's listeners run again, as when the client calls them only after the recovery
+            ((ShutdownNotifierComponent) replaced).notifyListeners();
+            Gate nextDelivery = consumerExecutor.holdNext();
+            publish("d1");
+            try {
+                assertThat(nextDelivery.awaitEntered()).isTrue();
+            } finally {
+                nextDelivery.release();
+            }
+            assertThat(nextDelivery.awaitRan()).isTrue();
+
+            await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(probe.applied).as("applied while d0 is held").containsExactly("warm-up"));
+            probe.fail.set(false);
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.applied).containsExactly("warm-up", "d0", "d1");
+                assertThat(unacknowledged()).isZero();
             });
         }
     }
@@ -343,6 +440,12 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
         for (String id : ids) {
             publish(id);
         }
+    }
+
+    private static Channel consumeChannelOf(StartedSource started) throws ReflectiveOperationException {
+        Field consumeChannel = started.source().getClass().getDeclaredField("consumeChannel");
+        consumeChannel.setAccessible(true);
+        return (Channel) consumeChannel.get(started.source());
     }
 
     private static List<Long> negativelyAcknowledgedTags(RabbitMqInstrumentedConnection connection) {

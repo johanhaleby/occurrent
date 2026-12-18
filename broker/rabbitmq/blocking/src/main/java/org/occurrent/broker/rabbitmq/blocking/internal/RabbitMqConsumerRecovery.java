@@ -260,15 +260,18 @@ public final class RabbitMqConsumerRecovery {
      */
     public boolean cancelRetired(Channel channel) throws IOException {
         return cancelRetired(channel, tag -> {
+        }, tag -> {
         });
     }
 
     /**
-     * {@link #cancelRetired(Channel)}, calling {@code unknownToClient} with no lock held for every retired consumer the
-     * client has no consumer for.
+     * {@link #cancelRetired(Channel)}, calling {@code cancelReturned} for every cancel that returned, and
+     * {@code unknownToClient} for every retired consumer the client has no consumer for, both with no lock held.
      */
-    public boolean cancelRetired(Channel channel, java.util.function.Consumer<String> unknownToClient) throws IOException {
+    public boolean cancelRetired(Channel channel, java.util.function.Consumer<String> cancelReturned,
+                                 java.util.function.Consumer<String> unknownToClient) throws IOException {
         requireNonNull(channel, "channel cannot be null");
+        requireNonNull(cancelReturned, "cancelReturned cannot be null");
         requireNonNull(unknownToClient, "unknownToClient cannot be null");
         List<String> toCancel;
         long before;
@@ -298,6 +301,10 @@ public final class RabbitMqConsumerRecovery {
                 channel.basicCancel(tag);
             } catch (Throwable e) {
                 failure = e;
+            }
+            // Also when a recovery overlapped it, since the client queued a handleCancelOk on whichever channel it reached
+            if (failure == null) {
+                cancelReturned.accept(tag);
             }
             boolean gone = failure == null || isGone(failure);
             boolean forgotten;

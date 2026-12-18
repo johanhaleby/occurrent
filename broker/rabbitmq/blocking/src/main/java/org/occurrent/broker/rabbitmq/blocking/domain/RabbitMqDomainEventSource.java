@@ -16,6 +16,7 @@
 
 package org.occurrent.broker.rabbitmq.blocking.domain;
 
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqChannelGeneration;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConsumerRecovery;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
@@ -281,7 +282,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private final AtomicReference<@Nullable String> consumerTag = new AtomicReference<>();
     private final RabbitMqConsumerRecovery consumerRecovery;
 
-    private final AtomicLong channelShutdowns = new AtomicLong();
+    private final RabbitMqChannelGeneration channelGeneration;
     private final RabbitMqHeldWindow heldWindow;
     private volatile boolean permanentlyStopped;
     // Set first thing in close(), which sets permanentlyStopped too, so status() tells the two apart
@@ -374,7 +375,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         this.fence = fence;
         this.worker = worker;
         this.consumerRecovery = new RabbitMqConsumerRecovery(consumerTag, queue, log);
-        this.heldWindow = new RabbitMqHeldWindow(worker, fence, channelShutdowns::get, localRetryWindow, stopAtDeliveryCount,
+        this.channelGeneration = RabbitMqChannelGeneration.of(consumeChannel);
+        this.heldWindow = new RabbitMqHeldWindow(worker, fence, channelGeneration::current, localRetryWindow, stopAtDeliveryCount,
                 System::nanoTime, this::handleDeliveryOrStop, this::stopAtDeliveryLimit);
         this.closeTimeout = closeTimeout;
         consumeChannel.addShutdownListener(this::onChannelShutdown);
@@ -416,7 +418,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // underneath reopens.
     private void onChannelShutdown(ShutdownSignalException cause) {
         fence.channelShutDown();
-        channelShutdowns.incrementAndGet();
+        channelGeneration.channelShutDown();
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
         } else if (failureAction.isClosedForGood(cause)) {
@@ -523,10 +525,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     consumerRecovery.retire(tag);
                 }
                 // Cancels a consumer this source holds no tag for, after a broker cancel or a basicConsume that threw
-                consumerRecovery.retireUntracked(heldWindow.liveConsumers());
+                consumerRecovery.retireUntracked(heldWindow.uncancelledConsumers());
                 // A cancel that throws ends the poll, and the next poll cancels again
                 long cancelsBefore = consumerRecovery.cancelsSent();
-                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel, heldWindow::unknownToClient);
+                boolean noneRetired = consumerRecovery.cancelRetired(consumeChannel, heldWindow::cancelReturned,
+                        heldWindow::unknownToClient);
                 boolean cancelledAConsumer = consumerRecovery.cancelsSent() != cancelsBefore;
                 if (!noneRetired || cancelledAConsumer || !shouldConsume || consumerTag.get() != null) {
                     return;

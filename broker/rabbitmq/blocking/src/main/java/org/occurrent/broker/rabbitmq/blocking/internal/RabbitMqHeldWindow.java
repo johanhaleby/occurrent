@@ -50,15 +50,18 @@ import static java.util.Objects.requireNonNull;
  * The window goes back to the broker only once no consumer of the source is registered, so nothing returned can reach
  * a consumer of this source behind a later delivery. A consumer on the current channel ends with its
  * {@code handleCancelOk}, or with its {@code handleCancel} once a cancel of the poll's shows the client no longer has
- * it, and the client calls those after every delivery it sent that consumer before. The end is handed to the worker
+ * it, and the client calls those after every delivery it sent that consumer before. Once a cancel of the poll's has
+ * returned, only the {@code handleCancelOk} ends it, since the client queues that behind deliveries it has not yet
+ * handed over, and a later cancel finding no such consumer says nothing about them. The end is handed to the worker
  * behind those deliveries, so when it runs, every delivery of that consumer is in the window or settled. With no
  * consumer left, the window becomes one batch in tag order, which the poll negatively acknowledges with requeue one at
  * a time. A new consumer is registered only after that.
  * <p>
  * A channel shutdown drops the window and the batch, since the broker has already put all of them back on the queue.
- * It also ends every consumer of that channel, by counting one more generation rather than through
- * {@code handleShutdownSignal}, which the client can call after a recovery registered the same tag again, or not at
- * all.
+ * It also ends every consumer of that channel, by moving to the next {@link RabbitMqChannelGeneration} rather than
+ * through {@code handleShutdownSignal}, which the client can call after a recovery registered the same tag again, or
+ * not at all. On the client's own channels the generation comes from the channel, since the client can also call an
+ * old channel's shutdown listener after a recovery replaced it.
  * A delivery held with an unknown outcome is never returned and never offered again. The source stops, or the
  * connection drops, and either one puts it back on the queue with everything behind it.
  * <p>
@@ -114,7 +117,7 @@ public final class RabbitMqHeldWindow {
         void reached(ReceivedDelivery delivery, long deliveryCount);
     }
 
-    public record ReceivedDelivery(String consumerTag, Delivery delivery, long channelShutdowns, long receivedNanos) {
+    public record ReceivedDelivery(String consumerTag, Delivery delivery, long channelGeneration, long receivedNanos) {
         public long tag() {
             return delivery.getEnvelope().getDeliveryTag();
         }
@@ -140,7 +143,7 @@ public final class RabbitMqHeldWindow {
         }
     }
 
-    private record Return(long tag, boolean failed, long channelShutdowns) {
+    private record Return(long tag, boolean failed, long channelGeneration) {
     }
 
     private static final class Head {
@@ -154,15 +157,16 @@ public final class RabbitMqHeldWindow {
         }
     }
 
-    // CANCELLED may be an old channel's cancel, so it ends only once a cancel shows the client has no such consumer
-    private enum ConsumerState {LIVE, CANCELLED, ENDED}
+    // CANCELLED may be an old channel's cancel, so it ends only once a cancel shows the client has no such consumer.
+    // RETIRING is one whose cancel of the poll's returned, and it ends only with its own handleCancelOk.
+    private enum ConsumerState {LIVE, CANCELLED, RETIRING, ENDED}
 
-    private record ConsumerEntry(ConsumerState state, long channelShutdowns) {
+    private record ConsumerEntry(ConsumerState state, long channelGeneration) {
     }
 
     private final RabbitMqDeliveryWorker worker;
     private final RabbitMqDeliveryFence fence;
-    private final LongSupplier channelShutdowns;
+    private final LongSupplier channelGeneration;
     private final long windowNanos;
     private final int stopAtDeliveryCount;
     private final LongSupplier nanoClock;
@@ -172,8 +176,9 @@ public final class RabbitMqHeldWindow {
     private @Nullable Head head;
     private final ArrayDeque<ReceivedDelivery> behindHead = new ArrayDeque<>();
     private final ArrayDeque<Return> returning = new ArrayDeque<>();
-    // Every callback keeps this true. A consumer that can still deliver on the current channel is LIVE or CANCELLED in
-    // the current channel generation, and the window goes back and a consumer is registered only while none is. Keeps
+    // Every callback keeps this true. A consumer that can still deliver on the current channel is LIVE, CANCELLED or
+    // RETIRING in the current channel generation, and the window goes back and a consumer is registered only while
+    // none is. Keeps
     // ended tags until the next registration, since the poll can record a tag after the worker has ended it.
     private final Map<String, ConsumerEntry> consumers = new HashMap<>();
 
@@ -182,12 +187,12 @@ public final class RabbitMqHeldWindow {
      *                            broker, counted from when it arrived. {@link Duration#ZERO} never returns it.
      * @param stopAtDeliveryCount The {@code x-delivery-count} at which a held delivery calls {@code deliveryLimit}.
      */
-    public RabbitMqHeldWindow(RabbitMqDeliveryWorker worker, RabbitMqDeliveryFence fence, LongSupplier channelShutdowns,
+    public RabbitMqHeldWindow(RabbitMqDeliveryWorker worker, RabbitMqDeliveryFence fence, LongSupplier channelGeneration,
                               Duration window, int stopAtDeliveryCount, LongSupplier nanoClock, Handler handler,
                               DeliveryLimit deliveryLimit) {
         this.worker = requireNonNull(worker, "worker cannot be null");
         this.fence = requireNonNull(fence, "fence cannot be null");
-        this.channelShutdowns = requireNonNull(channelShutdowns, "channelShutdowns cannot be null");
+        this.channelGeneration = requireNonNull(channelGeneration, "channelGeneration cannot be null");
         this.windowNanos = requireNonNull(window, "window cannot be null").toNanos();
         this.stopAtDeliveryCount = stopAtDeliveryCount;
         this.nanoClock = requireNonNull(nanoClock, "nanoClock cannot be null");
@@ -206,7 +211,7 @@ public final class RabbitMqHeldWindow {
             @Override
             public void handleConsumeOk(String consumerTag) {
                 synchronized (RabbitMqHeldWindow.this) {
-                    consumers.put(consumerTag, new ConsumerEntry(ConsumerState.LIVE, channelShutdowns.getAsLong()));
+                    consumers.put(consumerTag, new ConsumerEntry(ConsumerState.LIVE, channelGeneration.getAsLong()));
                 }
             }
 
@@ -215,14 +220,15 @@ public final class RabbitMqHeldWindow {
                 ended(consumerTag);
             }
 
-            // Ends nothing, since an old channel's cancel can run after a recovery registered the same tag again
+            // Ends nothing, since an old channel's cancel can run after a recovery registered the same tag again. A
+            // RETIRING consumer stays RETIRING, since the poll's cancel has already returned
             @Override
             public void handleCancel(String consumerTag) {
                 brokerCancelled.accept(consumerTag);
                 synchronized (RabbitMqHeldWindow.this) {
                     ConsumerEntry entry = consumers.get(consumerTag);
                     if (entry != null && entry.state() == ConsumerState.LIVE) {
-                        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.CANCELLED, entry.channelShutdowns()));
+                        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.CANCELLED, entry.channelGeneration()));
                     }
                 }
             }
@@ -245,7 +251,7 @@ public final class RabbitMqHeldWindow {
 
     // Runs on the client's consumer thread when the delivery arrives, so its age includes the wait for the worker
     public ReceivedDelivery received(String consumerTag, Delivery delivery) {
-        return new ReceivedDelivery(consumerTag, delivery, channelShutdowns.getAsLong(), nanoClock.getAsLong());
+        return new ReceivedDelivery(consumerTag, delivery, channelGeneration.getAsLong(), nanoClock.getAsLong());
     }
 
     void submit(String consumerTag, Delivery delivery) {
@@ -259,30 +265,43 @@ public final class RabbitMqHeldWindow {
      * the consumers that ended before it, since the poll registers one at a time.
      */
     public synchronized void registered(String consumerTag) {
-        long shutdowns = channelShutdowns.getAsLong();
-        consumers.entrySet().removeIf(e -> !e.getKey().equals(consumerTag) && !isLive(e.getValue(), shutdowns));
-        consumers.putIfAbsent(consumerTag, new ConsumerEntry(ConsumerState.LIVE, shutdowns));
+        long generation = channelGeneration.getAsLong();
+        consumers.entrySet().removeIf(e -> !e.getKey().equals(consumerTag) && !isLive(e.getValue(), generation));
+        consumers.putIfAbsent(consumerTag, new ConsumerEntry(ConsumerState.LIVE, generation));
     }
 
     /**
-     * The consumers that can still deliver on the current channel, for the poll to cancel the ones it holds no tag
-     * for, such as one whose {@code basicConsume} failed after the client had registered it.
+     * The consumers that can still deliver on the current channel and that no cancel of the poll's has returned for,
+     * for the poll to cancel the ones it holds no tag for, such as one whose {@code basicConsume} failed after the
+     * client had registered it.
      */
-    public synchronized Set<String> liveConsumers() {
-        long shutdowns = channelShutdowns.getAsLong();
-        Set<String> live = new LinkedHashSet<>();
+    public synchronized Set<String> uncancelledConsumers() {
+        long generation = channelGeneration.getAsLong();
+        Set<String> uncancelled = new LinkedHashSet<>();
         consumers.forEach((tag, entry) -> {
-            if (isLive(entry, shutdowns)) {
-                live.add(tag);
+            if (isLive(entry, generation) && entry.state() != ConsumerState.RETIRING) {
+                uncancelled.add(tag);
             }
         });
-        return live;
+        return uncancelled;
+    }
+
+    /**
+     * Called by the poll when a cancel of this tag returned. The client has then queued its {@code handleCancelOk}
+     * behind every delivery it sent that consumer before, and only that ends it.
+     */
+    public synchronized void cancelReturned(String consumerTag) {
+        ConsumerEntry entry = consumers.get(consumerTag);
+        if (entry != null && (entry.state() == ConsumerState.LIVE || entry.state() == ConsumerState.CANCELLED)) {
+            consumers.put(consumerTag, new ConsumerEntry(ConsumerState.RETIRING, entry.channelGeneration()));
+        }
     }
 
     /**
      * Called by the poll when a cancel showed the client has no consumer with this tag. Ends it only after its
      * {@code handleCancel} ran, since every delivery the client sent before that has reached the worker by then. A
-     * consumer that is still LIVE has a {@code handleCancelOk} or {@code handleCancel} on its way.
+     * consumer that is still LIVE has a {@code handleCancelOk} or {@code handleCancel} on its way, and a RETIRING one
+     * its {@code handleCancelOk}.
      */
     public void unknownToClient(String consumerTag) {
         synchronized (this) {
@@ -294,13 +313,13 @@ public final class RabbitMqHeldWindow {
         ended(consumerTag);
     }
 
-    private static boolean isLive(ConsumerEntry entry, long channelShutdowns) {
-        return entry.state() != ConsumerState.ENDED && entry.channelShutdowns() == channelShutdowns;
+    private static boolean isLive(ConsumerEntry entry, long channelGeneration) {
+        return entry.state() != ConsumerState.ENDED && entry.channelGeneration() == channelGeneration;
     }
 
     private boolean anyLive() {
-        long shutdowns = channelShutdowns.getAsLong();
-        return consumers.values().stream().anyMatch(entry -> isLive(entry, shutdowns));
+        long generation = channelGeneration.getAsLong();
+        return consumers.values().stream().anyMatch(entry -> isLive(entry, generation));
     }
 
     private void ended(String consumerTag) {
@@ -310,14 +329,14 @@ public final class RabbitMqHeldWindow {
     // On the worker, after every delivery the client sent that consumer
     private synchronized void end(String consumerTag) {
         clearIfChannelClosed();
-        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.ENDED, channelShutdowns.getAsLong()));
+        consumers.put(consumerTag, new ConsumerEntry(ConsumerState.ENDED, channelGeneration.getAsLong()));
         if (head == null || head.outcome == Outcome.UNCERTAIN || anyLive()) {
             return;
         }
-        long shutdowns = channelShutdowns.getAsLong();
-        returning.addLast(new Return(head.delivery.tag(), head.outcome == Outcome.FAILED, shutdowns));
+        long generation = channelGeneration.getAsLong();
+        returning.addLast(new Return(head.delivery.tag(), head.outcome == Outcome.FAILED, generation));
         for (ReceivedDelivery waiting : behindHead) {
-            returning.addLast(new Return(waiting.tag(), false, shutdowns));
+            returning.addLast(new Return(waiting.tag(), false, generation));
         }
         head = null;
         behindHead.clear();
@@ -438,7 +457,7 @@ public final class RabbitMqHeldWindow {
      * Returns a delivery to the broker on the next {@link #returnHeld}, for a source driven without a consumer.
      */
     public synchronized void returnLater(long deliveryTag, boolean failed) {
-        returning.addLast(new Return(deliveryTag, failed, channelShutdowns.getAsLong()));
+        returning.addLast(new Return(deliveryTag, failed, channelGeneration.getAsLong()));
     }
 
     /**
@@ -487,15 +506,15 @@ public final class RabbitMqHeldWindow {
     }
 
     private void clearIfChannelClosed() {
-        long shutdowns = channelShutdowns.getAsLong();
-        if (head != null && head.delivery.channelShutdowns() != shutdowns) {
+        long generation = channelGeneration.getAsLong();
+        if (head != null && head.delivery.channelGeneration() != generation) {
             head = null;
             behindHead.clear();
         }
-        returning.removeIf(r -> r.channelShutdowns != shutdowns);
+        returning.removeIf(r -> r.channelGeneration != generation);
     }
 
     private boolean channelHasClosed(ReceivedDelivery delivery) {
-        return delivery.channelShutdowns() != channelShutdowns.getAsLong();
+        return delivery.channelGeneration() != channelGeneration.getAsLong();
     }
 }
