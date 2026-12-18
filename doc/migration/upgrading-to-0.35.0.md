@@ -282,6 +282,9 @@ other sections compile fine and behave differently, so read them first.
 - [A named reactor catch-up over MongoDB stores the events its reconciliation delivered](#a-named-reactor-catch-up-over-mongodb-stores-the-events-its-reconciliation-delivered).
   A restart no longer delivers those events again. A checkpoint holding them, stored for another collection, fails the
   subscribe with `IllegalArgumentException`. Compiles unchanged.
+- [A named reactor catch-up runs one call of an action at a time](#a-named-reactor-catch-up-runs-one-call-of-an-action-at-a-time).
+  A stop, a pause or a cancel no longer cancels a call that has started, and the next call for the id waits for it.
+  Compiles unchanged.
 
 ### Spring Boot starter
 
@@ -6195,6 +6198,34 @@ Four things change for code that runs on this stack:
 A `StartAt` you pass yourself, and an unnamed `Flux` from `subscribe(filter, startAt)`, start from the position and
 ignore the stored events. The code compiles unchanged, and there is no OpenRewrite recipe, since nothing in your code
 changes.
+
+## A named reactor catch-up runs one call of an action at a time
+
+This applies to a named subscription on `ReactorStreamCatchupSubscriptionModel`, `ReactorDcbCatchupSubscriptionModel`
+or `ReactorCatchupSubscriptionModel`, whatever subscription model they wrap.
+
+In 0.34.0 a `stop()` cancelled the replay, and a `start(true)` or a `resumeSubscription(id)` ran it again at once from
+where it first started. An action whose `Mono` kept running after the cancel, such as
+`Mono.fromFuture(() -> CompletableFuture.runAsync(..))` or an action that blocks its thread, could then handle the same
+event twice at the same time. See [#1239](https://github.com/johanhaleby/occurrent/issues/1239).
+
+Now a call of the action that has started keeps running until its `Mono` completes or fails, and the next call for the
+same subscription id waits for it. That holds for the replay that runs again, for a live delivery, and for a subscribe
+of the id after a cancel, on any route of one `ReactorCatchupSubscriptionModel`. The `stop()`, `start(..)`,
+`resumeSubscription(id)` and `cancelSubscription(id)` calls return without waiting for the call.
+
+Three things change for code that runs on these models:
+
+1. **No cancel of a started call.** A stop, a pause, a cancel or a shutdown no longer cancels the `Mono` an action
+   returned once the action has been called, so a `doOnCancel` on that `Mono` doesn't run. Release resources in
+   `doFinally` or when the `Mono` completes or fails instead.
+2. **An action that never ends holds up its own subscription.** The replay that runs again, and every later call for
+   that id, waits for it. Other subscriptions keep receiving events. Give a call that can hang a timeout of its own.
+3. **An action must not wait for its own subscription.** An action that waits for the `waitUntilStarted()` of the
+   subscription it runs for, after a stop and a start of it, waits for itself. Waiting for a cancel of that
+   subscription is fine, since the cancel doesn't wait for the call.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since what changes is when your action runs.
 
 ## DcbDecider holds a DecisionBoundary
 

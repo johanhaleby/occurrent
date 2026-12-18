@@ -56,13 +56,14 @@ import java.util.stream.LongStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static java.util.Objects.requireNonNull;
 
 /**
  * The catch-up model runs the caller's code from a cancel, a stop, a shutdown and a launch of a replay. That code is the
- * cancel hook of an action, a waiter for the start of a subscription, or an action a replay runs on the thread that
- * launched it. It may call the catch-up model from another thread and wait for that call, so none of these holds a lock
- * of the catch-up model while the code runs. A thread that never returns fails its test at the deadline rather than
- * hanging the build.
+ * cancel hook of a read, a waiter for the start of a subscription, or an action a replay runs on the thread that
+ * launched it, or the end of an action that a stop or a cancel left running. It may call the catch-up model from
+ * another thread and wait for that call, so none of these holds a lock of the catch-up model while the code runs. A
+ * thread that never returns fails its test at the deadline rather than hanging the build.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
@@ -73,13 +74,14 @@ class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
     private static final Duration WAIT_IN_CALLER_CODE = Duration.ofSeconds(2);
 
     @Test
-    void two_cancels_return_when_each_cancels_the_other_subscription_from_the_cancel_hook_of_the_live_action_the_wrapped_model_cancels() {
+    void two_cancels_return_while_their_live_actions_run_and_each_action_cancels_the_other_subscription_when_it_ends() {
         WrappedModel wrapped = new WrappedModel();
         wrapped.deliversALiveEvent = true;
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, new ImmediateReader());
         CountDownLatch bothInCallerCode = new CountDownLatch(2);
         List<Throwable> callerCodeFailures = new CopyOnWriteArrayList<>();
         List<String> received = new CopyOnWriteArrayList<>();
+        Map<String, CompletableFuture<Void>> actionEnds = Map.of("x", new CompletableFuture<>(), "y", new CompletableFuture<>());
         for (String[] ids : new String[][]{{"x", "y"}, {"y", "x"}}) {
             String other = ids[1];
             AtomicBoolean ran = new AtomicBoolean();
@@ -99,7 +101,7 @@ class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
             };
             catchup.subscribe(ids[0], StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
                 received.add(ids[0] + ":" + cloudEvent.getId());
-                return LIVE_EVENT_ID.equals(cloudEvent.getId()) ? Mono.<Void>never().doOnCancel(cancelOther) : Mono.empty();
+                return LIVE_EVENT_ID.equals(cloudEvent.getId()) ? Mono.fromFuture(actionEnds.get(ids[0])).doFinally(signal -> cancelOther.run()) : Mono.empty();
             });
         }
         assertThat(received).as("events the actions were given").contains("x:" + LIVE_EVENT_ID, "y:" + LIVE_EVENT_ID);
@@ -113,18 +115,30 @@ class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
 
         await(cancelOfX, "The cancel of x", cancellingX);
         await(cancelOfY, "The cancel of y", cancellingY);
-        assertThat(bothInCallerCode.getCount()).as("cancels that ran caller code").isZero();
+        assertThat(bothInCallerCode.getCount()).as("actions that ended while the cancels were under way").isEqualTo(2);
+        CompletableFuture<Void> endOfX = new CompletableFuture<>();
+        CompletableFuture<Void> endOfY = new CompletableFuture<>();
+        Thread endingX = daemon("end-x", endOfX, () -> actionEnds.get("x").complete(null));
+        Thread endingY = daemon("end-y", endOfY, () -> actionEnds.get("y").complete(null));
+        endingX.start();
+        endingY.start();
+        await(endOfX, "The end of the action of x", endingX);
+        await(endOfY, "The end of the action of y", endingY);
+        assertThat(bothInCallerCode.getCount()).as("actions that ran caller code").isZero();
         assertThat(callerCodeFailures).as("failures in the caller code").isEmpty();
         assertThat(wrapped.cancelCalls).as("cancels of the wrapped model").contains("x", "y");
     }
 
     @Test
-    void a_stop_returns_when_the_cancel_hook_its_dispose_runs_waits_for_a_cancel_on_another_thread() {
+    void a_stop_returns_when_the_cancel_hook_of_the_read_its_dispose_runs_waits_for_a_cancel_on_another_thread() {
         WrappedModel wrapped = new WrappedModel();
-        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, new ImmediateReader());
+        AtomicReference<@Nullable ReactorStreamCatchupSubscriptionModel> catchupHolder = new AtomicReference<>();
         AtomicReference<@Nullable Boolean> cancelReturnedToTheHook = new AtomicReference<>();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped,
+                new OpenReader(() -> cancelReturnedToTheHook.set(cancelsOnAnotherThread(catchupHolder.get()))));
+        catchupHolder.set(catchup);
         Subscription subscription = catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                cloudEvent -> Mono.<Void>never().doOnCancel(() -> cancelReturnedToTheHook.set(cancelsOnAnotherThread(catchup))));
+                cloudEvent -> Mono.never());
 
         CompletableFuture<Void> stopReturned = new CompletableFuture<>();
         Thread stopping = daemon("stop", stopReturned, catchup::stop);
@@ -240,7 +254,8 @@ class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
     }
 
     // Cancels ID on a thread of its own and waits for that cancel, as long as caller code would. Whether it returned.
-    private static boolean cancelsOnAnotherThread(ReactorStreamCatchupSubscriptionModel catchup) {
+    private static boolean cancelsOnAnotherThread(@Nullable ReactorStreamCatchupSubscriptionModel catchup) {
+        requireNonNull(catchup);
         CompletableFuture<Void> cancelReturned = new CompletableFuture<>();
         daemon("cancel-from-caller-code", cancelReturned, () -> catchup.cancelSubscription(ID).block(DEADLINE)).start();
         return returnsWithin(cancelReturned);
@@ -313,6 +328,30 @@ class ReactorCatchupCallerCodeRunsWithNoLockHeldTest {
         @Override
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             return eventsIn(range);
+        }
+
+        @Override
+        public Mono<Long> currentPosition() {
+            return Mono.just(3L);
+        }
+
+        @Override
+        public boolean writesPosition() {
+            return true;
+        }
+    }
+
+    // As ImmediateReader, but a read stays open after its third event and runs the hook when it is cancelled
+    private static final class OpenReader implements UnscopedPositionOrderedReader {
+        private final Runnable onCancel;
+
+        OpenReader(Runnable onCancel) {
+            this.onCancel = onCancel;
+        }
+
+        @Override
+        public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+            return eventsIn(range).concatWith(Flux.never()).doOnCancel(onCancel);
         }
 
         @Override
