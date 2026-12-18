@@ -40,7 +40,7 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
  * {@code IllegalStateException}. With
  * {@code occurrent.broker.rabbitmq.source.declare-topology} set to {@code false}, whoever owns the topology creates
  * the queue and its bindings before the source is built, and {@code build()} fails when the queue is missing. The
- * Topology paragraph of {@link RabbitMqCloudEventSource} says what is lost otherwise.
+ * Topology paragraph of {@link RabbitMqCloudEventSource} says how to recover from a build that throws.
  * <p>
  * <strong>The returned builder's {@link RabbitMqCloudEventSource#close()} is the caller's to call once the
  * consumer is done with it,</strong> the same way the hand-wired bootstraps already do. The source this builds is
