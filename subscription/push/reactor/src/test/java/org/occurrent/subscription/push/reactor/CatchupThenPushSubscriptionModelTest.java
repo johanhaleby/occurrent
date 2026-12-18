@@ -36,6 +36,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
+import org.occurrent.subscription.internal.HandoverMessages;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -1092,20 +1093,19 @@ class CatchupThenPushSubscriptionModelTest {
     }
 
     // Nobody waits for "bad" when a replayed handler writes it, but "2" is written from outside, so its caller does
-    // and gets the failure. "2" is not recorded as applied, so writing it again applies it and "bad".
+    // and gets the failure. The broker holds no copy of "bad", so applying "2" again would leave the subscription
+    // without "bad" for good.
     @Test
-    void a_live_event_whose_handler_wrote_an_event_that_fails_gets_that_failure_and_applies_again_when_written_again() {
+    void a_live_event_whose_handler_wrote_an_event_that_fails_gets_that_failure_and_is_refused_when_written_again() {
         PushSubscriptionModel feed = new PushSubscriptionModel();
         List<CloudEvent> store = new CopyOnWriteArrayList<>(List.of(cloudEvent("1", "Created")));
         PositionOrderedReader reader = reader(() -> Flux.fromIterable(store), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, new InMemoryCheckpointStorage());
-        AtomicBoolean badFails = new AtomicBoolean(true);
         List<String> delivered = new CopyOnWriteArrayList<>();
         Function<CloudEvent, Mono<Void>> handler = ce -> switch (ce.getId()) {
             case "2" -> written(store, feed, cloudEvent("bad", "Created")).then(Mono.fromRunnable(() -> delivered.add("2")));
-            case "bad" -> badFails.get()
-                    ? Mono.error(new IllegalStateException("handler failed for bad"))
-                    : Mono.fromRunnable(() -> delivered.add("bad"));
+            case "bad" -> Mono.error(new IllegalStateException("handler failed for bad"));
+            case "probe" -> Mono.empty();
             default -> Mono.fromRunnable(() -> delivered.add(ce.getId()));
         };
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted().block(Duration.ofSeconds(5));
@@ -1115,13 +1115,15 @@ class CatchupThenPushSubscriptionModelTest {
                         .isInstanceOf(IllegalStateException.class)
                         .hasMessage("handler failed for bad"))
                 .verify(Duration.ofSeconds(5));
+        // The subscription starts refusing once the failure has forgotten its marker, after "2" was answered
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(catchThrowable(() -> feed.accept(cloudEvent("probe", "Updated")).block(Duration.ofSeconds(5))))
+                .as("an event the handler ignores")
+                .hasRootCauseMessage("handler failed for bad"));
 
-        assertThat(feed.acceptOrDefer(cloudEvent("3", "Updated")).block(Duration.ofSeconds(5))).isEqualTo(RoutingOutcome.DELIVERED);
-        assertThat(delivered).containsExactly("1", "2", "3");
+        Throwable writtenAgain = catchThrowable(() -> feed.accept(cloudEvent("2", "Updated")).block(Duration.ofSeconds(5)));
 
-        badFails.set(false);
-        StepVerifier.create(feed.accept(cloudEvent("2", "Updated"))).expectComplete().verify(Duration.ofSeconds(5));
-        assertThat(delivered).containsExactly("1", "2", "3", "2", "bad");
+        assertThat(writtenAgain).hasMessage(HandoverMessages.queuedEventFailed("subscription")).hasRootCauseMessage("handler failed for bad");
+        assertThat(delivered).as("2 is not applied again").containsExactly("1", "2");
     }
 
     // --- helpers ---

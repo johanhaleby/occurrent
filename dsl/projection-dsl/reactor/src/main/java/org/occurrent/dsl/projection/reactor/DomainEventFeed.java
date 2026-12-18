@@ -355,7 +355,9 @@ public final class DomainEventFeed<E> {
      * from the fold of a matching event that was already folded. Redelivering a {@link RoutingOutcome#DEFERRED} event
      * is always safe. The attempt that reported it either folded nothing or folded an event whose id this feed records
      * once the events fed from its fold are folded, so a redelivery after that completes with
-     * {@link RoutingOutcome#DELIVERED} without folding it again. Retrying is safe until it completes with
+     * {@link RoutingOutcome#DELIVERED} without folding it again. When an event fed from that fold fails to fold
+     * instead, the feed starts failing and refuses the redelivery, as
+     * {@link CatchupProjectionFeed#acceptAndWait(Object)} describes. Retrying is safe until it completes with
      * {@link RoutingOutcome#DELIVERED}, the same way a caller with nowhere else to
      * redeliver from, {@link #goLive(String)} exists precisely for a registration whose events are not in the local
      * store, gets the same outcome either way, since this feed has no way to know in advance which kind of
@@ -510,7 +512,8 @@ public final class DomainEventFeed<E> {
      * application. The projection rejects every later event afterwards. Unlike a subscription model, the feed does not
      * drop it: the application asked for this projection, so running on without it is worse than not running. Fix the
      * cause and build a new feed. It also errors when an event fed by a replayed fold, {@code replayStarted()} or
-     * {@code replayCompleted()} fails or is refused, as {@link CatchupProjectionFeed#catchUp()} describes.
+     * {@code replayCompleted()} fails or is refused, as {@link CatchupProjectionFeed#catchUp()} describes, and once an
+     * event fed from code the feed runs failed to fold, also after the feed failed for good.
      * <p>
      * A call the projection makes while this feed is calling it completes once the catch-up has been asked for,
      * without waiting for the replay. {@link CatchupProjectionFeed#catchUp()} says which calls those are, and what a

@@ -33,12 +33,15 @@ import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupThenLiveOptions;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
@@ -63,7 +66,9 @@ import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupProjectionFeedTest {
@@ -1163,17 +1168,15 @@ class CatchupProjectionFeedTest {
         assertThat(foldedWhenAnswered.get()).containsExactly("1", "2", "n");
     }
 
-    // "2" is not recorded as delivered while "n" failed, so its redelivery folds it again, and the fixed "n" with it.
+    // The broker holds no copy of "n" to deliver again, so folding "2" again would leave the view without "n" for good.
     @Test
-    void a_fed_event_whose_fold_fails_fails_the_event_that_fed_it_and_that_event_is_folded_again_when_redelivered() {
+    void a_fed_event_whose_fold_fails_fails_the_event_that_fed_it_and_that_event_is_refused_when_redelivered() {
         List<String> folded = new CopyOnWriteArrayList<>();
-        AtomicBoolean nFails = new AtomicBoolean(true);
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
         Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
             case "2" -> Mono.defer(() -> feedRef.get().acceptAndWait(new Counted("n"))).then(Mono.fromRunnable(() -> folded.add("2")));
-            case "n" -> Mono.delay(ofMillis(20)).then(Mono.defer(() -> nFails.get()
-                    ? Mono.<Void>error(new IllegalStateException("fold failed for n"))
-                    : Mono.fromRunnable(() -> folded.add("n"))));
+            case "n" -> Mono.delay(ofMillis(20)).then(Mono.<Void>error(new IllegalStateException("fold failed for n")));
+            case PROBE -> Mono.empty();
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
         CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
@@ -1184,14 +1187,10 @@ class CatchupProjectionFeedTest {
         StepVerifier.create(feed.acceptAndWait(new Counted("2")))
                 .expectErrorSatisfies(error -> assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("fold failed for n"))
                 .verify(ofSeconds(5));
+        awaitRefusingLaterEvents(feed, "fold failed for n");
+
+        assertThatAQueuedFailureRefuses(feed.acceptAndWait(new Counted("2")), "fold failed for n");
         assertThat(folded).containsExactly("1", "2");
-
-        nFails.set(false);
-        StepVerifier.create(feed.acceptAndWait(new Counted("2"))).expectComplete().verify(ofSeconds(5));
-        assertThat(folded).containsExactly("1", "2", "2", "n");
-
-        StepVerifier.create(feed.acceptAndWait(new Counted("2"))).expectComplete().verify(ofSeconds(5));
-        assertThat(folded).containsExactly("1", "2", "2", "n");
     }
 
     // The cap leaves no room for "n2" while "2" and "n1" are still counted. The fold swallows that refusal, so it is the
@@ -1245,7 +1244,298 @@ class CatchupProjectionFeedTest {
                         .hasMessage(HandoverMessages.fedChainTooLong("projection feed", 3)))
                 .verify(ofSeconds(5));
 
-        StepVerifier.create(feed.acceptAndWait(new Counted("3"))).expectComplete().verify(ofSeconds(5));
+        awaitRefusingLaterEvents(feed, HandoverMessages.fedChainTooLong("projection feed", 3));
+        assertThatAQueuedFailureRefuses(feed.acceptAndWait(new Counted("3")), HandoverMessages.fedChainTooLong("projection feed", 3));
+    }
+
+    @Test
+    void an_event_fed_from_the_fold_of_an_event_answered_deferred_that_fails_makes_the_feed_refuse_a_redelivery_of_that_event() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(true);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+
+            assertThatAQueuedFailureRefuses(scenario.feed.acceptOrDefer(new Counted("2")), "fold failed for c");
+            assertThat(scenario.folded).as("2 is not folded again").containsExactly("2", "1");
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    @Test
+    void an_event_fed_from_the_fold_of_an_event_answered_deferred_that_fails_makes_the_feed_refuse_a_new_event() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(true);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+
+            assertThatAQueuedFailureRefuses(scenario.feed.acceptOrDefer(new Counted("3")), "fold failed for c");
+            assertThat(scenario.folded).containsExactly("2", "1");
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    // The view lacks "c", and a replay into it would fold the history again on top of what it holds
+    @Test
+    void an_event_fed_from_the_fold_of_an_event_answered_deferred_that_fails_makes_the_feed_refuse_a_catch_up_and_going_live() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(true);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+
+            assertThatAQueuedFailureRefuses(scenario.feed.catchUp(), "fold failed for c");
+            assertThatAQueuedFailureRefuses(scenario.feed.goLive(), "fold failed for c");
+            assertThat(scenario.folded).as("the history is not folded again").containsExactly("2", "1");
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    // The handler of "2" wrote "c" to the store, so a new feed into an empty view replays it
+    @Test
+    void a_new_feed_under_a_new_id_into_an_empty_view_folds_the_fed_event_that_failed_on_the_old_feed_when_the_store_holds_it() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(true);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+            List<String> rebuilt = new CopyOnWriteArrayList<>();
+            CatchupProjectionFeed<Counted> replacement = CatchupProjectionFeed.create("counter-rebuilt",
+                    event -> Mono.fromRunnable(() -> rebuilt.add(event.eventId())), Filter.all(), readerOf(scenario.store),
+                    countedConverter(), Counted::eventId, scenario.marker);
+
+            StepVerifier.create(replacement.catchUp()).expectComplete().verify(ofSeconds(5));
+
+            assertThat(rebuilt).containsExactly("1", "2", "c");
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    @Test
+    void a_new_feed_with_no_marker_storage_into_an_empty_view_folds_the_fed_event_that_failed_on_the_old_feed_when_the_store_holds_it() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(true);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+            List<String> rebuilt = new CopyOnWriteArrayList<>();
+            CatchupProjectionFeed<Counted> replacement = CatchupProjectionFeed.create("counter",
+                    event -> Mono.fromRunnable(() -> rebuilt.add(event.eventId())), Filter.all(), readerOf(scenario.store),
+                    countedConverter(), Counted::eventId, null);
+
+            StepVerifier.create(replacement.catchUp()).expectComplete().verify(ofSeconds(5));
+
+            assertThat(rebuilt).containsExactly("1", "2", "c");
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    // "c" is only fed and never written, so nothing but the old feed ever held it
+    @Test
+    void an_event_fed_from_the_fold_of_an_event_answered_deferred_that_fails_and_is_never_stored_makes_the_feed_refuse_every_later_event_and_catch_up() throws Exception {
+        DeferredEventWhoseFedEventFails scenario = new DeferredEventWhoseFedEventFails(false);
+        try {
+            scenario.answerTwoDeferredAndFailC();
+
+            assertAll(
+                    () -> assertThatAQueuedFailureRefuses(scenario.feed.acceptOrDefer(new Counted("2")), "fold failed for c"),
+                    () -> assertThatAQueuedFailureRefuses(scenario.feed.acceptAndWait(new Counted("3")), "fold failed for c"),
+                    () -> assertThatAQueuedFailureRefuses(scenario.feed.catchUp(), "fold failed for c"),
+                    () -> assertThatAQueuedFailureRefuses(scenario.feed.goLive(), "fold failed for c"),
+                    () -> assertThat(scenario.folded).containsExactly("2", "1"));
+        } finally {
+            scenario.releaseAll();
+        }
+    }
+
+    @Test
+    void an_event_offered_while_a_failed_fed_event_still_deletes_the_marker_is_refused_and_never_folded() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        CountDownLatch deleting = new CountDownLatch(1);
+        Sinks.Empty<Void> delete = Sinks.empty();
+        CheckpointStorage marker = markerWhoseDeleteIs(new InMemoryCheckpointStorage(), () -> {
+            deleting.countDown();
+            return delete.asMono();
+        });
+        AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+        Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+            case "2" -> feedRef.get().acceptAndWait(new Counted("c"));
+            case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+            default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
+        feedRef.set(feed);
+        StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
+        try {
+            StepVerifier.create(feed.acceptAndWait(new Counted("2")))
+                    .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for c"))
+                    .verify(ofSeconds(5));
+            awaitLatch(deleting);
+
+            CompletableFuture<RoutingOutcome> three = feed.acceptOrDefer(new Counted("3")).toFuture();
+
+            assertThat(three).as("3, not waited for since an event taken in queues behind the held delete").isCompletedExceptionally();
+            assertThatAQueuedFailureRefuses(Mono.fromFuture(three), "fold failed for c");
+        } finally {
+            delete.tryEmitEmpty();
+        }
+
+        assertThat(folded).containsExactly("1");
+    }
+
+    @Test
+    void an_event_a_replayed_fold_feeds_that_fails_makes_the_feed_refuse_a_later_catch_up_and_going_live() {
+        List<String> folded = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+        Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+            case "1" -> Mono.fromRunnable(() -> folded.add("1")).then(feedRef.get().acceptAndWait(new Counted("c")));
+            case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+            default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+        };
+        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
+        feedRef.set(feed);
+        StepVerifier.create(feed.catchUp())
+                .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for c"))
+                .verify(ofSeconds(5));
+
+        assertAll(
+                () -> assertThatRefusedFor(feed.catchUp(), "catchUp", "fold failed for c"),
+                () -> assertThatRefusedFor(feed.goLive(), "goLive", "fold failed for c"),
+                () -> assertThat(folded).as("the history is not replayed again").containsExactly("1"));
+    }
+
+    private static void assertThatRefusedFor(Mono<?> call, String name, String failure) {
+        assertThat(catchThrowable(() -> call.block(ofSeconds(5)))).as(name).isInstanceOf(IllegalStateException.class).hasRootCauseMessage(failure);
+    }
+
+    // The feed goes live, and the fold of "2" feeds "c" and is held there. A catch-up then asks for the turn, and its
+    // replay is held at "1", so "2" is answered deferred while the replay holds live delivery back. "c" fails once the
+    // replay has ended, after the answer to "2" went out, so its failure reaches no caller. The held replay reads the
+    // history from before "2" was written, and the store is what a replacement reads afterwards.
+    private final class DeferredEventWhoseFedEventFails {
+        private final List<String> folded = new CopyOnWriteArrayList<>();
+        private final List<String> store = new CopyOnWriteArrayList<>(List.of("1", "2"));
+        private final CountDownLatch foldingTwo = new CountDownLatch(1);
+        private final CountDownLatch releaseTwo = new CountDownLatch(1);
+        private final CountDownLatch replayingOne = new CountDownLatch(1);
+        private final CountDownLatch releaseOne = new CountDownLatch(1);
+        private final CheckpointStorage marker = markerWhoseDeleteFails(new InMemoryCheckpointStorage());
+        private final CatchupProjectionFeed<Counted> feed;
+
+        private DeferredEventWhoseFedEventFails(boolean storesC) {
+            AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
+            Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
+                case "2" -> Mono.defer(() -> {
+                    if (storesC) {
+                        store.add("c");
+                    }
+                    return feedRef.get().acceptAndWait(new Counted("c"));
+                }).then(Mono.fromRunnable(() -> {
+                    foldingTwo.countDown();
+                    awaitLatch(releaseTwo);
+                    folded.add("2");
+                }));
+                case "1" -> Mono.fromRunnable(() -> {
+                    replayingOne.countDown();
+                    awaitLatch(releaseOne);
+                    folded.add("1");
+                });
+                case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
+                case PROBE -> Mono.empty();
+                default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
+            };
+            feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
+            feedRef.set(feed);
+        }
+
+        private void answerTwoDeferredAndFailC() throws Exception {
+            StepVerifier.create(feed.goLive()).expectComplete().verify(ofSeconds(5));
+            CompletableFuture<RoutingOutcome> two = feed.acceptOrDefer(new Counted("2")).subscribeOn(Schedulers.boundedElastic()).toFuture();
+            awaitLatch(foldingTwo);
+            CompletableFuture<RoutingOutcome> witness = CompletableFuture.supplyAsync(() -> feed.acceptOrDefer(new Counted("w")).toFuture()).join();
+            assertThat(witness).as("w queued behind 2").isNotDone();
+
+            CompletableFuture<Void> replaying = feed.catchUp().toFuture();
+
+            assertThat(witness).as("w once the replay holds live delivery back").succeedsWithin(ofSeconds(5)).isEqualTo(RoutingOutcome.DEFERRED);
+            releaseTwo.countDown();
+            assertThat(two).as("2 while the replay is held").succeedsWithin(ofSeconds(5)).isEqualTo(RoutingOutcome.DEFERRED);
+            awaitLatch(replayingOne);
+            releaseOne.countDown();
+            assertThat(replaying).succeedsWithin(ofSeconds(5));
+            awaitRefusingLaterEvents(feed, "fold failed for c");
+        }
+
+        private void releaseAll() {
+            releaseTwo.countDown();
+            releaseOne.countDown();
+        }
+    }
+
+    private static final String PROBE = "probe";
+
+    // Offers an event the fold ignores until the feed refuses it, since the fed event's delivery and its failure need
+    // not have run when the call that fed it returns
+    private static void awaitRefusingLaterEvents(CatchupProjectionFeed<Counted> feed, String failure) {
+        await().atMost(ofSeconds(5)).untilAsserted(() -> assertThatAQueuedFailureRefuses(feed.acceptAndWait(new Counted(PROBE)), failure));
+    }
+
+    private static void assertThatAQueuedFailureRefuses(Mono<?> call, String failure) {
+        StepVerifier.create(call)
+                .expectErrorSatisfies(error -> assertThat(error)
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessage(HandoverMessages.queuedEventFailed("projection feed"))
+                        .hasRootCauseMessage(failure))
+                .verify(ofSeconds(5));
+    }
+
+    private static CheckpointStorage markerWhoseDeleteFails(InMemoryCheckpointStorage stored) {
+        return markerWhoseDeleteIs(stored, () -> Mono.error(new IllegalStateException("marker delete failed")));
+    }
+
+    private static CheckpointStorage markerWhoseDeleteIs(InMemoryCheckpointStorage stored, java.util.function.Supplier<Mono<Void>> delete) {
+        return new CheckpointStorage() {
+            @Override
+            public Mono<Checkpoint> read(String subscriptionId) {
+                return stored.read(subscriptionId);
+            }
+
+            @Override
+            public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+                return stored.save(subscriptionId, checkpoint, condition);
+            }
+
+            @Override
+            public Mono<Long> writeVersion(String subscriptionId) {
+                return stored.writeVersion(subscriptionId);
+            }
+
+            @Override
+            public Mono<Void> delete(String subscriptionId) {
+                return Mono.defer(delete);
+            }
+
+            @Override
+            public Mono<Void> delete(String subscriptionId, CheckpointWriteCondition condition) {
+                return Mono.defer(delete);
+            }
+        };
+    }
+
+    // A reader whose history is what the store holds when the replay reads it
+    private PositionOrderedReader readerOf(List<String> store) {
+        return new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return Flux.defer(() -> Flux.fromIterable(List.copyOf(store))).map(CatchupProjectionFeedTest::cloudEvent);
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return Mono.fromSupplier(() -> (long) store.size());
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
     }
 
     @Test
