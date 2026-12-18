@@ -147,6 +147,13 @@ class CatchupLifecycleExamplesTest {
     }
 
     @Example
+    void a_start_true_that_throws_before_it_took_effect_in_a_model_whose_live_model_already_runs_runs_the_parked_replay_as_the_reference_model_says() {
+        List<LifecycleCall> script = List.of(call(Kind.STOP, null), call(Kind.SUBSCRIBE, "a"), call(Kind.START_FALSE, null), new LifecycleCall(Kind.START_TRUE, null, StartFailure.BEFORE_EFFECT));
+        CatchupLifecyclePropertyTest.assertSerialScriptGivesWhatTheReferenceModelGives(false, script);
+        CatchupLifecyclePropertyTest.assertSerialScriptGivesWhatTheReferenceModelGives(true, script);
+    }
+
+    @Example
     void a_start_true_that_throws_after_it_took_effect_runs_the_parked_replay_again() throws Exception {
         Run run = plainRun();
         try {

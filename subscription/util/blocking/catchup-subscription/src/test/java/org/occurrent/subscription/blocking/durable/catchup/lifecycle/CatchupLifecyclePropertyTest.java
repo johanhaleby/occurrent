@@ -72,24 +72,12 @@ class CatchupLifecyclePropertyTest {
         return LifecycleScripts.serialScripts();
     }
 
-    @Provide
-    Arbitrary<List<LifecycleCall>> serialScriptsWithoutStartTrueAfterEffect() {
-        return LifecycleScripts.serialScriptsWithoutStartTrueAfterEffect();
-    }
-
     @Property(tries = 400)
-    void a_serial_script_without_a_start_true_that_throws_after_it_took_effect_gives_what_the_reference_model_gives(@ForAll boolean composite, @ForAll("serialScriptsWithoutStartTrueAfterEffect") List<LifecycleCall> script) {
+    void a_serial_script_gives_what_the_reference_model_gives(@ForAll boolean composite, @ForAll("serialScripts") List<LifecycleCall> script) {
         assertSerialScriptGivesWhatTheReferenceModelGives(composite, script);
     }
 
-    @Property(tries = 400)
-    void a_serial_script_gives_what_the_reference_model_gives_in_a_stream_catchup_model(@ForAll("serialScripts") List<LifecycleCall> script) {
-        // A CatchupSubscriptionModel keeps the parked replays parked after a start(true) that throws once its wrapped model
-        // started, so the reference model, which runs them again, only describes it on scripts without such a call
-        assertSerialScriptGivesWhatTheReferenceModelGives(false, script);
-    }
-
-    private static void assertSerialScriptGivesWhatTheReferenceModelGives(boolean composite, List<LifecycleCall> script) {
+    static void assertSerialScriptGivesWhatTheReferenceModelGives(boolean composite, List<LifecycleCall> script) {
         Run run = new Run(new Scenario(composite, 0, 0, List.of(script)));
         try {
             State state = CatchupLifecycleSpec.initial();

@@ -35,9 +35,9 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Gate
 
 /**
  * A start(true) whose live model throws after it started leaves the model running and throws what the live model threw.
- * The stream catch-up model also resumes the paused subscriptions it holds, which a model with checkpoint storage does
- * one at a time. The combined catch-up model keeps them paused until resumeSubscription(id) (1701). When the live start
- * throws before it took effect, either model stops again and resumes nothing.
+ * Either catch-up model also resumes the paused subscriptions it holds, which a model with checkpoint storage does
+ * one at a time (1701). When the live start throws before it took effect, either model stops again and resumes
+ * nothing.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -65,7 +65,7 @@ class CatchupLifecycleStartThatThrowsTest {
     }
 
     @ParameterizedTest(name = "when the model is a composite: {0}")
-    @ValueSource(booleans = {false})
+    @ValueSource(booleans = {false, true})
     void a_start_true_that_throws_after_the_live_model_started_resumes_a_subscription_made_through_the_model_that_a_stop_left_paused_and_throws_what_the_live_model_threw(boolean composite) {
         // Given a subscription whose replay has handed over and whose position is stored, and a model that was stopped
         SubscriptionModel model = modelOf(composite);
@@ -84,30 +84,8 @@ class CatchupLifecycleStartThatThrowsTest {
         });
     }
 
-    @Test
-    void a_composite_start_true_that_throws_after_the_live_model_started_leaves_a_subscription_a_stop_left_paused_until_it_is_resumed() {
-        // Given a subscription whose replay has handed over and whose position is stored, and a model that was stopped
-        SubscriptionModel model = modelOf(true);
-        givenHandedOverAndStored(model);
-        model.stop();
-        assertThat(model.isPaused(A)).as("whether a is held paused after the stop").isTrue();
-
-        // When the live model starts and then throws
-        Throwable thrown = startTrueThatThrowsAfterTheLiveModelStarted(model);
-
-        // Then start(true) reports the live model's failure, the model runs and a stays paused
-        assertThat(thrown).isInstanceOf(InjectedStartFailure.class);
-        assertThat(model.isRunning()).as("whether the model runs").isTrue();
-        assertThat(model.isPaused(A)).as("whether a is paused").isTrue();
-        assertThat(model.isRunning(A)).as("whether a runs").isFalse();
-
-        // And a resume of a runs it
-        model.resumeSubscription(A);
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(model.isRunning(A)).as("whether a runs after its resume").isTrue());
-    }
-
     @ParameterizedTest(name = "when the model is a composite: {0}")
-    @ValueSource(booleans = {false})
+    @ValueSource(booleans = {false, true})
     void a_start_true_that_throws_after_the_live_model_started_resumes_a_subscription_made_through_the_model_that_a_pause_left_paused_in_a_model_that_was_stopped(boolean composite) {
         // Given a subscription that was paused while the model ran, and a model that was stopped after it
         SubscriptionModel model = modelOf(composite);
@@ -125,29 +103,6 @@ class CatchupLifecycleStartThatThrowsTest {
             assertThat(model.isRunning()).as("whether the model runs").isTrue();
             assertThat(model.isRunning(A)).as("whether a runs").isTrue();
         });
-    }
-
-    @Test
-    void a_composite_start_true_that_throws_after_the_live_model_started_leaves_a_subscription_a_pause_left_paused_until_it_is_resumed() {
-        // Given a subscription that was paused while the model ran, and a model that was stopped after it
-        SubscriptionModel model = modelOf(true);
-        givenHandedOverAndStored(model);
-        model.pauseSubscription(A);
-        model.stop();
-        assertThat(model.isPaused(A)).as("whether a is held paused").isTrue();
-
-        // When the live model starts and then throws
-        Throwable thrown = startTrueThatThrowsAfterTheLiveModelStarted(model);
-
-        // Then start(true) reports the live model's failure, the model runs and a stays paused
-        assertThat(thrown).isInstanceOf(InjectedStartFailure.class);
-        assertThat(model.isRunning()).as("whether the model runs").isTrue();
-        assertThat(model.isPaused(A)).as("whether a is paused").isTrue();
-        assertThat(model.isRunning(A)).as("whether a runs").isFalse();
-
-        // And a resume of a runs it
-        model.resumeSubscription(A);
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(model.isRunning(A)).as("whether a runs after its resume").isTrue());
     }
 
     @ParameterizedTest(name = "when the model is a composite: {0}")
@@ -171,6 +126,34 @@ class CatchupLifecycleStartThatThrowsTest {
         assertThat(live.starts.get() - startsBefore).as("the starts of the live model since the given").isEqualTo(1);
         assertThat(model.isRunning()).as("whether the model runs").isFalse();
         assertThat(model.isRunning(A)).as("whether a runs").isFalse();
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_start_true_whose_live_start_throws_before_it_took_effect_in_a_model_whose_live_model_already_runs_leaves_the_model_and_the_subscription_running_and_throws_what_the_live_model_threw(boolean composite) {
+        // Given a subscription whose replay has handed over and whose position is stored, a model that was stopped, and
+        // a start(false), which started the live model again
+        SubscriptionModel model = modelOf(composite);
+        givenHandedOverAndStored(model);
+        model.stop();
+        model.start(false);
+        assertThat(live.isRunning()).as("whether the live model runs before the start(true)").isTrue();
+
+        // When start(true) is made, and the live model's start throws before it took effect
+        live.failStartOnThisThread.set(StartFailure.BEFORE_EFFECT);
+        Throwable thrown;
+        try {
+            thrown = catchThrowable(() -> model.start(true));
+        } finally {
+            live.failStartOnThisThread.set(StartFailure.NONE);
+        }
+
+        // Then start(true) throws that failure, and the model and the subscription run, as after a start(true) that returned
+        assertThat(thrown).as("what start(true) threw").isInstanceOf(InjectedStartFailure.class);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning()).as("whether the model runs").isTrue();
+            assertThat(model.isRunning(A)).as("whether a runs").isTrue();
+        });
     }
 
     @ParameterizedTest(name = "when the model is a composite: {0}")

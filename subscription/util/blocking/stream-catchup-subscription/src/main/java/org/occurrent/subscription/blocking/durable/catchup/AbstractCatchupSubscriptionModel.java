@@ -1125,8 +1125,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * nothing when a {@link #stop()} made from inside the start, or a {@code shutdown()} begun since the start began,
      * stopped the model. When the delegate doesn't run, the parked replays stay parked, also after a
      * {@link #resumeReplay()} that let replays run again before the start. A subscription the delegate's own {@code start(true)} resumes stays as that start left it.
-     * A {@code CatchupSubscriptionModel} does none of this and keeps the parked replays parked until
-     * {@code resumeSubscription(id)}, as in 0.34.0.
+     * A {@code CatchupSubscriptionModel} does the same for the parked replays of every catch-up model it wires.
+     * When the delegate already ran before this start, as after a {@link #stop()} and a {@code start(false)}, nothing
+     * tells whether a start that threw took effect, so this model resumes as after one that did, also when the
+     * delegate threw before it did anything.
      * Once a later resume of the delegate returns, the model is started again, unless a {@link #stop()} came first.
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.
