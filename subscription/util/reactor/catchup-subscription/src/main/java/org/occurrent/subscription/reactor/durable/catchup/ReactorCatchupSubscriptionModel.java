@@ -64,6 +64,12 @@ import static java.util.Objects.requireNonNull;
  * A subscription routed through this model reports <em>this</em> class to a caller's {@link StartAt#dynamic(Function)},
  * on both the cold and the named path, so a start position that branches on the subscription model type matches the
  * type the caller holds rather than the mode-specific model that happens to run the catch-up.
+ * <p>
+ * A named subscription runs one call of its action at a time, whichever route runs it. A {@code stop()}, a pause, a
+ * cancel or a shutdown doesn't cancel a call that has started. The replay that a {@code start(true)} or a
+ * {@code resumeSubscription(id)} runs again, a live delivery and a subscribe of the same id on any route wait for that
+ * call to end, while those life-cycle calls return at once. So an action must end without waiting for its own
+ * subscription to start again. An action that never ends holds up the next call for its id, and no other subscription.
  */
 @NullMarked
 public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, ReplayAwareSubscriptions {
@@ -88,9 +94,10 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
 
     public ReactorCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader, @Nullable Filter defaultFilter, long windowSize, int handoverCacheSize) {
         this.subscriptionModel = requireNonNull(subscriptionModel, CheckpointAwareSubscriptionModel.class.getSimpleName() + " cannot be null");
-        this.streamCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, ReactorStreamCatchupSubscriptionModel.STREAM_CAPABILITY_FILTER, ReactorCatchupSubscriptionModel.class);
+        ActionSlots actionSlots = new ActionSlots();
+        this.streamCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, ReactorStreamCatchupSubscriptionModel.STREAM_CAPABILITY_FILTER, ReactorCatchupSubscriptionModel.class, actionSlots);
         this.dcbCatchupSubscriptionModel = null;
-        this.agnosticCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, null, ReactorCatchupSubscriptionModel.class);
+        this.agnosticCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, null, ReactorCatchupSubscriptionModel.class, actionSlots);
     }
 
     /**
@@ -115,9 +122,10 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
      */
     public ReactorCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader, DcbEventStore dcbEventStore, @Nullable DcbCriteria defaultQuery, @Nullable Filter defaultFilter, long windowSize, int handoverCacheSize) {
         this.subscriptionModel = requireNonNull(subscriptionModel, CheckpointAwareSubscriptionModel.class.getSimpleName() + " cannot be null");
-        this.streamCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, ReactorStreamCatchupSubscriptionModel.STREAM_CAPABILITY_FILTER, ReactorCatchupSubscriptionModel.class);
-        this.dcbCatchupSubscriptionModel = new ReactorDcbCatchupSubscriptionModel(subscriptionModel, dcbEventStore, defaultQuery, windowSize, handoverCacheSize, ReactorCatchupSubscriptionModel.class);
-        this.agnosticCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, null, ReactorCatchupSubscriptionModel.class);
+        ActionSlots actionSlots = new ActionSlots();
+        this.streamCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, ReactorStreamCatchupSubscriptionModel.STREAM_CAPABILITY_FILTER, ReactorCatchupSubscriptionModel.class, actionSlots);
+        this.dcbCatchupSubscriptionModel = new ReactorDcbCatchupSubscriptionModel(subscriptionModel, dcbEventStore, defaultQuery, windowSize, handoverCacheSize, ReactorCatchupSubscriptionModel.class, actionSlots);
+        this.agnosticCatchupSubscriptionModel = new ReactorStreamCatchupSubscriptionModel(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, null, ReactorCatchupSubscriptionModel.class, actionSlots);
     }
 
     public ReactorCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader, DcbEventStore dcbEventStore, @Nullable DcbCriteria defaultQuery, @Nullable Filter defaultFilter) {

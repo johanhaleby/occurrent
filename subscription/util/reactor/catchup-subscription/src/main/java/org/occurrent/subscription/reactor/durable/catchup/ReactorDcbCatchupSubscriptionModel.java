@@ -80,6 +80,12 @@ import static java.util.Objects.requireNonNull;
  * durable model or be handed to the reactive DCB subscription DSL. Its generic {@link #subscribe(SubscriptionFilter, StartAt)}
  * only understands a {@link DcbSubscriptionFilter} (or no filter, in which case a default {@link DcbCriteria} supplied to the
  * constructor is used), since catch-up is DCB-specific.
+ * <p>
+ * A named subscription runs one call of its action at a time. A {@code stop()}, a pause, a cancel or a shutdown doesn't
+ * cancel a call that has started. The replay that a {@code start(true)} or a {@code resumeSubscription(id)} runs again,
+ * a live delivery and a subscribe of the same id wait for that call to end, while those life-cycle calls return at
+ * once. So an action must end without waiting for its own subscription to start again. An action that never ends holds
+ * up the next call for its id, and no other subscription.
  */
 @NullMarked
 class ReactorDcbCatchupSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, ReplayAwareSubscriptions {
@@ -142,9 +148,15 @@ class ReactorDcbCatchupSubscriptionModel implements CheckpointAwareSubscriptionM
      *                                     blocking {@code DcbCatchupSubscriptionModel}.
      */
     ReactorDcbCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, DcbEventStore dcbEventStore, @Nullable DcbCriteria defaultCriteria, long windowSize, int handoverCacheSize, Class<?> subscriptionModelContextType) {
+        this(subscriptionModel, dcbEventStore, defaultCriteria, windowSize, handoverCacheSize, subscriptionModelContextType, new ActionSlots());
+    }
+
+    // actionSlots is shared with the other routes of a ReactorCatchupSubscriptionModel, so an id runs one call of its
+    // action at a time whichever route subscribed it
+    ReactorDcbCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, DcbEventStore dcbEventStore, @Nullable DcbCriteria defaultCriteria, long windowSize, int handoverCacheSize, Class<?> subscriptionModelContextType, ActionSlots actionSlots) {
         this.subscriptionModel = requireNonNull(subscriptionModel, CheckpointAwareSubscriptionModel.class.getSimpleName() + " cannot be null");
         this.subscriptionModelContextType = requireNonNull(subscriptionModelContextType, "subscriptionModelContextType cannot be null");
-        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType, "dcb");
+        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType, "dcb", actionSlots);
         this.dcbEventStore = requireNonNull(dcbEventStore, DcbEventStore.class.getSimpleName() + " cannot be null");
         this.dcbCatchupReads = CatchupScopes.requireCatchupReads(dcbEventStore, DcbCatchupReads.class);
         this.defaultCriteria = defaultCriteria;

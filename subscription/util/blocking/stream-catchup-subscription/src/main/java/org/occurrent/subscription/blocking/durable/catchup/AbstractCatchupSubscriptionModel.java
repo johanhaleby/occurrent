@@ -277,6 +277,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // asks whether to park. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheHandover = () -> {
     };
+    // Runs on the thread of a subscribe once it has released the handover lock and before it releases the claim, after
+    // the replay it started may already run. Exists for the same reason
+    private volatile Runnable betweenTheHandoverLockAndTheClaimOfASubscribe = () -> {
+    };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
     // whose calls have all returned.
@@ -540,9 +544,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param takingOver      Set once the live delegate has paused the subscription for the takeover
      * @param noLive          Whether the live delegate must not run, so a takeover keeps {@code replayAgainFrom} in
      *                        memory and stores nothing
+     * @param fromTheBeginning Whether the replay started at position 0 or the beginning of time, the only replay a
+     *                        takeover can run again without skipping events
      */
     private record HandedOver(AbstractCatchupSubscriptionModel owner, Subscribed subscribed, Checkpoint liveStart, Checkpoint replayAgainFrom, ReplayState replay,
-                              AtomicBoolean takeOverAsked, AtomicBoolean takingOver, boolean noLive) {
+                              AtomicBoolean takeOverAsked, AtomicBoolean takingOver, boolean noLive, boolean fromTheBeginning) {
     }
 
     // The save of the replay origin of a takeover a shutdown kept. saved completes once the save has returned, or once
@@ -814,36 +820,40 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             StartAt answered = answeredForThisModel(startAt);
             // Under the handover lock as well as the claim, so a handover or a failure of a replay for the id comes either
             // before the refusal is decided or after the subscription is remembered
-            try (Claim ignored = claimWithoutWaitingForAsks(subscriptionId); HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
-                if (asked.cancelled) {
-                    return new CancelledSubscription(subscriptionId);
-                }
-                if (isInUse(subscriptionId)) {
-                    throw new DuplicateSubscriptionIdException(subscriptionId);
-                }
-                // Before the live delegate opens, since it can report a loss from another thread before subscribe returns
-                Subscribed made = new Subscribed(this, filter, startAt, action);
-                Subscribed before;
-                synchronized (subscribed) {
-                    before = subscribed.put(subscriptionId, made);
-                }
-                if (before != null) {
-                    waitForTheLiveCallsOf(subscriptionId, before);
-                }
-                try {
-                    return subscribe(subscriptionId, filter, answered, action, holdPaused, made);
-                } catch (Throwable e) {
-                    // Throwable, since a live model written in Kotlin can throw a checked exception
-                    // Puts back the record this one replaced, of a subscription no longer in use, as before the subscribe
-                    Subscribed putBack;
+            try (Claim ignored = claimWithoutWaitingForAsks(subscriptionId)) {
+                try (HandoverLock alsoIgnored = lockHandover(subscriptionId)) {
+                    if (asked.cancelled) {
+                        return new CancelledSubscription(subscriptionId);
+                    }
+                    if (isInUse(subscriptionId)) {
+                        throw new DuplicateSubscriptionIdException(subscriptionId);
+                    }
+                    // Before the live delegate opens, since it can report a loss from another thread before subscribe returns
+                    Subscribed made = new Subscribed(this, filter, startAt, action);
+                    Subscribed before;
                     synchronized (subscribed) {
-                        putBack = subscribed.compute(subscriptionId, (id, now) -> now == made ? before : now);
+                        before = subscribed.put(subscriptionId, made);
                     }
-                    if (putBack == before) {
-                        forgetPositionMovesUnlessSubscribed(subscriptionId);
-                        waitForTheLiveCallsOf(subscriptionId, made);
+                    if (before != null) {
+                        waitForTheLiveCallsOf(subscriptionId, before);
                     }
-                    throw e;
+                    try {
+                        return subscribe(subscriptionId, filter, answered, action, holdPaused, made);
+                    } catch (Throwable e) {
+                        // Throwable, since a live model written in Kotlin can throw a checked exception
+                        // Puts back the record this one replaced, of a subscription no longer in use, as before the subscribe
+                        Subscribed putBack;
+                        synchronized (subscribed) {
+                            putBack = subscribed.compute(subscriptionId, (id, now) -> now == made ? before : now);
+                        }
+                        if (putBack == before) {
+                            forgetPositionMovesUnlessSubscribed(subscriptionId);
+                            waitForTheLiveCallsOf(subscriptionId, made);
+                        }
+                        throw e;
+                    }
+                } finally {
+                    betweenTheHandoverLockAndTheClaimOfASubscribe.run();
                 }
             }
         } finally {
@@ -3205,7 +3215,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
             if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
                     && subscribed.get(subscriptionId) == made) {
-                handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive));
+                handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
+                        handoverStart.startsAtTheBeginning()));
             }
             return StartAt.checkpoint(position);
         };
@@ -3255,7 +3266,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Asked by the live delegate, on the thread that found the history lost and without its lock. A subscription this
     // model didn't make is left to the live delegate. A loss of exactly the live start the last replay handed over
-    // replays again, and any other loss pauses the subscription for good.
+    // replays again when that replay started at the beginning, and any other loss pauses the subscription for good.
     private HistoryLossHandling takeOverIfHandedOverAt(String subscriptionId, Checkpoint lostFrom) {
         Subscribed subscription = subscribed.get(subscriptionId);
         // Made on the live delegate directly, or through another child of the same dispatcher, which answers for it
@@ -3276,7 +3287,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         HandedOver made = handedOver.get(subscriptionId);
         if (made != null && made.owner() == this && !shuttingDown && samePosition(lostFrom, made.liveStart()) && subscribed.get(subscriptionId) == made.subscribed()
-            && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
+            && made.fromTheBeginning() && askTakeOverUnlessShuttingDown(subscriptionId, made)) {
             return HistoryLossHandling.takeOver(() -> {
                 if (made.takingOver().compareAndSet(false, true)) {
                     startTakeOver(subscriptionId, made);
@@ -4521,6 +4532,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.betweenTheHandoverLockAndTheHandover = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenTheHandoverLockAndTheClaimOfASubscribe(Runnable hook) {
+        this.betweenTheHandoverLockAndTheClaimOfASubscribe = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
     boolean hasParkedReplay(String subscriptionId) {
         return parkedReplays.containsKey(subscriptionId);
     }
@@ -4756,7 +4772,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * A call from inside the subscriber's action, on the thread of a replay for {@code subscriptionId}, doesn't wait.
      * It goes ahead when no other call holds the claim, and throws {@link IllegalStateException} at once when one does,
-     * since that call can be waiting for the action to return. Any other call waits at most {@link #LIFECYCLE_WAIT},
+     * since that call can be waiting for the action to return. The subscribe or resume that started the replay isn't
+     * such a call, since the replay waits for it to release the claim before it runs its first action. Any other call
+     * waits at most {@link #LIFECYCLE_WAIT},
      * and then logs at {@code ERROR} and throws {@link IllegalStateException}. That wait includes a subscribe for the id
      * on another thread whose start-position function is still being asked, since the subscribe asks it with no claim
      * held, so a function that waits for such a call fails that call after {@link #LIFECYCLE_WAIT}. A cancel doesn't
@@ -7946,6 +7964,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             try {
                 // Returns at once after the first round, since every earlier attempt has returned by then
                 awaitEarlierAttempts(subscriptionId, attempt);
+                awaitTheCallHoldingTheClaim(subscriptionId, attempt);
                 // Read once every earlier attempt has returned, so it holds the last position any of them stored
                 return attempt.replay.catchup.replayFrom(attempt.replay.lastStored.get());
             } catch (Throwable failure) {
@@ -8116,6 +8135,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             log.debug("The action withdrew an event of the catch-up replay for subscription {}, so {}.", subscriptionId, outcome, failure);
         } else if (failure != null) {
             log.error("The catch-up replay for subscription {} failed, so {}.", subscriptionId, outcome, failure);
+        }
+    }
+
+    // Waits until no lifecycle call for the id holds its claim, such as the subscribe or the resume that started this
+    // attempt and still holds it as the replay begins. A call the action makes on this thread then finds the claim
+    // free unless another call has taken it since, and doesn't throw for the call that started the replay, which never
+    // waits for the action. Waited for in slices and given up once the attempt should no longer replay, since a call
+    // holding the claim can take the replay from this attempt and then wait for this thread to return
+    private void awaitTheCallHoldingTheClaim(String subscriptionId, CatchupAttempt attempt) throws InterruptedException {
+        ReentrantLock claim = useClaimLock(subscriptionId);
+        try {
+            while (isStillCurrent(subscriptionId, attempt) && !stopped && !attempt.owesAPark()) {
+                if (claim.tryLock(EARLIER_ATTEMPT_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+                    claim.unlock();
+                    return;
+                }
+            }
+        } finally {
+            releaseClaimLock(subscriptionId);
         }
     }
 

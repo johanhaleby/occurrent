@@ -1,0 +1,501 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.reactor.durable.catchup;
+
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
+import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.HistoryLossHandling;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionAlreadyRunningException;
+import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
+import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
+import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.ScriptedReader;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static java.util.Objects.requireNonNull;
+import static org.awaitility.Awaitility.await;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.occurrent.subscription.reactor.durable.catchup.ReactorCatchupSubscriptionIdsThrowTest.awaitNoReplayInFlight;
+
+/**
+ * A history-loss report that names the run of the wrapped model that lost the live start a replay handed over at. The
+ * report changes nothing in the catch-up, and what the wrapped model runs once it paused that run takes the loss over
+ * only if no resume, pause, cancel or later report came first.
+ */
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class ReactorCatchupRunBoundHistoryLossTest {
+    private static final String ID = "sub";
+
+    private final ScriptedReader reader = new ScriptedReader();
+    private final List<String> delivered = new CopyOnWriteArrayList<>();
+    private final List<Object> catchupsStarted = new CopyOnWriteArrayList<>();
+    private RunReportingModel wrapped;
+    private ReactorStreamCatchupSubscriptionModel catchup;
+    private Checkpoint liveStart;
+
+    @BeforeEach
+    void handOverToTheWrappedModel() {
+        wrapped = new RunReportingModel();
+        catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        catchup.listenForCatchup(ID, new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                catchupsStarted.add(episode);
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+        catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
+                    delivered.add(cloudEvent.getId());
+                    return Mono.empty();
+                })
+                .waitUntilStarted().block(Duration.ofSeconds(5));
+        awaitNoReplayInFlight(catchup);
+        liveStart = wrapped.positionOf(ID);
+    }
+
+    @AfterEach
+    void shutdown() {
+        catchup.shutdown();
+    }
+
+    @Test
+    void a_report_of_an_open_run_changes_nothing_until_what_runs_after_the_pause_takes_the_loss_over() {
+        // Given a run that is open
+        Run run = new Run();
+
+        // When it reports the loss of the live start the replay handed over at
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        boolean catchingUpAfterTheReport = catchup.isCatchingUp(ID);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then only what runs after the pause starts a replay that takes the subscription over
+        assertAll(
+                () -> assertThat(catchingUpAfterTheReport).as("whether a replay of the id is in flight after the report").isFalse(),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight after the pause").isTrue()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_late_report_of_a_run_a_pause_and_a_resume_closed_takes_nothing_over() {
+        // Given a subscription paused and resumed, so the run that read before the pause is closed
+        catchup.pauseSubscription(ID);
+        catchup.resumeSubscription(ID);
+        Run closed = new Run();
+        closed.open = false;
+
+        // When that closed run reports the loss of the live start, and what it answers runs after a pause
+        HistoryLossHandling.TakeOver takeOver = report(closed);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then the catch-up starts no replay, and the subscription runs on in the wrapped model
+        assertAll(
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
+                () -> assertThat(wrapped.resumedWhereItWasHeld).as("how many times the wrapped model resumed the subscription where it held it").hasValue(1),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_resume_after_the_wrapped_model_paused_the_reporting_run_goes_to_the_wrapped_model_and_the_takeover_is_dropped() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+
+        // When the subscription is resumed before what runs after that pause
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then the wrapped model resumes where it held the subscription, and no replay reads the history again
+        assertAll(
+                () -> assertThat(resume).as("what the resume throws").isNull(),
+                () -> assertThat(wrapped.resumedWhereItWasHeld).as("how many times the wrapped model resumed the subscription where it held it").hasValue(1),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_cancel_before_what_runs_after_the_pause_leaves_nothing_to_take_over() {
+        // Given a report of an open run
+        HistoryLossHandling.TakeOver takeOver = report(new Run());
+
+        // When the subscription is cancelled before what runs after the pause
+        catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then no replay starts
+        assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse();
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_later_report_replaces_the_takeover_an_earlier_report_proposed() {
+        // Given two reports of the loss of the live start, from two open runs
+        HistoryLossHandling.TakeOver earlier = report(new Run());
+        HistoryLossHandling.TakeOver later = report(new Run());
+        Sinks.Empty<Void> reads = reader.blockReads();
+
+        // When what the earlier one answered runs after a pause, and then what the later one answered
+        earlier.afterPause().run();
+        boolean catchingUpAfterTheEarlier = catchup.isCatchingUp(ID);
+        later.afterPause().run();
+
+        // Then only the later one starts a replay
+        assertAll(
+                () -> assertThat(catchingUpAfterTheEarlier).as("whether a replay of the id is in flight after the earlier report's pause").isFalse(),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight after the later report's pause").isTrue()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_pause_the_wrapped_model_refuses_while_the_takeover_waits_holds_that_takeover_paused_until_a_resume() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+
+        // When the subscription is paused through the catch-up before what runs after the wrapped model's pause, and
+        // the takeover that then runs ends
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+        takeOver.afterPause().run();
+        awaitNoReplayInFlight(catchup);
+        boolean pausedBeforeTheResume = catchup.isPaused(ID);
+        boolean wrappedPausedBeforeTheResume = wrapped.isPaused(ID);
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then the takeover hands over held paused, away from the lost live start, and runs once resumed
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(pausedBeforeTheResume).as("whether the subscription is paused before the resume").isTrue(),
+                () -> assertThat(wrappedPausedBeforeTheResume).as("whether the wrapped model holds the subscription paused before the resume").isTrue(),
+                () -> assertThat(resume).as("what the resume throws").isNull(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_restart_drops_the_takeover_a_pause_the_wrapped_model_refused_held_paused() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        wrapped.startResumesPausedSubscriptions = true;
+        catchup.pauseSubscription(ID);
+
+        // When the subscription is stopped and started again, and what runs after the wrapped model's pause runs
+        catchup.stop();
+        catchup.start(true);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then the stale takeover pauses nothing again and starts no replay
+        assertAll(
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_second_resume_after_the_reporting_run_closed_keeps_the_takeover_a_first_resume_applied() {
+        // Given a report of an open run, and a first resume that applies the proposed takeover and finds its replay in flight
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        Throwable firstResume = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // And the wrapped model then paused the reporting run, which is closed, and a second resume came before what runs after that pause
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        Throwable secondResume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        takeOver.afterPause().run();
+
+        // Then the takeover replay the first resume registered runs once and hands the subscription back to live delivery
+        assertAll(
+                () -> assertThat(firstResume).as("what the first resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                () -> assertThat(secondResume).as("what the second resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class)
+        );
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(wrapped.resumedAt).as("where the takeover replays handed over").hasSize(1).doesNotContain(liveStart));
+        awaitNoReplayInFlight(catchup);
+        wrapped.deliver(OccurrentCloudEventExtension.withPosition(CloudEventBuilder.v1().withId("after").withSource(URI.create("urn:test")).withType("type").build(), reader.head + 1));
+        assertAll(
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
+                () -> assertThat(delivered).as("which events reached the action").contains("after")
+        );
+    }
+
+    @Test
+    void a_start_runs_once_the_takeover_a_resume_applied_and_a_pause_held_as_it_closed_the_reporting_run() {
+        // Given a report of an open run
+        Run run = new Run();
+        report(run);
+        wrapped.startResumesPausedSubscriptions = true;
+
+        // And a pause that found no replay of the id in flight, which reaches the wrapped model only once a resume applied
+        // the takeover, and then closes the reporting run, so the wrapped model never runs what it answered after the pause
+        AtomicReference<Throwable> resume = new AtomicReference<>();
+        wrapped.beforeTheNextPause = () -> {
+            resume.set(catchThrowable(() -> catchup.resumeSubscription(ID)));
+            run.open = false;
+        };
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+        int catchupsBeforeTheStart = catchupsStarted.size();
+
+        // When the model is started, resuming every subscription
+        catchup.start(true);
+        int catchupsTheStartLaunched = catchupsStarted.size() - catchupsBeforeTheStart;
+
+        // Then the takeover replay the resume registered runs once and hands the subscription back to live delivery
+        assertAll(
+                () -> assertThat(resume.get()).as("what the resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(catchupsTheStartLaunched).as("how many replays the start launched").isEqualTo(1)
+        );
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                assertThat(wrapped.resumedAt).as("where the takeover replays handed over").hasSize(1).doesNotContain(liveStart));
+        awaitNoReplayInFlight(catchup);
+        wrapped.deliver(OccurrentCloudEventExtension.withPosition(CloudEventBuilder.v1().withId("after").withSource(URI.create("urn:test")).withType("type").build(), reader.head + 1));
+        assertAll(
+                () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart + 1),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
+                () -> assertThat(delivered).as("which events reached the action").contains("after")
+        );
+    }
+
+    @Test
+    void a_report_whose_run_a_start_replaced_takes_nothing_over_when_what_runs_after_the_pause_comes_during_that_start() {
+        // Given a report of an open run
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.startResumesPausedSubscriptions = true;
+
+        // And a wrapped model that pauses and closes the reporting run as it starts, reopens the subscription in a run
+        // that replaces it, and only then runs what it answered after the pause
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.pauseSubscription(ID);
+            run.open = false;
+        };
+        wrapped.afterTheNextStart = () -> takeOver.afterPause().run();
+        Sinks.Empty<Void> reads = reader.blockReads();
+        int catchupsBeforeTheStart = catchupsStarted.size();
+
+        // When the model is started, resuming every subscription
+        catchup.start(true);
+
+        // Then no replay takes the loss over, and the run that replaced the reporting one reads on uninterrupted
+        assertAll(
+                () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue(),
+                () -> assertThat(wrapped.resumedAt).as("where a takeover replay handed over").isEmpty()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_report_whose_run_a_start_replaced_takes_nothing_over_when_a_pause_closes_the_replacing_run_before_the_start_ends() {
+        // Given a report of an open run
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.startResumesPausedSubscriptions = true;
+
+        // And a wrapped model that pauses and closes the reporting run as it starts, runs what it answered after the
+        // pause, reopens the subscription in a run that replaces it, and pauses the subscription again, closing that run,
+        // before the start ends
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.pauseSubscription(ID);
+            run.open = false;
+            takeOver.afterPause().run();
+        };
+        wrapped.afterTheNextStart = () -> wrapped.pauseSubscription(ID);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        int catchupsBeforeTheStart = catchupsStarted.size();
+
+        // When the model is started, resuming every subscription
+        catchup.start(true);
+
+        // Then no replay takes the loss over, and the proposal for the closed run commits nothing
+        assertAll(
+                () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
+                () -> assertThat(wrapped.resumedAt).as("where a takeover replay handed over").isEmpty()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_report_whose_run_a_start_replaced_takes_nothing_over_when_a_resume_comes_while_the_start_reopens_the_subscription() {
+        // Given a report of an open run
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.startResumesPausedSubscriptions = true;
+
+        // And a wrapped model that stalls as it starts, while a resume of the subscription comes on another thread and the
+        // reporting run is still open, and only then pauses and closes that run, runs what it answered after the pause, and
+        // reopens the subscription in a run that replaces it, which reports no loss
+        AtomicReference<Throwable> resume = new AtomicReference<>();
+        AtomicReference<Boolean> catchingUpAfterTheResume = new AtomicReference<>();
+        wrapped.beforeTheNextStart = () -> {
+            CompletableFuture.runAsync(() -> {
+                resume.set(catchThrowable(() -> catchup.resumeSubscription(ID)));
+                catchingUpAfterTheResume.set(catchup.isCatchingUp(ID));
+            }).orTimeout(5, TimeUnit.SECONDS).join();
+            wrapped.pauseSubscription(ID);
+            run.open = false;
+            takeOver.afterPause().run();
+        };
+        Sinks.Empty<Void> reads = reader.blockReads();
+        int catchupsBeforeTheStart = catchupsStarted.size();
+
+        // When the model is started, resuming every subscription, and the subscription is then paused and resumed
+        catchup.start(true);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+        Throwable resumeAfterThePause = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then the resume that came during the start launched no replay, and the report of the replaced run takes nothing
+        // over, so the last resume goes to the wrapped model, where the replacing run held the subscription
+        try {
+            assertAll(
+                    () -> assertThat(resume.get()).as("what the resume during the start throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                    () -> assertThat(catchingUpAfterTheResume.get()).as("whether a replay of the id was in flight after the resume during the start").isFalse(),
+                    () -> assertThat(pause).as("what the pause throws").isNull(),
+                    () -> assertThat(resumeAfterThePause).as("what the resume after the pause throws").isNull(),
+                    () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart),
+                    () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
+                    () -> assertThat(wrapped.resumedWhereItWasHeld).as("how many times the wrapped model resumed the subscription where it held it").hasValue(1),
+                    () -> assertThat(wrapped.resumedAt).as("where a takeover replay handed over").isEmpty(),
+                    () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue()
+            );
+        } finally {
+            reads.tryEmitEmpty();
+        }
+    }
+
+    private HistoryLossHandling.TakeOver report(Run run) {
+        wrapped.latestRuns.put(ID, run);
+        HistoryLossHandling handling = requireNonNull(wrapped.runBound).handleHistoryLoss(ID, liveStart, run);
+        assertThat(handling).as("what the catch-up answers the report").isInstanceOf(HistoryLossHandling.TakeOver.class);
+        return (HistoryLossHandling.TakeOver) handling;
+    }
+
+    private static final class Run implements NativeRun {
+        volatile boolean open = true;
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+    }
+
+    // Keeps the listener the catch-up adds, so a test reports a loss for a run of its choosing
+    private static final class RunReportingModel extends IntrospectableLosingLiveStartModel implements NativeRuns {
+        volatile @Nullable RunBoundHistoryLossListener runBound;
+        // The run each subscription was last opened in, which every reopen replaces
+        final Map<String, NativeRun> latestRuns = new ConcurrentHashMap<>();
+        // Run once each, on the thread of the next start(..), before and after it resumes what it holds paused
+        volatile Runnable beforeTheNextStart = () -> {
+        };
+        volatile Runnable afterTheNextStart = () -> {
+        };
+
+        @Override
+        public @Nullable NativeRun latestRun(String subscriptionId) {
+            return latestRuns.get(subscriptionId);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId) {
+            Subscription resumed = super.resumeSubscription(subscriptionId);
+            latestRuns.put(subscriptionId, new Run());
+            return resumed;
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            Subscription resumed = super.resumeSubscription(subscriptionId, startAt);
+            latestRuns.put(subscriptionId, new Run());
+            return resumed;
+        }
+
+        @Override
+        public void addHistoryLossListener(HistoryLossListener listener) {
+            super.addHistoryLossListener(listener);
+            if (listener instanceof RunBoundHistoryLossListener runBoundListener) {
+                runBound = runBoundListener;
+            }
+        }
+
+        @Override
+        public void start(boolean resumeSubscriptionsAutomatically) {
+            Runnable before = beforeTheNextStart;
+            Runnable after = afterTheNextStart;
+            beforeTheNextStart = () -> {
+            };
+            afterTheNextStart = () -> {
+            };
+            before.run();
+            List<String> pausedBeforeTheStart = latestRuns.keySet().stream().filter(this::isPaused).toList();
+            super.start(resumeSubscriptionsAutomatically);
+            pausedBeforeTheStart.stream().filter(this::isRunning).forEach(id -> latestRuns.put(id, new Run()));
+            after.run();
+        }
+    }
+}
