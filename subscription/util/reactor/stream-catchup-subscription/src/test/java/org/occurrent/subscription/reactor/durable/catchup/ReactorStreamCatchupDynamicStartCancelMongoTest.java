@@ -177,18 +177,19 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
     }
 
     @Test
-    void a_subscribe_returns_when_its_dynamic_start_cancels_another_subscription_whose_cancel_hook_blocks_on_a_cancel_of_the_subscription_under_way() {
+    void a_subscribe_returns_when_its_dynamic_start_cancels_another_subscription_and_ends_its_running_action_which_blocks_on_a_cancel_of_the_subscription_under_way() {
         connect();
         loadClassesOfASubscribeAndACancel();
         CountDownLatch bInAction = new CountDownLatch(1);
         CountDownLatch hookDone = new CountDownLatch(1);
         AtomicReference<Throwable> hookFailure = new AtomicReference<>();
         AtomicReference<String> hookRanOn = new AtomicReference<>();
+        CompletableFuture<Void> actionOfBEnds = new CompletableFuture<>();
         // Counted on the request, which the retryWhen in ReactorMongoSubscriptionModel makes once it has stored the subscription.
-        // A cancel of b before that has nothing to cancel yet, and the cancel hook then runs later on the thread that delivers the event
-        catchup.subscribe("b", FILTER, StartAt.now(), cloudEvent -> Mono.<Void>never()
+        // The cancel of b leaves its action running, so the end of that action runs on the thread that ends it
+        catchup.subscribe("b", FILTER, StartAt.now(), cloudEvent -> Mono.fromFuture(actionOfBEnds)
                 .doOnRequest(__ -> bInAction.countDown())
-                .doOnCancel(() -> {
+                .doFinally(__ -> {
                     hookRanOn.set(Thread.currentThread().getName());
                     try {
                         catchup.cancelSubscription("a").block(BLOCKED);
@@ -208,14 +209,15 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
             }
             if (cancelled.compareAndSet(false, true)) {
                 catchup.cancelSubscription("b").subscribe();
+                actionOfBEnds.complete(null);
             }
             return StartAt.now();
         }), cloudEvent -> Mono.empty())).start();
 
         await(subscribeOfA, "The subscribe of a did not return");
         awaitLatch(hookDone, DEADLINE, "The cancel hook of b did not finish");
-        assertThat(hookFailure.get()).as("what the block on a cancel of a inside the cancel hook of b threw").isNull();
-        assertThat(hookRanOn.get()).as("thread the cancel hook of b ran on").isEqualTo("subscribe-a");
+        assertThat(hookFailure.get()).as("what the block on a cancel of a inside the end of the action of b threw").isNull();
+        assertThat(hookRanOn.get()).as("thread the end of the action of b ran on").isEqualTo("subscribe-a");
     }
 
     private ReactorMongoSubscriptionModel connect() {

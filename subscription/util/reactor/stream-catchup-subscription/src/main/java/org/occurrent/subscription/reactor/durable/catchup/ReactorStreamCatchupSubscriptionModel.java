@@ -109,6 +109,12 @@ import static java.util.Objects.requireNonNull;
  * requires the wrapped model to manage named subscriptions itself; over a cold-only wrapped model it refuses loudly.
  * The life cycle forwards to the wrapped model, so give each catch-up model its own wrapped model rather than sharing
  * one between compositions.
+ * <p>
+ * A named subscription runs one call of its action at a time. A {@code stop()}, a pause, a cancel or a shutdown doesn't
+ * cancel a call that has started. The replay that a {@code start(true)} or a {@code resumeSubscription(id)} runs again,
+ * a live delivery and a subscribe of the same id wait for that call to end, while those life-cycle calls return at
+ * once. So an action must end without waiting for its own subscription to start again. An action that never ends holds
+ * up the next call for its id, and no other subscription.
  */
 @NullMarked
 public class ReactorStreamCatchupSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, ReplayAwareSubscriptions {
@@ -191,9 +197,15 @@ public class ReactorStreamCatchupSubscriptionModel implements CheckpointAwareSub
      *                                     blocking {@code StreamCatchupSubscriptionModel}.
      */
     ReactorStreamCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader, @Nullable Filter defaultFilter, long windowSize, int handoverCacheSize, @Nullable Filter capabilityScope, Class<?> subscriptionModelContextType) {
+        this(subscriptionModel, positionOrderedReader, defaultFilter, windowSize, handoverCacheSize, capabilityScope, subscriptionModelContextType, new ActionSlots());
+    }
+
+    // actionSlots is shared with the other routes of a ReactorCatchupSubscriptionModel, so an id runs one call of its
+    // action at a time whichever route subscribed it
+    ReactorStreamCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader, @Nullable Filter defaultFilter, long windowSize, int handoverCacheSize, @Nullable Filter capabilityScope, Class<?> subscriptionModelContextType, ActionSlots actionSlots) {
         this.subscriptionModel = requireNonNull(subscriptionModel, CheckpointAwareSubscriptionModel.class.getSimpleName() + " cannot be null");
         this.subscriptionModelContextType = requireNonNull(subscriptionModelContextType, "subscriptionModelContextType cannot be null");
-        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType, "stream");
+        this.namedSubscriptions = new NamedCatchupSupport(subscriptionModel, subscriptionModelContextType, "stream", actionSlots);
         this.positionOrderedReader = requireNonNull(positionOrderedReader, PositionOrderedReader.class.getSimpleName() + " cannot be null");
         this.catchupReads = CatchupScopes.requireCatchupReads(positionOrderedReader, CatchupReads.class);
         this.defaultFilter = defaultFilter;
