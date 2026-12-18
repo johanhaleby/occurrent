@@ -124,6 +124,7 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
     private enum Replay {STREAM, DCB}
 
     private final AtomicInteger historyLostReplies = new AtomicInteger();
+    private final List<long[]> openHeldUntilASecondAfterTheWrite = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Checkpoint> saved = new CopyOnWriteArrayList<>();
     private final AtomicInteger catchupsStarted = new AtomicInteger();
@@ -214,6 +215,8 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
         write(replay, afterHandOver);
         assertThat(waitsFor(() -> received.contains(afterHandOver.getId()) && !saved.isEmpty())).as("received after the hand over, and its position stored").isTrue();
         assertAll(
+                () -> assertThat(openHeldUntilASecondAfterTheWrite).as("the seconds the server's clock showed when the written event was written and when the open of the change stream was let through, so an open at the present lies after the event").isNotEmpty()
+                        .allSatisfy(seconds -> assertThat(seconds[1]).isGreaterThan(seconds[0])),
                 () -> assertThat(historyLostReplies).as("the replies that said the oplog lost the history").hasValue(1),
                 () -> assertThat(received).as("the event written between the final check and the open of the change stream").filteredOn(writtenInTheGap.getId()::equals).hasSize(1),
                 () -> assertThat(received).as("the history").contains(history1.getId(), history2.getId()),
@@ -310,11 +313,26 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
                         new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
                                 .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", HISTORY_LOST).append("appName", SUBSCRIBER_APPLICATION_NAME))))
                 .then(writeReactively(replay, writtenInTheGap))
-                // The ping brings the cluster time the client knows past the event, and the delay moves the present a second past it
+                // The ping brings the cluster time the client knows past the event, and the wait moves the server clock a second past it
                 .then(Mono.from(subscriberClient.getDatabase("admin").runCommand(new Document("ping", 1))).then())
-                .then(Mono.delay(Duration.ofMillis(1100)).then()));
+                .then(waitsUntilTheServerClockIsInALaterSecondThanNow()));
         ReactorDurableSubscriptionModel durable = new ReactorDurableSubscriptionModel(armed, recordingSavesOf(new ReactorCheckpointStorage(new ReactiveMongoTemplate(writerClient, database), "checkpoints")));
         return new ReactorCatchupSubscriptionModel(durable, eventStore, eventStore, null, null, 100, 1000);
+    }
+
+    // Polls the server's own clock, so the wait does not depend on the clock of the test machine
+    private Mono<Void> waitsUntilTheServerClockIsInALaterSecondThanNow() {
+        return serverEpochSecond().flatMap(writtenAt -> Mono.defer(this::serverEpochSecond)
+                .filter(now -> now > writtenAt)
+                .repeatWhenEmpty(repeats -> repeats.delayElements(Duration.ofMillis(50)))
+                .timeout(Duration.ofSeconds(10))
+                .doOnNext(now -> openHeldUntilASecondAfterTheWrite.add(new long[]{writtenAt, now}))
+                .then());
+    }
+
+    private Mono<Long> serverEpochSecond() {
+        return Mono.from(writerClient.getDatabase("admin").runCommand(new Document("hello", 1)))
+                .map(hello -> hello.getDate("localTime").toInstant().getEpochSecond());
     }
 
     private CheckpointStorage recordingSavesOf(CheckpointStorage storage) {
