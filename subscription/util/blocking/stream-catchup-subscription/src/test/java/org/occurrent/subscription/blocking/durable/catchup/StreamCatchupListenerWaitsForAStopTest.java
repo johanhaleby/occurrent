@@ -154,7 +154,8 @@ class StreamCatchupListenerWaitsForAStopTest {
         });
         assertThat(listenerWaiting.await(15, TimeUnit.SECONDS)).as("whether the listener of x was told that the replay runs again and began to wait for the stop").isTrue();
 
-        // When z is resumed on another thread while the stop waits for the handover lock of x
+        // When z is resumed on another thread while the stop waits for the handover lock of x, the await forces the order so the resume queues behind the stop
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(model.stopped).as("whether the stop began and holds the lifecycle turn").isTrue());
         CompletableFuture<Subscription> resumeOfZ = CompletableFuture.supplyAsync(() -> model.resumeSubscription(Z));
 
         // Then the resume returns once the stop has given up, and z is resumed
