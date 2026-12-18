@@ -66,6 +66,7 @@ import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerVersionsDocuments;
 import org.occurrent.eventstore.mongodb.dcb.internal.MarkerVersionsReadFailures;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbTagsIndexCheck;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.eventstore.mongodb.dcb.internal.PositionDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage;
 import org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator;
@@ -82,22 +83,29 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.ReactiveMongoDatabaseUtils;
+import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.UncategorizedMongoDbException;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
 import org.springframework.data.mongodb.core.ReactiveBulkOperations;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
+import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.transaction.NoTransactionException;
+import org.springframework.transaction.reactive.TransactionContext;
+import org.springframework.transaction.reactive.TransactionContextManager;
 import org.springframework.transaction.reactive.TransactionSynchronizationManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.context.Context;
 import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -128,24 +136,18 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * {@link EventStoreConfig.Builder#eventStoreCapabilities(Set)} to enable DCB, or to enable both stream and DCB
  * operations. Occurrent creates missing indexes for enabled capabilities, but it never removes indexes automatically.
  * <p>
- * A DCB read that asks for marker versions runs in a read-only snapshot transaction of its own, on a session from the
- * template's {@link org.springframework.data.mongodb.ReactiveMongoDatabaseFactory}, bounded by
- * {@link EventStoreConfig.Builder#markerVersionsCommitTimeout(Duration)}. Inside a reactive transaction the subscriber
- * context carries it reports no marker versions, since that transaction's writes may still abort, and a read after
- * marker versions is refused. {@link org.occurrent.eventstore.api.dcb.DcbReadOptions} can say the read is the first
- * operation of the transaction. The store then reads the versions in that transaction on a replica set, and in a
- * read-only snapshot transaction of its own anywhere else. It can also say the caller confirms an append before
- * saving. With synchronization active, no transaction and no session bound yet, the store then binds a session
- * transaction to the synchronization. On a replica set the read is its first operation, and anywhere else the store
- * reads in a transaction of its own first. An append in that synchronization joins the bound transaction, and the
- * store doesn't retry its conflict. With synchronization active and a session already bound, a read with that mark
- * reports no versions. So does a read without it once a store on the same database factory has written in that
- * session, and a read after marker versions is refused there. Without such a write in the bound session, a read
- * without the mark reads in a snapshot transaction of its own. That rests on nothing else writing event or marker
- * documents through the template in that session. The store answers {@link DcbAppendConfirmation} with a majority read on the primary from
- * {@link org.springframework.data.mongodb.ReactiveMongoDatabaseFactory#getMongoDatabase()}, which joins no session. A
- * store built on a template from {@link ReactiveMongoTemplate#withSession(ClientSession)} isn't supported for DCB
- * snapshot deciders.
+ * A DCB decision read sees its markers, counter and events at the same point in time. In a caller's
+ * MongoDB transaction it sees that transaction's own writes, and its token can only be used in that transaction.
+ * The caller's transaction needs primary read preference and {@link ReadConcern#SNAPSHOT}. Through a mongos it also needs
+ * majority write concern.
+ * <p>
+ * A read in a caller's transaction supplies resumable marker versions only when the caller marks the read as the
+ * first operation of the transaction. An unversioned read with a position upper bound can use replay settings.
+ * Its token cannot be used for a conditional append.
+ * <p>
+ * A direct DCB append in a Spring synchronization scope requires an active MongoDB transaction for the store.
+ * A Spring transaction with required propagation can open one inside a synchronization-only scope.
+ * An append confirmation reads on the primary with majority read concern outside the caller's session.
  */
 @NullMarked
 public class ReactorMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
@@ -194,8 +196,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             .filter(throwable -> throwable instanceof WriteConditionNotFulfilledException)
             .onRetryExhaustedThrow((spec, signal) -> signal.failure());
 
-    // Sessions bound to a synchronization that a write of the store ran in, by identity, let go with the session
-    private static final Set<Object> BOUND_SESSIONS_WRITTEN_IN = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final Object TRANSACTION_CONTEXT_HOLDER_KEY = TransactionContextManager.getOrCreateContextHolder()
+            .apply(Context.empty()).stream().findFirst().orElseThrow().getKey();
 
     private final ReactiveMongoTemplate mongoTemplate;
     private final String eventStoreCollectionName;
@@ -214,6 +216,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private final boolean spreadTypeMarkerWrites;
     private final MongoDeployment deployment;
     private final TransactionOptions markerVersionsTransactionOptions;
+    private final TransactionalOperator decisionReadTransactions;
     private final Duration markerVersionsCommitTimeout;
     private final MarkerVersionsReadFailures markerVersionsReadFailures = new MarkerVersionsReadFailures();
 
@@ -245,6 +248,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         this.spreadTypeMarkerWrites = config.spreadTypeMarkerWrites;
         this.markerVersionsTransactionOptions = DcbMarkerVersionsDocuments.readOnlySnapshotTransactionOptions(config.markerVersionsCommitTimeout);
         this.markerVersionsCommitTimeout = config.markerVersionsCommitTimeout;
+        this.decisionReadTransactions = TransactionalOperator.create(new ReactiveMongoTransactionManager(
+                mongoTemplate.getMongoDatabaseFactory(), markerVersionsTransactionOptions));
         boolean dcbEnabled = eventStoreCapabilities.contains(DCB);
         if (dcbEnabled && !resumeFromMarkerVersions) {
             LOGGER.warn("resumeFromMarkerVersions is off for this event store, so DCB reads report no marker versions and DCB reads after marker versions are refused.");
@@ -306,7 +311,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 if (writeCondition.isAnyStreamVersion()) {
                     transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction, ANY_STREAM_VERSION_CONFLICT_RETRY);
                 }
-                return recordingAWriteInABoundSession(transaction)
+                return transaction
                         .map(streamVersionDiff -> new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId));
             });
         });
@@ -347,171 +352,191 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(criteria, "Criteria cannot be null");
         requireNonNull(options, "Read options cannot be null");
-        return options.versionsRequested() ? readWithMarkerVersions(criteria, options) : readWithoutMarkerVersions(criteria, options);
-    }
-
-    private Mono<DcbEventStream> readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options) {
-        if (deployment != MongoDeployment.MONGOS) {
-            return readThroughTemplate(criteria, options);
-        }
-        // With synchronization active the template reads in the session bound to it, or binds one, so only a read without synchronization needs a session of its own
-        return callerTransactionActive().zipWith(synchronization()).flatMap(state -> !state.getT1() && state.getT2() == Synchronization.INACTIVE
-                ? readWithoutMarkerVersionsOnSessionOfItsOwn(criteria, options, Synchronization.INACTIVE)
-                : readThroughTemplate(criteria, options));
-    }
-
-    private Mono<DcbEventStream> readThroughTemplate(DcbCriteria criteria, DcbReadOptions options) {
-        return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, mongoTemplate), currentPosition(), mongoTemplate, queryOptions);
-    }
-
-    // The token, the head, the template and the query options are passed in so a catch-up read scope, or a read in a session
-    // the store opened, can read all of them through that session
-    private Mono<DcbEventStream> readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Mono<DcbConsistencyToken> consistencyToken, Mono<Long> currentPosition, ReactiveMongoOperations template, Function<Query, Query> readQueryOptions) {
-        // Snapshot the consistency token BEFORE reading the events. If an append commits between these two reads,
-        // the events may include it while the token does not, which only makes a later conditional append
-        // over-cautious (a false conflict that retries) rather than miss the conflict (ADR 0031). The position comes
-        // after the token. An append between a position read first and a token read second would be in the token and
-        // above the position the events are capped at, so a later conditional append would miss it. Two reads sent at
-        // once as the first commands of a transaction fail when the one that doesn't start the transaction reaches
-        // MongoDB first (NoSuchTransaction, error 251).
-        return consistencyToken.zipWhen(token -> currentPosition).zipWith(readsUnbounded(template))
-                .flatMap(tokenHighWatermarkAndUnbounded -> {
-                    DcbConsistencyToken token = tokenHighWatermarkAndUnbounded.getT1().getT1();
-                    long highWatermark = tokenHighWatermarkAndUnbounded.getT1().getT2();
-                    long readUpTo = tokenHighWatermarkAndUnbounded.getT2() ? Long.MAX_VALUE : highWatermark;
-                    long upperBound = Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
-                    Query mongoQuery = toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound);
-                    boolean backward = options.direction() == DcbReadOptions.Direction.BACKWARD;
-                    mongoQuery.with(Sort.by(backward ? Sort.Direction.DESC : Sort.Direction.ASC, OccurrentCloudEventExtension.POSITION));
-                    mongoQuery.skip(options.skip());
-                    options.limit().ifPresent(mongoQuery::limit);
-                    Flux<CloudEvent> cloudEvents = template.find(readQueryOptions.apply(mongoQuery), Document.class, eventStoreCollectionName)
-                            .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
-                    Mono<List<CloudEvent>> events = backward
-                            ? cloudEvents.collectList().map(list -> {
-                                Collections.reverse(list);
-                                return list;
-                            })
-                            : cloudEvents.collectList();
-                    return events.map(list -> new DcbEventStream(list, highWatermark, token));
-                });
-    }
-
-    // Markers, counter and events come from one point in time, so an event that commits after it is above the reported
-    // versions. ADR 148 and ADR 149 say what a read after them can still miss. By default this runs in a read-only
-    // snapshot transaction on a session of the store's own, never through the configured TransactionalOperator, and
-    // commits it once by hand. The majority commit makes sure the snapshot was majority-committed. Inside a reactive
-    // transaction it reports no versions, since the transaction's own increments may still abort and a later append would
-    // reuse them, unless the caller says the read is the transaction's first operation. Then it reads in that transaction
-    // on a replica set, and in a snapshot transaction of its own anywhere else. With synchronization active and no
-    // transaction, a read goes through a session already bound and gets no versions when the store wrote in that session,
-    // since those writes may abort later. A read that confirms an append before saving gets none in any bound session.
-    // A read without that mark in a bound session the store hasn't written in reads in a transaction of its own. With no
-    // session bound yet, a caller that confirms an append before saving reads through the template on a
-    // replica set, which binds a session transaction the read is the first operation of, so an append in the
-    // synchronization joins it. Anywhere else it reads in a transaction of its own and then binds the session transaction
-    // itself. Where it reads versions in a transaction it doesn't own, a failure fails the read so the transaction's
-    // owner can retry. Otherwise a failure reports no versions instead of failing the read. A read after versions can't fall back to a full read
-    // without double-applying events, so markerVersionsUnavailable refuses it.
-    private Mono<DcbEventStream> readWithMarkerVersions(DcbCriteria criteria, DcbReadOptions options) {
-        Optional<DcbMarkerVersions> afterVersions = options.afterVersions();
-        if (!resumeFromMarkerVersions) {
-            return afterVersions.isPresent()
-                    ? Mono.error(new DcbSnapshotInvalidException(criteria, afterVersions.get(), "Resuming from marker versions is turned off for this event store (resumeFromMarkerVersions)"))
-                    : readWithoutMarkerVersionsBindingNothingUnlessConfirming(criteria, options);
-        }
-        if (criteria instanceof DcbCriteria.MatchAll) {
-            return Mono.defer(() -> {
-                afterVersions.ifPresent(saved -> DcbMarkerVersionsSupport.requireResumable(criteria, saved, Map.of()));
-                return readWithoutMarkerVersionsBindingNothingUnlessConfirming(criteria, options);
-            });
-        }
-        return callerTransactionActive().flatMap(callerTransactionActive -> {
-            if (callerTransactionActive) {
-                if (!options.firstOperationOfTransaction()) {
-                    return markerVersionsUnavailable(criteria, options, "The read runs inside a transaction the caller owns, whose writes may still abort", null);
+        return callerSession().flatMap(session -> {
+            if (options.upToPosition().isPresent() && !options.versionsRequested()) {
+                if (session.isPresent()) {
+                    requireVerifiableBinding();
                 }
-                // Off a replica set nothing has run in the caller's transaction yet, so a snapshot of the store's own misses none of its writes
-                return deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(mongoTemplate, criteria, options) : readInOwnTransaction(criteria, options);
+                return readPositionWindow(criteria, options, session.isPresent());
             }
-            return synchronization().flatMap(synchronization -> switch (synchronization) {
-                // Through the template the read joins the bound session and sees the store's writes in it
-                case SESSION_BOUND_WRITTEN_IN -> markerVersionsUnavailable(criteria, options, "The read runs in a session bound to the synchronization that the event store wrote in, whose writes may still abort", null);
-                case SESSION_BOUND -> options.confirmsAppendBeforeSaving()
-                        ? markerVersionsUnavailable(criteria, options, "The read runs in a session bound to the synchronization, whose writes may still abort", null)
-                        : readInOwnTransaction(criteria, options);
-                case NO_SESSION -> !options.confirmsAppendBeforeSaving() ? readInOwnTransaction(criteria, options)
-                        : deployment == MongoDeployment.REPLICA_SET ? readMarkerVersionsWith(mongoTemplate, criteria, options)
-                        // Binds the session transaction an append in the synchronization joins, as the read through the template does on a replica set
-                        : readInOwnTransaction(criteria, options).flatMap(eventStream -> ReactiveMongoDatabaseUtils.getDatabase(mongoTemplate.getMongoDatabaseFactory(), ALWAYS).thenReturn(eventStream));
-                case INACTIVE -> readInOwnTransaction(criteria, options);
-            });
+            requireVerifiableBinding();
+            requireDecisionReadPreference();
+            if (session.isEmpty()) {
+                return readInOwnTransaction(criteria, options);
+            }
+            ClientSession active = session.get();
+            DcbTokenProvenance.requireReadableTransaction(active.getTransactionOptions(), deployment);
+            DcbTokenProvenance.Generation before = DcbTokenProvenance.Generation.of(active);
+            return readDecision(criteria, options, true).flatMap(stream -> callerSession()
+                    .map(after -> DcbTokenProvenance.stamped(stream, before, after.map(DcbTokenProvenance.Generation::of).orElse(null))));
         });
     }
 
+    private Mono<DcbEventStream> readPositionWindow(DcbCriteria criteria, DcbReadOptions options, boolean inCallerTransaction) {
+        Mono<DcbEventStream> replay;
+        if (inCallerTransaction || deployment != MongoDeployment.MONGOS) {
+            replay = readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, mongoTemplate), currentPosition(), mongoTemplate, queryOptions, inCallerTransaction);
+        } else {
+            // The position counter can reflect a commit still prepared on the events shard. The causal session
+            // lets the events query wait for it without making replay wait for majority visibility.
+            replay = Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()),
+                    session -> Mono.defer(() -> {
+                        if (!(mongoTemplate.withSession(session) instanceof ReactiveMongoTemplate sessionTemplate)) {
+                            throw new IllegalStateException("The event store cannot use its own session for the DCB replay.");
+                        }
+                        sessionTemplate.setSessionSynchronization(NEVER);
+                        return mongoTemplate.execute(eventStoreCollectionName, collection -> Mono.just(collection.getReadPreference())).single()
+                                .flatMap(preference -> {
+                                    sessionTemplate.setReadPreference(preference);
+                                    Mono<Long> head = sessionTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+                                            .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
+                                            .defaultIfEmpty(0L);
+                                    return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, sessionTemplate), head, sessionTemplate, queryOptions, false);
+                                });
+                    }),
+                    session -> Mono.fromRunnable(session::close));
+        }
+        if (!inCallerTransaction) {
+            replay = replay.contextWrite(context -> context.delete(TransactionContext.class).delete(TRANSACTION_CONTEXT_HOLDER_KEY));
+        }
+        return replay.map(DcbTokenProvenance::replayOnly);
+    }
+
+    private Mono<DcbEventStream> readDecision(DcbCriteria criteria, DcbReadOptions options, boolean inCallerTransaction) {
+        Optional<DcbMarkerVersions> afterVersions = options.afterVersions();
+        if (!resumeFromMarkerVersions && afterVersions.isPresent()) {
+            return Mono.error(new DcbSnapshotInvalidException(criteria, afterVersions.get(), "Resuming from marker versions is turned off for this event store (resumeFromMarkerVersions)"));
+        }
+        if (inCallerTransaction && !options.firstOperationOfTransaction() && afterVersions.isPresent()) {
+            return Mono.error(new DcbSnapshotInvalidException(criteria, afterVersions.get(), "The read runs inside a transaction the caller owns, whose writes may still abort"));
+        }
+        if (criteria instanceof DcbCriteria.MatchAll) {
+            afterVersions.ifPresent(saved -> DcbMarkerVersionsSupport.requireResumable(criteria, saved, Map.of()));
+        } else if (options.versionsRequested() && resumeFromMarkerVersions && (!inCallerTransaction || options.firstOperationOfTransaction())) {
+            return readMarkerVersionsWith(mongoTemplate, criteria, options, inCallerTransaction);
+        }
+        return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, mongoTemplate), currentPosition(), mongoTemplate, this::decisionQuery, inCallerTransaction);
+    }
+
     private Mono<DcbEventStream> readInOwnTransaction(DcbCriteria criteria, DcbReadOptions options) {
-        Mono<DcbEventStream> ownTransaction = Mono.usingWhen(
-                mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().build())
-                        .onErrorMap(RuntimeException.class, e -> new MarkerVersionsReadFailure("start session", e)),
-                clientSession -> Mono.defer(() -> {
-                    clientSession.startTransaction(markerVersionsTransactionOptions);
-                    ReactiveMongoOperations template = mongoTemplate.withSession(clientSession);
-                    if (!(template instanceof ReactiveMongoTemplate sessionTemplate)) {
-                        throw new IllegalStateException("The session-bound template is a " + template.getClass().getName() + " and not a ReactiveMongoTemplate, so the read can't be kept on its own session.");
-                    }
-                    // Under ALWAYS an active synchronization would bind another session to the read, in a transaction at the default read concern
-                    sessionTemplate.setSessionSynchronization(NEVER);
-                    return readMarkerVersionsWith(sessionTemplate, criteria, options);
-                }).onErrorMap(e -> e instanceof RuntimeException && !(e instanceof DcbSnapshotInvalidException), e -> new MarkerVersionsReadFailure("read", e))
-                        // A failed commit leaves the session in the committed state, so closing it sends no abort
-                        .flatMap(eventStream -> Mono.from(clientSession.commitTransaction())
-                                .onErrorMap(RuntimeException.class, e -> new MarkerVersionsReadFailure("commit", e))
-                                .thenReturn(eventStream)),
-                // Closing the session aborts a read-only transaction that is still open
-                clientSession -> Mono.fromRunnable(clientSession::close),
-                (clientSession, error) -> Mono.fromRunnable(clientSession::close),
-                clientSession -> Mono.fromRunnable(clientSession::close));
-        return ownTransaction.onErrorResume(MarkerVersionsReadFailure.class, failure -> markerVersionsReadFailed(criteria, options, failure.phase, requireNonNull(failure.getCause())));
+        // Use the original template so the read uses the store's normal collections and callbacks. Suspend all
+        // Spring transaction state for this publisher, including the holder that a transactional operator reuses.
+        Mono<DcbEventStream> read = callerSession().flatMap(session -> {
+            ClientSession active = session.orElseThrow(() -> new IllegalStateException("The DCB read's MongoDB snapshot transaction did not start."));
+            DcbTokenProvenance.requireReadableTransaction(active.getTransactionOptions(), deployment);
+            DcbTokenProvenance.Generation before = DcbTokenProvenance.Generation.of(active);
+            return readDecision(criteria, options, false).flatMap(stream -> callerSession().map(after -> {
+                if (after.isEmpty() || !before.equals(DcbTokenProvenance.Generation.of(after.get()))) {
+                    throw new IllegalStateException("The MongoDB transaction changed while reading a DCB event stream.");
+                }
+                return stream;
+            }));
+        });
+        return decisionReadTransactions.transactional(read)
+                .contextWrite(context -> context.delete(TransactionContext.class).delete(TRANSACTION_CONTEXT_HOLDER_KEY))
+                .onErrorMap(e -> options.afterVersions().isPresent() && !(e instanceof DcbSnapshotInvalidException),
+                        e -> new DcbSnapshotInvalidException(criteria, options.afterVersions().orElseThrow(),
+                                "The event store could not read from a consistent snapshot", e));
     }
 
-    private Mono<Synchronization> synchronization() {
-        return TransactionSynchronizationManager.forCurrentTransaction()
-                .map(synchronization -> {
-                    if (!synchronization.isSynchronizationActive()) {
-                        return Synchronization.INACTIVE;
+    private Query decisionQuery(Query query) {
+        Query configured = queryOptions.apply(query);
+        ReadPreference preference = configured.getReadPreference();
+        ReadConcern concern = configured.getReadConcern();
+        if ((preference != null && !ReadPreference.primary().equals(preference))
+                || (concern != null && !ReadConcern.SNAPSHOT.equals(concern))
+                || configured.getMeta().getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            throw new IllegalStateException("A DCB read needs primary read preference, snapshot read concern and a complete cursor. Remove conflicting settings from queryOptions.");
+        }
+        return configured.withReadPreference(ReadPreference.primary());
+    }
+
+    private Mono<Optional<ClientSession>> callerSession() {
+        return TransactionSynchronizationManager.forCurrentTransaction().map(manager -> {
+                    Object holder = manager.getResource(mongoTemplate.getMongoDatabaseFactory());
+                    ClientSession session = holder == null ? null : (ClientSession) DcbTokenProvenance.sessionOfSpringResourceHolder(holder);
+                    if (session == null || !session.hasActiveTransaction()) {
+                        DcbTokenProvenance.requireIdentifiedTransaction(false, mongoTemplate.getMongoDatabaseFactory().isTransactionActive());
+                        if (holder != null || manager.isActualTransactionActive()) {
+                            throw new IllegalStateException("The Spring scope has no active MongoDB transaction for the event store. Use a transaction manager for the event store's database factory.");
+                        }
+                        return Optional.<ClientSession>empty();
                     }
-                    Object boundSession = synchronization.getResource(mongoTemplate.getMongoDatabaseFactory());
-                    return boundSession == null ? Synchronization.NO_SESSION
-                            : BOUND_SESSIONS_WRITTEN_IN.contains(boundSession) ? Synchronization.SESSION_BOUND_WRITTEN_IN
-                            : Synchronization.SESSION_BOUND;
+                    if (!manager.isSynchronizationActive() || !manager.isActualTransactionActive()) {
+                        throw new IllegalStateException("The event store needs an active Spring MongoDB transaction with synchronization enabled to use the bound session.");
+                    }
+                    return Optional.of(session);
                 })
-                .onErrorResume(NoTransactionException.class, e -> Mono.just(Synchronization.INACTIVE));
+                .onErrorResume(NoTransactionException.class, e -> Mono.fromSupplier(() -> {
+                    DcbTokenProvenance.requireIdentifiedTransaction(false, mongoTemplate.getMongoDatabaseFactory().isTransactionActive());
+                    return Optional.empty();
+                }));
     }
 
-    // Whether synchronization is active outside a transaction, whether a session is bound for this store's database, and
-    // whether the store wrote in it
-    private enum Synchronization {
-        INACTIVE, NO_SESSION, SESSION_BOUND, SESSION_BOUND_WRITTEN_IN
+    private void requireDecisionReadPreference() {
+        ReadPreference preference = (ReadPreference) templateField("readPreference");
+        if (preference != null && !ReadPreference.primary().equals(preference)) {
+            throw new IllegalStateException("A DCB read needs primary read preference. Remove the conflicting read preference from the MongoDB template.");
+        }
     }
 
-    // A session still bound after a write held it, since a transaction of the store's own unbinds its session when it ends.
-    // The record runs after completion, error and cancellation alike, in the subscriber's context.
-    private <T> Mono<T> recordingAWriteInABoundSession(Mono<T> write) {
-        return Mono.usingWhen(Mono.just(write), Function.identity(),
-                __ -> recordBoundSession(),
-                (__, error) -> recordBoundSession(),
-                __ -> recordBoundSession());
+    private @Nullable Object templateField(String field) {
+        try {
+            Field setting = ReactiveMongoTemplate.class.getDeclaredField(field);
+            setting.setAccessible(true);
+            return setting.get(mongoTemplate);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("The event store cannot verify the settings of the MongoDB template.", e);
+        }
     }
 
-    private Mono<Void> recordBoundSession() {
-        return TransactionSynchronizationManager.forCurrentTransaction()
-                .mapNotNull(synchronization -> synchronization.getResource(mongoTemplate.getMongoDatabaseFactory()))
-                .doOnNext(BOUND_SESSIONS_WRITTEN_IN::add)
-                .onErrorResume(NoTransactionException.class, e -> Mono.empty())
-                .then();
+    private void requireVerifiableBinding() {
+        try {
+            if (templateField("sessionSynchronization") == NEVER
+                    || mongoTemplate.getMongoDatabaseFactory().getClass().getMethod("withSession", ClientSession.class)
+                            .getDeclaringClass() != SimpleReactiveMongoDatabaseFactory.class) {
+                throw new IllegalStateException("The event store cannot verify that the MongoDB template uses the Spring transaction's session.");
+            }
+            for (Class<?> type = mongoTemplate.getClass(); type != ReactiveMongoTemplate.class; type = type.getSuperclass()) {
+                for (var method : type.getDeclaredMethods()) {
+                    if (method.getName().equals("prepareCollection") || method.getName().equals("doGetDatabase")
+                            || method.getName().equals("withSession")) {
+                        throw new IllegalStateException("The event store cannot verify a Spring transaction's session on a MongoDB template that overrides " + method.getName() + ".");
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("The event store cannot verify that the MongoDB template uses the Spring transaction's session.", e);
+        }
     }
 
-    private Mono<DcbEventStream> readMarkerVersionsWith(ReactiveMongoOperations template, DcbCriteria criteria, DcbReadOptions options) {
+    // Markers, the counter and the events run in order on one session. Only a caller's own writes can be above
+    // the snapshot's counter. An explicit upper bound still applies to those writes.
+    private Mono<DcbEventStream> readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Mono<DcbConsistencyToken> consistencyToken,
+            Mono<Long> currentPosition, ReactiveMongoOperations template, Function<Query, Query> readQueryOptions, boolean inCallerTransaction) {
+        return consistencyToken.zipWhen(token -> currentPosition).flatMap(tokenAndHead -> {
+            DcbConsistencyToken token = tokenAndHead.getT1();
+            long highWatermark = tokenAndHead.getT2();
+            long readUpTo = inCallerTransaction ? Long.MAX_VALUE : highWatermark;
+            long upperBound = Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
+            Query mongoQuery = toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound);
+            boolean backward = options.direction() == DcbReadOptions.Direction.BACKWARD;
+            mongoQuery.with(Sort.by(backward ? Sort.Direction.DESC : Sort.Direction.ASC, OccurrentCloudEventExtension.POSITION));
+            mongoQuery.skip(options.skip());
+            options.limit().ifPresent(mongoQuery::limit);
+            return template.find(readQueryOptions.apply(mongoQuery), Document.class, eventStoreCollectionName)
+                    .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document))
+                    .collectList()
+                    .map(events -> {
+                        if (backward) {
+                            Collections.reverse(events);
+                        }
+                        return new DcbEventStream(events, highWatermark, token);
+                    });
+        });
+    }
+
+    private Mono<DcbEventStream> readMarkerVersionsWith(ReactiveMongoOperations template, DcbCriteria criteria, DcbReadOptions options, boolean inCallerTransaction) {
         Set<String> markerKeys = DcbMarkerModel.queryMarkerKeys(criteria);
         Optional<DcbMarkerVersions> afterVersions = options.afterVersions();
         return template.find(markersQuery(markerKeys), Document.class, dcbCheckpointCollectionName).collectList()
@@ -524,7 +549,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                             .map(counter -> ((Number) counter.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
                             .defaultIfEmpty(0L)
                             .flatMap(highWatermark -> {
-                                long upperBound = Math.min(highWatermark, options.upToPosition().orElse(highWatermark));
+                                long readUpTo = inCallerTransaction ? Long.MAX_VALUE : highWatermark;
+                                long upperBound = Math.min(readUpTo, options.upToPosition().orElse(readUpTo));
                                 Query mongoQuery = afterVersions
                                         .map(saved -> toDcbMongoQuery(criteria, 0, upperBound, item -> afterVersionsCriteria(item, markers, saved)))
                                         .orElseGet(() -> toDcbMongoQuery(criteria, options.afterPosition().orElse(0), upperBound));
@@ -533,7 +559,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                 mongoQuery.skip(options.skip());
                                 options.limit().ifPresent(mongoQuery::limit);
                                 Optional<DcbMarkerVersions> markerVersions = DcbMarkerVersionsSupport.mayReportVersions(options) ? DcbMarkerVersionsSupport.versionsOf(criteria, markerKeys, observed) : Optional.empty();
-                                return template.find(queryOptions.apply(mongoQuery), Document.class, eventStoreCollectionName)
+                                return template.find(decisionQuery(mongoQuery), Document.class, eventStoreCollectionName)
                                         .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document))
                                         .collectList()
                                         .map(list -> {
@@ -544,79 +570,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                         });
                             });
                 });
-    }
-
-    private Mono<DcbEventStream> markerVersionsReadFailed(DcbCriteria criteria, DcbReadOptions options, String phase, Throwable cause) {
-        if (markerVersionsReadFailures.recordAndCheckFirst(phase, cause)) {
-            LOGGER.warn(MarkerVersionsReadFailures.message(phase, cause, options.afterVersions().isPresent()), cause);
-        } else if (LOGGER.isDebugEnabled()) {
-            LOGGER.debug(MarkerVersionsReadFailures.message(phase, cause, options.afterVersions().isPresent()), cause);
-        }
-        return markerVersionsUnavailable(criteria, options, "The event store could not take a consistent snapshot to compare the saved marker versions against (" + phase + " failed)", cause);
-    }
-
-    private Mono<DcbEventStream> markerVersionsUnavailable(DcbCriteria criteria, DcbReadOptions options, String reason, @Nullable Throwable cause) {
-        Optional<DcbMarkerVersions> afterVersions = options.afterVersions();
-        return afterVersions.isPresent()
-                ? Mono.error(new DcbSnapshotInvalidException(criteria, afterVersions.get(), reason, cause))
-                : readWithoutMarkerVersionsBindingNothingUnlessConfirming(criteria, options);
-    }
-
-    // In a scope of the caller's with no transaction and no session bound, a read through the template would bind a session
-    // transaction that an append in the scope then joins without the store's retry. Only a read that confirms its append
-    // before saving asks for that.
-    private Mono<DcbEventStream> readWithoutMarkerVersionsBindingNothingUnlessConfirming(DcbCriteria criteria, DcbReadOptions options) {
-        if (options.confirmsAppendBeforeSaving()) {
-            return readWithoutMarkerVersions(criteria, options);
-        }
-        return callerTransactionActive().zipWith(synchronization()).flatMap(state -> !state.getT1() && state.getT2() == Synchronization.NO_SESSION
-                ? readWithoutMarkerVersionsOnSessionOfItsOwn(criteria, options, Synchronization.NO_SESSION)
-                : readWithoutMarkerVersions(criteria, options));
-    }
-
-    // Called with synchronization INACTIVE or NO_SESSION
-    private Mono<DcbEventStream> readWithoutMarkerVersionsOnSessionOfItsOwn(DcbCriteria criteria, DcbReadOptions options, Synchronization synchronization) {
-        // Causally consistent so the events read waits on a commit still prepared on their shard that the markers read already shows
-        return Mono.usingWhen(mongoTemplate.getMongoDatabaseFactory().getSession(ClientSessionOptions.builder().causallyConsistent(true).build()),
-                clientSession -> Mono.defer(() -> {
-                    ReactiveMongoOperations template = mongoTemplate.withSession(clientSession);
-                    if (template instanceof ReactiveMongoTemplate sessionTemplate) {
-                        // Under ALWAYS an active synchronization would bind another session to the read
-                        sessionTemplate.setSessionSynchronization(NEVER);
-                        if (synchronization == Synchronization.INACTIVE) {
-                            // withSession doesn't copy the read preference set on the template, and with synchronization inactive asking the template for it binds no session
-                            return mongoTemplate.execute(eventStoreCollectionName, collection -> Mono.just(collection.getReadPreference())).single().flatMap(readPreference -> {
-                                sessionTemplate.setReadPreference(readPreference);
-                                return readWithoutMarkerVersionsInSession(criteria, options, sessionTemplate);
-                            });
-                        }
-                    } else if (synchronization != Synchronization.INACTIVE) {
-                        // NEVER can't be set on what a subclass's withSession returned, and without it the active synchronization would bind another session
-                        return Mono.error(new IllegalStateException("Cannot read in a session of the event store's own, because the session-bound template is a " + template.getClass().getName() + " and not a ReactiveMongoTemplate, so it can't be kept out of the session the active transaction synchronization binds."));
-                    }
-                    return readWithoutMarkerVersionsInSession(criteria, options, template);
-                }),
-                clientSession -> Mono.fromRunnable(clientSession::close),
-                (clientSession, error) -> Mono.fromRunnable(clientSession::close),
-                clientSession -> Mono.fromRunnable(clientSession::close));
-    }
-
-    // Nothing binds another session to a template passed here, so every read runs in the causally consistent session it's bound to
-    private Mono<DcbEventStream> readWithoutMarkerVersionsInSession(DcbCriteria criteria, DcbReadOptions options, ReactiveMongoOperations template) {
-        Mono<Long> position = template.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
-                .map(document -> ((Number) document.get(DcbMarkerModel.COUNTER_POSITION)).longValue())
-                .defaultIfEmpty(0L);
-        return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), position, template, queryOptions);
-    }
-
-    // Carries the phase a read with marker versions failed in to the fallback, and never leaves this class
-    private static final class MarkerVersionsReadFailure extends RuntimeException {
-        private final String phase;
-
-        private MarkerVersionsReadFailure(String phase, Throwable cause) {
-            super(phase, cause, false, false);
-            this.phase = phase;
-        }
     }
 
     @Override
@@ -732,33 +685,62 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // The same stripe for every event and every attempt of this append, since the append id is created once
             int stripe = DcbMarkerModel.stripeOf(appendId, spreadTypeMarkerWrites);
 
-            return reservePositions(eventCount).flatMap(firstPosition -> {
-                long lastPosition = firstPosition + eventCount - 1;
-                Mono<DcbAppendResult> append = currentStreamVersion(streamId).flatMap(currentStreamVersion -> {
-                            final Mono<Map<String, Document>> conditionAndMarkers;
-                            if (condition != null) {
-                                conditionAndMarkers = enforceAppendCondition(condition, eventsToAppend, lastPosition, stripe);
-                            } else {
-                                // An unconditional append still increments its events' markers, so a concurrent conditional append whose
-                                // criteria match one of these events, other than DcbCriteria.all() (ADR 0030), shares a marker with it,
-                                // serializes against it, and its check observes it. Without this, nothing forces a write-write conflict
-                                // and a concurrent conditional append's snapshot could miss this append (write skew). See ADR 0021.
-                                conditionAndMarkers = incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(eventsToAppend, stripe), lastPosition);
-                            }
-                            return conditionAndMarkers.flatMap(markers -> {
-                                List<Document> documents = convertDcbCloudEventsToDocuments(streamId, eventsToAppend, currentStreamVersion, firstPosition, appendId);
-                                DcbMarkerVersionsDocuments.stampMarkerVersions(documents, eventsToAppend, markers, stripe);
-                                Optional<DcbMarkerVersions> markerVersions = resumeFromMarkerVersions ? DcbMarkerVersionsDocuments.appendedVersions(condition, markers) : Optional.empty();
-                                return insertAllDcb(streamId, currentStreamVersion, documents).thenReturn(new DcbAppendResult(firstPosition, lastPosition, eventCount, Optional.of(appendId), markerVersions));
-                            });
-                        });
-                Mono<DcbAppendResult> transaction = transactionalOperator.transactional(append);
-                // The driver does not auto-retry a transient transaction conflict reactively, so retry it here, plus a
-                // DuplicateKeyException from two transactions first-creating the same conflict marker at once. A
-                // DcbAppendConditionNotFulfilledException and a DuplicateCloudEventException are deliberately not retried.
-                return recordingAWriteInABoundSession(Mono.defer(() -> retryOnlyWhenThisStoreOwnsTheTransaction(transaction, transientConflictRetryWithDeadline())));
+            return requireAppendAdmission(condition).then(Mono.defer(() -> {
+                if (condition != null && condition.consistencyToken().filter(DcbTokenProvenance::isTransactionBound).isPresent()) {
+                    // The configured operator may suspend the reader's transaction. Resolve its actual transaction
+                    // before reservation. The reservation still runs outside MongoDB's transaction.
+                    return transactionalOperator.transactional(verifyAppendTransaction(condition)
+                            .then(Mono.defer(() -> reservePositions(eventCount)))
+                            .flatMap(first -> verifyAppendTransaction(condition)
+                                    .then(appendInTransaction(eventsToAppend, condition, streamId, first, appendId, stripe))));
+                }
+
+                return reservePositions(eventCount).flatMap(first -> {
+                    Mono<DcbAppendResult> append = appendInTransaction(eventsToAppend, condition, streamId, first, appendId, stripe);
+                    Mono<DcbAppendResult> transaction = transactionalOperator.transactional(append);
+                    // The driver does not auto-retry a transient transaction conflict reactively.
+                    return retryOnlyWhenThisStoreOwnsTheTransaction(transaction, transientConflictRetryWithDeadline());
+                });
+            }));
+        });
+    }
+
+    private Mono<DcbAppendResult> appendInTransaction(List<CloudEvent> events, @Nullable DcbAppendCondition condition,
+            String streamId, long firstPosition, AppendId appendId, int stripe) {
+        long lastPosition = firstPosition + events.size() - 1;
+        return currentStreamVersion(streamId).flatMap(currentStreamVersion -> {
+            Mono<Map<String, Document>> conditionAndMarkers = condition == null
+                    ? incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(events, stripe), lastPosition)
+                    : enforceAppendCondition(condition, events, lastPosition, stripe);
+            return conditionAndMarkers.flatMap(markers -> {
+                List<Document> documents = convertDcbCloudEventsToDocuments(streamId, events, currentStreamVersion, firstPosition, appendId);
+                DcbMarkerVersionsDocuments.stampMarkerVersions(documents, events, markers, stripe);
+                Optional<DcbMarkerVersions> markerVersions = resumeFromMarkerVersions ? DcbMarkerVersionsDocuments.appendedVersions(condition, markers) : Optional.empty();
+                return insertAllDcb(streamId, currentStreamVersion, documents)
+                        .thenReturn(new DcbAppendResult(firstPosition, lastPosition, events.size(), Optional.of(appendId), markerVersions));
             });
         });
+    }
+
+    private Mono<Void> requireAppendAdmission(@Nullable DcbAppendCondition condition) {
+        return TransactionSynchronizationManager.forCurrentTransaction().flatMap(manager -> {
+                    if (manager.isSynchronizationActive() && !manager.isActualTransactionActive()) {
+                        return Mono.error(new IllegalStateException("A direct DCB append requires a MongoDB transaction when Spring transaction synchronization is active. Run it outside that scope or open a MongoDB transaction for the event store."));
+                    }
+                    return Mono.empty();
+                })
+                .onErrorResume(NoTransactionException.class, e -> Mono.empty())
+                .then(verifyAppendTransaction(condition));
+    }
+
+    private Mono<Void> verifyAppendTransaction(@Nullable DcbAppendCondition condition) {
+        Optional<DcbConsistencyToken> token = condition == null ? Optional.empty() : condition.consistencyToken();
+        return callerSession().doOnNext(session -> {
+            if (session.isPresent()) {
+                requireVerifiableBinding();
+            }
+            token.ifPresent(value -> DcbTokenProvenance.requireUsable(value, session.map(DcbTokenProvenance.Generation::of).orElse(null)));
+        }).then();
     }
 
     // Through a mongos the append's transaction reads each shard from when it first touched it, so it can miss an event
@@ -818,7 +800,10 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         Query matchingEvent = new Query(new Criteria().orOperator(query.items().stream()
                                 .map(item -> new Criteria().andOperator(toCriteria(item.item()), markerVersionsCriteria(DcbMarkerVersionsDocuments.selections(item, markers))))
                                 .toList()));
-                        yield scope == Scope.SNAPSHOT_THROUGH_MONGOS ? conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent) : mongoTemplate.exists(matchingEvent, eventStoreCollectionName);
+                        if (scope != Scope.SNAPSHOT_THROUGH_MONGOS || DcbTokenProvenance.isTransactionBound(expectedToken.get())) {
+                            yield mongoTemplate.exists(matchingEvent, eventStoreCollectionName);
+                        }
+                        yield conflictsInASnapshotOfItsOwn(condition.criteria(), current, matchingEvent);
                     }
                 };
             });
@@ -948,16 +933,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private Mono<Long> readUpTo(Mono<Long> highWatermark, ReactiveMongoOperations template) {
         return highWatermark.zipWith(readsUnbounded(template), (head, unbounded) -> unbounded ? Long.MAX_VALUE : head);
-    }
-
-    // Any transaction in the subscriber context, whichever database factory it was opened on, like the blocking store's
-    // TransactionSynchronizationManager.isActualTransactionActive(). ReactiveMongoDatabaseUtils.isTransactionActive looks
-    // only on this template's factory, so it misses a transaction opened on another until a write through this template
-    // joins it.
-    private static Mono<Boolean> callerTransactionActive() {
-        return TransactionSynchronizationManager.forCurrentTransaction()
-                .map(TransactionSynchronizationManager::isActualTransactionActive)
-                .onErrorResume(NoTransactionException.class, e -> Mono.just(false));
     }
 
     /**
@@ -1172,7 +1147,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             requireNonNull(criteria, "Criteria cannot be null");
             return Mono.defer(() -> {
                 org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope.requirePositionRange(options);
-                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority);
+                return readWithoutMarkerVersions(criteria, options, consistencyToken(criteria, template), currentPosition(), template, this::majority, false)
+                        .map(DcbTokenProvenance::replayOnly);
             });
         }
 
@@ -1569,7 +1545,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(streamId, "Stream id cannot be null");
 
-        return recordingAWriteInABoundSession(mongoTemplate.remove(streamIdEqualTo(streamId), eventStoreCollectionName).then());
+        return mongoTemplate.remove(streamIdEqualTo(streamId), eventStoreCollectionName).then();
     }
 
     @Override
@@ -1580,7 +1556,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         requireNonNull(cloudEventId, "Cloud event id cannot be null");
         requireNonNull(cloudEventSource, "Cloud event source cannot be null");
 
-        return recordingAWriteInABoundSession(mongoTemplate.remove(Query.query(where("id").is(cloudEventId).and("source").is(cloudEventSource)), eventStoreCollectionName).then());
+        return mongoTemplate.remove(Query.query(where("id").is(cloudEventId).and("source").is(cloudEventSource)), eventStoreCollectionName).then();
     }
 
     @Override
@@ -1590,7 +1566,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
         requireNonNull(filter, "Filter cannot be null");
         final Query query = FilterConverter.convertFilterToQuery(timeRepresentation, filter);
-        return recordingAWriteInABoundSession(mongoTemplate.remove(query, eventStoreCollectionName).then());
+        return mongoTemplate.remove(query, eventStoreCollectionName).then();
     }
 
     @Override
@@ -1628,7 +1604,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                     });
         };
 
-        return recordingAWriteInABoundSession(transactionalOperator.transactional(logic.apply(updateFunction)));
+        return transactionalOperator.transactional(logic.apply(updateFunction));
     }
 
     @Override

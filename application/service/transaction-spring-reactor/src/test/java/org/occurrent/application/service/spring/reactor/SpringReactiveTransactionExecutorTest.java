@@ -30,6 +30,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionExecution;
+import org.springframework.transaction.TransactionExecutionListener;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.reactive.AbstractReactiveTransactionManager;
 import org.springframework.transaction.reactive.GenericReactiveTransaction;
@@ -43,6 +45,7 @@ import reactor.util.retry.Retry;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -490,6 +493,30 @@ class SpringReactiveTransactionExecutorTest {
         assertThat(attempts).hasValue(1);
     }
 
+    @Test
+    void a_transient_after_commit_listener_error_does_not_repeat_a_commit_in_the_callers_supports_scope() {
+        StubReactiveTransactionManager transactionManager = new StubReactiveTransactionManager();
+        SpringReactiveTransactionExecutor executor = new SpringReactiveTransactionExecutor(transactionManager);
+        AtomicInteger attempts = new AtomicInteger();
+        TransientDataAccessResourceException listenerError = new TransientDataAccessResourceException("afterCommit failed");
+        transactionManager.setTransactionExecutionListeners(List.of(new TransactionExecutionListener() {
+            @Override
+            public void afterCommit(TransactionExecution transaction, Throwable commitFailure) {
+                if (transactionManager.commits.get() == 1) {
+                    throw listenerError;
+                }
+            }
+        }));
+
+        Mono<Integer> result = supports(transactionManager).transactional(executor.inTransaction(() -> Mono.fromCallable(attempts::incrementAndGet)));
+
+        StepVerifier.create(result)
+                .expectErrorSatisfies(error -> assertThat(error).isSameAs(listenerError))
+                .verify(Duration.ofSeconds(5));
+        assertThat(attempts).hasValue(1);
+        assertThat(transactionManager.commits).hasValue(1);
+    }
+
     private static TransactionalOperator supports(StubReactiveTransactionManager transactionManager) {
         DefaultTransactionDefinition definition = new DefaultTransactionDefinition();
         definition.setPropagationBehavior(TransactionDefinition.PROPAGATION_SUPPORTS);
@@ -553,6 +580,7 @@ class SpringReactiveTransactionExecutorTest {
     // The commit fails with each exception it was given, one per commit, and then succeeds.
     private static final class StubReactiveTransactionManager extends AbstractReactiveTransactionManager {
 
+        private final AtomicInteger commits = new AtomicInteger();
         private final Deque<TransactionSystemException> commitFailures = new ArrayDeque<>();
 
         StubReactiveTransactionManager(TransactionSystemException... commitFailures) {
@@ -560,7 +588,7 @@ class SpringReactiveTransactionExecutorTest {
         }
 
         void failNextCommits(TransactionSystemException... commitFailures) {
-            this.commitFailures.addAll(java.util.List.of(commitFailures));
+            this.commitFailures.addAll(List.of(commitFailures));
         }
 
         @Override
@@ -577,7 +605,11 @@ class SpringReactiveTransactionExecutorTest {
         protected Mono<Void> doCommit(TransactionSynchronizationManager synchronizationManager, GenericReactiveTransaction status) {
             return Mono.defer(() -> {
                 TransactionSystemException failure = commitFailures.poll();
-                return failure == null ? Mono.empty() : Mono.error(failure);
+                if (failure != null) {
+                    return Mono.error(failure);
+                }
+                commits.incrementAndGet();
+                return Mono.empty();
             });
         }
 

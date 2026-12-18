@@ -46,6 +46,7 @@ import org.occurrent.eventstore.api.dcb.DcbConsistencyToken.MarkerObservation;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.DcbEventStream;
 import org.occurrent.eventstore.api.dcb.internal.DcbMarkerVersionsSupport;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbTokenProvenance;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster;
 import org.occurrent.testsupport.mongodb.TwoShardMongoCluster.Hold;
@@ -205,7 +206,7 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
     }
 
     @Test
-    void refuses_an_append_with_a_token_whose_marker_on_the_events_shard_was_read_before_a_matching_event_the_read_returned() throws Exception {
+    void uses_one_snapshot_for_markers_on_different_shards_and_the_matching_events() throws Exception {
         CompletableFuture<?> matching = null;
         DcbEventStream read;
         try {
@@ -219,38 +220,45 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
                 } catch (TimeoutException blockedOnTheHeldCommit) {
                     // Released below
                 }
-                assertThat(reading).as("The read waits for the held commit of the matching event on the events shard").isNotDone();
                 hold.close();
                 read = reading.get(10, TimeUnit.SECONDS);
             }
         } finally {
-            // The hold is released by now, so the append still in flight finishes
             if (matching != null) {
                 matching.get(30, TimeUnit.SECONDS);
             }
         }
-        assertThat(read.events()).as("The read returns the matching event").extracting(CloudEvent::getId).containsExactly("matching");
-        assertThat(read.consistencyToken().markers().get(COURSE_C1_KEY).version()).as("The token holds the marker of tag course:c1 the matching event created").isEqualTo(1);
-        assertThat(read.consistencyToken().markers().get(STUDENT_S1_KEY).version()).as("The token holds the marker of tag student:s1 from before the matching event").isZero();
 
-        Throwable thrown = catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)), failIfEventsMatch(read.consistencyToken())).block());
-
-        assertThat(thrown)
-                .as("The marker of tag student:s1 in the token moved, and the store asks the events above it, where the matching event is")
-                .isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
-        assertThat(read(ENROLLMENTS_OF_S1_IN_C1).events()).extracting(CloudEvent::getId).containsExactly("matching");
+        long courseVersion = read.consistencyToken().markers().get(COURSE_C1_KEY).version();
+        long studentVersion = read.consistencyToken().markers().get(STUDENT_S1_KEY).version();
+        assertThat(studentVersion).isEqualTo(courseVersion);
+        if (courseVersion == 0) {
+            assertThat(read.events()).isEmpty();
+            assertThat(catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1, STUDENT_S1)),
+                    failIfEventsMatch(read.consistencyToken())).block())).isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        } else {
+            assertThat(courseVersion).isEqualTo(1);
+            assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("matching");
+        }
     }
 
     @Test
-    void returns_a_matching_event_whose_commit_was_in_flight_on_the_events_shard_when_the_read_began() throws Exception {
+    void returns_the_matching_event_whenever_the_snapshot_sees_its_marker() throws Exception {
         DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(eventStore);
 
-        assertThat(read.events()).as("The read returns the matching event once its commit on the events shard is visible").extracting(CloudEvent::getId).containsExactly("matching");
-        assertThat(read.consistencyToken().markers().get(COURSE_C1_KEY).version()).as("The marker of tag course:c1 in the token is at the version the matching event created").isEqualTo(1);
+        long version = read.consistencyToken().markers().get(COURSE_C1_KEY).version();
+        if (version == 0) {
+            assertThat(read.events()).isEmpty();
+            assertThat(catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1)),
+                    failIfEventsMatch(read.consistencyToken())).block())).isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        } else {
+            assertThat(version).isEqualTo(1);
+            assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("matching");
+        }
     }
 
     @Test
-    void returns_a_matching_event_whose_commit_was_in_flight_on_the_events_shard_when_the_read_began_through_a_template_whose_session_bound_template_is_not_a_reactive_mongo_template() throws Exception {
+    void refuses_a_decision_read_when_the_template_overrides_session_binding() {
         ReactiveMongoTemplate hidingItsSessionTemplate = new ReactiveMongoTemplate(databaseFactory) {
             @Override
             public ReactiveMongoOperations withSession(ClientSession session) {
@@ -266,13 +274,12 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
         };
         ReactorMongoEventStore store = new ReactorMongoEventStore(hidingItsSessionTemplate, configuration().transactionConfig(transactionManager).build());
 
-        DcbEventStream read = readMatchingEventWhoseCommitIsHeldOnTheEventsShard(store);
-
-        assertThat(read.events()).as("The read returns the matching event, so it ran in the causally consistent session the store opened and not through the template").extracting(CloudEvent::getId).containsExactly("matching");
+        assertThat(catchThrowable(() -> store.read(ENROLLMENTS_IN_C1).block()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("withSession");
     }
 
     @Test
-    void returns_a_whole_store_read_event_whose_commit_was_in_flight_on_the_events_shard_when_the_read_began() throws Exception {
+    void returns_the_appended_event_whenever_the_snapshot_sees_the_whole_store_marker() throws Exception {
         DcbConsistencyToken emptyStoreToken = read(DcbCriteria.all()).consistencyToken();
         CompletableFuture<?> matching = null;
         DcbEventStream read;
@@ -287,7 +294,6 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
                 } catch (TimeoutException blockedOnTheHeldCommit) {
                     // Released below
                 }
-                assertThat(reading).as("The read waits for the held commit of the matching event on the events shard").isNotDone();
                 hold.close();
                 read = reading.get(10, TimeUnit.SECONDS);
             }
@@ -297,8 +303,15 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
                 matching.get(30, TimeUnit.SECONDS);
             }
         }
-        assertThat(read.events()).as("The read returns the event of the whole-store lock append once its commit on the events shard is visible").extracting(CloudEvent::getId).containsExactly("matching");
-        assertThat(read.consistencyToken().markers().get(DcbMarkerVersionsSupport.MATCH_ALL_MARKER_KEY).version()).as("The match-all marker in the token is at the version the whole-store lock append created").isEqualTo(1);
+        long version = read.consistencyToken().markers().get(DcbMarkerVersionsSupport.MATCH_ALL_MARKER_KEY).version();
+        if (version == 0) {
+            assertThat(read.events()).isEmpty();
+            assertThat(catchThrowable(() -> eventStore.append(List.of(taggedEventWithId("second", ENROLLED, COURSE_C1)),
+                    failIfEventsMatch(read.consistencyToken())).block())).isExactlyInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        } else {
+            assertThat(version).isEqualTo(1);
+            assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("matching");
+        }
     }
 
     @Test
@@ -482,7 +495,8 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
 
     @Test
     void returns_its_own_uncommitted_event_to_a_plain_read_in_a_callers_transaction() {
-        List<String> readInTheTransaction = TransactionalOperator.create(transactionManager).execute(status -> {
+        ReactiveMongoTransactionManager snapshotManager = new ReactiveMongoTransactionManager(databaseFactory, DcbTokenProvenance.snapshotReadOptions());
+        List<String> readInTheTransaction = TransactionalOperator.create(snapshotManager).execute(status -> {
             status.setRollbackOnly();
             return eventStore.append(List.of(taggedEventWithId("uncommitted", TICKET_SOLD, CONCERT_K1)))
                     .then(Mono.defer(() -> eventStore.read(TICKETS_OF_K1)))
@@ -494,20 +508,26 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
     }
 
     @Test
-    void sends_the_read_preference_of_the_template_with_a_plain_read_through_a_mongos() {
+    void refuses_a_decision_read_with_secondary_preferred_on_the_template() {
         ReactiveMongoTemplate secondaryPreferred = new ReactiveMongoTemplate(databaseFactory);
         secondaryPreferred.setReadPreference(ReadPreference.secondaryPreferred());
         ReactorMongoEventStore store = new ReactorMongoEventStore(secondaryPreferred, configuration().transactionConfig(transactionManager).build());
-        store.append(List.of(taggedEventWithId("matching", TICKET_SOLD, CONCERT_K1))).block();
-        COMMANDS.clear();
 
-        List<String> ids = store.read(TICKETS_OF_K1).block().events().stream().map(CloudEvent::getId).toList();
+        assertThat(catchThrowable(() -> store.read(TICKETS_OF_K1).block()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("primary read preference");
+    }
 
-        List<BsonDocument> findsOfTheEvents = COMMANDS.stream().filter(command -> "find".equals(command.getFirstKey()) && "events".equals(command.getString("find").getValue())).toList();
-        assertThat(ids).containsExactly("matching");
-        assertThat(findsOfTheEvents).as("The find on the events collection the read sent").isNotEmpty();
-        assertThat(findsOfTheEvents).extracting(command -> command.getDocument("$readPreference", new BsonDocument()).getString("mode", new BsonString("absent")).getValue())
-                .as("The read preference the find sends to the mongos").containsOnly("secondaryPreferred");
+    @Test
+    void accepts_an_append_with_a_token_from_the_current_snapshot_after_its_own_nonmatching_append() {
+        ReactiveMongoTransactionManager snapshotManager = new ReactiveMongoTransactionManager(databaseFactory, DcbTokenProvenance.snapshotReadOptions());
+        TransactionalOperator caller = TransactionalOperator.create(snapshotManager);
+
+        caller.transactional(eventStore.read(TICKETS_OF_K1).flatMap(read ->
+                        eventStore.append(List.of(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1)))
+                                .then(eventStore.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(read.consistencyToken())))))
+                .block();
+
+        assertThat(read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
     }
 
     @Test
@@ -685,7 +705,6 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
                 } catch (TimeoutException blockedOnTheHeldCommit) {
                     // Released below
                 }
-                assertThat(reading).as("The read waits for the held commit of the matching event on the events shard").isNotDone();
                 hold.close();
                 read = reading.get(10, TimeUnit.SECONDS);
             }

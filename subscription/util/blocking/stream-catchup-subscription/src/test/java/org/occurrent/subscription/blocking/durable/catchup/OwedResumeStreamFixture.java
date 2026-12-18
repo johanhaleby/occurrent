@@ -61,6 +61,7 @@ final class OwedResumeStreamFixture {
     private static final Checkpoint STORED = new StringBasedCheckpoint(CatchupCheckpoints.format(1, 1, 3, LIVE_START));
 
     final AtomicBoolean xResumesFromTheBeginning = new AtomicBoolean();
+    final List<String> idsWritten = new CopyOnWriteArrayList<>();
     final CopyOnWriteArrayList<String> idsDeliveredToX = new CopyOnWriteArrayList<>();
     final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
     final RepositionableHookedModel wrapped = new RepositionableHookedModel(inMemory);
@@ -83,6 +84,7 @@ final class OwedResumeStreamFixture {
     String write() {
         CloudEvent event = cloudEvent();
         eventStore.write(UUID.randomUUID().toString(), List.of(event));
+        idsWritten.add(event.getId());
         return event.getId();
     }
 

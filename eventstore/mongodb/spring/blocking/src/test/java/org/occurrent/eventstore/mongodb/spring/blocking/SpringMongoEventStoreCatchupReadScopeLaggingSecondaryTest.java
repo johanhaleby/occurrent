@@ -17,6 +17,7 @@
 
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
+import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
@@ -28,20 +29,27 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
+import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.LaggingSecondaryReplicaSet;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.query.Query;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.tck.ConformanceEvents.event;
 import static org.occurrent.tck.ConformanceEvents.idsOf;
 
@@ -87,6 +95,46 @@ class SpringMongoEventStoreCatchupReadScopeLaggingSecondaryTest {
                 assertThat(idsOf(events)).containsExactly("first", "second", "third");
             }
         }
+    }
+
+    @Test
+    @Timeout(120)
+    void a_decision_read_cannot_use_an_events_secondary_held_behind_the_marker_read() {
+        SpringMongoEventStore dcbWriter = dcbStore(Function.identity());
+        SpringMongoEventStore reader = dcbStore(query -> query.withReadPreference(ReadPreference.secondary(LaggingSecondaryReplicaSet.LAGGING_MEMBER)));
+        Tag boundary = Tag.parse("account:a1");
+        DcbCriteria criteria = DcbCriteria.tags(boundary);
+        replicaSet.stopApplyingWrites();
+        try {
+            dcbWriter.append(List.of(DcbCloudEvents.withTags(event("matching", "Deposited"), List.of(boundary))));
+
+            assertThat(laggingClient.getDatabase(DATABASE).getCollection("dcb_events").find().first()).isNull();
+            var committed = dcbWriter.read(criteria);
+            assertThat(committed.events()).extracting(CloudEvent::getId).containsExactly("matching");
+            assertThat(committed.consistencyToken().markers().values()).anyMatch(marker -> marker.version() == 1);
+
+            Throwable failure = catchThrowable(() -> {
+                var read = reader.read(criteria);
+                assertThat(read.events()).extracting(CloudEvent::getId).containsExactly("matching");
+            });
+            if (failure != null) {
+                assertThat(failure).isInstanceOf(IllegalStateException.class).hasMessageContaining("primary read preference");
+            }
+        } finally {
+            replicaSet.resumeApplyingWrites();
+        }
+    }
+
+    private static SpringMongoEventStore dcbStore(Function<Query, Query> queryOptions) {
+        SimpleMongoClientDatabaseFactory factory = new SimpleMongoClientDatabaseFactory(writerClient, DATABASE);
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .eventStoreCollectionName("dcb_events")
+                .transactionConfig(new MongoTransactionManager(factory))
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(DCB)
+                .queryOptions(queryOptions)
+                .build();
+        return new SpringMongoEventStore(new MongoTemplate(factory), config);
     }
 
     private static SpringMongoEventStore storeOver(MongoClient client) {

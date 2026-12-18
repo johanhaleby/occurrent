@@ -1,9 +1,10 @@
 name: Java CI with Maven
 
 on:
+  # No path filter, because one filter would apply to main too, and a push to main has to run the
+  # full matrix whatever it changed. The plan job below decides which test shards a branch push needs.
+  # The build always runs, so only test shards are ever skipped.
   push:
-    paths-ignore:
-      - '**/*.md'
   # So the image mirror can be refreshed by hand instead of waiting for a push to notice a gap.
   workflow_dispatch:
 
@@ -17,30 +18,75 @@ env:
   # deterministic across jobs (avoids '~' expansion differences in actions/cache and
   # upload/download-artifact). Unquoted expansion is intentional: the value word-splits into
   # separate mvn arguments.
-  MVN: -B -ntp -Dmaven.repo.local=${{ github.workspace }}/.m2repo
-  # Per-shard warning threshold for test time, in seconds. Most shards exceed it today, so a warning
-  # no longer means a shard grew. Exceeding it warns and never fails, because a timing gate that can redden an
-  # unrelated push would just get ignored.
-  SHARD_BUDGET_SECONDS: 240
+  #
+  # The two retryHandler properties make the Maven resolver retry a 429 or 503 from Maven Central with a
+  # growing delay. The delay only applies from Maven Resolver 1.9.16, an older one retries at once and a
+  # property it does not know is ignored. Prefetching the Surefire provider in the build job is what keeps the
+  # shards off Central, so this is only the second line of defence.
+  MVN: -B -ntp -Dmaven.repo.local=${{ github.workspace }}/.m2repo -Daether.transport.http.retryHandler.count=5 -Daether.transport.http.retryHandler.interval=10000
+  # Per-shard warning threshold for test time, in seconds. Runners vary by about 20%, and a job spends
+  # about 40 seconds outside its tests, so a shard at 900 seconds on main can take 20 minutes on a slow
+  # runner. A shard over it needs a path moved or its classes split before it reaches the test job's
+  # timeout. Exceeding it warns and never fails, because a timing gate that can redden an unrelated push
+  # would just get ignored.
+  SHARD_BUDGET_SECONDS: 900
   # Private mirror of the Docker Hub images the tests need, so a Docker Hub outage cannot fail a run.
   # Images keep their Docker Hub repository and tag under this prefix, so mongo:8.0 is mirrored as
   # <prefix>/mongo:8.0.
   IMAGE_MIRROR: ghcr.io/${{ github.repository_owner }}/occurrent-ci
 
 jobs:
+  # Decides which test shards this push needs. A push to main and a manual run take every shard. A push
+  # to any other branch takes the shards that hold a changed module or a module that depends on one,
+  # asked of Maven's own reactor, and every shard when the change touches a pom.xml, anything under
+  # .github/, a file outside a module or a module no shard claims, or when the merge base with
+  # origin/main or the list of changed files cannot be computed. A shard is also taken when a changed
+  # path is listed as one of its inputs in .github/shards.json, for a test that reads another
+  # module's files. Only the files in .github/unread-by-tests.txt are skipped, and a push that
+  # changes only those runs the build and no test shard. The previous tip of the branch is passed in
+  # as well, so a push that reverts part of an earlier one is judged by what it changed too. See
+  # .github/scripts/select-ci-shards.sh.
+  plan:
+    name: select test shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+      has_shards: ${{ steps.select.outputs.has_shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, so the merge base with origin/main exists.
+          fetch-depth: 0
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Select the shards
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+        run: bash .github/scripts/select-ci-shards.sh
+
   # Stage 1: compile and install every module artifact into the local repo, skipping tests.
   # -DskipTests (not -Dmaven.test.skip) still test-compiles, so test-scoped dependencies
   # (Testcontainers, JUnit, Awaitility) are resolved and cached for the test shards. Runs on
-  # both JDKs to preserve the "compiles on 21 and 25" signal. Compilation is a small fraction of
-  # the old ~13 min single-job build (measured: tests dominate), so this stage is cheap.
+  # both JDKs on main and on a manual run, to preserve the "compiles on 21 and 25" signal, and on
+  # Java 25 alone for a push to any other branch. Compilation is a small fraction of the old ~13 min
+  # single-job build (measured: tests dominate), so this stage is cheap.
   build:
     name: build (java-${{ matrix.java }})
+    # No dependency on plan. A branch push always compiles, whatever the plan selects, so only test
+    # shards can be skipped.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        java: [ 21, 25 ]
+        java: ${{ fromJSON(github.event_name == 'push' && github.ref != 'refs/heads/main' && '[25]' || '[21, 25]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK ${{ matrix.java }}
@@ -56,12 +102,19 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-
       - name: Build and install (skip tests)
         run: mvn $MVN -T1C -DskipTests install
+      # `install -DskipTests` never resolves Surefire's JUnit-platform provider, because Surefire fetches it
+      # only when it runs a test. Without this step every test shard downloaded it from Maven Central and
+      # the shards, starting together, got 429 Too Many Requests. Running one cheap unit test through
+      # surefire:test resolves the provider and its dependencies at the version the build uses, with no
+      # second copy of the version to keep in sync, and the cache below then carries them to the shards.
+      - name: Prefetch the Surefire provider
+        run: mvn $MVN -f cloudevents-extension/pom.xml -Dtest=EventMetadataTest -Dsurefire.failIfNoSpecifiedTests=false surefire:test
       # Hand this commit's freshly built SNAPSHOTs to the test shards as an immutable per-run
       # artifact, so fresh jars never linger in the long-lived dependency cache.
       - name: Upload project artifacts
@@ -84,6 +137,9 @@ jobs:
   # tests finding the image locally, which is what they already do after a pre-pull.
   mirror-images:
     name: mirror test images
+    needs: plan
+    # Only the test shards read the mirror, so a push that selects none has nothing to fill it for.
+    if: needs.plan.outputs.has_shards == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -107,7 +163,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java21-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java21-
             ${{ runner.os }}-m2deps-
@@ -139,8 +195,9 @@ jobs:
           done < <(bash .github/scripts/required-test-images.sh .)
 
   # Guard against silent coverage loss: every module that has tests must fall under exactly one
-  # test shard's paths. Parses the shard paths straight out of this file (no separate list to
-  # keep in sync) and fails if any test-bearing module is not covered, e.g. a newly added module.
+  # test shard's paths. Reads the shard paths from .github/shards.json, the one map of modules to
+  # shards that the test matrix and the branch selection read too, and fails if any test-bearing
+  # module is not covered, e.g. a newly added module.
   verify-shard-coverage:
     name: verify shard coverage
     runs-on: ubuntu-latest
@@ -150,8 +207,8 @@ jobs:
       - name: Check every test module is assigned to a shard
         run: |
           prefixes=()
-          while IFS= read -r p; do prefixes+=("$p"); done < <(grep -oE 'paths: "[^"]+"' .github/workflows/maven.yml \
-            | sed -E 's/paths: "//; s/"$//' | tr ' ' '\n' | sort -u)
+          while IFS= read -r p; do prefixes+=("$p"); done < <(jq -r '.[].paths' .github/shards.json \
+            | tr ' ' '\n' | sort -u)
           echo "Shard path prefixes:"; printf '  %s\n' "${prefixes[@]}"
           uncovered=()
           while IFS= read -r d; do
@@ -167,6 +224,10 @@ jobs:
             exit 1
           fi
           echo "All test modules are covered by a shard."
+      # A test that reads another module's files from the checkout depends on it without saying so to
+      # Maven, so the shard map has to list that module as an input of the shard that runs the test.
+      - name: Check every cross-module read in a test is listed as a shard input
+        run: bash .github/scripts/check-shard-inputs.sh
 
   # Stage 2: run each subtree's tests against the pre-built local repo, one shard per runner
   # (isolated Docker daemon). Within a shard, modules stay sequential (no -T). Nothing pins a host
@@ -174,10 +235,15 @@ jobs:
   # container object in one JVM (ADR 97), and two test classes running at once inside a JVM would
   # need a per-class axis on top of that. Do not read this as licence to add -T.
   #
+  # The shards are listed in .github/shards.json, which records the reasoning behind each one, and the
+  # plan job turns them into the matrix. A push to main or a manual run runs all of them on Java 21
+  # and 25. A push to any other branch runs Java 25 only, and only the shards the change can reach
+  # (see the plan job). The full run on main is what catches the rest.
+  #
   # This account's GitHub plan allows 20 concurrent jobs, so 10 shards x 2 JDKs fill one wave. The
-  # matrix has 12, because stream-catchup-subscription's tests alone ran until the timeout cancelled
-  # the job, and each half of it needs a shard of its own (see the matrix below). The 4 jobs past the
-  # first 20 wait for a runner and start as the first jobs finish. Rebalance by moving paths between shards before
+  # list has 13, because stream-catchup-subscription and catchup-subscription each ran until the
+  # timeout cancelled the job, and each half of them needs a shard of its own (see the list).
+  # The 6 jobs past the first 20 wait for a runner and start as the first jobs finish. Rebalance by moving paths between shards before
   # adding one. Shards run roughly slowest first so that if runners are scarce, the cheap shards are
   # the ones that wait.
   #
@@ -190,11 +256,13 @@ jobs:
   #
   #   gh run view <run-id> --log | grep shard-timing
   #
-  # stream-catchup-subscription is the one module split by class, because its tests alone ran until
-  # the timeout cancelled the job. stream-catchup-blocking runs its classes from StreamCatchupA to
-  # StreamCatchupR with -Dtest, and subscription-util-blocking runs the
-  # rest through the excludes file .github/surefire/stream-catchup-a-to-r.txt. The two patterns have to
-  # name the same classes, or a class runs twice or not at all. Before splitting another module, look
+  # stream-catchup-subscription and catchup-subscription are the two modules split by class, because
+  # their tests alone ran until the timeout cancelled the job. stream-catchup-blocking runs the classes
+  # from StreamCatchupA to StreamCatchupR with -Dtest, and subscription-util-blocking runs the rest
+  # through the excludes file .github/surefire/stream-catchup-a-to-r.txt. catchup-lifecycle-blocking
+  # runs the classes in the lifecycle package and the ones named Dcb* with -Dtest, and catchup-blocking
+  # runs the rest through .github/surefire/catchup-lifecycle-and-dcb.txt. In each pair the two patterns
+  # have to name the same classes, or a class runs twice or not at all. Before splitting another module, look
   # for a subtree in a slow shard that could be listed as its own paths instead.
   #
   # Note that moving a subtree between shards can change what it costs: several of these boot a
@@ -204,17 +272,23 @@ jobs:
   # travels with it.
   #
   # Use -f <subtree>/pom.xml, NOT -pl: -pl on an aggregator does not descend into its children and
-  # would run zero tests. We do NOT pass -o: the build job's `install -DskipTests` does not resolve
-  # Surefire's JUnit-platform provider (that happens lazily at test execution), so a fully offline
-  # shard could fail to resolve it on a cold runner. The restored dependency cache + downloaded
-  # project artifacts still supply the bulk; only genuinely missing artifacts fall back to network.
+  # would run zero tests. We do NOT pass -o: a fully offline shard would fail on any artifact the cache
+  # lacks. The build job's `install -DskipTests` does not resolve Surefire's JUnit-platform provider (that
+  # happens lazily at test execution), so the build job's "Prefetch the Surefire provider" step does, and the
+  # `-surefire-provider` suffix on the cache key makes the cache that holds it get saved once. The restored
+  # dependency cache + downloaded project artifacts then supply the provider too, and only genuinely missing
+  # artifacts fall back to network, where the retryHandler properties in MVN retry a 429.
   test:
     name: test (${{ matrix.shard.name }}, java-${{ matrix.java }})
     # mirror-images is continue-on-error, so waiting on it costs nothing when it fails. It only means
     # the mirror has been given its chance to fill before any shard reads from it.
-    needs: [ build, mirror-images ]
+    needs: [ plan, build, mirror-images ]
+    # A matrix with no shard in it is an error, so a push that selects none skips this job instead.
+    if: needs.plan.outputs.has_shards == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Several modules take 840 to 950 seconds of test time on main by themselves, so no move between
+    # shards gets their shard well under 20 minutes on a runner 20% slower than usual.
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: read
@@ -223,69 +297,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [ 21, 25 ]
-        shard:
-          # A shard's name says what dominates it, not everything in it: filling the shards evenly
-          # means some carry a lodger from a subtree that had nowhere cheaper to go. That costs
-          # nothing for triage, because each subtree gets its own ::group:: in the log.
-          #
-          # `application` lodges here: it needs a MongoDB container anyway, so it starts cheaper
-          # next to a subtree that already booted one than it does in a shard of its own.
-          - { name: subscription-mongodb-spring, paths: "subscription/mongodb/spring application" }
-          # Everything that talks to MongoDB through the driver rather than through Spring.
-          - { name: mongodb-native,              paths: "eventstore/mongodb/native subscription/mongodb/native eventstore/api eventstore/mongodb/common eventstore/mongodb/dcb-common subscription/mongodb/common testing/mongodb" }
-          # Listed per module, not as the framework aggregator, because the blocking starter is the
-          # single most expensive module in the build. The rest of the shard is lodgers. They are framework/annotations,
-          # the framework/spring-boot-autoconfigure aggregate (common, blocking, reactor), and the subscription
-          # and eventstore modules that no other shard claims (`subscription/api`, `subscription/core`,
-          # `subscription/inmemory`, the reactor synchronous and push modules, `subscription/redis`,
-          # `eventstore/migration` and `eventstore/inmemory`). The last group lodges here so the reactor
-          # subscription utilities can have a shard of their own below and the count stays at 10. That last group
-          # added about 150 seconds, and the shard was already over SHARD_BUDGET_SECONDS before it.
-          - { name: framework,                   paths: "framework/spring-boot-starter-mongodb framework/annotations framework/spring-boot-autoconfigure subscription/api subscription/core subscription/inmemory subscription/synchronous/reactor subscription/push/reactor subscription/redis eventstore/migration eventstore/inmemory" }
-          # The RabbitMQ broker modules lodge here and the Kafka ones in `eventstore-mongodb-spring`. Misc ran into the
-          # 20 minute timeout with them, and so did this shard with `eventstore/mongodb/spring`.
-          - { name: dsl,                         paths: "dsl broker/rabbitmq/blocking broker/rabbitmq/spring-boot-starter" }
-          - { name: eventstore-mongodb-spring,   paths: "eventstore/mongodb/spring broker/kafka/blocking broker/kafka/spring-boot-starter" }
-          # misc is the deliberate junk drawer: whatever is too small to shard on its own. The
-          # reactive Spring Boot starter is here because the blocking one nearly fills a shard by
-          # itself, so the two cannot share.
-          # `tck` and the two store-neutral `testing` leaves lodge here: their own tests run against the in-memory
-          # event store and subscription model, so they need no container and cost almost nothing. `testing/mongodb`
-          # is named separately in mongodb-native rather than riding along, because it does start a container. The
-          # leaves are listed one by one for that reason, since the bare `testing` prefix would pull it back in here.
-          - { name: misc,                        paths: "framework/spring-boot-starter-mongodb-reactive rewrite common deadline library cloudevents-extension tck testing/junit-jupiter-blocking testing/junit-jupiter-reactor testing/spring-boot test-support broker/api/blocking" }
-          # Most example modules run MongoDB containers with timing-sensitive Awaitility tests, so the shard keeps an in-run
-          # retry, and no other subtree lodges here because the retry would hide its flaky tests. It was once split in two
-          # to start fewer containers per runner, but `example/domain` alone now starts as many as the whole tree did then.
-          - { name: example,                     paths: "example/domain example/projection example/forwarder example/snapshot example/saga example/broker", args: "-Dsurefire.rerunFailingTestsCount=2" }
-          # The blocking subscription utilities are listed one by one, because the competing consumer and the catch-up
-          # model among them are each slow enough to need a shard of their own. The bare `subscription/util/blocking`
-          # prefix would pull them back in here.
-          #
-          # In run 46120920382 stream-catchup-subscription had taken 1,083 and 1,157 seconds of test time when both
-          # subscription-util-blocking jobs were cancelled at the 20 minute shard timeout, so its classes are split
-          # in two by name. By that run's logs the classes from StreamCatchupA to StreamCatchupR took up to 733 seconds
-          # and the rest up to 484. Five classes had not run when the jobs were cancelled, two of them in the first
-          # half. Every other shard in that run except example took 845 to 1,017 seconds, so neither half fits next
-          # to one of them, and example's rerun argument would hide the races these tests check. No rerun argument
-          # in either shard for the same reason. The single quotes keep the shell from globbing the -Dtest pattern.
-          - { name: stream-catchup-blocking,     paths: "subscription/util/blocking/stream-catchup-subscription", args: "'-Dtest=%regex[.*/StreamCatchup[A-R][^/$]*]'" }
-          - { name: subscription-util-blocking,  paths: "subscription/util/blocking/stream-catchup-subscription subscription/synchronous/blocking subscription/push/blocking", args: "-Dsurefire.excludesFile=$GITHUB_WORKSPACE/.github/surefire/stream-catchup-a-to-r.txt" }
-          # On main stream-catchup-subscription took 487 to 492 seconds and catchup-subscription 459 to 463 next to it
-          # (run 44464061054). Once both gained the handover-lock tests of #1559, stream-catchup-subscription took
-          # 654 seconds and both jobs were cancelled at the 20 minute shard timeout with catchup-subscription still
-          # running. No rerun argument here, since a retry would hide a race these tests exist to catch.
-          - { name: catchup-blocking,            paths: "subscription/util/blocking/catchup-subscription" }
-          # `subscription/util/blocking/durable-subscription` runs next to the competing consumer. In the shard above it
-          # took about 2 minutes, the shard took 19m47s and 19m54s on main, and once the catch-up module gained its
-          # lifecycle tests both jobs were cancelled at the 20 minute shard timeout.
-          - { name: competing-consumer-blocking, paths: "subscription/util/blocking/competing-consumer-subscription subscription/util/blocking/durable-subscription" }
-          # The reactor subscription utilities take about 970 seconds of test time, so about 1010 seconds per job. Next to
-          # the other subscription modules they took up to 1134 seconds of test time and one job was cancelled at the
-          # 20 minute shard timeout, so they have a shard of their own.
-          # That gives about 3 minutes before the timeout.
-          - { name: subscription-util-reactor,   paths: "subscription/util/reactor" }
+        java: ${{ fromJSON(github.event_name == 'push' && github.ref != 'refs/heads/main' && '[25]' || '[21, 25]') }}
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK ${{ matrix.java }}
@@ -300,7 +313,7 @@ jobs:
           path: |
             ${{ github.workspace }}/.m2repo
             !${{ github.workspace }}/.m2repo/org/occurrent
-          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-m2deps-java${{ matrix.java }}-${{ hashFiles('**/pom.xml') }}-surefire-provider
           restore-keys: |
             ${{ runner.os }}-m2deps-java${{ matrix.java }}-
             ${{ runner.os }}-m2deps-

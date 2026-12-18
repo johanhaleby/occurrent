@@ -362,6 +362,35 @@ class StreamCatchupShutdownInTurnTest {
         assertThat(live.events()).as("what the live delegate was asked").containsExactly(SHUTDOWN, START_RETURNED, SHUTDOWN);
     }
 
+    @Test
+    @Timeout(40)
+    void a_start_that_takes_the_lock_the_moment_a_shutdown_releases_it_still_starts_the_live_delegate_after_the_shutdown() throws InterruptedException {
+        // Given
+        Gate shutdownGate = newGate();
+        live.shutdownGate = shutdownGate;
+        AtomicReference<@Nullable CallOnAThread> start = new AtomicReference<>();
+        model.runAfterAShutdownReleasesTheLock(() -> {
+            CallOnAThread startCall = start.get();
+            if (startCall != null) {
+                // Bounded so that a start that never returns fails the assertions below and not this wait
+                await().atMost(Duration.ofSeconds(5)).until(startCall::hasReturned);
+            }
+        });
+        run(model::shutdown);
+        assertThat(shutdownGate.entered.await(10, TimeUnit.SECONDS)).as("the shutdown is inside the live delegate's shutdown").isTrue();
+        CallOnAThread startCall = run(() -> model.start(false));
+        start.set(startCall);
+        startCall.awaitReturnedOrWaiting();
+        assertThat(startCall.hasReturned()).as("whether the start returned while the shutdown was inside the live delegate").isFalse();
+
+        // When
+        shutdownGate.release();
+        calls.forEach(CallOnAThread::awaitEnded);
+
+        // Then
+        assertThat(live.events()).as("what the live delegate was asked, where the start took the lock while the shutdown was still on its way out").containsExactly(SHUTDOWN, START_RETURNED);
+    }
+
     private Gate newGate() {
         Gate gate = new Gate();
         gates.add(gate);

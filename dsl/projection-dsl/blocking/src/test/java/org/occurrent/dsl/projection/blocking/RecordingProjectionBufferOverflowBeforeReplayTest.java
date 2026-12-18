@@ -26,7 +26,10 @@ import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.dsl.projection.AppliedAppendStore;
 import org.occurrent.dsl.view.MaterializedView;
 import org.occurrent.eventstore.api.AppendId;
+import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -39,6 +42,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -72,7 +76,8 @@ class RecordingProjectionBufferOverflowBeforeReplayTest {
                 return super.exists(subscriptionId);
             }
         };
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker, new CatchupThenLiveOptions(10, 1));
+        // A reader that is not the store keeps the model fed by the push feed, the path whose live buffer can overflow
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store), feed, marker, new CatchupThenLiveOptions(10, 1));
         AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
         List<String> applied = new CopyOnWriteArrayList<>();
         MaterializedView<String> view = new MaterializedView<>() {
@@ -119,6 +124,25 @@ class RecordingProjectionBufferOverflowBeforeReplayTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    private static PositionOrderedReader readerOf(InMemoryEventStore store) {
+        return new PositionOrderedReader() {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return store.readInPositionOrder(filter, range);
+            }
+
+            @Override
+            public long currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return store.writesPosition();
+            }
+        };
     }
 
     private static CloudEvent event(String id) {

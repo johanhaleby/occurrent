@@ -1,0 +1,260 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.blocking.durable.catchup;
+
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.core.ConditionTimeoutException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+
+import java.net.URI;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A {@code start(true)} whose wrapped model throws after it started runs the replays a stop parked again and still
+ * throws what the wrapped model threw. One whose wrapped model throws before it started leaves the model stopped and
+ * runs nothing. A {@code start(false)} runs no parked replay either way.
+ */
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Timeout(60)
+class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
+
+    private static final String X = "x";
+    private static final Duration LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER = Duration.ofSeconds(2);
+
+    private final CountDownLatch inTheListener = new CountDownLatch(1);
+    private final CountDownLatch releaseTheListener = new CountDownLatch(1);
+    private final CopyOnWriteArrayList<String> idsDeliveredToX = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean throwAfterStarting = new AtomicBoolean();
+    private final AtomicBoolean throwBeforeStarting = new AtomicBoolean();
+    private final IllegalStateException failure = new IllegalStateException("the wrapped model failed to start");
+    private InMemorySubscriptionModel inMemory;
+    private InMemoryEventStore eventStore;
+    private StreamCatchupSubscriptionModel model;
+
+    @BeforeEach
+    void create_a_model_whose_wrapped_model_can_throw_from_its_start() {
+        inMemory = new InMemorySubscriptionModel();
+        eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
+        HookedSubscriptionModel wrapped = new HookedSubscriptionModel(inMemory) {
+            @Override
+            public void start(boolean resumeSubscriptionsAutomatically) {
+                if (throwBeforeStarting.get()) {
+                    throw failure;
+                }
+                super.start(resumeSubscriptionsAutomatically);
+                if (throwAfterStarting.get()) {
+                    throw failure;
+                }
+            }
+        };
+        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
+        model.listenForCatchup(X, new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                inTheListener.countDown();
+                awaitLatch(releaseTheListener);
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+    }
+
+    @AfterEach
+    void release_everything_and_shut_down() {
+        releaseTheListener.countDown();
+        CompletableFuture<Void> shutdown = CompletableFuture.runAsync(() -> {
+            model.shutdown();
+            inMemory.shutdown();
+        }, daemonExecutor("shutdown-of-the-model"));
+        try {
+            shutdown.get(30, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            // A shutdown that hangs is left on its daemon thread, the assertions of the test have already reported it
+        }
+    }
+
+    @Test
+    void start_true_whose_wrapped_model_throws_after_it_started_runs_the_parked_replay_again_and_throws_what_the_wrapped_model_threw() throws Exception {
+        // Given a history for x, and a replay of x that a stop parked
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+
+        // When start(true) is made and the wrapped model throws after it started
+        throwAfterStarting.set(true);
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws that failure, the model runs, and the replay of x runs again and delivers the history
+        assertThat(thrown).as("what start(true) threw").isSameAs(failure);
+        assertThat(model.isRunning()).as("whether the model runs").isTrue();
+        eventually(10, () -> assertThat(model.isRunning(X)).as("whether x runs").isTrue());
+        eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after start(true)").containsExactlyElementsOf(idsOf(history)));
+        assertThat(model.hasParkedReplay(X)).as("whether the replay of x is parked after start(true)").isFalse();
+    }
+
+    @Test
+    void start_true_whose_wrapped_model_throws_before_it_started_leaves_the_model_stopped_and_runs_no_parked_replay() throws Exception {
+        // Given a history for x, and a replay of x that a stop parked
+        writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+
+        // When start(true) is made and the wrapped model throws before it started
+        throwBeforeStarting.set(true);
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws that failure, the model stays stopped, and the replay of x stays parked
+        assertThat(thrown).as("what start(true) threw").isSameAs(failure);
+        assertThat(model.isRunning()).as("whether the model runs").isFalse();
+        assertThatXStaysParkedAndDeliversNothingFor(LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER);
+    }
+
+    @Test
+    void start_true_after_a_stop_and_a_resume_replay_whose_wrapped_model_throws_before_it_started_runs_no_parked_replay() throws Exception {
+        // Given a history for x, and a replay of x that a stop parked and a resumeReplay let run again
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+        model.resumeReplay();
+
+        // When start(true) is made and the wrapped model throws before it started
+        throwBeforeStarting.set(true);
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws that failure and the replay of x stays parked
+        assertThat(thrown).as("what start(true) threw").isSameAs(failure);
+        assertThatXStaysParkedAndDeliversNothingFor(LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER);
+
+        // And a later start(true) that succeeds delivers the history
+        throwBeforeStarting.set(false);
+        model.start(true);
+        eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after the start that succeeded").containsExactlyElementsOf(idsOf(history)));
+    }
+
+    @Test
+    void start_false_whose_wrapped_model_throws_after_it_started_keeps_the_replay_parked() throws Exception {
+        // Given a history for x, and a replay of x that a stop parked
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+
+        // When start(false) is made and the wrapped model throws after it started
+        throwAfterStarting.set(true);
+        Throwable thrown = catchThrowable(() -> model.start(false));
+
+        // Then start(false) throws that failure and the replay of x stays parked
+        assertThat(thrown).as("what start(false) threw").isSameAs(failure);
+        assertThatXStaysParkedAndDeliversNothingFor(LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER);
+
+        // And a resume of x delivers the history
+        throwAfterStarting.set(false);
+        model.resumeSubscription(X);
+        eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after its own resume").containsExactlyElementsOf(idsOf(history)));
+    }
+
+    // A stop while the listener of x holds the replay lists no replay to park, the replay parks itself once the listener returns
+    private void givenTheReplayOfXParkedByAStop() throws InterruptedException {
+        CompletableFuture<Void> subscribe = CompletableFuture.runAsync(() -> model.subscribe(X, StartAtTime.beginningOfTime(), event -> idsDeliveredToX.add(event.getId())),
+                daemonExecutor("subscribe-of-x"));
+        assertThat(inTheListener.await(10, TimeUnit.SECONDS)).as("whether the listener of x holds the replay").isTrue();
+        assertThat(CompletableFuture.runAsync(model::stop, daemonExecutor("stop-of-the-model"))).as("the stop made while the listener of x ran").succeedsWithin(10, TimeUnit.SECONDS);
+        releaseTheListener.countDown();
+        assertThat(subscribe).as("the subscribe of x once its listener returned").succeedsWithin(10, TimeUnit.SECONDS);
+        eventually(10, () -> assertThat(model.hasParkedReplay(X)).as("whether the replay of x parked").isTrue());
+        assertThat(idsDeliveredToX).as("the events x delivered before the start").isEmpty();
+    }
+
+    private void assertThatXStaysParkedAndDeliversNothingFor(Duration duration) {
+        try {
+            await().during(duration).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                assertThat(idsDeliveredToX).as("the events x delivered though no replay of it may run").isEmpty();
+                assertThat(model.hasParkedReplay(X)).as("whether the replay of x is parked").isTrue();
+            });
+        } catch (ConditionTimeoutException e) {
+            if (e.getCause() instanceof AssertionError failed) {
+                throw failed;
+            }
+            throw e;
+        }
+    }
+
+    private List<CloudEvent> writeEvents(int count) {
+        List<CloudEvent> events = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build();
+            eventStore.write(UUID.randomUUID().toString(), List.of(event));
+            events.add(event);
+        }
+        return events;
+    }
+
+    private static List<String> idsOf(List<CloudEvent> events) {
+        return events.stream().map(CloudEvent::getId).toList();
+    }
+
+    private static void eventually(long seconds, Runnable assertion) {
+        try {
+            await().atMost(seconds, TimeUnit.SECONDS).untilAsserted(assertion::run);
+        } catch (ConditionTimeoutException e) {
+            // Awaitility wraps the last failed assertion, which is the one to report
+            if (e.getCause() instanceof AssertionError failed) {
+                throw failed;
+            }
+            throw e;
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(60, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("latch not released");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Executor daemonExecutor(String name) {
+        return runnable -> {
+            Thread thread = new Thread(runnable, name);
+            thread.setDaemon(true);
+            thread.start();
+        };
+    }
+}

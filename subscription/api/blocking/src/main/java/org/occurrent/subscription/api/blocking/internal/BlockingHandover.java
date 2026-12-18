@@ -121,8 +121,8 @@ public final class BlockingHandover<T, K> {
          * What the stop does with the live payloads depends on where the handover stood when the catch-up started. One
          * that had not gone live delivers no further buffered payload and does not go live. Every payload a caller is
          * waiting on in {@link BlockingHandover#accept(Object)} is answered as not applied, so that call throws. Live
-         * payloads arriving after the stop are not buffered, so {@link BlockingHandover#accept(Object)} throws for them
-         * too and {@link BlockingHandover#acceptReportingDelivery(Object)} returns {@code false}. A payload
+         * payloads arriving after the stop are not buffered, so {@link BlockingHandover#accept(Object)} and
+         * {@link BlockingHandover#acceptReportingDelivery(Object)} throw for them too. A payload
          * {@link BlockingHandover#acceptReportingDelivery(Object)} buffered before the stop and not yet delivered stays
          * in the buffer, in its place, for the next catch-up. One that was already live delivers the rest of what it
          * buffered and goes on delivering, see {@link BlockingHandover#catchUp}. The check after the last replayed
@@ -211,8 +211,9 @@ public final class BlockingHandover<T, K> {
 
     /**
      * Thrown by {@link #acceptReportingDelivery(Object)} and {@link #acceptIfLive(Object)} for a refusal decided
-     * before any dispatch was attempted, a permanently failed catch-up, a full live buffer, or a {@code dedupId}
-     * function that returned {@code null} for the payload, none of them a delivery. Also
+     * before any dispatch was attempted, a permanently failed catch-up, a full live buffer, a handover stopped before
+     * it went live, or a {@code dedupId} function that returned {@code null} for the payload, none of them a
+     * delivery. Also
      * thrown to a caller waiting for the drain to apply its payload when the catch-up fails, when the caller is
      * interrupted, or when {@link Source#alreadyDeliveredByReplay(Object)} threw for a payload the replay applied, to
      * one that fed the payload from inside the own deliveries or callbacks of this or any other blocking handover
@@ -477,8 +478,7 @@ public final class BlockingHandover<T, K> {
 
     /**
      * Feed a live payload without waiting for the drain, reporting whether it was delivered live, buffered for the
-     * drain after the replay, or already delivered by an earlier attempt, rather than dropped because this handover
-     * is stopped. Unlike {@link #accept(Object)}, a buffered payload is reported {@code true} before {@code deliver}
+     * drain after the replay, or already delivered by an earlier attempt. Unlike {@link #accept(Object)}, a buffered payload is reported {@code true} before {@code deliver}
      * has applied it. That is only for the write path of an in-memory store the replay reads, where the payload is
      * already stored and a crash empties the store as well as the buffer. A payload from anywhere else goes through
      * {@link #accept(Object)}, which waits until it is applied.
@@ -490,20 +490,28 @@ public final class BlockingHandover<T, K> {
      * of the own deliveries or {@link Source} callbacks of any blocking handover does not wait, and buffers behind the
      * drain instead, since that drain can be waiting for the code it runs in.
      *
-     * @return {@code false} when this handover is stopped and the payload was dropped rather than buffered or
-     *         delivered, or when a concurrent delivery of the same payload is already running and this call is not
+     * @return {@code false} when a concurrent delivery of the same payload is already running and this call is not
      *         the one deciding whether it succeeds. {@code true} otherwise, including a de-duplicated repeat of a
      *         payload an earlier attempt already delivered.
-     * @throws PreDispatchRefusalException if a prior {@link #catchUp(Source)} has failed, or if the live buffer is
-     *                                     full while the handover is not live, before a replay included. Nothing
-     *                                     offers a payload refused here again, so a full buffer fails the catch-up.
-     *                                     The {@link #catchUp(Source)} running now or next throws and writes no
-     *                                     marker, and this handover refuses every later payload. What replaces it
-     *                                     replays the payload from the store.
+     * @throws PreDispatchRefusalException if a prior {@link #catchUp(Source)} has failed, if the live buffer is
+     *                                     full while the handover is not live, before a replay included, or if this
+     *                                     handover is stopped and not live. Nothing offers a payload refused here
+     *                                     again, so a full buffer fails the catch-up. The {@link #catchUp(Source)}
+     *                                     running now or next throws and writes no marker, and this handover refuses
+     *                                     every later payload. What replaces it replays the payload from the store. A
+     *                                     stopped handover neither buffers nor delivers the payload and fails
+     *                                     nothing, so the next {@link #catchUp(Source)} replays it from the store.
+     *                                     0.34.0 returned {@code false} for a stopped handover instead.
      */
     public boolean acceptReportingDelivery(T payload) {
-        Answer answer = offer(payload, false);
-        return answer == Answer.APPLIED || answer == Answer.BUFFERED;
+        return switch (offer(payload, false)) {
+            case APPLIED, BUFFERED -> true;
+            case STILL_DELIVERING -> false;
+            // Nothing drains a stopped handover's buffer until the next catch-up, and nobody offers a payload fed
+            // without waiting again, so the caller is told rather than handed a false it cannot act on
+            case STOPPED -> throw new PreDispatchRefusalException(this, HandoverMessages.stoppedBeforeBuffered(noun));
+            case PENDING, REFUSED, RECORDING_FAILED -> throw new AssertionError("An offer that does not wait ends applied, buffered, stopped, still delivering or thrown.");
+        };
     }
 
     private Answer offer(T payload, boolean waitUntilApplied) {

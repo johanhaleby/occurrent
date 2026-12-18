@@ -42,17 +42,9 @@ import static java.util.Objects.requireNonNull;
  *                             own: a store that assigns positions before the events commit can report a value that is
  *                             ahead of the data a reader can actually see. Use {@code consistencyToken} for optimistic
  *                             concurrency.
- *                             Inside a caller's transaction on a replica set, with transaction synchronization active,
- *                             as it is by default, {@code SpringMongoEventStore} and {@code ReactorMongoEventStore}
- *                             report the counter as of the first operation in the transaction's MongoDB session on the
- *                             store's database factory, and {@code events} also holds the transaction's own appends.
- *                             Those it started after that operation are at positions above the reported value, so a
- *                             read after this position, once the transaction has committed, returns them again. On a
- *                             sharded cluster below read concern snapshot the shards aren't guaranteed to be read from
- *                             one snapshot, so the counter and the events can come from different points in time. An
- *                             append joins the caller's transaction when that is a Spring-managed MongoDB transaction on
- *                             the template's database factory and the store's transaction settings keep the default
- *                             propagation, {@code REQUIRED}. ADR 149 lists what happens in other setups.
+ *                             In a caller's MongoDB transaction the counter comes from the transaction's snapshot.
+ *                             The events also include the transaction's own appends, which can have positions beyond
+ *                             that counter value. A later read after this position can return those events again.
  * @param consistencyToken     the token a conditional append is checked against. It holds the criteria the read was
  *                             given, so pass it unchanged to
  *                             {@link DcbAppendCondition#failIfEventsMatch(DcbConsistencyToken)} and the append is
@@ -62,15 +54,9 @@ import static java.util.Objects.requireNonNull;
  *                             {@link DcbAppendCondition#wholeStoreLock(DcbConsistencyToken)} describes. A store can
  *                             also refuse the append when no matching event was committed, and accept it when a
  *                             matching event was committed, for example one deleted or changed before the append,
- *                             which {@link DcbAppendCondition} describes. Unlike
- *                             {@code lastSequencePosition}, it protects an append while other appends are still
- *                             committing, because the store derives it from data a reader can only see once it's
- *                             committed. Use it only with the store that returned it. With a store that reads inside
- *                             a caller's transaction, such as {@code SpringMongoEventStore} and
- *                             {@code ReactorMongoEventStore}, don't use a token read
- *                             after that transaction's own append once the transaction has rolled back. The token can
- *                             hold a marker version that a later append gets again, and a condition with that token
- *                             can then pass when an event matching it was committed.
+ *                             which {@link DcbAppendCondition} describes. Use it with the store that returned it.
+ *                             A MongoDB token read in a caller's transaction belongs to that transaction. A conditional
+ *                             append in another transaction throws before reserving a position.
  * @param markerVersions       the versions of the conflict markers of the read's criteria, in the same point-in-time
  *                             view the events came from. Present only when the read asked for them with
  *                             {@link DcbReadOptions#withVersions()} or {@link DcbReadOptions#afterVersions(DcbMarkerVersions)},

@@ -30,6 +30,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -349,6 +350,108 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
     }
 
+    /**
+     * A second pause while the takeover is due, and backing off after the write of the position it replays from failed,
+     * is refused as a pause of a paused subscription is. It writes nothing to the live delegate, and the first pause stays.
+     */
+    @Test
+    @Timeout(60)
+    void a_second_pause_while_the_takeover_is_due_is_refused_without_reaching_the_live_delegate_and_keeps_the_first_pause() throws Exception {
+        // Given a subscription paused while the takeover is due, whose takeover can't store the position it replays from
+        storage.failsTheSaveAtTheOriginOfTheReplay = true;
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
+        awaitTheTakeoverAsked();
+        catchup.pauseSubscription(ID);
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").isNotEmpty());
+        int pausesTheLiveDelegateGot = liveModel.pauseCalls.get();
+
+        // When it is paused again
+        Throwable secondPauseThrew = null;
+        try {
+            catchup.pauseSubscription(ID);
+        } catch (Throwable e) {
+            secondPauseThrew = e;
+        }
+
+        // Then the second pause is refused and writes nothing to the live delegate
+        assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
+        assertThat(liveModel.pauseCalls.get()).as("the pauses the live delegate got after the first pause").isEqualTo(pausesTheLiveDelegateGot);
+
+        // And once storage recovers, the takeover stores where it replays from, and neither replays nor goes live while the first pause holds
+        storage.failsTheSaveAtTheOriginOfTheReplay = false;
+        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.persistedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from that storage kept, once storage recovered").isNotEmpty());
+        assertThat(waitUpTo(2000, () -> received.size() > history.size())).as("whether the paused subscription replayed the lost history, got " + received.size() + " events").isFalse();
+        assertThat(received).as("the events the paused subscription got").containsExactlyElementsOf(history);
+        assertThat(liveModel.openedAt).as("the live starts the live model opened for the paused subscription").isEmpty();
+
+        // And the first pause is kept
+        assertThat(catchup.isPaused(ID)).as("whether the subscription is still paused").isTrue();
+        assertThat(storage.read(ID)).as("the position storage holds for the paused subscription").isNotNull()
+                .satisfies(kept -> assertThat(kept.asString()).as("the position storage holds, which is the one the takeover replays from").startsWith("position:0;"));
+    }
+
+    /**
+     * The resume a {@code start(true)} owes a subscription, whose pause is pending for the takeover, is not undone by
+     * a second pause that is refused as a pause of a paused subscription is. That refusal changed nothing, so the owed
+     * resume stays for the start to run.
+     */
+    @Test
+    @Timeout(60)
+    void a_second_pause_refused_while_a_start_owes_the_resume_leaves_the_owed_resume_owed() throws Exception {
+        // Given a subscription paused while the takeover is due, and a start(true) of the stopped model that owes it a resume
+        storage.failsTheSaveAtTheOriginOfTheReplay = true;
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
+        awaitTheTakeoverAsked();
+        catchup.pauseSubscription(ID);
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").isNotEmpty());
+        catchup.stop();
+        String writtenWhilePending = write();
+        CountDownLatch readEntered = new CountDownLatch(1);
+        CountDownLatch releaseTheRead = new CountDownLatch(1);
+        AtomicBoolean holdsTheNextRead = new AtomicBoolean(true);
+        storage.beforeEachRead = () -> {
+            if (holdsTheNextRead.compareAndSet(true, false)) {
+                readEntered.countDown();
+                await().atMost(60, TimeUnit.SECONDS).until(() -> releaseTheRead.getCount() == 0);
+            }
+        };
+        try {
+            startOffTheTestThread(true);
+            assertThat(readEntered.await(15, TimeUnit.SECONDS)).as("whether the start read the storage for the subscription").isTrue();
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(theResumeOwedFor(ID)).as("whether the start owes the subscription the resume it left until after its turn").isTrue());
+
+            // When it is paused again
+            Throwable secondPauseThrew = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+            // Then the second pause is refused, and the resume is still owed
+            assertThat(secondPauseThrew).as("what the second pause threw").isInstanceOf(SubscriptionNotRunningException.class);
+            assertThat(theResumeOwedFor(ID)).as("whether the start still owes the subscription the resume after the refused pause").isTrue();
+
+            // And once storage recovers and the read answers, the start returns, the owed resume ran, and the takeover replayed once
+            storage.failsTheSaveAtTheOriginOfTheReplay = false;
+            releaseTheRead.countDown();
+            assertThat(outerStartReturned.await(30, TimeUnit.SECONDS)).as("whether the start returned once the read answered").isTrue();
+            assertThat(outerStartThrew.get()).as("what the start threw").isNull();
+            assertThat(catchup.isRunning(ID)).as("whether the subscription runs once the start ran the resume it owed").isTrue();
+            assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
+        } finally {
+            releaseTheRead.countDown();
+        }
+    }
+
+    private boolean theResumeOwedFor(String subscriptionId) throws Exception {
+        java.lang.reflect.Method anyCatchupModel = CatchupSubscriptionModel.class.getDeclaredMethod("anyCatchupModel");
+        anyCatchupModel.setAccessible(true);
+        Object child = anyCatchupModel.invoke(catchup);
+        Class<?> type = child.getClass();
+        while (!type.getSimpleName().equals("AbstractCatchupSubscriptionModel")) {
+            type = type.getSuperclass();
+        }
+        java.lang.reflect.Field owedResumes = type.getDeclaredField("owedResumes");
+        owedResumes.setAccessible(true);
+        return ((java.util.Map<?, ?>) owedResumes.get(child)).containsKey(subscriptionId);
+    }
+
     private void pauseOffTheLiveThread(AtomicReference<@Nullable Throwable> pauseThrew) {
         try {
             catchup.pauseSubscription(ID);
@@ -423,7 +526,7 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         letTheTakeoverThreadGo.countDown();
         assertThat(waitUpTo(2000, () -> received.size() > everyDelivery.size())).as("whether the subscription replayed again after the takeover").isFalse();
         assertThat(received).as("the events the subscription got").containsExactlyElementsOf(everyDelivery);
-        assertThat(storage.savedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from").hasSize(1);
+        assertThat(storage.persistedAtTheOriginOfTheReplay()).as("the saves of the position the takeover replays from that storage kept").hasSize(1);
         assertThat(liveModel.openedAt).as("the live starts the live model opened").hasSize(1);
         assertThat(liveModel.restartedFromThePresent).as("restarts from the present").isEmpty();
     }
@@ -472,6 +575,8 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
 
     private static final class SavesRecordingStorage extends InMemoryCheckpointStorage {
         final List<Checkpoint> saves = new CopyOnWriteArrayList<>();
+        final List<Checkpoint> persisted = new CopyOnWriteArrayList<>();
+        volatile boolean failsTheSaveAtTheOriginOfTheReplay;
         // Runs before every read, on the thread that reads
         volatile Runnable beforeEachRead = () -> {
         };
@@ -485,13 +590,23 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         @Override
         public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
             saves.add(checkpoint);
-            return super.save(subscriptionId, checkpoint, condition);
+            if (failsTheSaveAtTheOriginOfTheReplay && checkpoint.asString().startsWith("position:0;")) {
+                throw new IllegalStateException("The save of the checkpoint failed");
+            }
+            Checkpoint kept = super.save(subscriptionId, checkpoint, condition);
+            persisted.add(checkpoint);
+            return kept;
         }
 
         // The takeover stores the position it replays from, which no replay stores again, since each stores what it has
         // delivered, and the first event it delivers is position 1
         List<String> savedAtTheOriginOfTheReplay() {
             return saves.stream().map(Checkpoint::asString).filter(saved -> saved.startsWith("position:0;")).toList();
+        }
+
+        // The ones of those that storage kept, which a failing attempt that is recorded before it throws is not
+        List<String> persistedAtTheOriginOfTheReplay() {
+            return persisted.stream().map(Checkpoint::asString).filter(saved -> saved.startsWith("position:0;")).toList();
         }
     }
 }

@@ -1,0 +1,72 @@
+[
+  {
+    "name": "subscription-mongodb-spring",
+    "paths": "subscription/mongodb/spring application",
+    "note": "A shard's name says what dominates it, not everything in it: filling the shards evenly means some carry a lodger from a subtree that had nowhere cheaper to go. That costs nothing for triage, because each subtree gets its own ::group:: in the log. `application` lodges here: it needs a MongoDB container anyway, so it starts cheaper next to a subtree that already booted one than it does in a shard of its own."
+  },
+  {
+    "name": "mongodb-native",
+    "paths": "subscription/mongodb/native subscription/mongodb/common testing/mongodb",
+    "note": "The subscription model that talks to MongoDB through the driver rather than through Spring. In run 50086679084 on main subscription/mongodb/native took 681 and 758 seconds by itself and the shard took 952 and 997, and in run 50117004860 the shard took 1,162 seconds and was cancelled at the 20 minute shard timeout. So the native event store and the modules around it moved to misc, and only the subscription side stays here."
+  },
+  {
+    "name": "framework",
+    "paths": "framework/spring-boot-starter-mongodb framework/annotations framework/spring-boot-autoconfigure subscription/core subscription/synchronous/reactor subscription/push/reactor eventstore/inmemory",
+    "inputs": "dsl/projection-dsl/blocking dsl/projection-dsl/reactor framework/spring-boot-autoconfigure/common framework/annotations subscription/api/blocking subscription/api/reactor subscription/push/blocking subscription/push/reactor",
+    "note": "Listed per module, not as the framework aggregator, because the blocking starter is the single most expensive module in the build. The rest of the shard is lodgers. They are framework/annotations, the framework/spring-boot-autoconfigure aggregate (common, blocking, reactor), subscription/core, the reactor synchronous and push modules, and eventstore/inmemory. In run 50086679084 on main the shard took 1,105 and 1,076 seconds, and in run 50117004860 its java-25 job was cancelled at the 20 minute shard timeout. So subscription/api and eventstore/migration moved to subscription-util-blocking, and subscription/inmemory and subscription/redis to eventstore-mongodb-spring, about 230 seconds in all. `inputs` lists the other modules whose files a test of this shard reads from the checkout without a Maven dependency. NewIdStepCopiesTest in subscription/core reads the javadoc of those modules to compare it with SharedStorageMessages, so a change under one of them selects this shard. check-shard-inputs.sh fails when a test names another module's directory and no shard lists it."
+  },
+  {
+    "name": "dsl",
+    "paths": "dsl broker/rabbitmq/blocking broker/rabbitmq/spring-boot-starter",
+    "note": "The RabbitMQ broker modules lodge here and the Kafka ones in eventstore-mongodb-spring. Misc ran into the 20 minute timeout with them, and so did this shard with eventstore/mongodb/spring."
+  },
+  {
+    "name": "eventstore-mongodb-spring",
+    "paths": "eventstore/mongodb/spring broker/kafka/blocking broker/kafka/spring-boot-starter subscription/inmemory subscription/redis",
+    "note": "subscription/inmemory and subscription/redis lodge here, about 90 seconds, so the framework shard stays under the 20 minute shard timeout."
+  },
+  {
+    "name": "misc",
+    "paths": "framework/spring-boot-starter-mongodb-reactive eventstore/mongodb/native eventstore/api eventstore/mongodb/common eventstore/mongodb/dcb-common rewrite common deadline library cloudevents-extension tck testing/junit-jupiter-blocking testing/junit-jupiter-reactor testing/spring-boot test-support broker/api/blocking",
+    "note": "misc is the deliberate junk drawer: whatever is too small to shard on its own. The reactive Spring Boot starter is here because the blocking one nearly fills a shard by itself, so the two cannot share. The native MongoDB event store and the event store modules it builds on lodge here, about 210 seconds, because subscription/mongodb/native fills the mongodb-native shard by itself. They run right after the reactive starter, so they use the MongoDB container it already started. `tck` and the two store-neutral `testing` leaves lodge here: their own tests run against the in-memory event store and subscription model, so they need no container and cost almost nothing. testing/mongodb is named separately in mongodb-native rather than riding along, because it does start a container. The leaves are listed one by one for that reason, since the bare `testing` prefix would pull it back in here."
+  },
+  {
+    "name": "example",
+    "paths": "example/domain example/projection example/forwarder example/snapshot example/saga example/broker",
+    "args": "-Dsurefire.rerunFailingTestsCount=2",
+    "note": "Most example modules run MongoDB containers with timing-sensitive Awaitility tests, so the shard keeps an in-run retry, and no other subtree lodges here because the retry would hide its flaky tests. It was once split in two to start fewer containers per runner, but example/domain alone now starts as many as the whole tree did then."
+  },
+  {
+    "name": "stream-catchup-blocking",
+    "paths": "subscription/util/blocking/stream-catchup-subscription",
+    "args": "'-Dtest=%regex[.*/StreamCatchup[A-R][^/$]*]'",
+    "note": "The blocking subscription utilities are listed one by one, because the competing consumer and the catch-up model among them are each slow enough to need a shard of their own. The bare subscription/util/blocking prefix would pull them back in here. In run 46120920382 stream-catchup-subscription had taken 1,083 and 1,157 seconds of test time when both subscription-util-blocking jobs were cancelled at the 20 minute shard timeout, so its classes are split in two by name. By that run's logs the classes from StreamCatchupA to StreamCatchupR took up to 733 seconds and the rest up to 484. Five classes had not run when the jobs were cancelled, two of them in the first half. Every other shard in that run except example took 845 to 1,017 seconds, so neither half fits next to one of them, and example's rerun argument would hide the races these tests check. No rerun argument in either shard for the same reason. The single quotes keep the shell from globbing the -Dtest pattern."
+  },
+  {
+    "name": "subscription-util-blocking",
+    "paths": "subscription/util/blocking/stream-catchup-subscription subscription/synchronous/blocking subscription/push/blocking subscription/api eventstore/migration",
+    "args": "-Dsurefire.excludesFile=$GITHUB_WORKSPACE/.github/surefire/stream-catchup-a-to-r.txt",
+    "note": "subscription/api and eventstore/migration lodge here, about 140 seconds, to keep the framework shard under the 20 minute shard timeout. The excludes file only names StreamCatchup classes, so it leaves their tests alone."
+  },
+  {
+    "name": "catchup-lifecycle-blocking",
+    "paths": "subscription/util/blocking/catchup-subscription",
+    "args": "'-Dtest=%regex[.*/(lifecycle/[^/$]*|Dcb[^/$]*)]'",
+    "note": "On main stream-catchup-subscription took 487 to 492 seconds and catchup-subscription 459 to 463 next to it (run 44464061054). Once both gained the handover-lock tests of #1559, stream-catchup-subscription took 654 seconds and both jobs were cancelled at the 20 minute shard timeout with catchup-subscription still running. No rerun argument here, since a retry would hide a race these tests exist to catch. In run 49902054391 catchup-subscription took 1,103 seconds of test time and the java-25 job was cancelled at the 20 minute shard timeout, so its classes are split in two. By that run's logs the classes in the lifecycle package and the ones named Dcb* took about 518 seconds and the rest about 579. Each half should stay under about 720 seconds of test time, so the slower one has 140 seconds to grow. No rerun argument in either half, for the same reason as above."
+  },
+  {
+    "name": "catchup-blocking",
+    "paths": "subscription/util/blocking/catchup-subscription",
+    "args": "-Dsurefire.excludesFile=$GITHUB_WORKSPACE/.github/surefire/catchup-lifecycle-and-dcb.txt"
+  },
+  {
+    "name": "competing-consumer-blocking",
+    "paths": "subscription/util/blocking/competing-consumer-subscription subscription/util/blocking/durable-subscription",
+    "note": "subscription/util/blocking/durable-subscription runs next to the competing consumer. In the shard above it took about 2 minutes, the shard took 19m47s and 19m54s on main, and once the catch-up module gained its lifecycle tests both jobs were cancelled at the 20 minute shard timeout."
+  },
+  {
+    "name": "subscription-util-reactor",
+    "paths": "subscription/util/reactor",
+    "note": "The reactor subscription utilities take about 970 seconds of test time, so about 1010 seconds per job. Next to the other subscription modules they took up to 1134 seconds of test time and one job was cancelled at the 20 minute shard timeout, so they have a shard of their own. That gives about 3 minutes before the timeout."
+  }
+]
