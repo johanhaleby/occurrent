@@ -6021,9 +6021,10 @@ A model or feed refuses every later call for as long as it lives. Create a new m
 application, and build every source on it before its catch-up starts.
 
 Then get back the events stored since the catch-up read the event store. The queue of a refused RabbitMQ source has
-only what was published after it was bound, and a subscription whose catch-up marker is stored doesn't replay. When
-the catch-up hadn't stored its marker yet, the restart replays the history on its own. Otherwise stop every instance,
-delete the stored marker and start again, as
+only what was published after it was bound, and a catch-up that finds its marker stored doesn't replay, unless it runs
+over a paired store, which replays its whole history on every start. When the catch-up hadn't stored its marker yet, or
+runs over a paired store, the restart replays the history on its own. Otherwise stop every instance, delete the stored
+marker and start again, as
 [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
 describes. The catch-up then replays the whole history, so the handler gets events it already handled again. When
 the read model can't take an event twice, delete its data first, as the rebuild steps in

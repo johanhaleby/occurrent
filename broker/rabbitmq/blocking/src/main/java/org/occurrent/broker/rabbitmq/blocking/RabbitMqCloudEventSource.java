@@ -111,11 +111,9 @@ import static java.util.Objects.requireNonNull;
  * catch-up on {@code model} has passed the model's live feed fence, the build throws an
  * {@link IllegalStateException}, whether or not that catch-up has read the event store yet. An event stored after the
  * read and published before the queue is bound would reach neither the replay nor the queue. Build every source on
- * {@code model} before its catch-up starts. To recover from that {@link IllegalStateException}, create a new model,
- * or restart the application, and build every source on it before its catch-up starts. A stored catch-up marker
- * makes a restart skip the replay, and deleting it replays the whole history, so the handler gets events it already
- * handled again. The upgrade guide section "How to recover from a refused build" has the steps. In a Spring Boot
- * application, the javadoc of
+ * {@code model} before its catch-up starts. To recover from that {@link IllegalStateException}, build every source
+ * before its catch-up starts and follow the upgrade guide section "How to recover from a refused build". In a Spring
+ * Boot application, the javadoc of
  * {@code RabbitMqCloudEventSourceFactory} says what an annotated subscription does when this source isn't built yet.
  * A subscription on {@code model} with no catch-up in front reads no history, so for it the queue and its bindings
  * have to exist before the first event it should get is published. With {@code declareTopology(false)} the build
