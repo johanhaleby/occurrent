@@ -4282,7 +4282,7 @@ class StreamCatchupSubscriptionModelTest {
         subscription.runBetweenTheHandoverLockAndTheClaimOfASubscribe(() -> {
             if (subscribeWaited.compareAndSet(false, true)) {
                 if (waitUntilTheReplayRanTheActionOrIsParkedInTheFix(replayReachedTheAction)) {
-                    awaitLatchFor(cancelRan, 5);
+                    awaitLatch(cancelRan);
                 }
             }
         });
@@ -4345,15 +4345,6 @@ class StreamCatchupSubscriptionModelTest {
             }
         } catch (java.io.IOException e) {
             throw new java.io.UncheckedIOException(e);
-        }
-    }
-
-    private static boolean awaitLatchFor(CountDownLatch latch, long seconds) {
-        try {
-            return latch.await(seconds, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
         }
     }
 
