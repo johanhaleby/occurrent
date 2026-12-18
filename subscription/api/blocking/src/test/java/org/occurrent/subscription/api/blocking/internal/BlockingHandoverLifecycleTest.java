@@ -11,6 +11,11 @@ import org.occurrent.subscription.api.blocking.internal.BlockingHandoverRunner.S
 import org.occurrent.subscription.api.blocking.internal.BlockingHandoverSpec.Trace;
 
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.occurrent.subscription.api.blocking.internal.BlockingHandoverRunner.Action.*;
@@ -108,6 +113,41 @@ class BlockingHandoverLifecycleTest {
         assertThat(fedDuringTheDrain.deliveredWhenStarted()).as("what had been delivered when p1 was offered, with the drain held inside p0").doesNotContain("p0");
         assertThat(BlockingHandoverSpec.orderViolations(trace)).as(trace.toString()).isEmpty();
         assertThat(trace.delivered()).containsSubsequence("p0", "p1");
+    }
+
+    @Example
+    void a_thread_parked_in_the_held_drain_is_visible_to_the_scheduler_by_the_time_the_scheduler_is_told_it_has_parked() throws InterruptedException {
+        AtomicReference<Thread> heldThread = new AtomicReference<>();
+        Semaphore toScheduler = new Semaphore(0);
+        CountDownLatch schedulerHasLooked = new CountDownLatch(1);
+        Semaphore drainHold = new Semaphore(1);
+        List<String> notes = new CopyOnWriteArrayList<>();
+        Runnable tellSchedulerItParked = () -> {
+            toScheduler.release();
+            try {
+                schedulerHasLooked.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        Thread holder = Thread.ofPlatform().name("held-drain").unstarted(() -> BlockingHandoverRunner.holdDrainDelivery(heldThread, tellSchedulerItParked, drainHold, notes));
+
+        boolean told;
+        Thread seenByScheduler;
+        try {
+            holder.start();
+            told = toScheduler.tryAcquire(5, TimeUnit.SECONDS);
+            seenByScheduler = heldThread.get();
+        } finally {
+            schedulerHasLooked.countDown();
+        }
+        holder.join(5_000);
+        assertThat(holder.isAlive()).as("the held drain thread returned").isFalse();
+
+        assertThat(told).as("the scheduler was told the drain had parked").isTrue();
+        assertThat(seenByScheduler).as("the thread parked in the held drain, read the moment the scheduler was told").isSameAs(holder);
+        assertThat(heldThread.get()).as("nothing is held once the drain is released").isNull();
+        assertThat(notes).isEmpty();
     }
 
     @Example
