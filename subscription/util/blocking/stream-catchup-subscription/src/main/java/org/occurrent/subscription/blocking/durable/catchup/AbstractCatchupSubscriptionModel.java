@@ -79,7 +79,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -340,9 +339,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // live delegate. Removed by a cancel, a resume at a given position, a shutdown and the takeover itself, and
     // replaced by the next handover. A shutdown keeps one whose takeover was answered until its save has run.
     private final ConcurrentMap<String, HandedOver> handedOver;
-    // The saves markShuttingDown started for a takeover it kept, which the shutdown() that runs on an ordinary thread
-    // waits for
-    private final Queue<ShutdownSave> savesAtShutdown;
+    // The last save started for each takeover a shutdown kept, which a shutdown() that runs on an ordinary thread waits
+    // for. Removed once it has returned without throwing
+    private final ConcurrentMap<String, ShutdownSave> savesAtShutdown;
     // Kept so markShuttingDown removes the same instance the constructor added
     private final HistoryLossListener historyLossListener = new HistoryLossListener() {
         @Override
@@ -429,7 +428,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final ConcurrentMap<String, CompletableFuture<Void>> droppedReplaysReturned = new ConcurrentHashMap<>();
         private final AtomicLong cancelsStarted = new AtomicLong();
         private final ConcurrentMap<String, HandedOver> handedOver = new ConcurrentHashMap<>();
-        private final Queue<ShutdownSave> savesAtShutdown = new ConcurrentLinkedQueue<>();
+        private final ConcurrentMap<String, ShutdownSave> savesAtShutdown = new ConcurrentHashMap<>();
         private final Set<AskedFirst> askedFirst = ConcurrentHashMap.newKeySet();
         // Taken by start(..), stop() and shutdown(), so one of them runs at a time across every child
         private final ReentrantLock modelLock = new ReentrantLock();
@@ -547,8 +546,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // The save of the replay origin of a takeover a shutdown kept. saved completes once the save has returned, or once
-    // the record was found withdrawn and nothing was written, and completes with what the save threw otherwise
-    private record ShutdownSave(String subscriptionId, HandedOver made, CompletableFuture<Void> saved) {
+    // the record was found withdrawn and nothing was written, and completes with what the save threw otherwise. Equal
+    // only to itself, since the shutdown that waits tells one save of a record from the next
+    private static final class ShutdownSave {
+        private final String subscriptionId;
+        private final HandedOver made;
+        private final CompletableFuture<Void> saved = new CompletableFuture<>();
+
+        private ShutdownSave(String subscriptionId, HandedOver made) {
+            this.subscriptionId = subscriptionId;
+            this.made = made;
+        }
     }
 
     // The replays a cancel that hasn't returned yet ended for one id, added to under the handover lock of the id by the
@@ -2556,8 +2564,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     if (replaced != null) {
                         replaced.putBack(e);
                     }
-                    if (dropped != null) {
-                        handedOver.putIfAbsent(subscriptionId, dropped);
+                    if (dropped != null && handedOver.putIfAbsent(subscriptionId, dropped) == null && dropped.owner().shuttingDown && dropped.takeOverAsked().get()) {
+                        // A shutdown since the removal didn't find the record to save
+                        dropped.owner().saveOnShutdown(subscriptionId, dropped);
                     }
                     putBack(inTheWay, e);
                     throw e;
@@ -3444,20 +3453,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             Subscribed subscription = made.subscribed();
             // The live delegate was answered that the catch-up takes the subscription over, so it has let go of the lost
             // live start, and a restart would read it from storage. The replay origin is saved in its place, and no
-            // replay starts. Not under the model lock, where the thread saveOnShutdown started saves it
+            // replay starts
             if (shuttingDown && made.takeOverAsked().get()) {
-                if (!modelLock.isHeldByCurrentThread()) {
-                    saveTheReplayOrigin(subscriptionId, made);
-                    subscription.lostLiveStart().set(made.liveStart());
-                    handedOver.remove(subscriptionId, made);
-                }
+                saveForTheShutdown(subscriptionId, made);
                 return null;
             }
             if (!takeOverIsDue(subscriptionId, made)) {
                 return null;
             }
+            // Asked again, since a shutdown can begin after the check above
+            boolean shutdownBegun = shuttingDown || shutDownSince(since);
+            if (shutdownBegun && made.takeOverAsked().get()) {
+                saveForTheShutdown(subscriptionId, made);
+                return null;
+            }
             // A resume asks since again once the live delegate has answered, since a shutdown() goes on past it
-            if (shuttingDown || shutDownSince(since) || subscribed.get(subscriptionId) != subscription) {
+            if (shutdownBegun || subscribed.get(subscriptionId) != subscription) {
                 handedOver.remove(subscriptionId, made);
                 return null;
             }
@@ -3493,6 +3504,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
+    // Under the handover lock once a shutdown has begun, for a record whose takeover was answered. Saved here unless
+    // markShuttingDown hasn't flagged the model yet or this thread holds the model lock. The record stays otherwise,
+    // for the thread saveOnShutdown starts
+    private void saveForTheShutdown(String subscriptionId, HandedOver made) {
+        if (shuttingDown && !modelLock.isHeldByCurrentThread()) {
+            saveTheReplayOrigin(subscriptionId, made);
+            made.subscribed().lostLiveStart().set(made.liveStart());
+            handedOver.remove(subscriptionId, made);
+        }
+    }
+
     // Kept in memory when the live delegate must not run, since the subscription keeps no position once live
     private boolean storesTheReplayOrigin(HandedOver made) {
         return !made.noLive() && returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> true).orElse(false);
@@ -3516,45 +3538,58 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // way or the live delegate hasn't yet run the takeover it was answered, since that thread stops on the shutdown and
     // the live delegate may never run it
     private void saveOnShutdown(String subscriptionId, HandedOver made) {
-        CompletableFuture<Void> saved = new CompletableFuture<>();
-        savesAtShutdown.add(new ShutdownSave(subscriptionId, made, saved));
+        ShutdownSave save = new ShutdownSave(subscriptionId, made);
+        savesAtShutdown.put(subscriptionId, save);
         Thread.ofVirtual().name("occurrent-catchup-takeover-" + subscriptionId).start(() -> {
             try (Claim ignored = claim(subscriptionId)) {
                 takeOverIfAsked(subscriptionId, null);
-                saved.complete(null);
+                // Kept when it threw, so a later shutdown() still reports it while the record waits for its save
+                savesAtShutdown.remove(subscriptionId, save);
+                save.saved.complete(null);
             } catch (Throwable e) {
                 // Throwable, since a storage written in Kotlin can throw a checked exception
-                saved.completeExceptionally(e);
+                save.saved.completeExceptionally(e);
             }
         });
     }
 
-    // Waits, for at most LIFECYCLE_WAIT in all, for the saves markShuttingDown started, and throws when one threw or
-    // didn't return. An interrupt doesn't end the wait, and is set again once it is over
+    // Waits, for at most LIFECYCLE_WAIT in all, for the saves markShuttingDown started, also those another shutdown()
+    // or a failed resume at a given position started meanwhile, and throws when one threw or didn't return. A failed
+    // save whose record has gone since, saved by another thread or withdrawn, isn't reported. An interrupt doesn't end
+    // the wait, and is set again once it is over
     private void awaitTheSavesAtShutdown() {
-        List<ShutdownSave> saves = new ArrayList<>();
-        for (ShutdownSave save = savesAtShutdown.poll(); save != null; save = savesAtShutdown.poll()) {
-            saves.add(save);
-        }
         long deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
         boolean interrupted = false;
+        Set<ShutdownSave> awaited = new HashSet<>();
         List<String> notSaved = new ArrayList<>();
         List<Throwable> causes = new ArrayList<>();
-        for (ShutdownSave save : saves) {
-            while (true) {
-                try {
-                    save.saved().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                    break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                } catch (ExecutionException e) {
-                    notSaved.add(notSaved(save, "the save threw " + e.getCause()));
-                    causes.add(e.getCause());
-                    break;
-                } catch (TimeoutException e) {
-                    notSaved.add(notSaved(save, "the save didn't return within " + LIFECYCLE_WAIT.toMillis() + " ms, and it goes on running on its thread, so it can still land, also"
-                                                + " once the checkpoint storage is closed under it"));
-                    break;
+        while (true) {
+            List<ShutdownSave> saves = new ArrayList<>(savesAtShutdown.values());
+            saves.removeAll(awaited);
+            if (saves.isEmpty()) {
+                break;
+            }
+            for (ShutdownSave save : saves) {
+                awaited.add(save);
+                while (true) {
+                    try {
+                        save.saved.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                        break;
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    } catch (ExecutionException e) {
+                        if (handedOver.get(save.subscriptionId) == save.made) {
+                            notSaved.add(notSaved(save, "the save threw " + e.getCause()));
+                            causes.add(e.getCause());
+                        } else {
+                            savesAtShutdown.remove(save.subscriptionId, save);
+                        }
+                        break;
+                    } catch (TimeoutException e) {
+                        notSaved.add(notSaved(save, "the save didn't return within " + LIFECYCLE_WAIT.toMillis() + " ms, and it goes on running on its thread, so it can still land, also"
+                                                    + " once the checkpoint storage is closed under it"));
+                        break;
+                    }
                 }
             }
         }
@@ -3574,8 +3609,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private static String notSaved(ShutdownSave save, String why) {
-        return "Subscription " + save.subscriptionId() + ": replays again from \"" + save.made().replayAgainFrom().asString() + "\", lost live start \""
-               + save.made().liveStart().asString() + "\", " + why + ".";
+        return "Subscription " + save.subscriptionId + ": replays again from \"" + save.made.replayAgainFrom().asString() + "\", lost live start \""
+               + save.made.liveStart().asString() + "\", " + why + ".";
     }
 
     /**
