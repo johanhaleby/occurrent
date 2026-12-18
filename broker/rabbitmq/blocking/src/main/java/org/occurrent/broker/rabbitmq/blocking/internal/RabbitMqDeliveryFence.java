@@ -52,9 +52,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * Two client threads can close the channel at once, a read failure and a write failure say. One marks the channel
  * closed and has not yet called its shutdown listeners. The other reaches the final shutdown and starts the recovery,
  * which gives the {@code AutorecoveringChannel} an open replacement before the recovery-start listener raises the
- * cutoff. A delivery read in that gap sees an open channel and the old cutoff, so the worker can start it. The old
- * channel's shutdown listener raises the cutoff past every tag of that channel when it runs, so only a delivery read
- * before either listener ran can start.
+ * cutoff. A delivery read in that gap sees an open channel and the old cutoff, so the worker can start it. Once both
+ * listeners have run, the cutoff is at the highest tag the recovery copied from the old channel, so a delivery that
+ * had its tag before that copy is refused. One that gets its tag after the copy is numbered like the replacement's
+ * first delivery, and the fence cannot refuse it. Issue #1768 describes that order.
  * <p>
  * This is the last check before an attempt starts. A source runs its inbound mapper and then the handler after it,
  * and a shutdown while either is running does not stop them. RabbitMQ put the message back on the queue when the
