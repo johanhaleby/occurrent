@@ -31,7 +31,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqLocalRetries.ReceivedDelivery;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;

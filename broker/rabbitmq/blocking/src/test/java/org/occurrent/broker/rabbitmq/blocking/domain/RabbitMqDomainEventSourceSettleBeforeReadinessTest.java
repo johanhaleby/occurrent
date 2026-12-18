@@ -35,6 +35,7 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
@@ -43,6 +44,8 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
@@ -113,7 +116,7 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
     }
 
     @Test
-    void a_delivery_held_after_its_handler_failed_is_returned_by_the_next_poll_while_the_feed_keeps_throwing() throws Exception {
+    void a_delivery_held_after_its_handler_failed_is_not_returned_by_a_poll_inside_the_window_while_the_feed_keeps_throwing() throws Exception {
         when(feed.acceptOrDeferCloudEvent(any())).thenThrow(new IllegalStateException("handler failed"));
         when(feed.isReadyForLiveDelivery()).thenThrow(new IllegalStateException("feed failed"));
         source = sourceWith(worker);
@@ -122,15 +125,16 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
 
         poll();
 
-        verify(channel).basicNack(1L, false, true);
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(feed).isReadyForLiveDelivery();
     }
 
     @Test
-    void a_deferred_delivery_is_returned_by_the_next_poll_while_the_feed_keeps_throwing() throws Exception {
+    void a_not_deliverable_delivery_is_returned_by_the_next_poll_while_the_feed_keeps_throwing() throws Exception {
         when(feed.isReadyForLiveDelivery()).thenThrow(new IllegalStateException("feed failed"));
         source = sourceWith(worker);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -139,19 +143,12 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
     }
 
     @Test
-    void a_delivery_held_while_the_poll_reads_the_feed_is_returned_before_a_consumer_starts() throws Exception {
-        CountDownLatch handlerMayFinish = new CountDownLatch(1);
-        when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(invocation -> {
-            awaitOrFail(handlerMayFinish);
-            return RoutingOutcome.DEFERRED;
-        });
+    void a_delivery_the_feed_could_not_deliver_while_the_poll_reads_the_feed_is_returned_before_a_consumer_starts() throws Exception {
         when(feed.isReadyForLiveDelivery()).thenAnswer(invocation -> {
-            handlerMayFinish.countDown();
-            await().atMost(FIVE_SECONDS).until(worker::isIdle);
+            source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
             return true;
         });
         source = sourceWith(worker);
-        deliver(1L);
 
         poll();
 
@@ -166,20 +163,16 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
      * real read to answer true.
      */
     @Test
-    void a_delivery_held_while_the_poll_reads_whether_the_worker_is_idle_is_returned_before_a_consumer_starts() throws Exception {
-        CountDownLatch handlerMayFinish = new CountDownLatch(1);
-        when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(invocation -> {
-            awaitOrFail(handlerMayFinish);
-            return RoutingOutcome.DEFERRED;
-        });
+    void a_delivery_the_feed_could_not_deliver_while_the_poll_reads_whether_the_worker_is_idle_is_returned_before_a_consumer_starts() throws Exception {
         RabbitMqDeliveryWorker spiedWorker = spy(worker);
+        AtomicBoolean held = new AtomicBoolean();
         doAnswer(invocation -> {
-            handlerMayFinish.countDown();
-            await().atMost(FIVE_SECONDS).until(() -> realIsIdle(invocation));
+            if (held.compareAndSet(false, true)) {
+                source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
+            }
             return invocation.callRealMethod();
         }).when(spiedWorker).isIdle();
         source = sourceWith(spiedWorker);
-        deliver(1L);
 
         poll();
 
@@ -195,7 +188,11 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
      */
     @Test
     void a_poll_that_cancelled_a_consumer_starts_none_and_the_next_poll_does() throws Exception {
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn(CONSUMER_TAG);
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            consumer.set(invocation.getArgument(2));
+            return CONSUMER_TAG;
+        });
         doThrow(new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null))
                 .doNothing().when(channel).basicCancel(CONSUMER_TAG);
         source = sourceWith(worker);
@@ -209,6 +206,8 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
         verify(channel, times(2)).basicCancel(CONSUMER_TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
+        consumer.get().handleCancelOk(CONSUMER_TAG);
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
         poll();
 
         verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
@@ -222,7 +221,7 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
     void a_first_release_whose_nack_fails_with_a_channel_error_ends_the_poll_at_the_stop() throws Exception {
         doThrow(channelError()).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         source = sourceWith(worker);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -237,20 +236,13 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
 
     @Test
     void a_second_release_whose_nack_fails_with_a_channel_error_ends_the_poll_before_a_consumer_starts() throws Exception {
-        CountDownLatch handlerMayFinish = new CountDownLatch(1);
-        when(feed.acceptOrDeferCloudEvent(any())).thenAnswer(invocation -> {
-            awaitOrFail(handlerMayFinish);
-            return RoutingOutcome.DEFERRED;
-        });
         when(feed.isReadyForLiveDelivery()).thenAnswer(invocation -> {
-            handlerMayFinish.countDown();
-            await().atMost(FIVE_SECONDS).until(worker::isIdle);
+            source.route(RoutingOutcome.NOT_DELIVERABLE, 2L, new BasicProperties(), new byte[0]);
             return true;
         });
         doThrow(channelError()).when(channel).basicNack(eq(2L), anyBoolean(), anyBoolean());
         source = sourceWith(worker);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
-        deliver(2L);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -274,10 +266,10 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
         poll();
         doThrow(new IllegalStateException("thrown by a TrafficListener")).when(channel).basicCancel(CONSUMER_TAG);
         doAnswer(invocation -> {
-            source.route(RoutingOutcome.DEFERRED, 2L, new BasicProperties(), new byte[0]);
+            source.route(RoutingOutcome.NOT_DELIVERABLE, 2L, new BasicProperties(), new byte[0]);
             return null;
         }).when(channel).basicNack(1L, false, true);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
         registered.set(false);
 
         poll();
@@ -297,25 +289,18 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
      */
     @Test
     void a_delivery_that_comes_straight_back_to_a_live_consumer_is_returned_once_per_poll() throws Exception {
-        when(feed.acceptOrDeferCloudEvent(any())).thenReturn(RoutingOutcome.DEFERRED);
-        AtomicReference<DeliverCallback> consumer = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
-            consumer.set(invocation.getArgument(2));
-            return CONSUMER_TAG;
-        });
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn(CONSUMER_TAG);
         AtomicLong lastTag = new AtomicLong(1);
         doAnswer(invocation -> {
             if (brokerRedelivers.get()) {
-                consumer.get().handle(CONSUMER_TAG, delivery(lastTag.incrementAndGet()));
-                await().atMost(FIVE_SECONDS).until(worker::isIdle);
+                source.route(RoutingOutcome.NOT_DELIVERABLE, lastTag.incrementAndGet(), new BasicProperties(), new byte[0]);
             }
             return null;
         }).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         source = sourceWith(worker);
         poll();
         brokerRedelivers.set(true);
-        consumer.get().handle(CONSUMER_TAG, delivery(lastTag.get()));
-        await().atMost(FIVE_SECONDS).until(worker::isIdle);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, lastTag.get(), new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -334,11 +319,16 @@ class RabbitMqDomainEventSourceSettleBeforeReadinessTest {
         reconcileConsumption.invoke(source);
     }
 
-    // What the consumer callback of a consumer since cancelled hands the source
-    private void deliver(long deliveryTag) throws ReflectiveOperationException {
-        Method submitDelivery = RabbitMqDomainEventSource.class.getDeclaredMethod("submitDelivery", String.class, Delivery.class);
-        submitDelivery.setAccessible(true);
-        submitDelivery.invoke(source, CONSUMER_TAG, delivery(deliveryTag));
+    // A delivery through the source's own consumer, which the poll would have registered
+    private void deliver(long deliveryTag) throws Exception {
+        Field heldWindow = RabbitMqDomainEventSource.class.getDeclaredField("heldWindow");
+        heldWindow.setAccessible(true);
+        Consumer consumer = ((RabbitMqHeldWindow) heldWindow.get(source)).consumer(cancelledTag -> { });
+        handleDelivery(consumer, delivery(deliveryTag));
+    }
+
+    private static void handleDelivery(Consumer consumer, Delivery delivery) throws IOException {
+        consumer.handleDelivery(CONSUMER_TAG, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody());
     }
 
     private ShutdownSignalException channelError() {

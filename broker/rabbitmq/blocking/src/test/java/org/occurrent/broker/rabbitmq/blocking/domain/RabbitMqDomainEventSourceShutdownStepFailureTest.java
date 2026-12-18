@@ -39,9 +39,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.withSettings;
 
@@ -102,19 +105,19 @@ class RabbitMqDomainEventSourceShutdownStepFailureTest {
     }
 
     @Test
-    void a_permanent_stop_still_cancels_the_consumer_and_releases_a_held_delivery_when_detaching_from_connection_recoveries_throws() throws Exception {
+    void a_permanent_stop_still_cancels_the_consumer_and_closes_the_channel_without_nacking_a_held_delivery_when_detaching_from_connection_recoveries_throws() throws Exception {
         IllegalStateException removalFailure = new IllegalStateException("connection closed");
         attachToConnectionWhoseRemovalThrows(removalFailure);
         field("consumerTag", AtomicReference.class).set(CONSUMER_TAG);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
         assertThat(thrown).isSameAs(removalFailure);
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicNack(HELD_DELIVERY_TAG, false, true);
         inOrder.verify(channel).close();
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
 
     private void attachToConnectionWhoseRemovalThrows(RuntimeException removalFailure) throws ReflectiveOperationException {

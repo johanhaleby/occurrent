@@ -36,7 +36,7 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     protected abstract AutoCloseable startSource(Connection connection, int prefetchCount);
 
     @Test
-    void a_cancel_from_before_recovery_leaves_successful_deliveries_acknowledged_and_releases_a_failed_delivery() throws Exception {
+    void a_cancel_from_before_recovery_holds_the_deliveries_behind_a_failed_one_unapplied_and_handles_them_in_order_once_it_succeeds() throws Exception {
         try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
              AutoCloseable ignored = startSource(connection, 5)) {
             AtomicInteger recoveries = countRecoveries(connection);
@@ -55,8 +55,9 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
                     publish("d" + i);
                 }
                 await().atMost(TIMEOUT).untilAsserted(() -> {
-                    assertThat(probe.applied).containsExactly("warm-up", "d1", "d2", "d3", "d4");
-                    assertThat(unacknowledged()).isOne();
+                    assertThat(probe.attempted).contains("d0");
+                    assertThat(probe.applied).containsExactly("warm-up");
+                    assertThat(unacknowledged()).isEqualTo(5);
                 });
             } finally {
                 staleCancel.release();
@@ -64,7 +65,7 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
             assertThat(staleCancel.awaitRan()).isTrue();
             probe.fail.set(false);
             await().atMost(TIMEOUT).untilAsserted(() -> {
-                assertThat(probe.applied).containsExactly("warm-up", "d1", "d2", "d3", "d4", "d0");
+                assertThat(probe.applied).containsExactly("warm-up", "d0", "d1", "d2", "d3", "d4");
                 assertThat(unacknowledged()).isZero();
                 assertThat(consumerCount()).isOne();
             });

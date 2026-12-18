@@ -17,6 +17,9 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -50,9 +53,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -73,11 +78,15 @@ import static org.mockito.Mockito.when;
  */
 class RabbitMqCloudEventSourceCancelConsumerTest {
 
+    private static final Duration FIVE_SECONDS = Duration.ofSeconds(5);
     private static final String CONSUMER_TAG = "consumer-tag-1";
     private static final String RECOVERED_CONSUMER_TAG = "consumer-tag-2";
 
     private final Channel channel = mock(Channel.class);
     private final AtomicBoolean ready = new AtomicBoolean(true);
+    private final RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.withoutShutdownCount();
+    private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-cloudevent-source-worker-queue", "queue",
+            LoggerFactory.getLogger(RabbitMqCloudEventSourceCancelConsumerTest.class), fence);
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
     private RabbitMqCloudEventSource source;
@@ -89,7 +98,8 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         model.subscribe("sub", cloudEvent -> { });
         RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
                 LoggerFactory.getLogger(RabbitMqCloudEventSourceCancelConsumerTest.class));
-        source = new RabbitMqCloudEventSource(model, channel, "queue", 1, Duration.ofSeconds(1), failureAction, subscriptionId -> ready.get(), Duration.ofSeconds(1));
+        source = new RabbitMqCloudEventSource(model, channel, "queue", 1, Duration.ofSeconds(1), failureAction, subscriptionId -> ready.get(),
+                Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), fence, worker);
         poll();
         verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
@@ -116,6 +126,7 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     void a_successful_cancel_clears_the_consumer_so_the_next_poll_that_should_consume_registers_another() throws Exception {
         ready.set(false);
         poll();
+        endConsumer(c -> c.handleCancelOk(CONSUMER_TAG));
 
         ready.set(true);
         poll();
@@ -129,6 +140,8 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         doThrow(new IOException("Unknown consumerTag")).doNothing().when(channel).basicCancel(CONSUMER_TAG);
         ready.set(false);
         poll();
+        // A consumer the channel no longer knows has already ended through the client's own callback
+        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
 
         ready.set(true);
         poll();
@@ -147,6 +160,7 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         poll();
 
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        endConsumer(c -> c.handleCancelOk(CONSUMER_TAG));
 
         poll();
 
@@ -167,9 +181,13 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         recoveryListener.handleRecoveryStarted(connection);
         ready.set(false);
         poll();
+        // The lost channel ended the consumer under its old tag, and topology recovery registers the same consumer again
+        endConsumer(c -> c.handleShutdownSignal(CONSUMER_TAG, new ShutdownSignalException(false, false, null, channel)));
         consumerListener.consumerRecovered(CONSUMER_TAG, RECOVERED_CONSUMER_TAG);
+        consumerOf(0).handleConsumeOk(RECOVERED_CONSUMER_TAG);
         recoveryListener.handleRecovery(connection);
         poll();
+        endConsumer(c -> c.handleCancelOk(RECOVERED_CONSUMER_TAG));
         ready.set(true);
         poll();
 
@@ -205,6 +223,7 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
 
         consumer.getValue().handleCancel(new String(CONSUMER_TAG));
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
@@ -219,13 +238,13 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     }
 
     /**
-     * At the default {@code prefetchCount} of one the broker sends nothing further until a held delivery is answered,
-     * so a cancel that fails on every poll must not keep the release from running.
+     * At the default {@code prefetchCount} of one the broker sends nothing further until a failed delivery is
+     * answered, so a cancel that fails on every poll must not keep the release from running.
      */
     @Test
-    void a_cancel_that_keeps_failing_still_releases_a_held_delivery() throws Exception {
+    void a_cancel_that_keeps_failing_still_returns_a_failed_delivery() throws Exception {
         doThrow(new IllegalStateException("thrown by a TrafficListener")).when(channel).basicCancel(CONSUMER_TAG);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
         ready.set(false);
 
         poll();
@@ -262,6 +281,17 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
         return logged.list.stream()
                 .filter(event -> event.getFormattedMessage().contains("cancel the consumer"))
                 .toList();
+    }
+
+    private com.rabbitmq.client.Consumer consumerOf(int registration) throws Exception {
+        ArgumentCaptor<com.rabbitmq.client.Consumer> consumers = ArgumentCaptor.forClass(com.rabbitmq.client.Consumer.class);
+        verify(channel, atLeastOnce()).basicConsume(anyString(), anyBoolean(), consumers.capture());
+        return consumers.getAllValues().get(registration);
+    }
+
+    private void endConsumer(Consumer<com.rabbitmq.client.Consumer> ending) throws Exception {
+        ending.accept(consumerOf(0));
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
     }
 
     private void poll() throws ReflectiveOperationException {

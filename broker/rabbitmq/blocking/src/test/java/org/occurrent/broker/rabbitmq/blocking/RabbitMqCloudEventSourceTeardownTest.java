@@ -86,16 +86,14 @@ class RabbitMqCloudEventSourceTeardownTest {
     private static final long HANDLED_DELIVERY_TAG = 7L;
 
     /**
-     * {@code DEFERRED} holds the tag in the deque a pacing release drains, {@code NOT_DELIVERABLE} under
-     * {@code REDELIVER} in the one a failure release drains, so this covers both releases.
+     * A permanent stop nacks nothing it holds, since the channel close requeues it, so the step in front of the close
+     * that can still throw is the cancel of the registered consumer.
      */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_releasing_a_held_delivery_on_a_permanent_stop_still_closes_the_channel(RoutingOutcome held) throws Exception {
+    @Test
+    void an_error_cancelling_the_consumer_on_a_permanent_stop_still_closes_the_channel() throws Exception {
         Channel channel = mock(Channel.class);
-        doThrow(new StackOverflowError("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqCloudEventSource source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
+        RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
@@ -104,15 +102,14 @@ class RabbitMqCloudEventSourceTeardownTest {
     }
 
     /**
-     * The control for the test above. A {@code RuntimeException} out of the same release was always caught, so this
+     * The control for the test above. A {@code RuntimeException} out of the same cancel was always caught, so this
      * passes with or without the {@code finally} and shows the harness reaches the close.
      */
     @Test
-    void a_runtime_exception_releasing_a_held_delivery_on_a_permanent_stop_closes_the_channel() throws Exception {
+    void a_runtime_exception_cancelling_the_consumer_on_a_permanent_stop_closes_the_channel() throws Exception {
         Channel channel = mock(Channel.class);
-        doThrow(new IOException("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
-        RabbitMqCloudEventSource source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        doThrow(new IOException("cancel")).when(channel).basicCancel("consumer-tag-1");
+        RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
@@ -122,16 +119,30 @@ class RabbitMqCloudEventSourceTeardownTest {
 
     @ParameterizedTest
     @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_releasing_a_held_delivery_on_close_still_closes_the_channel(RoutingOutcome held) throws Exception {
+    void a_permanent_stop_nacks_no_held_delivery_and_still_closes_the_channel(RoutingOutcome held) throws Exception {
         Channel channel = mock(Channel.class);
-        doThrow(new StackOverflowError("release")).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        RabbitMqCloudEventSource source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
+        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+
+        Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
+
+        assertThat(thrown).isNull();
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel).close();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
+    void close_nacks_no_held_delivery_and_still_closes_the_channel(RoutingOutcome held) throws Exception {
+        Channel channel = mock(Channel.class);
         RabbitMqCloudEventSource source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
         source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         Throwable thrown = catchThrowable(source::close);
 
+        assertThat(thrown).isNull();
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(channel).close();
-        assertThat(thrown).isInstanceOf(StackOverflowError.class);
     }
 
     /**
@@ -316,20 +327,18 @@ class RabbitMqCloudEventSourceTeardownTest {
     }
 
     /**
-     * The release is what fails first, then the channel close fails with something that is not a
+     * The consumer cancel is what fails first, then the channel close fails with something that is not a
      * {@link com.rabbitmq.client.ShutdownSignalException}, which close() does not swallow.
      */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_exception_closing_the_channel_does_not_replace_the_failure_already_leaving_close(RoutingOutcome held) throws Exception {
+    @Test
+    void an_exception_closing_the_channel_does_not_replace_the_failure_already_leaving_close() throws Exception {
         Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("release");
+        StackOverflowError primary = new StackOverflowError("cancel");
         IllegalStateException closeFailure = new IllegalStateException("close");
-        doThrow(primary).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
         doThrow(closeFailure).when(channel).close();
         RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
-        RabbitMqCloudEventSource source = sourceOver(channel, failureAction);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, failureAction));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -361,11 +370,10 @@ class RabbitMqCloudEventSourceTeardownTest {
     void the_channel_close_throwing_the_very_failure_already_leaving_close_does_not_suppress_it_on_itself() throws Exception {
         Channel channel = mock(Channel.class);
         StackOverflowError primary = new StackOverflowError("shared");
-        doThrow(primary).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
         doThrow(primary).when(channel).close();
         RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
-        RabbitMqCloudEventSource source = sourceOver(channel, failureAction);
-        source.route(RoutingOutcome.DEFERRED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, failureAction));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -375,21 +383,19 @@ class RabbitMqCloudEventSourceTeardownTest {
     }
 
     /**
-     * The channel close failing with an {@code Error} of its own is what used to replace the one from the release.
-     * Everything the stop does after the close still has to happen, and the lock has to be free for the next thread,
-     * which a following {@code close()} on another thread shows by completing. The nack was sent before the release
-     * failed, so that close does not nack the tag a second time.
+     * The channel close failing with an {@code Error} of its own is what used to replace the one from the consumer
+     * cancel. Everything the stop does after the close still has to happen, and the lock has to be free for the next
+     * thread, which a following {@code close()} on another thread shows by completing. The cancel was sent before it
+     * failed and forgets the tag, so that close does not cancel it a second time.
      */
-    @ParameterizedTest
-    @EnumSource(value = RoutingOutcome.class, names = {"DEFERRED", "NOT_DELIVERABLE"})
-    void an_error_closing_the_channel_on_a_permanent_stop_does_not_replace_the_error_from_the_release_and_the_stop_completes(RoutingOutcome held) throws Exception {
+    @Test
+    void an_error_closing_the_channel_on_a_permanent_stop_does_not_replace_the_error_from_the_cancel_and_the_stop_completes() throws Exception {
         Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("release");
+        StackOverflowError primary = new StackOverflowError("cancel");
         LinkageError closeFailure = new LinkageError("close");
-        doThrow(primary).doNothing().when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        doThrow(primary).doNothing().when(channel).basicCancel("consumer-tag-1");
         doThrow(closeFailure).doNothing().when(channel).close();
-        RabbitMqCloudEventSource source = sourceOver(channel, DeliveryFailurePolicy.REDELIVER);
-        source.route(held, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]);
+        RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
@@ -399,7 +405,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         assertThat(workerAcceptsWork(source)).as("the worker accepts work").isFalse();
         Throwable closeOnAnotherThread = CompletableFuture.supplyAsync(() -> catchThrowable(source::close)).get(5, TimeUnit.SECONDS);
         assertThat(closeOnAnotherThread).isNull();
-        verify(channel, times(1)).basicNack(eq(HELD_DELIVERY_TAG), anyBoolean(), anyBoolean());
+        verify(channel, times(1)).basicCancel("consumer-tag-1");
     }
 
     /**
@@ -515,6 +521,21 @@ class RabbitMqCloudEventSourceTeardownTest {
                 .build();
         return new Delivery(new Envelope(deliveryTag, false, "exchange", "routingKey"),
                 RabbitMqCloudEventMapper.toBasicProperties(cloudEvent, Map.of()), RabbitMqCloudEventMapper.toBody(cloudEvent));
+    }
+
+    private static RabbitMqCloudEventSource sourceWithRegisteredConsumer(Channel channel) throws ReflectiveOperationException {
+        return withRegisteredConsumer(sourceOver(channel, DeliveryFailurePolicy.REDELIVER));
+    }
+
+    /**
+     * Gives the source the consumer tag a poll would have recorded, so a stop or a close has a consumer to cancel.
+     */
+    @SuppressWarnings("unchecked")
+    private static RabbitMqCloudEventSource withRegisteredConsumer(RabbitMqCloudEventSource source) throws ReflectiveOperationException {
+        Field field = RabbitMqCloudEventSource.class.getDeclaredField("consumerTag");
+        field.setAccessible(true);
+        ((AtomicReference<String>) field.get(source)).set("consumer-tag-1");
+        return source;
     }
 
     private static RabbitMqCloudEventSource sourceOver(Channel channel, DeliveryFailurePolicy policy) {
