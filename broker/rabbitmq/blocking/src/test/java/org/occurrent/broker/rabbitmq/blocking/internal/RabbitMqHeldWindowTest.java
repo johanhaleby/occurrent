@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.AfterEach;
@@ -29,10 +30,13 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -275,8 +279,99 @@ class RabbitMqHeldWindowTest {
         assertThat(handled).as("handled once e2 succeeded").containsExactly(1L, 1L, 2L, 2L, 3L, 4L);
     }
 
+    @Test
+    void ten_thousand_deliveries_behind_a_held_head_are_each_handled_once_and_compared_at_most_once_each_when_the_head_succeeds() {
+        int behindTheHead = 10_000;
+        Map<Long, AtomicInteger> handledPerTag = new ConcurrentHashMap<>();
+        AtomicLong comparisons = new AtomicLong();
+        AtomicInteger headAttempts = new AtomicInteger();
+        // A constant clock, since a comparison of two deliveries received at different times stops before their Delivery
+        RabbitMqHeldWindow drained = new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), () -> 0,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, () -> 0, delivery -> {
+            handledPerTag.computeIfAbsent(delivery.tag(), tag -> new AtomicInteger()).incrementAndGet();
+            return delivery.tag() == 1 && headAttempts.incrementAndGet() == 1 ? RabbitMqHeldWindow.Outcome.FAILED : RabbitMqHeldWindow.Outcome.TERMINAL;
+        }, (delivery, deliveryCount) -> {
+        });
+        long started = System.nanoTime();
+        for (long tag = 1; tag <= behindTheHead + 1; tag++) {
+            drained.submit("consumer-1", new ComparisonCountingDelivery(tag, comparisons));
+        }
+        await().atMost(Duration.ofSeconds(30)).until(worker::isIdle);
+        assertThat(handledPerTag).as("handled with the head held").containsOnlyKeys(1L);
+
+        drained.reconcile();
+        await().atMost(Duration.ofSeconds(30)).until(worker::isIdle);
+
+        assertThat(handledPerTag).as("tags handled").hasSize(behindTheHead + 1);
+        assertThat(handledPerTag.get(1L)).as("attempts at the head").hasValue(2);
+        assertThat(handledPerTag.entrySet()).as("attempts at each delivery behind the head")
+                .filteredOn(entry -> entry.getKey() != 1L).allSatisfy(entry -> assertThat(entry.getValue()).hasValue(1));
+        assertThat(comparisons.get()).as("deliveries compared with each other").isLessThanOrEqualTo(behindTheHead);
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).as("time to hold and drain them").isLessThan(Duration.ofSeconds(20));
+    }
+
+    @Test
+    void a_window_held_with_two_live_consumers_goes_back_only_once_both_have_ended_and_then_in_tag_order() throws Exception {
+        List<String> returned = new CopyOnWriteArrayList<>();
+        RabbitMqHeldWindow twoConsumers = new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), () -> 0,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, System::nanoTime,
+                delivery -> delivery.tag() == 1 ? RabbitMqHeldWindow.Outcome.FAILED : RabbitMqHeldWindow.Outcome.TERMINAL, (delivery, deliveryCount) -> {
+        });
+        Consumer consumer = twoConsumers.consumer(tag -> {
+        });
+        twoConsumers.registered("consumer-a");
+        // How the client reports a consumer a recovery registered under a new tag
+        consumer.handleConsumeOk("consumer-b");
+        deliver(consumer, "consumer-a", 1);
+        deliver(consumer, "consumer-a", 2);
+        deliver(consumer, "consumer-b", 3);
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        consumer.handleCancelOk("consumer-a");
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        assertThat(twoConsumers.mayRegister()).as("may register with consumer-b live").isFalse();
+        twoConsumers.returnHeld(() -> { }, tag -> returned.add("redeliver " + tag), tag -> returned.add("redeliverFailure " + tag));
+        assertThat(returned).as("returned with consumer-b live").isEmpty();
+
+        consumer.handleCancelOk("consumer-b");
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        twoConsumers.returnHeld(() -> { }, tag -> returned.add("redeliver " + tag), tag -> returned.add("redeliverFailure " + tag));
+        assertThat(returned).as("returned once both consumers ended").containsExactly("redeliverFailure 1", "redeliver 2", "redeliver 3");
+        assertThat(twoConsumers.mayRegister()).as("may register once the window went back").isTrue();
+    }
+
     private static void deliver(Consumer consumer, long tag) throws IOException {
-        consumer.handleDelivery("consumer-1", new Envelope(tag, false, "", "queue"), new BasicProperties(), new byte[0]);
+        deliver(consumer, "consumer-1", tag);
+    }
+
+    private static void deliver(Consumer consumer, String consumerTag, long tag) throws IOException {
+        consumer.handleDelivery(consumerTag, new Envelope(tag, false, "", "queue"), new BasicProperties(), new byte[0]);
+    }
+
+    /**
+     * Counts every {@code equals} call on it, which comparing two deliveries makes, for instance a scan of the window
+     * for one of them.
+     */
+    private static final class ComparisonCountingDelivery extends Delivery {
+        private final AtomicLong comparisons;
+
+        private ComparisonCountingDelivery(long tag, AtomicLong comparisons) {
+            super(new Envelope(tag, false, "", "queue"), new BasicProperties(), new byte[0]);
+            this.comparisons = comparisons;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            comparisons.incrementAndGet();
+            return this == other;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(this);
+        }
     }
 
     private static void awaitLatch(CountDownLatch latch) {

@@ -18,8 +18,8 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.Connection;
 import io.cloudevents.CloudEvent;
+import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.AbstractRabbitMqSourceCallbackOrderContract;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqInboundMapper;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 
@@ -33,7 +33,7 @@ class RabbitMqDomainEventSourceCallbackOrderTest extends AbstractRabbitMqSourceC
     private final AtomicBoolean projectionRemoved = new AtomicBoolean();
 
     @Override
-    protected AutoCloseable startSource(Connection connection, int prefetchCount, RabbitMqInboundMapper inboundMapper) {
+    protected StartedSource startSource(Connection connection, SourceOptions options) {
         @SuppressWarnings("unchecked")
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
@@ -49,12 +49,27 @@ class RabbitMqDomainEventSourceCallbackOrderTest extends AbstractRabbitMqSourceC
             probe.handle(cloudEvent.getId());
             return RoutingOutcome.DELIVERED;
         });
-        return RabbitMqDomainEventSource.builder(connection, feed, queue)
+        RabbitMqDomainEventSource.Builder<Object> builder = RabbitMqDomainEventSource.builder(connection, feed, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
-                .prefetchCount(prefetchCount)
-                .inboundMapper(inboundMapper)
-                .build();
+                .prefetchCount(options.prefetchCount())
+                .inboundMapper(options.inboundMapper());
+        if (options.localRetryWindow() != null) {
+            builder.localRetryWindow(options.localRetryWindow());
+        }
+        if (options.stopAtDeliveryCount() != null) {
+            builder.stopAtDeliveryCount(options.stopAtDeliveryCount());
+        }
+        if (options.parkingDestination() != null) {
+            builder.onDeliveryFailure(DeliveryFailurePolicy.PARK).parkingDestination(options.parkingDestination());
+        }
+        RabbitMqDomainEventSource<Object> source = builder.build();
+        return new StartedSource(source, source::status);
+    }
+
+    @Override
+    protected Class<?> sourceClass() {
+        return RabbitMqDomainEventSource.class;
     }
 
     @Override

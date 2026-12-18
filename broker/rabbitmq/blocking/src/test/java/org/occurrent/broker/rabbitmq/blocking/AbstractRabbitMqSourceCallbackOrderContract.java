@@ -16,20 +16,31 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.GetResponse;
 import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -44,7 +55,12 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
      * {@code DEFERRED} while {@link SourceProbe#defers(String)} says so and {@code UNAVAILABLE} while {@link #pause()}
      * is in effect.
      */
-    protected abstract AutoCloseable startSource(Connection connection, int prefetchCount, RabbitMqInboundMapper inboundMapper);
+    protected abstract StartedSource startSource(Connection connection, SourceOptions options);
+
+    /**
+     * The class whose logger the source logs to.
+     */
+    protected abstract Class<?> sourceClass();
 
     /**
      * Pauses the subscription of a model, or takes the projection off a feed, so the source stops consuming.
@@ -53,8 +69,12 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
 
     protected abstract void resume();
 
-    protected final AutoCloseable startSource(Connection connection, int prefetchCount) {
-        return startSource(connection, prefetchCount, RabbitMqInboundMapper.cloudEventHeaders());
+    protected final StartedSource startSource(Connection connection, int prefetchCount) {
+        return startSource(connection, SourceOptions.prefetch(prefetchCount));
+    }
+
+    protected final StartedSource startSource(Connection connection, int prefetchCount, RabbitMqInboundMapper inboundMapper) {
+        return startSource(connection, SourceOptions.prefetch(prefetchCount).withInboundMapper(inboundMapper));
     }
 
     @Test
@@ -193,9 +213,189 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
         }
     }
 
+    @Test
+    void a_delivery_callback_the_client_runs_after_a_broker_cancel_is_returned_behind_the_held_window_in_tag_order() throws Exception {
+        probe.failuresLeft.put("e1", new AtomicInteger(Integer.MAX_VALUE));
+        ConnectionFactory connectionFactory = plainConnectionFactory();
+        connectionFactory.setSharedExecutor(consumerExecutor);
+
+        try (Connection connection = connectionFactory.newConnection()) {
+            RabbitMqInstrumentedConnection instrumented = RabbitMqInstrumentedConnection.around(connection);
+            try (AutoCloseable ignored = startSource(instrumented.connection(), 5)) {
+                publishAll(List.of("e1", "e2"));
+                await().atMost(TIMEOUT).untilAsserted(() -> {
+                    assertThat(probe.attempted).as("handled").contains("e1");
+                    assertThat(unacknowledged()).as("e1 held with e2 behind it").isEqualTo(2);
+                });
+                await().atMost(TIMEOUT).until(() -> consumerExecutor.unfinished() == 0);
+
+                Gate lateDelivery = consumerExecutor.holdNext();
+                publish("e3");
+                try {
+                    assertThat(lateDelivery.awaitEntered()).isTrue();
+                    deleteQueue();
+                    declareQueue();
+                } finally {
+                    lateDelivery.release();
+                }
+                assertThat(lateDelivery.awaitRan()).isTrue();
+
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(negativelyAcknowledgedTags(instrumented))
+                        .as("tags returned after the cancel").containsExactly(1L, 2L, 3L));
+                await().atMost(TIMEOUT).until(() -> consumerCount() == 1);
+                publish("e4");
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).containsExactly("e4"));
+                assertThat(probe.attempted).as("handled").doesNotContain("e2", "e3");
+            }
+        }
+    }
+
+    @Test
+    void a_connection_drop_with_a_held_window_at_prefetch_three_offers_nothing_from_the_old_window_and_applies_the_redelivered_one_in_order() throws Exception {
+        AtomicInteger e1Failures = new AtomicInteger(Integer.MAX_VALUE);
+        probe.failuresLeft.put("e1", e1Failures);
+        publishAll(FOUR_EVENTS);
+
+        try (Connection connection = recoveringConnectionFactory(true, 0).newConnection();
+             AutoCloseable ignored = startSource(connection, 3)) {
+            AtomicInteger recoveries = countRecoveries(connection);
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(probe.attempted).as("handled").contains("e1");
+                assertThat(unacknowledged()).as("e1 held with e2 and e3 behind it").isEqualTo(3);
+            });
+
+            forceCloseAllConnections();
+            await().atMost(TIMEOUT).until(() -> recoveries.get() == 1);
+            int attemptsAtRecovery = probe.attempted.size();
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                List<String> attempted = List.copyOf(probe.attempted);
+                assertThat(attempted.subList(attemptsAtRecovery, attempted.size())).as("handled since the recovery").contains("e1");
+                assertThat(unacknowledged()).as("the redelivered e1 held with e2 and e3 behind it").isEqualTo(3);
+            });
+            e1Failures.set(0);
+
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).hasSize(4));
+            assertThat(probe.applied).as("applied").containsExactlyElementsOf(FOUR_EVENTS);
+            assertThat(probe.attempted).as("handled other than e1").filteredOn(id -> !id.equals("e1")).containsExactly("e2", "e3", "e4");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).isZero());
+        }
+    }
+
+    @Test
+    void a_failed_delivery_whose_park_comes_back_unroutable_stays_held_with_the_one_behind_it_until_it_succeeds() throws Exception {
+        String parkingExchange = "test-parking-" + UUID.randomUUID();
+        try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
+            channel.exchangeDeclare(parkingExchange, "topic", false, false, null);
+        }
+        AtomicInteger e1Failures = new AtomicInteger(Integer.MAX_VALUE);
+        probe.failuresLeft.put("e1", e1Failures);
+        publishAll(List.of("e1", "e2"));
+
+        try (Connection connection = plainConnectionFactory().newConnection();
+             AutoCloseable ignored = startSource(connection, SourceOptions.prefetch(3).withParkingDestination(RabbitMqDestination.of(parkingExchange, "parked")))) {
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.attempted).as("attempts at e1").filteredOn("e1"::equals).hasSizeGreaterThanOrEqualTo(3));
+            assertThat(probe.applied).as("applied while the park of e1 is unroutable").isEmpty();
+            assertThat(probe.attempted).as("handled while the park of e1 is unroutable").doesNotContain("e2");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).as("e1 held with e2 behind it").isEqualTo(2));
+            assertThat(probe.applied).as("applied while the park of e1 is unroutable").isEmpty();
+            e1Failures.set(0);
+
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).hasSize(2));
+            assertThat(probe.applied).as("applied").containsExactly("e1", "e2");
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).isZero());
+        } finally {
+            try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
+                channel.exchangeDelete(parkingExchange);
+            }
+        }
+    }
+
+    @Test
+    void a_held_delivery_redelivered_at_the_count_the_source_stops_at_stops_it_and_leaves_the_window_on_the_queue_in_order() throws Exception {
+        deleteQueue();
+        declareQueue(Map.of("x-delivery-limit", 2));
+        probe.failuresLeft.put("e1", new AtomicInteger(Integer.MAX_VALUE));
+        publishAll(FOUR_EVENTS);
+        Logger sourceLog = (Logger) LoggerFactory.getLogger(sourceClass());
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        sourceLog.addAppender(logged);
+
+        try (Connection connection = plainConnectionFactory().newConnection();
+             StartedSource source = startSource(connection, SourceOptions.prefetch(3).withLocalRetryWindow(Duration.ofSeconds(1)).withStopAtDeliveryCount(1))) {
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(source.status()).as("status").isEqualTo(RabbitMqSourceStatus.STOPPED));
+
+            assertThat(logged.list).as("errors logged").filteredOn(event -> event.getLevel() == Level.ERROR)
+                    .extracting(ILoggingEvent::getFormattedMessage)
+                    .anySatisfy(message -> assertThat(message).contains("\"" + queue + "\"").contains("x-delivery-count of 1"));
+            await().atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(consumerCount()).as("consumers after the stop").isZero();
+                assertThat(unacknowledged()).as("unacknowledged after the stop").isZero();
+            });
+            assertThat(probe.applied).as("applied").isEmpty();
+            assertThat(takeEverythingOnTheQueue()).as("on the queue after the stop").containsExactlyElementsOf(FOUR_EVENTS);
+        } finally {
+            sourceLog.detachAppender(logged);
+        }
+    }
+
     private void publishAll(List<String> ids) throws Exception {
         for (String id : ids) {
             publish(id);
+        }
+    }
+
+    private static List<Long> negativelyAcknowledgedTags(RabbitMqInstrumentedConnection connection) {
+        return connection.channels().stream().flatMap(channel -> channel.negativelyAcknowledgedTags().stream()).toList();
+    }
+
+    private List<String> takeEverythingOnTheQueue() throws Exception {
+        List<String> ids = new ArrayList<>();
+        try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
+            GetResponse response;
+            while ((response = channel.basicGet(queue, true)) != null) {
+                ids.add(RabbitMqInboundMapper.cloudEventHeaders().toCloudEvent(response.getProps(), response.getBody()).getId());
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * What the source is built with besides its queue. A {@code null} {@code localRetryWindow} or
+     * {@code stopAtDeliveryCount} keeps the builder's default, and a {@code parkingDestination} switches the source to
+     * {@code DeliveryFailurePolicy.PARK}.
+     */
+    public record SourceOptions(int prefetchCount, RabbitMqInboundMapper inboundMapper, Duration localRetryWindow,
+                                   Integer stopAtDeliveryCount, RabbitMqDestination parkingDestination) {
+        static SourceOptions prefetch(int prefetchCount) {
+            return new SourceOptions(prefetchCount, RabbitMqInboundMapper.cloudEventHeaders(), null, null, null);
+        }
+
+        SourceOptions withInboundMapper(RabbitMqInboundMapper inboundMapper) {
+            return new SourceOptions(prefetchCount, inboundMapper, localRetryWindow, stopAtDeliveryCount, parkingDestination);
+        }
+
+        SourceOptions withLocalRetryWindow(Duration localRetryWindow) {
+            return new SourceOptions(prefetchCount, inboundMapper, localRetryWindow, stopAtDeliveryCount, parkingDestination);
+        }
+
+        SourceOptions withStopAtDeliveryCount(int stopAtDeliveryCount) {
+            return new SourceOptions(prefetchCount, inboundMapper, localRetryWindow, stopAtDeliveryCount, parkingDestination);
+        }
+
+        SourceOptions withParkingDestination(RabbitMqDestination parkingDestination) {
+            return new SourceOptions(prefetchCount, inboundMapper, localRetryWindow, stopAtDeliveryCount, parkingDestination);
+        }
+    }
+
+    public record StartedSource(AutoCloseable source, Supplier<RabbitMqSourceStatus> statusReader) implements AutoCloseable {
+        RabbitMqSourceStatus status() {
+            return statusReader.get();
+        }
+
+        @Override
+        public void close() throws Exception {
+            source.close();
         }
     }
 
