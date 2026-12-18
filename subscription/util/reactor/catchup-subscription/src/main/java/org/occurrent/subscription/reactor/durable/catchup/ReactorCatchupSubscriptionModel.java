@@ -33,6 +33,7 @@ import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.api.reactor.SubscriptionModelCapability;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.GoverningCheckpoint;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -189,7 +190,10 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
     }
 
     private static boolean startsAtExplicitDcbPosition(StartAt startAt) {
-        StartAt resolved = startAt.get(new StartAt.SubscriptionModelContext(ReactorCatchupSubscriptionModel.class));
+        StartAt given = startAt.get(new StartAt.SubscriptionModelContext(ReactorCatchupSubscriptionModel.class));
+        // Routed by the position alone, not by the events acknowledged with it, see ADR 192. The routed model decodes
+        // them again, for the subscription it runs.
+        StartAt resolved = given == null ? null : GoverningCheckpoint.decode(given, "").startAt();
         // The marked form of a time replay starts with the position prefix, and goes to the stream model, which refuses it
         return resolved instanceof StartAtCheckpoint position && CatchupCheckpoints.isPosition(position.checkpoint);
     }
