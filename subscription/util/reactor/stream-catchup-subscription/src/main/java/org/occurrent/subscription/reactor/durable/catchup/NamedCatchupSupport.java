@@ -40,6 +40,7 @@ import org.occurrent.subscription.api.reactor.SubscriptionModelCapability;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
@@ -157,6 +158,8 @@ final class NamedCatchupSupport {
 
     private final CheckpointAwareSubscriptionModel wrapped;
     private final @Nullable SubscriptionModel named;
+    // The wrapped model when it tells which run it started last for a subscription
+    private final @Nullable NativeRuns runs;
     // The wrapped model when it answers true to standsInForSubscribe(..) for this reference, which a Spring AOP proxy of
     // either shipped model doesn't do
     private final @Nullable CancellableRegistration cancellable;
@@ -231,6 +234,7 @@ final class NamedCatchupSupport {
         this.modelClass = requireNonNull(modelClass);
         this.route = requireNonNull(route);
         this.named = wrapped instanceof SubscriptionModel subscriptionModel ? subscriptionModel : null;
+        this.runs = named instanceof NativeRuns nativeRuns ? nativeRuns : null;
         this.acknowledging = AcknowledgingSubscriptions.acknowledges(named) ? (AcknowledgingSubscriptions) named : null;
         this.cancellable = named instanceof CancellableRegistration registration && registration.standsInForSubscribe(registration) ? registration : null;
         HistoryLossReportingSubscriptions reporting = wrapped instanceof SubscriptionModelCapability capabilities ? HistoryLossReportingSubscriptions.findIn(capabilities).orElse(null) : null;
@@ -915,8 +919,8 @@ final class NamedCatchupSupport {
     // A thread waiting under the lock of an id for a lock of the wrapped model deadlocks only when the wrapped model
     // holds that lock while it calls this model on a thread that then waits for the lock of the id, as the answer to a
     // loss does. ReactorMongoSubscriptionModel asks the listener and runs what runs once it paused the subscription with
-    // none of its locks held. Its isPaused(..) takes no lock, and its subscriptionIds() takes its monitor, under which it
-    // calls no listener. ReactorDurableSubscriptionModel as the wrapped model passes the listener on to the model it
+    // none of its locks held. Its isPaused(..) takes no lock, and its subscriptionIds() and latestRun(..) take its
+    // monitor, under which it calls no listener. ReactorDurableSubscriptionModel as the wrapped model passes the listener on to the model it
     // wraps and calls no listener itself. Its isPaused(..) and subscriptionIds() take its positionLock and ask the
     // model it wraps outside it, and no block of it that holds a monitor calls the model it wraps, an action or a
     // listener. Neither can call this model holding a lock that a thread under the lock of an id waits for. A wrapped
@@ -1122,7 +1126,8 @@ final class NamedCatchupSupport {
     // reopened the wrapped model at the same position, which gets a report of its own, a pause that closed the run first,
     // a stop, a cancel or a later report.
     // <p>
-    // A proposal commits only against the run that reported it. Whether it commits is decided under the lock of the id,
+    // A proposal commits only against the native run that reported the loss, and a pause, a resume, a start(true) or a
+    // later report of any other run leaves it uncommitted. Whether it commits is decided under the lock of the id,
     // before a resume or a start(true) reopens the subscription in the wrapped model or once that reopen returned, never
     // while one is under way, and a proposal whose run a reopen replaced is dropped, since the run that replaced it
     // reports the loss again. A takeover once applied launches its replay exactly once, by whichever of this, a resume,
@@ -1219,8 +1224,8 @@ final class NamedCatchupSupport {
         });
     }
 
-    // Once the last reopen under way for the id returned, decides the proposal that waited for it. One whose run is
-    // closed while the wrapped model runs the subscription was replaced by the reopen and is dropped, since the new run
+    // Once the last reopen under way for the id returned, decides the proposal that waited for it. One whose run the
+    // wrapped model no longer holds the subscription at was replaced by the reopen and is dropped, since the new run
     // reports the loss again. Any other is committed if its commit came meanwhile, and otherwise waits for it as before.
     private void reopenEnded(String subscriptionId) {
         CatchupState launches = underIdLock(subscriptionId, () -> {
@@ -1232,7 +1237,7 @@ final class NamedCatchupSupport {
             if (proposal == null || proposal.applied || !proposal.waitsForReopen) {
                 return null;
             }
-            if (!proposal.run.isOpen() && !requireNonNull(named).isPaused(subscriptionId)) {
+            if (!heldAt(subscriptionId, proposal.run)) {
                 record.proposedTakeOver = null;
                 return null;
             }
@@ -1246,6 +1251,13 @@ final class NamedCatchupSupport {
         if (launches != null) {
             launchIfPending(launches);
         }
+    }
+
+    // Whether the wrapped model still holds the subscription at run, open or paused at it. A paused subscription can be
+    // paused at a run a reopen started since, so a model that tells its latest run is asked for it. One that tells none
+    // is taken to hold a paused subscription at run.
+    private boolean heldAt(String subscriptionId, NativeRun run) {
+        return runs != null ? runs.latestRun(subscriptionId) == run : run.isOpen() || requireNonNull(named).isPaused(subscriptionId);
     }
 
     // A pause that the wrapped model refused because it paused the subscription for a proposed takeover marks the

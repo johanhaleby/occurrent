@@ -34,6 +34,7 @@ import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.reactor.*;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
@@ -300,7 +301,7 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  */
 @NullMarked
 public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, HistoryLossReportingSubscriptions,
-        RepositionableSubscriptions, CancellableRegistration, ReadGates {
+        RepositionableSubscriptions, CancellableRegistration, ReadGates, NativeRuns {
     private static final Logger log = LoggerFactory.getLogger(ReactorDurableSubscriptionModel.class);
     // How long a failed delete of a cancelled subscription's checkpoint waits before it is tried again, about
     // doubling up to the longest, with jitter
@@ -509,6 +510,15 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         if (delegate instanceof ReadGates gates) {
             gates.removeReadGate(gate);
         }
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link NativeRuns}. Answers what the wrapped model answers, and
+     * {@code null} when it names no runs.
+     */
+    @Override
+    public @Nullable NativeRun latestRun(String subscriptionId) {
+        return delegate instanceof NativeRuns runs ? runs.latestRun(subscriptionId) : null;
     }
 
     /**
