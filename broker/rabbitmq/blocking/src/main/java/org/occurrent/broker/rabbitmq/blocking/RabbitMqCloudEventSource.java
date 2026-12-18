@@ -111,8 +111,8 @@ import static java.util.Objects.requireNonNull;
  * {@code model} has passed the model's live feed fence fails its {@code build()} with an
  * {@link IllegalStateException}, whether or not that catch-up has read the event store yet. An event stored after the
  * read and published before the queue is bound would reach neither the replay nor the queue. With
- * {@code declareTopology(false)} a missing queue fails the passive declare first, with a
- * {@link RabbitMqSourceException}, and the refusal comes after it. Build every source on {@code model} before its
+ * {@code declareTopology(false)} a missing queue fails the passive declare with a
+ * {@link RabbitMqSourceException}, a different failure that never reaches the refusal. Build every source on {@code model} before its
  * catch-up starts. To recover once the build has thrown, create a new model, or restart the application, and build
  * every source on it before its catch-up starts. A stored catch-up marker makes a restart skip the replay, and deleting
  * it replays the whole history, so the handler gets events it already handled again. The upgrade guide section "How to
