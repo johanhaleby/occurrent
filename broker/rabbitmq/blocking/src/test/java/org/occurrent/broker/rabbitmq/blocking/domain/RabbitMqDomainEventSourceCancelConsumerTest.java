@@ -23,10 +23,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
-import com.rabbitmq.client.DeliverCallback;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
@@ -86,7 +84,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     @SuppressWarnings("unchecked")
     @BeforeEach
     void startConsuming() throws Exception {
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenAnswer(invocation -> ready.get());
@@ -94,7 +92,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
                 LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class));
         source = new RabbitMqDomainEventSource<>(feed, channel, "queue", 1, Duration.ofSeconds(1), failureAction, Duration.ofSeconds(1));
         poll();
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @BeforeEach
@@ -124,7 +122,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -137,7 +135,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -149,13 +147,13 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         ready.set(true);
         poll();
 
-        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
 
         poll();
 
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -178,7 +176,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicCancel(RECOVERED_CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     @Test
@@ -191,7 +189,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         poll();
 
         verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     /**
@@ -202,23 +200,23 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
      */
     @Test
     void a_consumer_the_broker_cancelled_is_cancelled_by_the_next_poll_and_the_poll_after_registers_another() throws Exception {
-        ArgumentCaptor<CancelCallback> cancelCallback = ArgumentCaptor.forClass(CancelCallback.class);
-        verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), cancelCallback.capture());
+        ArgumentCaptor<com.rabbitmq.client.Consumer> consumer = ArgumentCaptor.forClass(com.rabbitmq.client.Consumer.class);
+        verify(channel).basicConsume(anyString(), anyBoolean(), consumer.capture());
         // The channel no longer has a consumer the broker cancelled
         doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
 
-        cancelCallback.getValue().handle(new String(CONSUMER_TAG));
+        consumer.getValue().handleCancel(new String(CONSUMER_TAG));
         poll();
 
         verify(channel).basicCancel(CONSUMER_TAG);
-        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
 
         poll();
 
         InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
     }
 
     /**

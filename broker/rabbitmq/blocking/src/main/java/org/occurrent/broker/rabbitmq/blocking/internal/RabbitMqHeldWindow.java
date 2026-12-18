@@ -1,0 +1,446 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.broker.rabbitmq.blocking.internal;
+
+import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.Consumer;
+import com.rabbitmq.client.Delivery;
+import com.rabbitmq.client.Envelope;
+import com.rabbitmq.client.ShutdownSignalException;
+import org.jspecify.annotations.Nullable;
+
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
+
+import static java.util.Objects.requireNonNull;
+
+/**
+ * Keeps a source's deliveries in the order the broker sent them while one of them is held. Shared between
+ * {@code RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource}.
+ * <p>
+ * The invariant: while a delivery is held, no delivery the source receives after it, on the same consumer or a later
+ * one, reaches the handler or is acknowledged. A delivery is held when the handler fails under
+ * {@code DeliveryFailurePolicy.REDELIVER}, when a park fails, when the model answers with a hold, or when the outcome
+ * of its acknowledgement or park is unknown. It stops being held once it is acknowledged.
+ * <p>
+ * The held delivery is the head of a window, and every later delivery waits behind it as it arrived, before it is
+ * mapped. Each poll offers the head to the handler again. When the head is acknowledged, the window is handled in
+ * order on the same worker task, and a delivery that is held there becomes the new head with the rest still behind it.
+ * <p>
+ * The window goes back to the broker only once no consumer of the source is registered, so nothing returned can reach
+ * a consumer of this source behind a later delivery. Every consumer ends with exactly one of {@code handleCancelOk},
+ * {@code handleCancel} or {@code handleShutdownSignal}, and the client calls those after every delivery it sent that
+ * consumer before. The end is handed to the worker behind those deliveries, so when it runs, every delivery of that
+ * consumer is in the window or settled. With no consumer left, the window becomes one batch in tag order, which the
+ * poll negatively acknowledges with requeue one at a time. A new consumer is registered only after that.
+ * <p>
+ * A channel shutdown drops the window and the batch, since the broker has already put all of them back on the queue.
+ * A delivery held with an unknown outcome is never returned and never offered again. The source stops, or the
+ * connection drops, and either one puts it back on the queue with everything behind it.
+ * <p>
+ * The worker thread changes the window and the poll reads it, so both go through this object's monitor. Nothing that
+ * holds the monitor calls the broker, the handler or the consume lock.
+ */
+public final class RabbitMqHeldWindow {
+    /**
+     * Half of RabbitMQ's default {@code consumer_timeout} of 30 minutes.
+     */
+    public static final Duration DEFAULT_WINDOW = Duration.ofMinutes(15);
+    /**
+     * Five returns below a quorum queue's default delivery limit of 20, so a source that stops at it can be restarted
+     * a few times before the broker deletes the delivery.
+     */
+    public static final int DEFAULT_STOP_AT_DELIVERY_COUNT = 15;
+    static final String DELIVERY_COUNT_HEADER = "x-delivery-count";
+
+    /**
+     * What handling a delivery left it as.
+     */
+    public enum Outcome {
+        /**
+         * Acknowledged, or nothing more for this source to do with it.
+         */
+        TERMINAL,
+        /**
+         * Held after a handler, filter, mapper or park failure. Returning it logs a warning and counts as a redelivery.
+         */
+        FAILED,
+        /**
+         * Held because the model answered with a hold. Returning it logs nothing.
+         */
+        HELD,
+        /**
+         * Held because whether its acknowledgement or park happened is unknown. It's never offered again or returned,
+         * and nothing behind it is handled.
+         */
+        UNCERTAIN
+    }
+
+    @FunctionalInterface
+    public interface Handler {
+        Outcome handle(ReceivedDelivery delivery);
+    }
+
+    @FunctionalInterface
+    public interface DeliveryLimit {
+        /**
+         * Called on the worker thread with no lock held, when a held delivery's {@code x-delivery-count} reaches the
+         * configured count.
+         */
+        void reached(ReceivedDelivery delivery, long deliveryCount);
+    }
+
+    public record ReceivedDelivery(String consumerTag, Delivery delivery, long channelShutdowns, long receivedNanos) {
+        public long tag() {
+            return delivery.getEnvelope().getDeliveryTag();
+        }
+
+        /**
+         * A copy of the delivered properties for one attempt. A mapper that changes a header value or the timestamp in
+         * this copy doesn't change what the next attempt or a parked delivery gets.
+         */
+        public BasicProperties attemptProperties() {
+            return RabbitMqDeliveredBytes.copyOf(delivery.getProperties());
+        }
+
+        /**
+         * A copy of the delivered body for one attempt, for the same reason as {@link #attemptProperties()}.
+         */
+        public byte[] attemptBody() {
+            return RabbitMqDeliveredBytes.copyOf(delivery.getBody());
+        }
+
+        long deliveryCount() {
+            Map<String, Object> headers = delivery.getProperties().getHeaders();
+            return headers != null && headers.get(DELIVERY_COUNT_HEADER) instanceof Number count ? count.longValue() : 0;
+        }
+    }
+
+    private record Return(long tag, boolean failed, long channelShutdowns) {
+    }
+
+    private static final class Head {
+        final ReceivedDelivery delivery;
+        Outcome outcome;
+        boolean submitted;
+
+        private Head(ReceivedDelivery delivery, Outcome outcome) {
+            this.delivery = delivery;
+            this.outcome = outcome;
+        }
+    }
+
+    private enum ConsumerState {LIVE, ENDED}
+
+    private final RabbitMqDeliveryWorker worker;
+    private final RabbitMqDeliveryFence fence;
+    private final LongSupplier channelShutdowns;
+    private final long windowNanos;
+    private final int stopAtDeliveryCount;
+    private final LongSupplier nanoClock;
+    private final Handler handler;
+    private final DeliveryLimit deliveryLimit;
+
+    private @Nullable Head head;
+    private final ArrayDeque<ReceivedDelivery> behindHead = new ArrayDeque<>();
+    private final ArrayDeque<Return> returning = new ArrayDeque<>();
+    // Keeps ended tags until the next registration, since the poll can record a tag after the worker has ended it
+    private final Map<String, ConsumerState> consumers = new HashMap<>();
+
+    /**
+     * @param window              How long a held delivery is offered again before the window goes back to the
+     *                            broker, counted from when it arrived. {@link Duration#ZERO} never returns it.
+     * @param stopAtDeliveryCount The {@code x-delivery-count} at which a held delivery calls {@code deliveryLimit}.
+     */
+    public RabbitMqHeldWindow(RabbitMqDeliveryWorker worker, RabbitMqDeliveryFence fence, LongSupplier channelShutdowns,
+                              Duration window, int stopAtDeliveryCount, LongSupplier nanoClock, Handler handler,
+                              DeliveryLimit deliveryLimit) {
+        this.worker = requireNonNull(worker, "worker cannot be null");
+        this.fence = requireNonNull(fence, "fence cannot be null");
+        this.channelShutdowns = requireNonNull(channelShutdowns, "channelShutdowns cannot be null");
+        this.windowNanos = requireNonNull(window, "window cannot be null").toNanos();
+        this.stopAtDeliveryCount = stopAtDeliveryCount;
+        this.nanoClock = requireNonNull(nanoClock, "nanoClock cannot be null");
+        this.handler = requireNonNull(handler, "handler cannot be null");
+        this.deliveryLimit = requireNonNull(deliveryLimit, "deliveryLimit cannot be null");
+    }
+
+    /**
+     * The consumer to register on the source's channel. It hands each delivery to the worker, and each end of the
+     * consumer to the worker behind them. {@code brokerCancelled} runs on the client's thread for a cancel the broker
+     * sends.
+     */
+    public Consumer consumer(java.util.function.Consumer<String> brokerCancelled) {
+        requireNonNull(brokerCancelled, "brokerCancelled cannot be null");
+        return new Consumer() {
+            @Override
+            public void handleConsumeOk(String consumerTag) {
+                synchronized (RabbitMqHeldWindow.this) {
+                    consumers.putIfAbsent(consumerTag, ConsumerState.LIVE);
+                }
+            }
+
+            @Override
+            public void handleCancelOk(String consumerTag) {
+                ended(consumerTag);
+            }
+
+            @Override
+            public void handleCancel(String consumerTag) {
+                brokerCancelled.accept(consumerTag);
+                ended(consumerTag);
+            }
+
+            @Override
+            public void handleShutdownSignal(String consumerTag, ShutdownSignalException sig) {
+                ended(consumerTag);
+            }
+
+            @Override
+            public void handleRecoverOk(String consumerTag) {
+            }
+
+            @Override
+            public void handleDelivery(String consumerTag, Envelope envelope, BasicProperties properties, byte[] body) {
+                submit(consumerTag, new Delivery(envelope, properties, body));
+            }
+        };
+    }
+
+    // Runs on the client's consumer thread when the delivery arrives, so its age includes the wait for the worker
+    public ReceivedDelivery received(String consumerTag, Delivery delivery) {
+        return new ReceivedDelivery(consumerTag, delivery, channelShutdowns.getAsLong(), nanoClock.getAsLong());
+    }
+
+    void submit(String consumerTag, Delivery delivery) {
+        ReceivedDelivery received = received(consumerTag, delivery);
+        worker.submit(received.tag(), () -> arrive(received));
+    }
+
+    /**
+     * Records a consumer the poll has just registered, so no other consumer is registered until it has ended. The
+     * client also reports it through {@code handleConsumeOk}, which covers a consumer a recovery registers. Forgets
+     * the consumers that ended before it, since the poll registers one at a time.
+     */
+    public synchronized void registered(String consumerTag) {
+        if (consumers.get(consumerTag) == ConsumerState.ENDED) {
+            return;
+        }
+        consumers.values().removeIf(state -> state == ConsumerState.ENDED);
+        consumers.put(consumerTag, ConsumerState.LIVE);
+    }
+
+    private void ended(String consumerTag) {
+        worker.submitAfterDeliveries(() -> end(consumerTag));
+    }
+
+    // On the worker, after every delivery the client sent that consumer
+    private synchronized void end(String consumerTag) {
+        clearIfChannelClosed();
+        consumers.put(consumerTag, ConsumerState.ENDED);
+        if (head == null || head.outcome == Outcome.UNCERTAIN || consumers.containsValue(ConsumerState.LIVE)) {
+            return;
+        }
+        long shutdowns = channelShutdowns.getAsLong();
+        returning.addLast(new Return(head.delivery.tag(), head.outcome == Outcome.FAILED, shutdowns));
+        for (ReceivedDelivery waiting : behindHead) {
+            returning.addLast(new Return(waiting.tag(), false, shutdowns));
+        }
+        head = null;
+        behindHead.clear();
+    }
+
+    // A head can only be missing while the window is drained, and that happens on this same thread, so behindHead is
+    // empty here whenever head is null
+    private void arrive(ReceivedDelivery delivery) {
+        boolean behind;
+        synchronized (this) {
+            clearIfChannelClosed();
+            if (channelHasClosed(delivery)) {
+                return;
+            }
+            behind = head != null;
+            if (behind) {
+                behindHead.addLast(delivery);
+            }
+        }
+        if (!behind) {
+            handleInOrder(delivery);
+        } else if (delivery.deliveryCount() >= stopAtDeliveryCount) {
+            deliveryLimit.reached(delivery, delivery.deliveryCount());
+        }
+    }
+
+    // Handles a delivery nothing is held in front of, then what waited behind it, until one of them is held
+    private void handleInOrder(@Nullable ReceivedDelivery first) {
+        ReceivedDelivery next = first;
+        while (next != null && !settle(next, handler.handle(next))) {
+            next = nextBehindHead();
+        }
+    }
+
+    // Returns true when the delivery became the head
+    private boolean settle(ReceivedDelivery delivery, Outcome outcome) {
+        boolean limitReached;
+        synchronized (this) {
+            if (outcome == Outcome.TERMINAL || channelHasClosed(delivery)) {
+                return false;
+            }
+            head = new Head(delivery, outcome);
+            limitReached = outcome != Outcome.UNCERTAIN && delivery.deliveryCount() >= stopAtDeliveryCount;
+        }
+        if (limitReached) {
+            deliveryLimit.reached(delivery, delivery.deliveryCount());
+        }
+        return true;
+    }
+
+    private synchronized @Nullable ReceivedDelivery nextBehindHead() {
+        ReceivedDelivery next = behindHead.pollFirst();
+        if (next == null) {
+            return null;
+        }
+        // The source stopped or the channel shut down while the one before it was handled
+        if (channelHasClosed(next) || fence.isFenced(next.tag(), fence.shutdownsSoFar())) {
+            behindHead.clear();
+            return null;
+        }
+        return next;
+    }
+
+    /**
+     * Offers the head to the worker again, once per poll. Called by the poll.
+     */
+    public synchronized void reconcile() {
+        clearIfChannelClosed();
+        Head current = head;
+        if (current == null || current.submitted || current.outcome == Outcome.UNCERTAIN) {
+            return;
+        }
+        current.submitted = true;
+        worker.submit(current.delivery.tag(), () -> retry(current));
+    }
+
+    private void retry(Head retried) {
+        synchronized (this) {
+            if (head != retried || channelHasClosed(retried.delivery)) {
+                return;
+            }
+        }
+        Outcome outcome = handler.handle(retried.delivery);
+        synchronized (this) {
+            if (head != retried) {
+                return;
+            }
+            if (outcome != Outcome.TERMINAL && !channelHasClosed(retried.delivery)) {
+                retried.outcome = outcome;
+                retried.submitted = false;
+                return;
+            }
+            head = null;
+        }
+        handleInOrder(nextBehindHead());
+    }
+
+    /**
+     * Whether the head has been held for the whole window, so the poll should cancel the consumer and let the window
+     * go back to the broker.
+     */
+    public synchronized boolean returnDue() {
+        clearIfChannelClosed();
+        return head != null && head.outcome != Outcome.UNCERTAIN && windowNanos > 0
+                && nanoClock.getAsLong() - head.delivery.receivedNanos() >= windowNanos;
+    }
+
+    /**
+     * Whether the poll may register a consumer: no consumer is left to end, nothing is held, and nothing is waiting to
+     * go back to the broker.
+     */
+    public synchronized boolean mayRegister() {
+        clearIfChannelClosed();
+        return head == null && behindHead.isEmpty() && returning.isEmpty() && !consumers.containsValue(ConsumerState.LIVE);
+    }
+
+    /**
+     * Returns a delivery to the broker on the next {@link #returnHeld}, for a source driven without a consumer.
+     */
+    public synchronized void returnLater(long deliveryTag, boolean failed) {
+        returning.addLast(new Return(deliveryTag, failed, channelShutdowns.getAsLong()));
+    }
+
+    /**
+     * Negatively acknowledges with requeue what is waiting to go back to the broker, one at a time in tag order.
+     * Called by the poll under the consume lock, the monitor is not held across a call. {@code afterSnapshot} runs
+     * once before the first release. A nack that throws a {@link ShutdownSignalException} sent nothing, so its tag
+     * goes back to the front. Any other failure may come after the frame was written, and a second nack for the same
+     * tag makes the broker close the channel, so its tag is not put back.
+     */
+    public void returnHeld(Runnable afterSnapshot, LongConsumer redeliver, LongConsumer redeliverFailure) {
+        int snapshot;
+        synchronized (this) {
+            clearIfChannelClosed();
+            snapshot = returning.size();
+        }
+        afterSnapshot.run();
+        for (int i = 0; i < snapshot; i++) {
+            Return next;
+            synchronized (this) {
+                next = returning.pollFirst();
+            }
+            if (next == null) {
+                return;
+            }
+            try {
+                (next.failed ? redeliverFailure : redeliver).accept(next.tag);
+            } catch (RuntimeException e) {
+                if (e instanceof ShutdownSignalException) {
+                    synchronized (this) {
+                        returning.addFirst(next);
+                    }
+                }
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Forgets everything held, for a source that stops. Closing the channel puts it all back on the queue in order,
+     * which a nack per tag before the close would not, once some of them went back and others did not.
+     */
+    public synchronized void discard() {
+        head = null;
+        behindHead.clear();
+        returning.clear();
+    }
+
+    private void clearIfChannelClosed() {
+        long shutdowns = channelShutdowns.getAsLong();
+        if (head != null && head.delivery.channelShutdowns() != shutdowns) {
+            head = null;
+            behindHead.clear();
+        }
+        returning.removeIf(r -> r.channelShutdowns != shutdowns);
+    }
+
+    private boolean channelHasClosed(ReceivedDelivery delivery) {
+        return delivery.channelShutdowns() != channelShutdowns.getAsLong();
+    }
+}

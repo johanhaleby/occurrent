@@ -20,10 +20,9 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAc
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.DeliverCallback;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -191,7 +190,7 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
@@ -200,7 +199,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .pollInterval(Duration.ofMillis(20))
                 .closeTimeout(closeTimeout)
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -219,7 +218,7 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
@@ -228,7 +227,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .declareTopology(false)
                 .pollInterval(Duration.ofMillis(20))
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
@@ -248,9 +247,9 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        AtomicReference<DeliverCallback> deliverCallback = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenAnswer(invocation -> {
-            deliverCallback.set(invocation.getArgument(2));
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            consumer.set(invocation.getArgument(2));
             return "consumer-tag-1";
         });
         CountDownLatch projectionEntered = new CountDownLatch(1);
@@ -276,8 +275,9 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .build();
         AtomicReference<Throwable> closeFailure = new AtomicReference<>();
         try {
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
-            deliverCallback.get().handle("consumer-tag-1", delivery(HANDLED_DELIVERY_TAG));
+            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+            Delivery handled = delivery(HANDLED_DELIVERY_TAG);
+            consumer.get().handleDelivery("consumer-tag-1", handled.getEnvelope(), handled.getProperties(), handled.getBody());
             assertThat(projectionEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
             CompletableFuture<Void> closing = CompletableFuture.runAsync(() -> closeFailure.set(catchThrowable(source::close)));
@@ -307,7 +307,7 @@ class RabbitMqDomainEventSourceTeardownTest {
         Connection connection = mock(Connection.class);
         Channel channel = mock(Channel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn("consumer-tag-1");
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
@@ -316,7 +316,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .declareTopology(false)
                 .pollInterval(Duration.ofMillis(20))
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         Throwable thrown = catchThrowable(source::close);
 
