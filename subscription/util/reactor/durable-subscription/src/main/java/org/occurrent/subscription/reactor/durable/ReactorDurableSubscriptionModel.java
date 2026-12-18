@@ -33,6 +33,8 @@ import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.reactor.*;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
+import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
 import org.occurrent.subscription.internal.SharedStorageMessages;
@@ -298,7 +300,7 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  */
 @NullMarked
 public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, HistoryLossReportingSubscriptions,
-        RepositionableSubscriptions, CancellableRegistration {
+        RepositionableSubscriptions, CancellableRegistration, ReadGates {
     private static final Logger log = LoggerFactory.getLogger(ReactorDurableSubscriptionModel.class);
     // How long a failed delete of a cancelled subscription's checkpoint waits before it is tried again, about
     // doubling up to the longest, with jitter
@@ -375,6 +377,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     private volatile Runnable beforeADeliveryEndIsCounted = () -> {
     };
     private final QuietPositionReportingSubscriptions.QuietPositionListener quietPositionListener = this::quietPositionSaverFor;
+    private final ReadGates.ReadGate writesInFlightEnded = this::writesInFlightEnded;
 
     /**
      * Create a durable subscription model that stores the checkpoint after each successful call to the action.
@@ -402,6 +405,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         this.delegate = subscription instanceof SubscriptionModel subscriptionModel ? subscriptionModel : null;
         if (delegate != null && config.quietPositionSaveInterval != null) {
             QuietPositionReportingSubscriptions.findIn(delegate).ifPresent(model -> model.addQuietPositionListener(quietPositionListener));
+        }
+        if (delegate instanceof ReadGates gates) {
+            gates.addReadGate(writesInFlightEnded);
         }
     }
 
@@ -482,6 +488,27 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     @Override
     public void removeHistoryLossListener(HistoryLossReportingSubscriptions.HistoryLossListener listener) {
         historyLossReporting().ifPresent(model -> model.removeHistoryLossListener(listener));
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link ReadGates}. Adds the gate to the wrapped model when it has read
+     * gates, and does nothing otherwise.
+     */
+    @Override
+    public void addReadGate(ReadGate gate) {
+        if (delegate instanceof ReadGates gates) {
+            gates.addReadGate(gate);
+        }
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link ReadGates}.
+     */
+    @Override
+    public void removeReadGate(ReadGate gate) {
+        if (delegate instanceof ReadGates gates) {
+            gates.removeReadGate(gate);
+        }
     }
 
     /**
@@ -1738,8 +1765,29 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // A quiet position the wrapped model reports before the subscription is started again from an earlier position
         // comes after events its action skipped, see settledThen
         Mono<Boolean> goesOn = quietSaves.settled == null ? Mono.just(true) : quietSaves.settled.map(Optional::isEmpty).onErrorReturn(false);
-        return goesOn.flatMap(go -> !go || !quietSaves.allowed() ? Mono.<Void>empty()
-                : writePosition(subscriptionId, writer, quietPosition, () -> savePosition(subscriptionId, writer, quietPosition).doOnSuccess(__ -> quietSaves.wrote()), Mono.empty()).then());
+        // Nor is a quiet position saved for a run of the wrapped model that a pause, a stop or a cancel closed, since a
+        // later run of the id may have moved on from it. The run that replaces it reads only once this save has ended,
+        // see writesInFlightEnded.
+        return Mono.deferContextual(context -> {
+            @Nullable NativeRun run = NativeRun.in(context);
+            return goesOn.flatMap(go -> !go || !quietSaves.allowed() || (run != null && !run.isOpen()) ? Mono.<Void>empty()
+                    : writePosition(subscriptionId, writer, quietPosition, () -> savePosition(subscriptionId, writer, quietPosition).doOnSuccess(__ -> quietSaves.wrote()), Mono.empty()).then());
+        });
+    }
+
+    // A read gate of the wrapped model. A new run of the id reads only once every checkpoint write in flight for the id
+    // has ended, whichever writer started it, so nothing the run delivers or reports is saved before a write of an
+    // earlier run, which could then put the checkpoint back. A failed write fails nothing here, since the run that made
+    // it reported that failure already.
+    private Mono<Void> writesInFlightEnded(String subscriptionId) {
+        return Mono.defer(() -> {
+            List<Mono<Void>> inFlight;
+            synchronized (positionLock) {
+                @Nullable SequencedMap<Mono<Void>, WriteInFlight> writes = positionWritesInFlight.get(subscriptionId);
+                inFlight = writes == null ? List.of() : List.copyOf(writes.sequencedKeySet());
+            }
+            return inFlight.isEmpty() ? Mono.<Void>empty() : Mono.when(inFlight).onErrorComplete();
+        });
     }
 
     // On the condition that the takeover of a delete of the id set for the generation, see takeOverPositionDelete, and
