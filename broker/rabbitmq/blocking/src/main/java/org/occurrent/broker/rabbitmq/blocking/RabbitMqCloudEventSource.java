@@ -107,9 +107,13 @@ import static java.util.Objects.requireNonNull;
  * {@link PushSubscriptionModel#liveFeedReady()} on {@code model} once the queue is declared and bound, and a
  * {@link CatchupThenPushSubscriptionModel} in front of {@code model} doesn't read the event store before that call. So
  * this source can be built before or after that catch-up's {@code subscribe}, and an event published before the bind
- * is still in the history the replay reads. That call can't be undone, so once a source has made it on {@code model},
- * a catch-up doesn't wait for a source built later on another queue, and an event stored after the replay's last read
- * and published before that queue is bound reaches neither, as in 0.34.0. In a Spring Boot application, the javadoc of
+ * is still in the history the replay reads. That call can't be undone, so when {@code build()} reaches it after a
+ * catch-up on {@code model} has passed the model's live feed fence, the build throws an
+ * {@link IllegalStateException}, whether or not that catch-up has read the event store yet. An event stored after the
+ * read and published before the queue is bound would reach neither the replay nor the queue. Build every source on
+ * {@code model} before its catch-up starts. To recover from that {@link IllegalStateException}, build every source
+ * before its catch-up starts and follow the upgrade guide section "How to recover from a refused build". In a Spring
+ * Boot application, the javadoc of
  * {@code RabbitMqCloudEventSourceFactory} says what an annotated subscription does when this source isn't built yet.
  * A subscription on {@code model} with no catch-up in front reads no history, so for it the queue and its bindings
  * have to exist before the first event it should get is published. With {@code declareTopology(false)} the build
@@ -1364,7 +1368,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * Builds the source, declares or checks its queue, and calls {@link PushSubscriptionModel#liveFeedReady()} on
          * the model as the last step that can fail. The source consumes nothing before that call was accepted.
          * <p>
-         * When the model refuses the call, because a catch-up on it has already read the event store, this throws an
+         * When the model refuses the call, because a catch-up on it has already passed its live feed fence, this throws an
          * {@link IllegalStateException} whose message is this source's type and queue followed by the model's own
          * message, which says how to recover, with the model's exception as its cause. The refusal is not retried.
          * <p>
