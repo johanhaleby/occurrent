@@ -19,7 +19,6 @@ package org.occurrent.subscription.reactor.durable.catchup;
 import org.jspecify.annotations.NullMarked;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
-import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -53,10 +52,10 @@ final class ActionSlots {
         });
     }
 
-    // On another thread than the one that ended the holder's call, so a doFinally of that call, which Reactor runs only
-    // once this release returns, isn't held up by a waiter that blocks
+    // On the thread that ended the holder's call, before Reactor runs a doFinally of that call, the same order as the
+    // next call of a replay that nothing interrupted
     private static Mono<Void> afterRelease(Sinks.Empty<Void> holder) {
-        return holder.asMono().publishOn(Schedulers.boundedElastic());
+        return holder.asMono();
     }
 
     /**

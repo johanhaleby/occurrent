@@ -101,7 +101,7 @@ class ReactorStreamCatchupOneActionCallAtATimeTest {
     }
 
     @Test
-    void a_relaunched_call_that_blocks_on_a_resource_the_previous_call_releases_in_doFinally_gets_it() {
+    void a_relaunched_call_that_blocks_on_a_resource_the_previous_call_releases_in_usingWhen_cleanup_gets_it() {
         WrappedModel wrapped = new WrappedModel();
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, new ImmediateReader());
         Semaphore permit = new Semaphore(1);
@@ -114,11 +114,14 @@ class ReactorStreamCatchupOneActionCallAtATimeTest {
                 return Mono.empty();
             }
             if (firstCall.compareAndSet(true, false)) {
-                return Mono.fromFuture(() -> CompletableFuture.runAsync(() -> {
-                    permit.acquireUninterruptibly();
-                    inside.countDown();
-                    awaitLatch(release);
-                }, CALLS)).doFinally(signal -> permit.release());
+                return Mono.usingWhen(
+                        Mono.fromFuture(() -> CompletableFuture.runAsync(() -> {
+                            permit.acquireUninterruptibly();
+                            inside.countDown();
+                            awaitLatch(release);
+                        }, CALLS)).thenReturn("permit"),
+                        held -> Mono.<Void>empty(),
+                        held -> Mono.fromRunnable(permit::release));
             }
             try {
                 boolean got = permit.tryAcquire(2, TimeUnit.SECONDS);
@@ -142,7 +145,7 @@ class ReactorStreamCatchupOneActionCallAtATimeTest {
         release.countDown();
 
         await().atMost(DEADLINE).until(() -> relaunchedCallGotThePermit.get() != null);
-        assertThat(relaunchedCallGotThePermit).as("whether the relaunched call got the permit the previous call releases in doFinally").hasValue(true);
+        assertThat(relaunchedCallGotThePermit).as("whether the relaunched call got the permit the previous call releases in usingWhen cleanup").hasValue(true);
     }
 
     @Test

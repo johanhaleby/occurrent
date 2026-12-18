@@ -6217,9 +6217,10 @@ of the id after a cancel, on any route of one `ReactorCatchupSubscriptionModel`.
 Three things change for code that runs on these models:
 
 1. **No cancel of a started call.** A stop, a pause, a cancel or a shutdown no longer cancels the `Mono` an action
-   returned once the action has been called, so a `doOnCancel` on that `Mono` doesn't run. Release what the next call
-   of the action needs before the `Mono` completes or fails, for example with `Mono.usingWhen`, since a `doFinally`
-   can run after the next call started. A call that ends after the stop stores no checkpoint, so the replay or the
+   returned once the action has been called, so a `doOnCancel` on that `Mono` doesn't run. The next call can start on
+   the thread that ended the previous call before Reactor runs that call's `doFinally`, after a stop and in a replay
+   nothing interrupted alike. So an action must not block on the cleanup of the call before it, and cleanup the next
+   call needs goes in `Mono.usingWhen`. A call that ends after the stop stores no checkpoint, so the replay or the
    live delivery that runs again can hand the action the same event once more, one call after the other. Delivery is
    at-least-once, see [ADR 59](../architecture/decisions/0059-projection-annotation.md).
 2. **An action that never ends holds up its own subscription.** The replay that runs again, and every later call for

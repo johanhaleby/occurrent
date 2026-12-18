@@ -102,7 +102,9 @@ import static java.util.Objects.requireNonNull;
  * {@code Mono} terminates, and is no longer cancelled. A replay of the same id, on any route of one model, waits for
  * that call before it reads, and a live delivery of the id waits for it before it runs the action, while the
  * life-cycle calls themselves return at once. So an action must end without waiting for its own subscription to
- * start again.
+ * start again. The next call can start on the thread that ended the previous call before Reactor runs that call's
+ * {@code doFinally}, after a stop as in a replay nothing interrupted, so an action must not block on the cleanup of
+ * the call before it. Cleanup the next call needs goes in {@code Mono.usingWhen}.
  * Waiting on a subscription that was cancelled, or whose model was shut down, before its handover fails, since that
  * subscription never started and nothing will start it, and the blocking {@code CancelledSubscription} answers
  * {@code false} for the same cases. Model-wide calls forward to the wrapped model, so give each composition its own
