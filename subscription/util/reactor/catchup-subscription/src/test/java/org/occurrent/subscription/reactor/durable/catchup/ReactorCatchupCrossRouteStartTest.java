@@ -803,6 +803,48 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the refused resume").isFalse());
     }
 
+    @Test
+    void a_subscription_that_a_later_start_resumed_keeps_running_when_a_resume_under_way_from_an_earlier_failed_start_is_refused_as_already_running() throws InterruptedException {
+        // Given
+        wrapped.refusesToResumeWhatItRuns = true;
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread resumeInTheWrappedModel = wrapped.holdTheNextResume();
+        AtomicReference<@Nullable Throwable> resumeFailure = new AtomicReference<>();
+        Thread resuming = new Thread(() -> resumeFailure.set(catchThrowable(() -> catchup.resumeSubscription(STREAM))));
+        AtomicBoolean resumeHeldInTheWrappedModel = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            resuming.start();
+            try {
+                resumeHeldInTheWrappedModel.set(resumeInTheWrappedModel.entered().await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        Throwable failedStart = catchThrowable(() -> catchup.start(true));
+        Throwable laterStart = catchThrowable(() -> catchup.start(true));
+        boolean runningAfterTheLaterStart = catchup.isRunning(STREAM);
+
+        // When
+        resumeInTheWrappedModel.released().countDown();
+        resuming.join(TimeUnit.SECONDS.toMillis(10));
+
+        // Then
+        assertAll(
+                () -> assertThat(runningAfterTheLaterStart).as("whether the subscription ran after the later start").isTrue(),
+                () -> assertThat(resumeHeldInTheWrappedModel).as("whether the resume reached the wrapped model during the failed start").isTrue(),
+                () -> assertThat(failedStart).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStart).as("what the later start threw").isNull(),
+                () -> assertThat(resuming.isAlive()).as("whether the resume is still under way").isFalse(),
+                () -> assertThat(resumeFailure.get()).as("what the resume threw").isInstanceOf(SubscriptionAlreadyRunningException.class));
+        assertAll(
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the refused resume").isTrue(),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the refused resume").isFalse());
+    }
+
     private SubscriptionModel streamRoute() throws ReflectiveOperationException {
         Field route = ReactorCatchupSubscriptionModel.class.getDeclaredField("streamCatchupSubscriptionModel");
         route.setAccessible(true);
