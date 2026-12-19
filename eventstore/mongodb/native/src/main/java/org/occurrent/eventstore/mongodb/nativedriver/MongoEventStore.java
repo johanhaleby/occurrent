@@ -34,6 +34,7 @@ import org.occurrent.eventstore.api.*;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
@@ -121,7 +122,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * a mongos. The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
     private static final Logger log = LoggerFactory.getLogger(MongoEventStore.class);
     private static final String ID = "_id";
     private static final String NATURAL = "$natural";
@@ -667,11 +668,22 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents);
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, queryOptions);
     }
 
-    // The head and the find are passed in so a catch-up read scope can read both through its own session
-    private Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find) {
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        requirePosition();
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, documents -> queryOptions.apply(documents).partial(false));
+    }
+
+    // The head, the find and the query options are passed in so a catch-up read scope can read through its own session
+    private Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find,
+                                                   Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         requireNonNull(filter, "Filter cannot be null");
         requireNonNull(range, "Range cannot be null");
 
@@ -684,7 +696,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Bson query = and(positionFilter, filterBson);
 
         FindIterable<Document> documents = find.apply(query).sort(ascending(OccurrentCloudEventExtension.POSITION));
-        return StreamSupport.stream(queryOptions.apply(documents).spliterator(), false)
+        return StreamSupport.stream(readQueryOptions.apply(documents).spliterator(), false)
                 .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
     }
 
@@ -1201,7 +1213,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         @Override
         public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             requirePosition();
-            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents);
+            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents, queryOptions);
         }
 
         @Override

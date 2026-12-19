@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.blocking.internal.PairableEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.*;
@@ -349,6 +350,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         this.pairedStore = pairedStoreOf(reader, liveFeed);
     }
 
+    // A history read that a store's query options let return fewer events than match would have the replay move past
+    // events it never read, so a store that can turn that off is read through the method that does
+    private Stream<CloudEvent> readHistory(Filter filter, PositionRange range) {
+        return reader instanceof CompleteHistoryReads complete ? complete.readCompleteInPositionOrder(filter, range) : reader.readInPositionOrder(filter, range);
+    }
+
     // The store announces itself through its listener, so the feed is paired only when that listener reaches it. A
     // reader that can be paired is not enough on its own, since its listener may feed something else.
     private static @Nullable PairableEventStore pairedStoreOf(PositionOrderedReader reader, PushSubscriptionModel liveFeed) {
@@ -566,7 +573,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     replayCut.set(cut);
                     range = PositionRange.upToPosition(cut);
                 }
-                return reader.readInPositionOrder(replayFilter, range)
+                return readHistory(replayFilter, range)
                         .peek(event -> {
                             long position = readablePosition(event);
                             if (position <= head) {
@@ -1326,7 +1333,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 }
                 long upTo = Math.min(cut, from + READ_BATCH);
                 List<CloudEvent> events;
-                try (Stream<CloudEvent> read = reader.readInPositionOrder(filter, PositionRange.between(from, upTo))) {
+                try (Stream<CloudEvent> read = readHistory(filter, PositionRange.between(from, upTo))) {
                     events = read.toList();
                 }
                 for (CloudEvent event : events) {

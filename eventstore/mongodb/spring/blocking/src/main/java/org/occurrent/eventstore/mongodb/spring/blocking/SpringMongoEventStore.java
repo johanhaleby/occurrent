@@ -48,6 +48,7 @@ import org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
@@ -154,7 +155,7 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
 
     private static final Logger log = LoggerFactory.getLogger(SpringMongoEventStore.class);
 
@@ -472,6 +473,30 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             throw new IllegalStateException("A DCB decision read cannot allow partial results");
         }
         return configured.withReadPreference(ReadPreference.primary());
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read.
+    // The query gets a copy of its meta without the flag, since the query options may have set a meta that other
+    // queries share.
+    private static Query withoutPartialResults(Query query) {
+        Meta meta = query.getMeta();
+        if (!meta.getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            return query;
+        }
+        Meta copy = new Meta();
+        if (meta.hasMaxTime()) {
+            copy.setMaxTimeMsec(meta.getRequiredMaxTimeMsec());
+        }
+        if (meta.hasComment()) {
+            copy.setComment(meta.getRequiredComment());
+        }
+        if (meta.getCursorBatchSize() != null) {
+            copy.setCursorBatchSize(meta.getCursorBatchSize());
+        }
+        copy.setAllowDiskUse(meta.getAllowDiskUse());
+        meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
+        query.setMeta(copy);
+        return query;
     }
 
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken,
@@ -1238,6 +1263,16 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
         return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, queryOptions);
+    }
+
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        requirePosition();
+        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, query -> withoutPartialResults(queryOptions.apply(query)));
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own
