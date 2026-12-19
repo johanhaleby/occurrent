@@ -74,6 +74,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -124,6 +125,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         eventStore = eventStoreOn(eventCollection);
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }
@@ -135,6 +137,39 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         subscriptionModel.shutdown();
         subscriberClient.close();
         mongoClient.close();
+    }
+
+    @Test
+    void reading_the_model_log_while_another_thread_logs_does_not_throw() throws InterruptedException {
+        // Given
+        Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        AtomicBoolean writing = new AtomicBoolean(true);
+        CountDownLatch writerStarted = new CountDownLatch(1);
+        Thread writer = new Thread(() -> {
+            while (writing.get()) {
+                logger.info("written by another thread");
+                writerStarted.countDown();
+            }
+        });
+        writer.setDaemon(true);
+        writer.start();
+
+        // When
+        Throwable thrown;
+        try {
+            assertThat(writerStarted.await(10, TimeUnit.SECONDS)).as("the writer has started").isTrue();
+            thrown = catchThrowable(() -> {
+                for (int read = 0; read < 500; read++) {
+                    modelLog.list.stream().filter(entry -> entry.getLevel() == Level.INFO).count();
+                }
+            });
+        } finally {
+            writing.set(false);
+            writer.join(10_000);
+        }
+
+        // Then
+        assertThat(thrown).as("reading the model log while another thread logs to it").isNull();
     }
 
     @Test

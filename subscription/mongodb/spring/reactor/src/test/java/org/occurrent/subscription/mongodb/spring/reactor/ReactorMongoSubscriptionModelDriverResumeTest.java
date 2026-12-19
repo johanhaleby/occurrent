@@ -118,6 +118,7 @@ class ReactorMongoSubscriptionModelDriverResumeTest {
         mongoEventStore = new ReactorMongoEventStore(new ReactiveMongoTemplate(mongoClient, databaseName), eventStoreConfig);
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }

@@ -140,6 +140,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         originalLogLevel = logger.getLevel();
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }

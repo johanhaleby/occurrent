@@ -189,6 +189,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         subscriptionModel = modelOver(new ReactiveMongoTemplate(subscriberClient, databaseName), configuration());
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }
