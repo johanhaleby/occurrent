@@ -70,6 +70,13 @@ import static java.util.Objects.requireNonNull;
  * <a href="https://occurrent.org/docs/layer-0/blocking-subscriptions/#blocking-subscription-checkpoint-storage">checkpoint storage implementation</a>
  * or use the {@code DurableSubscriptionModel} utility from the {@code org.occurrent:durable-subscription}
  * module.
+ * <p>
+ * A subscription made while this model is stopped, or with {@link #subscribePaused(String, SubscriptionFilter, StartAt, Consumer)},
+ * and started at the present, gets one attempt at asking MongoDB where the present is before {@code subscribe}
+ * returns. When MongoDB answers, the events written after {@code subscribe} returns are delivered once the change
+ * stream opens. While MongoDB can't be reached, {@code subscribe} waits for that attempt for as long as the driver's
+ * timeouts allow. A failed attempt is the first attempt of the {@code RetryStrategy}, and the rest are made on the
+ * executor.
  */
 @NullMarked
 public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {
@@ -86,8 +93,8 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * pause and resume, or a restart, opens there. That position is MongoDB's operation time, which a replica set and a
      * sharded cluster send with every reply. On a server that doesn't send it, the subscription reads the change stream
      * once and records the commit time of the event that read returns, or the resume token of an empty read. When the
-     * read returns neither, the subscription can't start at the present. {@code subscribe(..)} still returns without
-     * waiting for MongoDB, and {@code waitUntilStarted(..)} and {@code start(true)} throw an
+     * read returns neither, the subscription can't start at the present. {@code subscribe(..)} still returns normally,
+     * and {@code waitUntilStarted(..)} and {@code start(true)} throw an
      * {@code UnsupportedStartAtException}. A resume at {@link StartAt#now()} records its own position the same way,
      * when its change stream opens. A {@code StartAt.dynamic(..)} start does that read at the subscribe too, and when
      * the read returns neither, the start is refused the same way if its function resolves to the present as the change
@@ -298,18 +305,28 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
         }
     }
 
+    // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, false);
     }
 
     /**
      * Holds the subscription paused as a subscription made while this model is stopped, so its change stream opens on
-     * {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}. A subscription started at the present
-     * is delivered the events written from this call on.
+     * {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}. For a subscription started at the
+     * present, this call asks MongoDB once where the present is before it returns, and when MongoDB answers, the
+     * subscription is delivered the events written after this call returns. While MongoDB can't be reached, the call
+     * waits for that attempt for as long as the driver's timeouts allow.
+     * <p>
+     * A failed attempt is the first attempt of the {@code RetryStrategy}, and the rest are made on the executor. An
+     * event written after this call returns and before one of them answers is not delivered. When the strategy gives up,
+     * MongoDB isn't asked again. {@code start(true)}, and {@code waitUntilStarted(..)} on the subscription this call or
+     * a resume returns, then throw an {@code UnsupportedStartAtException}, and the subscription id is free again. When the executor refuses the rest of the
+     * attempts, or the attempt throws an {@code Error}, this call throws it, and the subscription id is free again.
      */
+    // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, true);
     }
 
@@ -510,14 +527,15 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * <p>
      * A subscription made while the model is stopped is paused until this call or a resume starts it. For one given
      * {@link StartAt#now()}, no position, or a {@code StartAt.dynamic(..)} position that resolves to one of those,
-     * {@code subscribe(..)} asks MongoDB for its operation time on the dispatcher, or reads the change stream once when the
-     * reply has none, and returns without waiting for the answer. The subscription starts at that position, so its
-     * position is fixed when MongoDB answers, shortly after {@code subscribe(..)} returns, and an event written before
-     * then isn't delivered to it. To be sure an event is
-     * delivered, call this method and wait for the subscription's {@link Subscription#waitUntilStarted()} before
-     * writing it. This method waits for the answer when it opens the change stream at it. While MongoDB can't be
-     * reached, the question is retried with the model's {@code RetryStrategy}. When that strategy gives up, the
-     * give-up can keep the change stream from opening, as a give-up on opening it does, and this method returns.
+     * {@code subscribe(..)} asks MongoDB once for its operation time, or reads the change stream once when the reply has
+     * none, before it returns. The subscription starts at that position, so an event written after
+     * {@code subscribe(..)} returns is delivered to it. While MongoDB can't be reached, it waits for that attempt for
+     * as long as the driver's timeouts allow. {@code subscribe(..)} then returns, and the question is retried on the dispatcher
+     * with what the model's {@code RetryStrategy} has left after that first attempt. The position is then fixed when
+     * MongoDB answers, and an event written before that isn't delivered. With {@code resumeSubscriptionsAutomatically}
+     * this method waits for the answer when it opens the change stream at it, and so waits for an attempt that a
+     * {@code subscribe(..)} on another thread is still making. When the retry strategy gives up, the give-up can keep
+     * the change stream from opening, as a give-up on opening it does, and this method returns.
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
@@ -567,9 +585,10 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@link #resumeSubscription(String, StartAt)} records its own position the same way, when its change stream opens.
      * <p>
      * A subscription whose {@code RetryStrategy} gave up opening its change stream still counts as running, and pausing
-     * it and then resuming it starts it again. When the strategy gives up asking MongoDB for the position at the
-     * present, the give-up is logged, and it can keep a change stream from opening, thrown on the dispatcher like a
-     * give-up on opening it. Pausing and resuming the subscription after that starts it again.
+     * it and then resuming it starts it again. When the strategy gives up asking MongoDB where the present is for a
+     * subscription started at the present, its change stream doesn't open and its start is refused, as when MongoDB
+     * gives no position. {@code waitUntilStarted(..)} and {@code start(true)} then throw an
+     * {@code UnsupportedStartAtException} whose cause is the last error, and the id can be subscribed again.
      * <p>
      * That is what this call does on its own. A {@code DurableSubscriptionModel} wrapping this model calls
      * {@link #resumeSubscription(String, StartAt)} with a stored checkpoint instead whenever one exists, so a

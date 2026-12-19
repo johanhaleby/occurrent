@@ -1313,7 +1313,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
         }
 
         @Test
-        void a_subscription_made_while_the_model_is_stopped_whose_retry_strategy_gives_up_on_mongodb_does_not_start_at_a_later_position() {
+        void a_subscription_made_while_the_model_is_stopped_whose_retry_strategy_gives_up_on_mongodb_is_refused_by_start_rather_than_started_at_a_later_position() {
             // Given
             AtomicBoolean unreachable = new AtomicBoolean(true);
             AtomicInteger refused = new AtomicInteger();
@@ -1330,10 +1330,10 @@ public class NativeMongoSubscriptionModelResilienceTest {
             CompletableFuture<Void> starting = CompletableFuture.runAsync(subscriptionModel::start);
 
             // Then
-            assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
-            assertThat(subscription.waitUntilStarted(Duration.ZERO)).isFalse();
-            assertThat(subscriptionModel.isRunning(subscriptionId)).isTrue();
-            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(uncaught).singleElement().isInstanceOf(MongoTimeoutException.class));
+            assertThat(starting).failsWithin(Duration.ofSeconds(5)).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(catchThrowable(() -> subscription.waitUntilStarted(Duration.ZERO))).isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(subscriptionModel.subscriptionIds()).doesNotContain(subscriptionId);
+            assertThat(refused).as("pings refused, one for each attempt of the retry strategy").hasValue(2);
         }
 
         @Test
@@ -1392,8 +1392,8 @@ public class NativeMongoSubscriptionModelResilienceTest {
         }
 
         @Test
-        void a_subscription_whose_retry_strategy_gave_up_on_mongodb_asks_again_when_paused_and_resumed() {
-            // Given a subscription that start() didn't open because its retry strategy gave up on MongoDB
+        void a_subscription_whose_retry_strategy_gave_up_on_mongodb_is_refused_by_start_and_delivers_once_its_id_is_subscribed_again() {
+            // Given a subscription that start() refused because its retry strategy gave up on MongoDB
             AtomicBoolean unreachable = new AtomicBoolean(true);
             AtomicInteger refused = new AtomicInteger();
             subscriptionModel = new NativeMongoSubscriptionModel(databaseThatCannotBeReachedWhile(unreachable, refused, new AtomicInteger()), realEventCollection, TimeRepresentation.RFC_3339_STRING, subscriptionExecutor,
@@ -1404,21 +1404,20 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel.subscribe(subscriptionId, handled::add);
             await().atMost(FIVE_SECONDS).until(() -> refused.get() >= 2);
             unreachable.set(false);
-            subscriptionModel.start();
+            assertThat(catchThrowable(subscriptionModel::start)).isInstanceOf(UnsupportedStartAtException.class);
 
             // When
-            subscriptionModel.pauseSubscription(subscriptionId);
-            boolean resumed = subscriptionModel.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(5));
-            NameDefined writtenAfterResume = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
-            mongoEventStore.write("1", 0, serialize(writtenAfterResume));
+            boolean started = subscriptionModel.subscribe(subscriptionId, handled::add).waitUntilStarted(Duration.ofSeconds(5));
+            NameDefined writtenAfterSubscribe = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
+            mongoEventStore.write("1", 0, serialize(writtenAfterSubscribe));
 
             // Then
-            assertThat(resumed).isTrue();
-            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenAfterResume.eventId()));
+            assertThat(started).isTrue();
+            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenAfterSubscribe.eventId()));
         }
 
         @Test
-        void a_subscription_whose_retry_strategy_gave_up_on_mongodb_while_it_was_paused_asks_again_when_resumed() {
+        void a_subscription_whose_retry_strategy_gave_up_on_mongodb_while_it_was_paused_is_refused_when_resumed_without_asking_again() {
             // Given a subscription paused while it asks MongoDB for its operation time, whose retry strategy then gives up
             ThreadPoolExecutor dispatcher = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, SECONDS, new SynchronousQueue<>(), this::threadRecordingUncaughtExceptions);
             AtomicBoolean unreachable = new AtomicBoolean(true);
@@ -1434,18 +1433,17 @@ public class NativeMongoSubscriptionModelResilienceTest {
             unreachable.set(false);
 
             // When
-            boolean resumed = subscriptionModel.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(5));
-            NameDefined writtenAfterResume = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
-            mongoEventStore.write("1", 0, serialize(writtenAfterResume));
+            Throwable thrown = catchThrowable(() -> subscriptionModel.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(5)));
 
             // Then
-            assertThat(resumed).isTrue();
-            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenAfterResume.eventId()));
+            assertThat(thrown).isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(refused).as("refused requests for the operation time, one for each attempt of the retry strategy").hasValue(3);
+            assertThat(subscriptionModel.subscriptionIds()).doesNotContain(subscriptionId);
             assertThat(uncaught).describedAs("errors thrown on the dispatcher thread").isEmpty();
         }
 
         @Test
-        void a_subscription_made_while_the_model_is_stopped_whose_retry_strategy_gave_up_on_mongodb_while_it_was_paused_asks_again_when_resumed() {
+        void a_subscription_made_while_the_model_is_stopped_whose_retry_strategy_gave_up_on_mongodb_while_it_was_paused_is_refused_when_resumed_without_asking_again() {
             // Given a subscription that start() resumed and a pause paused while it asks MongoDB for its operation time on
             // the dispatcher, whose retry strategy then gives up
             ThreadPoolExecutor dispatcher = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, SECONDS, new SynchronousQueue<>(), this::threadRecordingUncaughtExceptions);
@@ -1465,13 +1463,12 @@ public class NativeMongoSubscriptionModelResilienceTest {
             unreachable.set(false);
 
             // When
-            boolean resumed = subscriptionModel.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(5));
-            NameDefined writtenAfterResume = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
-            mongoEventStore.write("1", 0, serialize(writtenAfterResume));
+            Throwable thrown = catchThrowable(() -> subscriptionModel.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(5)));
 
             // Then
-            assertThat(resumed).isTrue();
-            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenAfterResume.eventId()));
+            assertThat(thrown).isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(refused).as("refused requests for the operation time, one for each attempt of the retry strategy").hasValue(3);
+            assertThat(subscriptionModel.subscriptionIds()).doesNotContain(subscriptionId);
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
             assertThat(uncaught).describedAs("errors thrown on the dispatcher thread").isEmpty();
         }
@@ -1846,18 +1843,23 @@ public class NativeMongoSubscriptionModelResilienceTest {
         }
 
         @Test
-        void subscribe_returns_without_waiting_for_mongodb_to_answer_the_request_for_its_operation_time() {
+        void subscribe_waits_for_mongodb_to_answer_the_request_for_its_operation_time_and_returns_when_it_has() {
             // Given
             FirstReplyHeld operationTimeAtSubscribe = firstReplyHeld();
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             String subscriptionId = UUID.randomUUID().toString();
 
             // When
-            Throwable thrown = catchThrowable(() -> Assertions.assertTimeoutPreemptively(Duration.ofSeconds(1), () -> subscriptionModel.subscribe(subscriptionId, __ -> {
-            })));
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, __ -> {
+            }));
+            operationTimeAtSubscribe.awaitAnswered();
+            await().pollDelay(Duration.ofMillis(500)).atMost(FIVE_SECONDS).until(() -> true);
+            boolean returnedWhileHeld = subscribing.isDone();
+            operationTimeAtSubscribe.release();
 
             // Then
-            assertThat(thrown).isNull();
+            assertThat(returnedWhileHeld).as("subscribe returned while the answer was held").isFalse();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue();
         }
 
@@ -1867,7 +1869,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             FirstReplyHeld operationTimeAtSubscribe = firstReplyHeld();
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
-            subscriptionModel.subscribe(UUID.randomUUID().toString(), handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(UUID.randomUUID().toString(), handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1878,6 +1880,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             operationTimeAtSubscribe.release();
 
             // Then
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
         }
@@ -1897,7 +1900,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
                     NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
             subscriptionModel.stop();
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
-            subscriptionModel.subscribe(UUID.randomUUID().toString(), StartAt.dynamic(StartAt::now), handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(UUID.randomUUID().toString(), StartAt.dynamic(StartAt::now), handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1910,6 +1913,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             // Then
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
             assertThat(uncaught).describedAs("errors thrown on the dispatcher thread").isEmpty();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
         }
 
@@ -1920,7 +1924,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
             String subscriptionId = UUID.randomUUID().toString();
-            subscriptionModel.subscribe(subscriptionId, handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1933,6 +1937,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel.resumeSubscription(subscriptionId);
 
             // Then
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
         }
@@ -1946,8 +1951,8 @@ public class NativeMongoSubscriptionModelResilienceTest {
                     NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
             subscriptionModel.stop();
             String subscriptionId = UUID.randomUUID().toString();
-            subscriptionModel.subscribe(subscriptionId, __ -> {
-            });
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, __ -> {
+            }));
             operationTimeAtSubscribe.awaitAnswered();
             CompletableFuture.runAsync(subscriptionModel::start);
             await().atMost(FIVE_SECONDS).until(() -> subscriptionModel.isRunning(subscriptionId));
@@ -1957,8 +1962,8 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel.resumeSubscription(subscriptionId);
             subscriptionModel.pauseSubscription(subscriptionId);
 
-            // Then only the thread the request is outstanding on stays busy
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(dispatcher.getActiveCount()).isOne());
+            // Then no dispatcher thread stays busy, since the request is outstanding on the thread that subscribed
+            await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(dispatcher.getActiveCount()).isZero());
         }
 
         @Test

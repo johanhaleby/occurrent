@@ -86,6 +86,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -931,26 +932,38 @@ class SpringMongoSubscriptionModelNoOperationTimeTest {
         subscriptionModel.addStartRefusalListener(onStartRefusal((id, refusal) -> refused.add(id)));
         CopyOnWriteArrayList<String> handled = new CopyOnWriteArrayList<>();
         String subscriptionId = UUID.randomUUID().toString();
-        subscriptionModel.subscribe(subscriptionId, filter(), StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)), cloudEvent -> handled.add(cloudEvent.getId()));
-        waitAtMostFor(FIVE_SECONDS, () -> presentReads.get() == 1);
-        assertThat(presentReads).as("reads of the change stream that records the present at the subscribe, held").hasValue(1);
-        subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(checkpoint)).waitUntilStarted(Duration.ofSeconds(10));
-        historyLost.set(true);
-        waitAtMostFor(TEN_SECONDS, () -> presentReads.get() == 2 && subscriptionModel.isPaused(subscriptionId));
-        assertThat(subscriptionModel.isPaused(subscriptionId)).as("held paused before the resume").isTrue();
-        presentRead.set(null);
+        FutureTask<Subscription> subscribing = new FutureTask<>(() -> subscriptionModel.subscribe(subscriptionId, filter(), StartAt.dynamic(ctx -> StartAt.checkpoint(checkpoint)), cloudEvent -> handled.add(cloudEvent.getId())));
+        Thread.ofPlatform().start(subscribing);
+        Subscription resumed;
+        Object answerWhileHeld;
+        boolean runningWhileHeld;
+        boolean subscribeReadingWhileHeld;
+        try {
+            waitAtMostFor(FIVE_SECONDS, () -> presentReads.get() == 1);
+            assertThat(presentReads).as("reads of the change stream that records the present at the subscribe, held").hasValue(1);
+            subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(checkpoint)).waitUntilStarted(Duration.ofSeconds(10));
+            historyLost.set(true);
+            waitAtMostFor(TEN_SECONDS, () -> presentReads.get() == 2 && subscriptionModel.isPaused(subscriptionId));
+            assertThat(subscriptionModel.isPaused(subscriptionId)).as("held paused before the resume").isTrue();
+            presentRead.set(null);
 
-        // When: it is resumed while the read at the subscribe is still held
-        Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId);
-        Object answerWhileHeld = answerOf(resumed, Duration.ofMillis(500));
-        boolean runningWhileHeld = subscriptionModel.isRunning(subscriptionId);
-        released.countDown();
+            // When: it is resumed while the read at the subscribe is still held
+            resumed = subscriptionModel.resumeSubscription(subscriptionId);
+            answerWhileHeld = answerOf(resumed, Duration.ofMillis(500));
+            runningWhileHeld = subscriptionModel.isRunning(subscriptionId);
+            subscribeReadingWhileHeld = !subscribing.isDone();
+        } finally {
+            released.countDown();
+        }
+        Throwable thrownBySubscribe = catchThrowable(() -> subscribing.get(10, TimeUnit.SECONDS));
         Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)));
         NameDefined e1 = nameDefined("name1");
         mongoEventStore.write("1", 0, serialize(e1));
         waitAtMostFor(TEN_SECONDS, () -> handled.contains(e1.eventId()));
 
         // Then
+        assertThat(subscribeReadingWhileHeld).as("subscribe still reading the present when it was resumed").isTrue();
+        assertThat(thrownBySubscribe).as("thrown by subscribe").isNull();
         assertThat(answerWhileHeld).as("answer of the resume handle while the read at the subscribe was held").isEqualTo(false);
         assertThat(runningWhileHeld).as("running while the read at the subscribe was held").isTrue();
         assertThat(thrown).as("thrown by the resume handle").isNull();

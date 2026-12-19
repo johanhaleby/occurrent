@@ -1,0 +1,212 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.mongodb.nativedriver.blocking;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoCommandException;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.Document;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.mongodb.nativedriver.EventStoreConfig;
+import org.occurrent.eventstore.mongodb.nativedriver.MongoEventStore;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.retry.RetryStrategy;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.api.blocking.Subscription;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
+
+import java.net.URI;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * A subscription made at {@link StartAt#now()} on a stopped model is held paused, and the position of the present is
+ * the one MongoDB reports when subscribe is called, not the one it reports when the dispatcher gets round to asking.
+ * The dispatcher here holds every task it is given, so an event written right after subscribe returns is written
+ * before any question the dispatcher would have asked.
+ */
+@Testcontainers
+@Timeout(120)
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
+
+    private static final int BAD_VALUE = 2;
+
+    @Container
+    private static final MongoDBContainer mongoDBContainer = FailPoint.container();
+
+    private final HeldExecutor executor = new HeldExecutor();
+    private final List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+    private MongoClient mongoClient;
+    private MongoCollection<Document> eventCollection;
+    private NativeMongoSubscriptionModel model;
+
+    @BeforeEach
+    void create_instances() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
+        mongoClient = MongoClients.create(connectionString);
+        MongoDatabase database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
+        eventCollection = database.getCollection("events-" + UUID.randomUUID());
+        model = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
+                NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
+    }
+
+    @AfterEach
+    void shut_down() {
+        executor.release();
+        model.shutdown();
+        executor.shutdownNow();
+        mongoClient.close();
+    }
+
+    @Test
+    void an_event_written_right_after_subscribe_returns_at_now_on_a_stopped_model_is_delivered_once_the_model_starts() {
+        // Given
+        model.stop();
+        model.subscribe(UUID.randomUUID().toString(), StartAt.now(), delivered::add);
+        CloudEvent event = anEvent();
+
+        // When
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(event));
+        executor.release();
+        model.start(true);
+
+        // Then
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId).containsExactly(event.getId()));
+    }
+
+    @Test
+    void an_event_written_right_after_subscribe_paused_returns_at_now_is_delivered_once_the_subscription_resumes() {
+        // Given
+        String subscriptionId = UUID.randomUUID().toString();
+        model.subscribePaused(subscriptionId, null, StartAt.now(), delivered::add);
+        CloudEvent event = anEvent();
+
+        // When
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(event));
+        executor.release();
+        model.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(15));
+
+        // Then
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId).containsExactly(event.getId()));
+    }
+
+    @Test
+    void start_throws_an_UnsupportedStartAtException_when_the_retry_strategy_gave_up_asking_for_the_present_even_after_mongodb_can_be_reached_again() {
+        // Given: MongoDB fails the subscribe's ping and answers every later one
+        NativeMongoSubscriptionModel givesUpAtOnce = new NativeMongoSubscriptionModel(database(), eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
+                NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.none()));
+        try {
+            givesUpAtOnce.stop();
+            executor.release();
+            FailPoint.failing(mongoClient, "ping", FailPoint.times(1), BAD_VALUE);
+            String subscriptionId = UUID.randomUUID().toString();
+            Subscription subscription = givesUpAtOnce.subscribe(subscriptionId, StartAt.now(), delivered::add);
+
+            // When
+            Throwable thrown = catchThrowable(() -> givesUpAtOnce.start(true));
+
+            // Then
+            assertThat(thrown).as("thrown by start").isInstanceOf(UnsupportedStartAtException.class).rootCause().isInstanceOf(MongoCommandException.class);
+            assertThat(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by waiting for the subscription to start").isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(givesUpAtOnce.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        } finally {
+            FailPoint.off(mongoClient);
+            givesUpAtOnce.shutdown();
+        }
+    }
+
+    private MongoDatabase database() {
+        return mongoClient.getDatabase(requireNonNull(new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase()));
+    }
+
+    private MongoEventStore eventStore() {
+        MongoDatabase database = mongoClient.getDatabase(requireNonNull(new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase()));
+        return new MongoEventStore(mongoClient, database, eventCollection, new EventStoreConfig(TimeRepresentation.RFC_3339_STRING));
+    }
+
+    private static CloudEvent anEvent() {
+        return CloudEventBuilder.v1()
+                .withId(UUID.randomUUID().toString())
+                .withSource(URI.create("urn:occurrent:test"))
+                .withType("SomethingHappened")
+                .withTime(OffsetDateTime.now().truncatedTo(ChronoUnit.MILLIS))
+                .build();
+    }
+
+    /**
+     * Holds every task it is given until {@link #release()}, then runs the held ones and every later one on a thread
+     * of its own, so the model works as it would on a plain cached pool once the test lets it.
+     */
+    private static final class HeldExecutor extends ThreadPoolExecutor {
+        private final List<Runnable> held = new ArrayList<>();
+        private boolean holding = true;
+
+        HeldExecutor() {
+            super(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS, new SynchronousQueue<>());
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            synchronized (this) {
+                if (holding) {
+                    held.add(task);
+                    return;
+                }
+            }
+            super.execute(task);
+        }
+
+        void release() {
+            List<Runnable> toRun;
+            synchronized (this) {
+                holding = false;
+                toRun = new ArrayList<>(held);
+                held.clear();
+            }
+            for (Runnable task : toRun) {
+                super.execute(task);
+            }
+        }
+    }
+}
