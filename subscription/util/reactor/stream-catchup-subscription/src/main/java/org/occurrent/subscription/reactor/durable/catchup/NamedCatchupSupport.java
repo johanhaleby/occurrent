@@ -1140,7 +1140,10 @@ final class NamedCatchupSupport {
     // the wrapped model or once that reopen returned, never while one is under way, and a proposal whose run a reopen
     // replaced before the apply is dropped, since the run that replaced it reports the loss again. A proposal waits for
     // every start(true) under way and every resume of the id under way, whether or not the id had an owner when they
-    // began, since the wrapped model reopens by id. A report from a wrapped model that names no run is applied as it
+    // began, since the wrapped model reopens by id. A decision that read no start counted can still apply after a start
+    // began, and that is safe, since the scan of that start takes the lock of every owned id before the wrapped start,
+    // so the wrapped start cannot reopen the id before the apply. A proposal applies only before the wrapped start
+    // reopens its id. A report from a wrapped model that names no run is applied as it
     // comes, since it names no run to hold the apply against. A takeover once applied launches its replay exactly once, by whichever of
     // this, a resume, a start(true) or the end of a reopen comes first. A pause only holds that replay for the next resume or start(true).
     private void commitTakeOver(String subscriptionId, Owned record, ProposedTakeOver proposal) {
@@ -1237,22 +1240,27 @@ final class NamedCatchupSupport {
     }
 
     // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
-    // when the decision of one throws
-    private void startEnded() {
+    // when the decision of one throws. The exception the wrapped start threw stays the one the start throws, with each
+    // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
+    // an exception cannot suppress itself.
+    private void startEnded(@Nullable Throwable startFailure) {
         if (startsUnderWay.decrementAndGet() > 0) {
             return;
         }
-        Throwable failure = null;
+        Throwable failure = startFailure;
         for (String subscriptionId : owned.keySet()) {
             try {
                 decideAfterReopens(subscriptionId);
             } catch (RuntimeException | Error e) {
                 if (failure == null) {
                     failure = e;
-                } else {
+                } else if (failure != e && !isSuppressedOn(failure, e)) {
                     failure.addSuppressed(e);
                 }
             }
+        }
+        if (startFailure != null) {
+            return;
         }
         if (failure instanceof Error error) {
             throw error;
@@ -1260,6 +1268,15 @@ final class NamedCatchupSupport {
         if (failure != null) {
             throw (RuntimeException) failure;
         }
+    }
+
+    private static boolean isSuppressedOn(Throwable failure, Throwable suppressed) {
+        for (Throwable already : failure.getSuppressed()) {
+            if (already == suppressed) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void resumeEnded(String subscriptionId) {
@@ -1407,6 +1424,7 @@ final class NamedCatchupSupport {
         SubscriptionModel delegate = requireNamed();
         // Each pause this start cleared, with the change that cleared it
         Map<CatchupState, Long> unpaused = new IdentityHashMap<>();
+        Throwable startFailure = null;
         if (resumeSubscriptionsAutomatically) {
             // Before the ids are read, so a proposal of an id put in after they were read waits for this start too
             startsUnderWay.incrementAndGet();
@@ -1447,9 +1465,12 @@ final class NamedCatchupSupport {
                 });
                 throw e;
             }
+        } catch (RuntimeException | Error e) {
+            startFailure = e;
+            throw e;
         } finally {
             if (resumeSubscriptionsAutomatically) {
-                startEnded();
+                startEnded(startFailure);
             }
         }
         if (!resumeSubscriptionsAutomatically) {
@@ -1638,10 +1659,12 @@ final class NamedCatchupSupport {
             synchronized (state) {
                 requireNotShutdown(() -> shutDownRefusal("resume", subscriptionId));
                 if (!state.handedOver.get()) {
-                    boolean pausedDuringReplay = state.pendingPause.getAndSet(false);
-                    if (!state.parked.get() && !pausedDuringReplay) {
+                    // Refused before the pause is touched, so a refused resume changes nothing, and a start that
+                    // threw still finds the pause it cleared unchanged. An accepted resume is recorded and supersedes it.
+                    if (!state.parked.get() && !state.pendingPause.get()) {
                         throw new SubscriptionAlreadyRunningException(subscriptionId);
                     }
+                    state.pendingPause.set(false);
                     // Launches nothing while this model is stopped. The replay is parked then, as a stop right after this
                     // resume would park it.
                     return new Resumed(state, launch(state, state.parked.get()));

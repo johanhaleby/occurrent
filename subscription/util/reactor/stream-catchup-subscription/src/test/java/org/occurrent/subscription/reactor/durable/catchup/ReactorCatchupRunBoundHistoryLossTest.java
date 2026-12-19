@@ -765,6 +765,78 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
+    void a_start_that_throws_after_a_resume_it_refused_during_it_still_leaves_the_pause_it_cleared_set_again() {
+        // Given a takeover replay in flight, whose reads wait, and a pause of the subscription during it
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+        boolean catchingUpBeforeThePause = catchup.isCatchingUp(ID);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // And a wrapped model whose start throws once the subscription was resumed during it, which the replay in flight refuses
+        AtomicReference<Throwable> resumeDuringTheStart = new AtomicReference<>();
+        IllegalStateException refusal = new IllegalStateException("start refused");
+        wrapped.beforeTheNextStart = () -> {
+            resumeDuringTheStart.set(catchThrowable(() -> catchup.resumeSubscription(ID)));
+            throw refusal;
+        };
+
+        // When the model is started, resuming every subscription, and the replay then reads on and hands over
+        Throwable start = catchThrowable(() -> catchup.start(true));
+        boolean pausedAfterTheStart = catchup.isPaused(ID);
+        reads.tryEmitEmpty();
+        awaitNoReplayInFlight(catchup);
+
+        // Then the pause the start cleared is set again, since the refused resume changed nothing, and the replay hands over paused
+        assertAll(
+                () -> assertThat(catchingUpBeforeThePause).as("whether a replay of the id is in flight before the pause").isTrue(),
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                () -> assertThat(start).as("what the start throws").isSameAs(refusal),
+                () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start threw").isTrue(),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the replay handed over").isTrue(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isFalse()
+        );
+    }
+
+    @Test
+    void a_start_that_throws_stays_the_exception_it_throws_when_the_decisions_after_it_fail_with_one_exception() {
+        // Given three subscriptions, each with a report of an open run
+        String other = "other";
+        String third = "third";
+        Checkpoint otherLiveStart = subscribeAndAwaitTheHandover(other);
+        Checkpoint thirdLiveStart = subscribeAndAwaitTheHandover(third);
+        report(ID, liveStart, new Run());
+        report(other, otherLiveStart, new Run());
+        report(third, thirdLiveStart, new Run());
+
+        // And a wrapped model that throws one exception whenever it is asked for the latest run of a subscription
+        IllegalStateException decisionFailure = new IllegalStateException("latest run unknown");
+        wrapped.latestRunAskedFor.clear();
+        wrapped.latestRunThrows = decisionFailure;
+
+        // And a wrapped model whose start throws
+        IllegalStateException refusal = new IllegalStateException("start refused");
+        wrapped.beforeTheNextStart = () -> {
+            throw refusal;
+        };
+
+        // When the model is started, resuming every subscription
+        Throwable start = catchThrowable(() -> catchup.start(true));
+        wrapped.latestRunThrows = null;
+
+        // Then the start throws the exception of the wrapped start, with the failure of the decisions suppressed once, and every proposal was decided
+        assertAll(
+                () -> assertThat(start).as("what the start throws").isSameAs(refusal),
+                () -> assertThat(start.getSuppressed()).as("what the start suppressed").containsExactly(decisionFailure),
+                () -> assertThat(wrapped.latestRunAskedFor).as("the subscriptions whose proposal was decided").contains(ID, other, third)
+        );
+    }
+
+    @Test
     void a_start_that_threw_as_it_decided_one_takeover_that_waited_for_it_launches_the_takeover_of_the_other_subscription() {
         // Given two subscriptions, each with a report of an open run
         String other = "other";
@@ -853,8 +925,17 @@ class ReactorCatchupRunBoundHistoryLossTest {
         final AtomicBoolean latestRunThrowsOnce = new AtomicBoolean();
         final AtomicReference<@Nullable String> latestRunThrewFor = new AtomicReference<>();
 
+        // Thrown on every ask for a latest run while set, and each id asked for is kept
+        volatile @Nullable RuntimeException latestRunThrows;
+        final List<String> latestRunAskedFor = new CopyOnWriteArrayList<>();
+
         @Override
         public @Nullable NativeRun latestRun(String subscriptionId) {
+            latestRunAskedFor.add(subscriptionId);
+            RuntimeException failure = latestRunThrows;
+            if (failure != null) {
+                throw failure;
+            }
             if (latestRunThrowsOnce.compareAndSet(true, false)) {
                 latestRunThrewFor.set(subscriptionId);
                 throw new IllegalStateException("latest run of " + subscriptionId + " unknown");
