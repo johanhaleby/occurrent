@@ -3743,7 +3743,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     pauseRequestedDuringCatchup.put(subscriptionId, true);
                 } else if (hold(subscriptionId, running)) {
                     running.replay.heldByAPause = true;
-                    running.replay.actionWhenHeld = running.actionReturned;
+                    // Also the earlier attempts, since a resume runs the replay again while one of them can still be
+                    // in its action
+                    running.replay.actionWhenHeld = CompletableFuture.allOf(running.actionReturned, running.earlierAttemptsDone);
                     // Not waited for from inside that action, which would wait for itself
                     if (running != CURRENT_ATTEMPT.get()) {
                         admitted = new ActionInFlight(subscriptionId, running.actionReturned, running.actionUnwanted);
@@ -3893,7 +3895,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Set under the handover lock once a pause held the replay, and cleared once it runs again. A replay a subscribe
         // started never reached the live delegate then, so a resume at a given position subscribes it in its place
         private volatile boolean heldByAPause = false;
-        // Set along with heldByAPause. Completes once the action the replay was in when the pause held it has returned
+        // Set along with heldByAPause. Completes once the action the replay was in when the pause held it, and the
+        // thread of every earlier attempt at it, have returned
         private volatile CompletableFuture<Void> actionWhenHeld = CompletableFuture.completedFuture(null);
         // The last position an attempt at this replay stored, which the next attempt replays from
         private final AtomicReference<@Nullable Checkpoint> lastStored = new AtomicReference<>();
