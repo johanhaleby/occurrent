@@ -34,6 +34,7 @@ import org.occurrent.eventstore.api.*;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryRead;
 import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.Tag;
@@ -135,8 +136,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
-    // Set by readCompleteInPositionOrder around its call to the overridable readInPositionOrder, which builds its query on the calling thread
-    private final ThreadLocal<Boolean> completeHistoryRead = ThreadLocal.withInitial(() -> false);
+    // Marks, on the calling thread, a readInPositionOrder made for readCompleteInPositionOrder
+    private final CompleteHistoryRead completeHistoryRead = new CompleteHistoryRead();
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
     private final boolean streamPositionEnabled;
@@ -674,22 +675,19 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
         return readInPositionOrder(filter, range, this::currentPosition, this::findEvents,
-                completeHistoryRead.get() ? this::withoutPartialResults : queryOptions);
+                completeHistoryRead.isActive() ? this::withoutPartialResults : queryOptions);
     }
 
     /**
      * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
      * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
-     * subclass that overrides that method decides what the read returns, as it does for any other caller.
+     * subclass that overrides that method decides what the read returns, as it does for any other caller. Partial
+     * results are turned off for the reads the override makes on the calling thread, while it runs or while its stream
+     * is traversed. A read the override makes on another thread gets the store's own options.
      */
     @Override
     public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
-        completeHistoryRead.set(true);
-        try {
-            return readInPositionOrder(filter, range);
-        } finally {
-            completeHistoryRead.remove();
-        }
+        return completeHistoryRead.around(() -> readInPositionOrder(filter, range));
     }
 
     // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read

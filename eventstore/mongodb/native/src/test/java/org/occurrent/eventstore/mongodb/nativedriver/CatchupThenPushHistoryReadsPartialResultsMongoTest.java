@@ -138,6 +138,23 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
     }
 
     @Test
+    void a_complete_read_turns_partial_results_off_for_a_read_an_override_defers_until_the_stream_is_traversed() {
+        eventStore.write("stream", List.of(event("first", "Happened"), event("second", "Happened")));
+        MongoEventStore deferringStore = deferringStore();
+        commands.clear();
+
+        List<String> read;
+        try (var events = deferringStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            read = idsOf(events);
+        }
+
+        assertThat(read).containsExactly("first", "second");
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+    }
+
+    @Test
     void the_catchup_replay_delivers_what_an_overriding_store_narrows_the_read_to() {
         eventStore.write("stream", List.of(event("first", "Happened"), event("second", "Happened")));
         MongoEventStore narrowingStore = narrowingStore();
@@ -165,6 +182,19 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
             @Override
             public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                 return super.readInPositionOrder(filter.and(Filter.id(Condition.ne("first"))), range);
+            }
+        };
+    }
+
+    private MongoEventStore deferringStore() {
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .queryOptions(query -> query.partial(true))
+                .build();
+        return new MongoEventStore(mongoClient, databaseName, COLLECTION, config) {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return Stream.of(1).flatMap(ignored -> super.readInPositionOrder(filter, range));
             }
         };
     }
