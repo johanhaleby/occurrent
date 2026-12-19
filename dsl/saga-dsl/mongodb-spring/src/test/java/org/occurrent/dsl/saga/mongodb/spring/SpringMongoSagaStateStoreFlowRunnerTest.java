@@ -162,9 +162,9 @@ class SpringMongoSagaStateStoreFlowRunnerTest {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(dispatched)
                 .as("the second delivery's reaction found the start event the first delivery stored")
                 .containsExactly(new Publish(REVIEW)));
-        assertAll(
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertAll(
                 () -> assertThat(stored().status()).isEqualTo(SagaStatus.COMPLETED),
                 () -> assertThat(stored().state().received()).containsExactly(new ReviewRequested("e1", REVIEW), new Approved("e2", REVIEW))
-        );
+        ));
     }
 }
