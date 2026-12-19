@@ -870,15 +870,17 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     // Read after the acknowledgement, so a recovery that replaced the channel before it is always seen. A recovery
-    // right after an acknowledgement that was sent is seen too, and the listener then misses that delivery. received
-    // is null only when driven through route(..), with no channel behind it.
+    // right after an acknowledgement that was sent is seen too, and the listener then misses that delivery. The tag
+    // check covers a delivery from the replaced channel that arrived after the replacement opened, which got the
+    // replacement's generation. received is null only when driven through route(..), with no channel behind it.
     private boolean onDeliveringChannel(@Nullable ReceivedDelivery received, long deliveryTag) {
-        if (received == null || received.channelGeneration() == channelGeneration.current()) {
+        if (received == null || (received.channelGeneration() == channelGeneration.current()
+                && !channelGeneration.dropsAcknowledgementOf(deliveryTag))) {
             return true;
         }
-        log.warn("The channel that delivered delivery tag {} on queue \"{}\" was replaced by a connection recovery "
-                + "before it was acknowledged, so the client dropped the acknowledgement. RabbitMQ delivers it again "
-                + "on the recovered channel.", deliveryTag, queue);
+        log.warn("The channel that delivered delivery tag {} on queue \"{}\" closed or was replaced by a connection "
+                + "recovery around its acknowledgement, so the client may have dropped it. RabbitMQ then delivers it "
+                + "again, and the listener isn't told about this acknowledgement.", deliveryTag, queue);
         return false;
     }
 

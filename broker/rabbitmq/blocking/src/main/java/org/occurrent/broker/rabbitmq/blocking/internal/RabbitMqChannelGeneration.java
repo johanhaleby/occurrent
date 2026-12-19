@@ -19,6 +19,7 @@ package org.occurrent.broker.rabbitmq.blocking.internal;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.impl.ChannelN;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import org.jspecify.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -69,6 +70,18 @@ public final class RabbitMqChannelGeneration {
      */
     public void channelShutDown() {
         reportedShutdowns.incrementAndGet();
+    }
+
+    /**
+     * Whether the client's {@link AutorecoveringChannel} now delegates to a channel that sends nothing for an
+     * acknowledgement of {@code deliveryTag}, since the tag belongs to a channel a recovery replaced. The client
+     * numbers a replacement's tags past its {@link RecoveryAwareChannelN#getActiveDeliveryTagOffset()} and ignores an
+     * acknowledgement at or below it. A delivery from the replaced channel can still be handled after the replacement
+     * opened, see {@link RabbitMqDeliveryFence}, so {@link #current()} alone doesn't tell. False for any other channel.
+     */
+    public boolean dropsAcknowledgementOf(long deliveryTag) {
+        return recovering != null && recovering.getDelegate() instanceof RecoveryAwareChannelN delegate
+                && deliveryTag <= delegate.getActiveDeliveryTagOffset();
     }
 
     /**

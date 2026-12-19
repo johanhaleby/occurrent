@@ -44,7 +44,9 @@ public interface RabbitMqSourceListener {
      * The client sent the acknowledgement of a delivery its subscriber took or filtered out, on the channel that
      * delivered it. Not called when that call threw. Not called either when an automatic connection recovery replaced
      * that channel first, since the client then drops the acknowledgement and the broker delivers the message again.
-     * A recovery right after the acknowledgement was sent can also leave it uncalled.
+     * A recovery right after the acknowledgement was sent can also leave it uncalled. On a channel that wraps the
+     * client's own, the source learns of a recovery underneath only when the wrapper's shutdown listener reports it, so
+     * it can still call this for an acknowledgement the client dropped.
      *
      * @param queue The queue the source consumes from.
      */

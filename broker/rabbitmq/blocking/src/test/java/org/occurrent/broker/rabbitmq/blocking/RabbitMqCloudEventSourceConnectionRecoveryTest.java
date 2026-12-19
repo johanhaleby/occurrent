@@ -346,6 +346,10 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         } finally {
             releaseFirstAttempt.countDown();
         }
+        // Closing the source puts an unacknowledged delivery back on the queue, so an empty queue shows the
+        // redelivery's acknowledgement was sent, rather than the count above having been the dropped first one's.
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+        assertThat(listener.callbacks().stream().filter("delivered"::equals).count()).isEqualTo(1L);
     }
 
     /**
@@ -415,6 +419,12 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
         } finally {
             releaseFirstAttempt.countDown();
         }
+        // Closing the source puts an unacknowledged delivery back on the queue, so an empty queue shows the
+        // redelivery's acknowledgement was sent. Two parked copies show the first park was confirmed and reached its
+        // dropped acknowledgement, rather than never having happened.
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(parkingQueue).getMessageCount()).isEqualTo(2));
+        assertThat(listener.callbacks().stream().filter("parked"::equals).count()).isEqualTo(1L);
     }
 
     /**

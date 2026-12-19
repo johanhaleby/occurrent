@@ -55,7 +55,9 @@ includes an `Error`, such as the `LinkageError` from a listener that cannot link
 The sink calls its listener once per attempt, so a publish it retries reports every attempt. The client drops the
 acknowledgement of a delivery from before an automatic connection recovery and the broker delivers it again, so a
 source calls neither `delivered` nor `parked` for an acknowledgement sent after a recovery replaced the channel that
-delivered it. A recovery right after the acknowledgement was sent can leave that delivery uncounted instead.
+delivered it. A recovery right after the acknowledgement was sent can leave that delivery uncounted instead. A channel that wraps
+the client's own tells the source about a recovery underneath only through its shutdown listener, so on one of those
+a dropped acknowledgement can still be counted.
 
 **The sink and the sources say whether they work.** `RabbitMqCloudEventSink#isOpen()` is `false` once the sink is
 closed or its connection is. `status()` on both sources returns a `RabbitMqSourceStatus`, `OPEN`, `STOPPED` after a
