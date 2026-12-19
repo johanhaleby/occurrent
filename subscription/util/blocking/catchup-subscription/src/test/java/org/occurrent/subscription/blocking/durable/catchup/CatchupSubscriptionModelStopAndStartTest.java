@@ -412,10 +412,11 @@ class CatchupSubscriptionModelStopAndStartTest {
         AtomicReference<Thread> failingStart = new AtomicReference<>();
         CountDownLatch resumeReturned = new CountDownLatch(1);
         CountDownLatch delivering = new CountDownLatch(1);
+        CountDownLatch failingStartReturned = new CountDownLatch(1);
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {
             if (e.getId().equals("3")) {
                 delivering.countDown();
-                awaitBlocked(failingStart.get());
+                awaitBlockedOrReturned(failingStart.get(), failingStartReturned);
                 model.stop();
             }
         }).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
@@ -427,7 +428,13 @@ class CatchupSubscriptionModelStopAndStartTest {
         CountDownLatch release = new CountDownLatch(1);
         live.blockNextStartUntil = release;
         live.failNextStart = FailMode.BEFORE_EFFECT;
-        Thread failing = Thread.ofPlatform().daemon().unstarted(() -> catchThrowable(() -> model.start(false)));
+        Thread failing = Thread.ofPlatform().daemon().unstarted(() -> {
+            try {
+                catchThrowable(() -> model.start(false));
+            } finally {
+                failingStartReturned.countDown();
+            }
+        });
         failingStart.set(failing);
         failing.start();
         try {
@@ -593,10 +600,11 @@ class CatchupSubscriptionModelStopAndStartTest {
         history.gate.countDown();
     }
 
-    // Waits up to the given time for thread to block on a monitor, and returns either way
-    private static void awaitBlocked(Thread thread) {
+    // Waits up to the given time for thread to block on a monitor or for returned to count down, and returns either way.
+    // The composite's failing start(false) of started children never asks the live model isRunning(), so it never blocks
+    private static void awaitBlockedOrReturned(Thread thread, CountDownLatch returned) {
         long until = System.nanoTime() + STARTED_WITHIN.toNanos();
-        while (thread.getState() != Thread.State.BLOCKED && System.nanoTime() < until) {
+        while (thread.getState() != Thread.State.BLOCKED && returned.getCount() > 0 && System.nanoTime() < until) {
             Thread.onSpinWait();
         }
     }

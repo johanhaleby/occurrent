@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -176,6 +177,75 @@ class CatchupLifecyclePauseAgainstStopExamplesTest {
         } finally {
             releaseAndClose(run);
         }
+    }
+
+    @Example
+    void a_resume_of_a_parked_replay_made_from_inside_the_live_start_of_a_stopped_model_runs_the_replay_once_the_start_returns() throws Exception {
+        assertAResumeOfAParkedReplayFromInsideTheLiveStartRunsTheReplay(false);
+    }
+
+    @Example
+    void a_resume_of_a_parked_replay_made_from_inside_the_live_start_of_a_stopped_composite_model_runs_the_replay_once_the_start_returns() throws Exception {
+        assertAResumeOfAParkedReplayFromInsideTheLiveStartRunsTheReplay(true);
+    }
+
+    private static void assertAResumeOfAParkedReplayFromInsideTheLiveStartRunsTheReplay(boolean composite) throws Exception {
+        Run run = new Run(new Scenario(composite, 0, 0, List.of(List.of())));
+        AtomicBoolean resumed = new AtomicBoolean();
+        AtomicReference<Throwable> resumeThrew = new AtomicReference<>();
+        try {
+            // Given a subscription whose replay is parked because it was subscribed on a stopped model, and a live start that resumes it once
+            assertThat(execute(run, Kind.STOP, null)).isEqualTo(OK);
+            assertThat(execute(run, Kind.SUBSCRIBE, "a")).isEqualTo(OK);
+            InterleavingRunner.quiesce(run);
+            assertThat(run.monitor.currentGeneration("a")).as("the generation subscribed on the stopped model").isNotNull();
+            assertThat(run.monitor.currentGeneration("a").received).as("what the parked replay delivered before the start").isEmpty();
+            run.live.beforeStart = () -> {
+                if (resumed.compareAndSet(false, true)) {
+                    try {
+                        run.model.resumeSubscription("a");
+                    } catch (Throwable e) {
+                        resumeThrew.set(e);
+                    }
+                }
+            };
+
+            // When the model is started and an event is written afterwards
+            run.model.start(false);
+            boolean handedOver = awaitRunningInTheLiveModel(run, "a");
+            run.live.publish(GatedHistory.cloudEvent("L"));
+            List<String> received = awaitReceivedAtLeast(run, "a", 3);
+
+            // Then the resume went through and the replay delivers the history, hands over and gets the written event
+            assertThat(resumed).as("whether the live start resumed the subscription").isTrue();
+            assertThat(resumeThrew.get()).as("what the resume from inside the live start threw").isNull();
+            assertThat(received).as("what the subscription received once the start returned").containsExactly("1", "2", "L");
+            assertThat(handedOver).as("whether the replay handed over to the live model").isTrue();
+        } finally {
+            releaseAndClose(run);
+        }
+    }
+
+    private static boolean awaitRunningInTheLiveModel(Run run, String id) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline && !run.live.isRunning(id)) {
+            LockSupport.parkNanos(5_000_000);
+        }
+        return run.live.isRunning(id);
+    }
+
+    private static List<String> awaitReceivedAtLeast(Run run, String id, int count) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        List<String> received = List.of();
+        while (System.nanoTime() < deadline) {
+            ExclusiveAction.Generation generation = run.monitor.currentGeneration(id);
+            received = generation == null ? List.of() : List.copyOf(generation.received);
+            if (received.size() >= count) {
+                break;
+            }
+            LockSupport.parkNanos(5_000_000);
+        }
+        return received;
     }
 
     private static void awaitQuietly(CountDownLatch latch) {
