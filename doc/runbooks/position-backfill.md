@@ -68,8 +68,13 @@ long seededTo = backfill.seedCounter();
 ```
 
 This step is idempotent: if the counter already sits at or above the target, it is left untouched. Run it once
-before deploying the new version so live writes after deploy immediately get positions above every position the
-backfill will later assign to historical events.
+before deploying the new version.
+
+The seed does not put live writes above the backfilled events. The backfill reserves each batch of positions from the
+same counter the live store uses (`PositionBackfill.reservePositions`), so a batch gets positions above every live write
+made before the batch was reserved. A live write made after the reservation and before the batch is written gets a
+higher position than events that are positioned later. For that reason, a consumer that reads by position must not run
+while the backfill is in progress, see [DCB stores](#dcb-stores-keep-position-based-consumers-stopped).
 
 ### 3. Deploy the new version with stream position enabled explicitly
 
@@ -85,13 +90,14 @@ collection on an unplanned upgrade. Enabling it explicitly is how you say the up
   event.
 - The startup guard points at this runbook for as long as un-positioned events remain in the collection. A
   STREAM-only store logs a WARN, or fails if `requireBackfilledPosition(true)` is set. A store with the DCB capability
-  fails by default, because a position-ordered read and a replay from position 0 skip those events. Setting
-  `requireBackfilledPosition(false)` on it starts the store with a WARN, and it then skips those events on every
-  replay until the backfill has run.
+  fails by default, because a position-ordered read and a replay from position 0 skip those events. Do not set
+  `requireBackfilledPosition(false)` to get past that failure unless you follow
+  [the DCB sequence below](#dcb-stores-keep-position-based-consumers-stopped).
 
 If you can take a short write freeze instead, backfill first (step 4) with writes stopped, then deploy with stream
 position left on its default. Once every event has a `position` the default store keeps position on by itself, so
 the explicit setting is not needed in that case.
+
 
 ### 4. Run the backfill
 
@@ -136,7 +142,31 @@ instance after the backfill completes is also a verification step: no WARN means
 
 Once step 5 confirms zero un-positioned events, position-based catch-up can be relied on for this collection. No
 further action is needed here: the store already switches reconciliation strategy based on whether it writes
-position, and once the historical gap is closed, position-ordered reads see the full history.
+position, and once the historical gap is closed, position-ordered reads see the full history. A DCB store has one more rule, below.
+
+## DCB stores: keep position-based consumers stopped
+
+A store with the DCB capability fails at startup while any event has no `position`. Setting
+`requireBackfilledPosition(false)` starts it anyway, but every position-ordered read and every replay from position 0
+skips the unpositioned events. The backfill reserves a block of positions, a live write then takes the next position,
+and a consumer saves its checkpoint at that live position before the backfill has written the block. The consumer
+resumes above the block and never reads those events, even after step 5 returns `0`.
+
+These are the position-based consumers in this codebase:
+
+- `CatchupSubscriptionModel` and `ReactorCatchupSubscriptionModel`, which use `DcbCatchupSubscriptionModel` and
+  `ReactorDcbCatchupSubscriptionModel` when the store has the DCB capability.
+- `StreamCatchupSubscriptionModel` and `ReactorStreamCatchupSubscriptionModel`, once stream position is on.
+- `DcbProjectionRunner`, which replays through a catch-up capable subscription model.
+
+For a DCB store, use this sequence:
+
+1. Keep those consumers stopped from the deploy until step 5 returns `0`. A write freeze is the simplest way. Without
+   one, the application can keep writing with `requireBackfilledPosition(false)` while the consumers stay stopped.
+2. Start the consumers after step 5, and restart the store without `requireBackfilledPosition(false)`, so its own
+   startup guard checks the collection again.
+3. If a consumer ran with `requireBackfilledPosition(false)` while events were unpositioned, rebuild it from position 0.
+   Delete its checkpoint and its read model, then start it so it replays the whole history with a fresh checkpoint.
 
 ## Resume-token transition for live subscriptions
 
