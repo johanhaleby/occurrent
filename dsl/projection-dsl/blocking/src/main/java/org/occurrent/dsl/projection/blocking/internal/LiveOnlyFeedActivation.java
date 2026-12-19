@@ -28,13 +28,32 @@ import static java.util.Objects.requireNonNull;
  * The Spring starter's activation of one live-only registration. The feed attaches its drain and stop
  * operations once it has installed that registration.
  */
-public final class LiveOnlyFeedActivation {
+public final class LiveOnlyFeedActivation implements CatchUpWanted.PublicationGuard {
     private final BooleanSupplier contextOpen;
+    private final CatchUpWanted.@Nullable PublicationGuard publicationGuard;
     private final AtomicReference<@Nullable Registration> registered = new AtomicReference<>();
     private volatile boolean cancelled;
 
     public LiveOnlyFeedActivation(BooleanSupplier contextOpen) {
+        this(contextOpen, null);
+    }
+
+    /**
+     * @param publicationGuard Publishes the registration in the same step as it checks whether the context is closing,
+     *                         see {@link CatchUpWanted.PublicationGuard}. {@code null} publishes it without a check.
+     */
+    public LiveOnlyFeedActivation(BooleanSupplier contextOpen, CatchUpWanted.@Nullable PublicationGuard publicationGuard) {
         this.contextOpen = requireNonNull(contextOpen, "contextOpen cannot be null");
+        this.publicationGuard = publicationGuard;
+    }
+
+    @Override
+    public void publish(Runnable publish, Runnable refuse) {
+        if (publicationGuard == null) {
+            publish.run();
+        } else {
+            publicationGuard.publish(publish, refuse);
+        }
     }
 
     public void attach(BooleanSupplier goLive, Runnable stop) {
