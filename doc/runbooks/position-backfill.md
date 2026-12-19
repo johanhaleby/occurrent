@@ -166,8 +166,9 @@ default keeps stream position on by itself, and `EventStoreConfig.Builder.withSt
 Everything the [rule](#the-rule-the-application-stays-stopped-until-step-4-passes) lists can run. If you set
 `requireBackfilledPosition(false)`, remove it, so the store checks the collection again at startup.
 
-Before you start it, rebuild every consumer that
-[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists.
+If [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists a consumer, do steps 1 and 2 of
+[Rebuilding the consumers](#rebuilding-the-consumers) before you start the application. Starting it is step 3 for a
+consumer that starts with it. Then do steps 4 and 5.
 
 ## A collection backfilled before 0.35.0
 
@@ -186,12 +187,16 @@ stream version, and `streamsReordered()` is the number of streams in the record 
    of reordered streams. If it stops partway, run it again. A stream it repaired before it stopped stays in the
    record.
 3. Run `checkStreamOrder()` again and confirm `streamsOutOfOrder()` is `0`.
-4. Rebuild every consumer that [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists, then
-   drop the record, as [The record of reordered streams](#the-record-of-reordered-streams) describes.
-5. Start the application.
+4. Do steps 1 and 2 of [Rebuilding the consumers](#rebuilding-the-consumers) for every consumer that
+   [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists. This applies whatever the counts
+   say. A consumer that read by position while the earlier backfill ran can need a rebuild with both counts at `0`.
+5. Start the application. For a consumer that starts with it, this is step 3 of the rebuild.
+6. Do steps 4 and 5 of the rebuild. The record is dropped only there, after every listed consumer has replayed.
 
-Step 4 applies whatever the counts say. A consumer that read by position while the earlier backfill ran can need a
-rebuild with both counts at `0`.
+If this stops after step 2, run `checkStreamOrder()` again and go on from step 2 when `streamsOutOfOrder()` is more
+than `0`, or from step 3 when it is `0`. The record still lists every stream a run repaired. If it stops anywhere in
+steps 4 to 6, go on from the rebuild step it stopped in, as
+[Rebuilding the consumers](#rebuilding-the-consumers) describes.
 
 ## The record of reordered streams
 
@@ -212,8 +217,8 @@ latest repair, and `repairs`, the number of repairs. A stream repaired twice kee
 The positions each event ended up at are on the events themselves. A later run that finds the stream in order leaves
 its document as it is.
 
-Keep the collection until every consumer that case 2 of
-[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists has been rebuilt, then drop it:
+Keep the collection until step 4 of [Rebuilding the consumers](#rebuilding-the-consumers) has passed for every
+consumer it lists, then drop it in step 5:
 
 ```javascript
 db.events_position_backfill_reordered_streams.drop()
@@ -257,8 +262,32 @@ repair never moves, so case 2 never applies to them. Case 1 applies to a DCB pro
 command handler keeps no checkpoint and so has nothing to rebuild, but a decision it made in that time was made on
 history without the unpositioned events.
 
-To rebuild a consumer, delete its checkpoint and its read model, then start it so it replays the whole history from
-position 0.
+## Rebuilding the consumers
+
+Do these steps in order. What the next step needs stays in the database or in the list from step 1, so a stop at any
+step loses nothing, and you go on from the step that stopped.
+
+1. **List the consumers.** Case 2 comes from the record of reordered streams. Case 1 is not in the database, since
+   nothing records which consumer read by position too early. Write those consumers down where the list outlives the
+   work, such as the ticket for the upgrade, before step 2 changes anything.
+2. **Reset each listed consumer.** Delete its checkpoint and its read model. Resetting a consumer twice does no harm,
+   so if this step stops partway, reset the listed consumers again.
+3. **Replay each listed consumer.** Start it so it replays the whole history from position 0. A consumer that starts
+   with the application replays when the application starts. If the replay stops or fails, start the consumer again.
+   It goes on from the checkpoint it saved during the replay, and the record still lists the streams of case 2.
+4. **Check that each replay has finished.** Read the highest position in the collection:
+
+   ```javascript
+   db.events.find({ position: { $exists: true } }, { position: 1 }).sort({ position: -1 }).limit(1)
+   ```
+
+   A replay has finished when the consumer has handled the event at that position. For a catch-up subscription, the
+   checkpoint it stores is at or above that position. For a read model of your own, the read model shows that event. Until every listed consumer passes,
+   go back to step 3 for the ones that don't.
+5. **Drop the record of reordered streams**, as [The record of reordered streams](#the-record-of-reordered-streams)
+   shows. Drop it only after step 4 has passed for every listed consumer. Before that, the record is the only list of
+   the case 2 streams. A later `run()` finds those streams in order and records nothing, so both counts would read
+   `0`.
 
 ## Resume-token transition for live subscriptions
 

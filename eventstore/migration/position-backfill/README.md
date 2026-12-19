@@ -98,10 +98,12 @@ mandatory. Steps marked **[tool]** are calls into the Java program described abo
    in the record of reordered streams.
 
 5. **[you] Deploy the new version and start it.** Every event has a position now, so the store keeps stream position
-   on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`. Before you start it, rebuild every
-   consumer that
+   on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`. If
    [When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt)
-   in the runbook lists. The counts in step 4 don't decide that.
+   in the runbook lists a consumer, rebuild it as
+   [Rebuilding the consumers](../../../doc/runbooks/position-backfill.md#rebuilding-the-consumers) describes. That
+   section says which of its steps come before the start and which after. The counts in step 4 don't decide whether a
+   consumer is listed.
 
 **The rule is that the application stays stopped until step 4 passes.** A consumer that reads by position while
 events are unpositioned can checkpoint above events the backfill has not written yet, and never read them. That covers
@@ -119,9 +121,10 @@ record of reordered streams.
 [The runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350) have the
 whole sequence,
 [When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt) says
-which consumers to rebuild whatever the counts are, and
+which consumers to rebuild whatever the counts are,
+[Rebuilding the consumers](../../../doc/runbooks/position-backfill.md#rebuilding-the-consumers) says how, and
 [The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
-to read the collection and when to drop it.
+to read the collection. Drop it only after every listed consumer has finished its replay.
 
 ## How to run the module
 
