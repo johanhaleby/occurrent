@@ -775,6 +775,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                         // a resubscribe resumes gap-free. In one hold of the run's lock with the clear, so a pause
                         // can't leave the opening recorded after the read counted the run as opened.
                         opening.read();
+                        refusedResumeTokens.forgetLatestTime();
                         whileOpen.accept(() -> {
                             onDocumentRead.accept(StartAt.checkpoint(checkpoint));
                             recordedUntilRead.set(null);
@@ -808,6 +809,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
             StartAt tracked = currentStartAt.get();
             StartAt resolved = asked(tracked, subscriptionModelContext);
+            if (resolved != null && tracked.isDynamic()) {
+                // After a 280, the answer of a dynamic position never opens past the token MongoDB refused, or the event that
+                // made it refuse is skipped. An answer at or before the token's time is used as given
+                resolved = MongoCommons.notAfter(resolved, refusedResumeTokens.latestTime());
+            }
             if (!MongoCommons.opensAtThePresent(resolved)) {
                 OpenedAt openedAt = OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
                 opened.accept(openedAt);
@@ -1727,7 +1733,6 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         void read() {
             readSinceOpened = true;
         }
-
         void reached(BsonDocument position) {
             OpenedAt current = openedAt;
             if (current == null || !position.equals(current.resumeToken())) {

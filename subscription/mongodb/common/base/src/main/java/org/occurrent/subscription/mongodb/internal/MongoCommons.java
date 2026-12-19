@@ -314,6 +314,19 @@ public class MongoCommons {
     }
 
     /**
+     * {@code resolved}, or the position at {@code refusedTime} when {@code resolved} is a resume token or an operation
+     * time after it. A position that holds no time this can read, or is at or before {@code refusedTime}, is returned as
+     * it is, and so is any position when {@code refusedTime} is {@code null}.
+     */
+    public static StartAt notAfter(StartAt resolved, @Nullable BsonTimestamp refusedTime) {
+        if (refusedTime == null) {
+            return resolved;
+        }
+        BsonTimestamp time = applyResolvedStartPosition((BsonTimestamp) null, (none, resumeToken) -> clusterTimeOf(resumeToken), (none, operationTime) -> operationTime, resolved);
+        return time != null && time.compareTo(refusedTime) > 0 ? StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime)) : resolved;
+    }
+
+    /**
      * The resume token {@code resolved} opens a change stream at, or {@code null} when it opens at a time or at the
      * present.
      */
@@ -1265,6 +1278,19 @@ public class MongoCommons {
     public static final class RefusedResumeTokens {
         private static final int MAX_TOKENS = 64;
         private final LinkedHashMap<BsonDocument, BsonTimestamp> times = new LinkedHashMap<>();
+        private @Nullable BsonTimestamp latestTime;
+
+        /**
+         * The cluster time of the token MongoDB refused last, until {@link #forgetLatestTime()}. Used by a model that
+         * can't tell whether the server refused the token while opening, to keep a retry from opening after it.
+         */
+        public synchronized @Nullable BsonTimestamp latestTime() {
+            return latestTime;
+        }
+
+        public synchronized void forgetLatestTime() {
+            latestTime = null;
+        }
 
         /**
          * Records a refused {@code resumeToken} and the cluster time it contains.
@@ -1272,6 +1298,7 @@ public class MongoCommons {
          * @return {@code true} when the token was added to the record
          */
         public synchronized boolean add(BsonDocument resumeToken, BsonTimestamp time) {
+            latestTime = time;
             if (times.containsKey(resumeToken)) {
                 return false;
             }

@@ -26,6 +26,7 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import com.mongodb.reactivestreams.client.ChangeStreamPublisher;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import com.mongodb.reactivestreams.client.MongoCollection;
@@ -34,6 +35,7 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -66,6 +68,9 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -77,6 +82,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
@@ -296,6 +302,40 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
+    void a_dynamic_start_that_answers_a_later_time_after_a_resume_token_of_another_collection_is_refused_still_delivers_the_event_that_provoked_the_refusal() {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(tokenOfTheOtherCollection.resumeToken).getTime() + 3600, 0);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        int openedBefore = commands.changeStreamsOpened().size();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.checkpoint(supplierCalls.incrementAndGet() == 1 ? tokenOfTheOtherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent))), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        await().atMost(Duration.ofSeconds(20)).until(() -> commands.changeStreamsOpened().size() > openedBefore && commands.changeStreamsOpened().get(openedBefore).reply() != null);
+        write(eventStore, event("matching", "Something"));
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("matching"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written while the stream was open on the refused token, which the retry must reopen at the time inside the token rather than at what the supplier answers next"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("matching");
+    }
+
+    @Test
     void the_events_written_at_exactly_the_time_of_a_refused_resume_token_are_delivered() {
         // Given
         List<ChangeStreamDocument<Document>> sameWrite;
@@ -468,6 +508,41 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
     private static String tokenData(Checkpoint checkpoint) {
         return ((MongoResumeTokenCheckpoint) checkpoint).resumeToken.getString("_data").getValue();
+    }
+
+    // The first subscription finds out that the driver's cursor can't be read, and the model reads through Spring's changeStream from then on
+    private void useTheChangeStreamOfSpring() {
+        subscriptionModel.shutdown();
+        subscriptionModel = new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(subscriberClient, databaseName) {
+            @Override
+            public Mono<MongoCollection<Document>> getCollection(String collectionName) {
+                return super.getCollection(collectionName).map(ReactorMongoSubscriptionModelResumeTokenRefusedTest::collectionWithoutBatchCursors);
+            }
+        }, eventCollection, TimeRepresentation.RFC_3339_STRING);
+        Subscription first = subscriptionModel.subscribe("first-to-fall-back", null, StartAt.now(), event -> Mono.empty());
+        assertThat(first.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.readsQuietPositions()).as("reads quiet positions").isFalse());
+        subscriptionModel.cancelSubscription("first-to-fall-back").block(Duration.ofSeconds(10));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> collectionWithoutBatchCursors(MongoCollection<Document> collection) {
+        return (MongoCollection<Document>) Proxy.newProxyInstance(MongoCollection.class.getClassLoader(), new Class<?>[]{MongoCollection.class}, delegatingTo(collection));
+    }
+
+    private static InvocationHandler delegatingTo(Object delegate) {
+        return (proxy, method, args) -> {
+            Object result;
+            try {
+                result = method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+            if (result instanceof ChangeStreamPublisher<?> changeStream) {
+                return Proxy.newProxyInstance(ChangeStreamPublisher.class.getClassLoader(), new Class<?>[]{ChangeStreamPublisher.class}, delegatingTo(changeStream));
+            }
+            return result;
+        };
     }
 
     private ReactorMongoSubscriptionModel modelOn(String collection) {

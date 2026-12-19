@@ -861,7 +861,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_ask_it_again_and_open_where_it_answers() throws InterruptedException {
+    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_ask_it_again_and_open_no_later_than_the_refused_token() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
         // another collection, and a dynamic position that answers that token first and a position after the event when asked again
         useTheChangeStreamOfSpring();
@@ -894,9 +894,9 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined later = nameDefined();
         write(later);
 
-        // Then the resumed run asks the position again and opens after the first event, so only the later one is delivered
+        // Then the resumed run asks the position again, and since its answer is after the refused token it opens at the time inside the token, so the first event is delivered too
         await().atMost(15, SECONDS).until(() -> delivered.contains(later.eventId()));
-        assertThat(delivered).as("events delivered by the resumed run, which opens where the position answered when asked again").containsExactly(later.eventId());
+        assertThat(delivered).as("events delivered by the resumed run, which opens at the time inside the refused token when the position answers a later one").containsExactly(written.eventId(), later.eventId());
         assertThat(answers).as("times the dynamic position was asked, by the run the pause closed and by the resumed run").hasValue(2);
     }
 
