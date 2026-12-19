@@ -18,12 +18,14 @@ package org.occurrent.subscription.mongodb.nativedriver.blocking;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoCommandException;
+import com.mongodb.MongoTimeoutException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,10 +40,14 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
+import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -50,6 +56,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -77,7 +85,10 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
 
     private final HeldExecutor executor = new HeldExecutor();
     private final List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+    private volatile Runnable onPing = () -> {
+    };
     private MongoClient mongoClient;
+    private MongoDatabase database;
     private MongoCollection<Document> eventCollection;
     private NativeMongoSubscriptionModel model;
 
@@ -85,9 +96,9 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
     void create_instances() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl());
         mongoClient = MongoClients.create(connectionString);
-        MongoDatabase database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
+        database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
         eventCollection = database.getCollection("events-" + UUID.randomUUID());
-        model = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
+        model = new NativeMongoSubscriptionModel(databaseThatRunsOnPingBeforeEachPing(), eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
                 NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
     }
 
@@ -168,8 +179,80 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
         assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
     }
 
+    @Test
+    void a_resume_at_a_fixed_checkpoint_while_subscribe_asks_for_the_present_delivers_nothing_when_the_attempt_fails_and_subscribe_throws() throws Exception {
+        // Given: an event written after the checkpoint, and the subscribe's ping held until the resumed run had time to deliver it
+        model.stop();
+        executor.release();
+        StartAt checkpointBeforeTheEvent = aCheckpointAtTheCurrentOperationTime();
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(anEvent()));
+        CountDownLatch pinging = new CountDownLatch(1);
+        CountDownLatch pingFails = new CountDownLatch(1);
+        CountDownLatch handled = new CountDownLatch(1);
+        MongoTimeoutException pingFailure = new MongoTimeoutException("MongoDB cannot be reached");
+        onPing = () -> {
+            pinging.countDown();
+            awaitUninterruptibly(pingFails);
+            throw pingFailure;
+        };
+        String subscriptionId = UUID.randomUUID().toString();
+        FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.now(), event -> {
+            delivered.add(event);
+            handled.countDown();
+        }));
+        Thread.ofPlatform().start(subscribing);
+
+        // When
+        try {
+            assertThat(awaitUninterruptibly(pinging)).as("the subscribe pinged").isTrue();
+            model.resumeSubscription(subscriptionId, checkpointBeforeTheEvent);
+            handled.await(5, TimeUnit.SECONDS);
+        } finally {
+            pingFails.countDown();
+        }
+        Throwable thrown = catchThrowable(() -> subscribing.get(30, TimeUnit.SECONDS));
+        await().atMost(Duration.ofSeconds(10)).until(() -> executor.getCompletedTaskCount() == executor.getTaskCount());
+
+        // Then
+        assertThat(delivered).as("events delivered to the action").isEmpty();
+        assertThat(thrown).as("thrown by subscribe").hasCauseReference(pingFailure);
+        assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+    }
+
+    /**
+     * Runs {@link #onPing} before each ping the model sends to ask for the present, so a test can hold or fail it.
+     * Every other call goes to the database as it is.
+     */
+    private MongoDatabase databaseThatRunsOnPingBeforeEachPing() {
+        MongoDatabase target = database;
+        return (MongoDatabase) Proxy.newProxyInstance(MongoDatabase.class.getClassLoader(), new Class<?>[]{MongoDatabase.class}, (proxy, method, args) -> {
+            if (method.getName().equals("runCommand") && args != null && args.length == 1 && MongoCommons.CURRENT_OPERATION_TIME_COMMAND.equals(args[0])) {
+                onPing.run();
+            }
+            try {
+                return method.invoke(target, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+    // Asked through the database itself, so onPing doesn't see it
+    private StartAt aCheckpointAtTheCurrentOperationTime() {
+        BsonTimestamp operationTime = database.runCommand(MongoCommons.CURRENT_OPERATION_TIME_COMMAND).get(MongoCommons.OPERATION_TIME, BsonTimestamp.class);
+        return StartAt.checkpoint(new MongoOperationTimeCheckpoint(operationTime));
+    }
+
+    private static boolean awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            return latch.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private MongoEventStore eventStore() {
-        MongoDatabase database = mongoClient.getDatabase(requireNonNull(new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase()));
         return new MongoEventStore(mongoClient, database, eventCollection, new EventStoreConfig(TimeRepresentation.RFC_3339_STRING));
     }
 

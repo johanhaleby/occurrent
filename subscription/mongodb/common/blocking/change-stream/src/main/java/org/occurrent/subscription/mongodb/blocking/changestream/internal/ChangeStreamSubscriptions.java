@@ -497,6 +497,11 @@ public final class ChangeStreamSubscriptions {
     // running, so a pause and a resume start it again.
     private void runUntilStopped(String subscriptionId, InternalSubscription internalSubscription) {
         try {
+            // Every run of a subscription held paused waits for the subscribe's attempt at the present, whatever its
+            // position, so no run opens its change stream or calls the action for a subscribe that then throws
+            if (!internalSubscription.presentAtSubscribe.subscribeSucceededFor(internalSubscription)) {
+                return;
+            }
             // Even when the run is already closed, so a pause doesn't end the question. Outside the retry below, so a
             // question that ended without a position isn't asked again. A position that is fixed
             // and isn't the present needs no answer, such as one a resume was given, so the run doesn't wait for the
@@ -1674,6 +1679,12 @@ public final class ChangeStreamSubscriptions {
                     throw requireNonNull(noPosition);
                 }
             }
+        }
+
+        // False when the run was closed or the thread interrupted before the subscribe's attempt ended, or when the
+        // question was cancelled, as a subscribe that throws cancels it before the attempt ends
+        boolean subscribeSucceededFor(InternalSubscription run) {
+            return attemptOfTheSubscribeEnded(run) && !cancelled;
         }
 
         // False when the run was closed, the question cancelled or the thread interrupted before the attempt ended

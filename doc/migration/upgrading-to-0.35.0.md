@@ -5264,8 +5264,9 @@ the change stream.
   stream, and pausing and resuming it asked MongoDB again.
 * The model's monitor isn't held during the attempt, so `stop()`, a pause and a cancel don't wait for it.
   `start(true)` can, because it waits for the change streams it opens, and one of those waits for the attempt. A
-  change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and stops when the
-  attempt fails.
+  change stream that a `start(..)` or a resume opens during the attempt waits for it to end, also when the resume
+  was given a checkpoint. When the attempt fails, that change stream doesn't open, so the action isn't called for a
+  subscribe that throws.
 * `DurableSubscriptionModel` and the blocking catch-up models hold a lock for the subscription id while they subscribe,
   and so during the attempt too. A cancel or a resume of that id through `DurableSubscriptionModel` waits for the
   attempt. A cancel through a catch-up model waits up to its lifecycle wait and then throws an `IllegalStateException`.
