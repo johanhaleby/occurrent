@@ -61,6 +61,8 @@ import reactor.core.publisher.Mono;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -122,6 +124,12 @@ class ReactorMongoSubscriptionModelDriverResumeTest {
         logger.addAppender(modelLog);
     }
 
+    private List<ILoggingEvent> modelLogSnapshot() {
+        synchronized (modelLog) {
+            return new ArrayList<>(modelLog.list);
+        }
+    }
+
     @AfterEach
     void shutdown() {
         ((Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class)).detachAppender(modelLog);
@@ -158,7 +166,7 @@ class ReactorMongoSubscriptionModelDriverResumeTest {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(commands.changeStreamsOpened()).hasSize(2));
 
         // Then
-        await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(8)).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about subscription resumed").noneMatch(event -> event.getFormattedMessage().contains("subscription resumed") && event.getFormattedMessage().contains("Will restart!")));
+        await().during(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(8)).untilAsserted(() -> assertThat(modelLogSnapshot()).as("what the model logged about subscription resumed").noneMatch(event -> event.getFormattedMessage().contains("subscription resumed") && event.getFormattedMessage().contains("Will restart!")));
         assertThat(commands.changeStreamsOpened()).as("change streams opened").hasSize(2);
     }
 

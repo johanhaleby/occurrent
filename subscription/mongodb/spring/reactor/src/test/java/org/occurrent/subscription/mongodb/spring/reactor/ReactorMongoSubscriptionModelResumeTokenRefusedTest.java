@@ -73,7 +73,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.concurrent.CompletableFuture;
+import java.util.ArrayList;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -135,6 +137,38 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         subscriptionModel.shutdown();
         subscriberClient.close();
         mongoClient.close();
+    }
+
+    @Test
+    void reading_the_model_log_while_another_thread_logs_does_not_throw() throws InterruptedException {
+        // Given
+        Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        AtomicBoolean writing = new AtomicBoolean(true);
+        CountDownLatch writerStarted = new CountDownLatch(1);
+        Thread writer = new Thread(() -> {
+            while (writing.get()) {
+                logger.info("written by another thread");
+                writerStarted.countDown();
+            }
+        });
+        writer.start();
+
+        // When
+        Throwable thrown;
+        try {
+            assertThat(writerStarted.await(10, TimeUnit.SECONDS)).as("the writer has started").isTrue();
+            thrown = catchThrowable(() -> {
+                for (int read = 0; read < 500; read++) {
+                    modelLogSnapshot().stream().filter(entry -> entry.getLevel() == Level.INFO).count();
+                }
+            });
+        } finally {
+            writing.set(false);
+            writer.join(10_000);
+        }
+
+        // Then
+        assertThat(thrown).as("reading the model log while another thread logs to it").isNull();
     }
 
     @Test
@@ -361,7 +395,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
                 + "\nmodel log (WARN and above): " + logLines(Level.WARN);
         assertThat(subscriptionModel.subscriptionIds()).as("the subscription has ended and its id is free to subscribe with again" + observations).doesNotContain(SUBSCRIPTION_ID);
         assertThat(opened).as("the change streams opened by the restart, which is the one the server refused" + observations).hasSize(1);
-        List<ILoggingEvent> errors = modelLog.list.stream().filter(entry -> entry.getLevel() == Level.ERROR && namesTheSubscription(entry)).toList();
+        List<ILoggingEvent> errors = modelLogSnapshot().stream().filter(entry -> entry.getLevel() == Level.ERROR && namesTheSubscription(entry)).toList();
         assertThat(errors).as("the errors logged" + observations).hasSize(2);
         assertThat(errors.get(0).getFormattedMessage()).as("the error that says the model stops at a start position it can't open" + observations)
                 .contains(SUBSCRIPTION_ID).contains("at its start position, will not restart subscription");
@@ -458,8 +492,14 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
     private static final Pattern SUBSCRIPTION_NAMED = Pattern.compile("\\b[Ss]ubscription " + Pattern.quote(SUBSCRIPTION_ID) + "\\b");
 
+    private List<ILoggingEvent> modelLogSnapshot() {
+        synchronized (modelLog) {
+            return new ArrayList<>(modelLog.list);
+        }
+    }
+
     private List<String> logLines(Level atLeast) {
-        return modelLog.list.stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
+        return modelLogSnapshot().stream().filter(entry -> entry.getLevel().isGreaterOrEqual(atLeast))
                 .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage() + (entry.getThrowableProxy() == null ? "" : " [" + entry.getThrowableProxy().getClassName() + ": " + entry.getThrowableProxy().getMessage() + "]")).toList();
     }
 
@@ -509,7 +549,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     private final class Restart {
         private final List<String> delivered = new CopyOnWriteArrayList<>();
         private final int openedBefore = commands.changeStreamsOpened().size();
-        private final int logBefore = modelLog.list.size();
+        private final int logBefore = modelLogSnapshot().size();
         private String startFailure = "none";
         private boolean started;
 
@@ -543,7 +583,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         }
 
         List<String> warnings() {
-            return modelLog.list.stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN) && namesTheSubscription(entry))
+            return modelLogSnapshot().stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN) && namesTheSubscription(entry))
                     .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage()).toList();
         }
 

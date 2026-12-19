@@ -63,6 +63,7 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -117,6 +118,12 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedPathsTest {
         logger.setLevel(Level.INFO);
         modelLog.start();
         logger.addAppender(modelLog);
+    }
+
+    private List<ILoggingEvent> modelLogSnapshot() {
+        synchronized (modelLog) {
+            return new ArrayList<>(modelLog.list);
+        }
     }
 
     @AfterEach
@@ -272,7 +279,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedPathsTest {
     private final class Observed {
         private final List<String> delivered = new CopyOnWriteArrayList<>();
         private final int openedBefore = commands.changeStreamsOpened().size();
-        private final int logBefore = modelLog.list.size();
+        private final int logBefore = modelLogSnapshot().size();
         private Disposable reading;
 
         void read(Flux<CloudEvent> events) {
@@ -314,7 +321,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedPathsTest {
             return "\nevents delivered: " + delivered
                     + "\nchange streams opened: " + changeStreamsOpened().size()
                     + "\ngetMores the server refused: " + commands.failed("getMore").stream().map(sent -> sent.failure().toString()).toList()
-                    + "\nmodel log (WARN and above): " + modelLog.list.stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN))
+                    + "\nmodel log (WARN and above): " + modelLogSnapshot().stream().skip(logBefore).filter(entry -> entry.getLevel().isGreaterOrEqual(Level.WARN))
                     .map(entry -> entry.getLevel() + " " + entry.getFormattedMessage()).toList()
                     + extra.get();
         }

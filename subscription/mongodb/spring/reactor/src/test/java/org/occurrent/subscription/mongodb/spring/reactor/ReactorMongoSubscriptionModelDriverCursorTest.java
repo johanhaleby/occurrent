@@ -98,6 +98,7 @@ import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalLong;
@@ -939,7 +940,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isRunning("refused-after-falling-back")).isFalse());
         assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10)).block()).as("subscription started").isTrue();
         assertThat(asked).as("times the position was asked").hasValue(2);
-        assertThat(modelLog.list).filteredOn(event -> event.getLevel() == Level.ERROR && event.getThrowableProxy() != null)
+        assertThat(modelLogSnapshot()).filteredOn(event -> event.getLevel() == Level.ERROR && event.getThrowableProxy() != null)
                 .extracting(event -> event.getThrowableProxy().getClassName())
                 .as("exceptions logged as errors").containsOnly(UnsupportedStartAtException.class.getName());
         assertThat(subscriptionModel.readsQuietPositions()).as("reads quiet positions").isFalse();
@@ -959,7 +960,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(delivered).hasSize(2));
 
         // Then
-        assertThat(modelLog.list).filteredOn(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains(QUIET_POSITIONS_NOT_READ_WARNING)).as("warnings that the resume token can't be read").hasSize(1);
+        assertThat(modelLogSnapshot()).filteredOn(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains(QUIET_POSITIONS_NOT_READ_WARNING)).as("warnings that the resume token can't be read").hasSize(1);
     }
 
     @Test
@@ -1361,8 +1362,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         }
     }
 
+    private List<ILoggingEvent> modelLogSnapshot() {
+        synchronized (modelLog) {
+            return new ArrayList<>(modelLog.list);
+        }
+    }
+
     private List<ILoggingEvent> tokenReadWarnings() {
-        return modelLog.list.stream().filter(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains(QUIET_POSITIONS_NOT_READ_WARNING)).toList();
+        return modelLogSnapshot().stream().filter(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains(QUIET_POSITIONS_NOT_READ_WARNING)).toList();
     }
 
     // A quiet position handler that is called once per position the model finds, and refuses to write it
