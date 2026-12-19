@@ -23,6 +23,7 @@ import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +32,10 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.SortBy;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.mongodb.internal.OperationTimeLiveStart;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
@@ -51,7 +56,9 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 import static org.occurrent.tck.ConformanceEvents.event;
 import static org.occurrent.tck.ConformanceEvents.idsOf;
 
@@ -173,6 +180,67 @@ class MongoEventStoreCatchupReadScopeTest {
             }
         }).doesNotThrowAnyException();
         assertThat(replayed).containsExactly("first", "second");
+    }
+
+    @Test
+    void a_dcb_read_in_a_scope_does_not_allow_partial_results_when_the_store_is_configured_to_allow_them() {
+        openStoreAllowingPartialResults();
+        eventStore.append(List.of(taggedEventWithId("first", "Happened", "tag:1")));
+        commands.clear();
+
+        try (DcbCatchupReadScope scope = eventStore.openDcbCatchupReadScope(null)) {
+            List<String> replayed = idsOf(scope.read(DcbCriteria.all(), DcbReadOptions.between(0, 100)).stream());
+
+            assertThat(replayed).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        }
+    }
+
+    @Test
+    void a_position_ordered_read_in_a_scope_does_not_allow_partial_results_when_the_store_is_configured_to_allow_them() {
+        openStoreAllowingPartialResults();
+        eventStore.write("stream", List.of(event("first", "Happened")));
+        commands.clear();
+
+        try (CatchupReadScope scope = eventStore.openCatchupReadScope(null)) {
+            List<String> replayed = idsInPositionOrder(scope);
+
+            assertThat(replayed).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        }
+    }
+
+    @Test
+    void a_query_in_a_scope_does_not_allow_partial_results_when_the_store_is_configured_to_allow_them() {
+        openStoreAllowingPartialResults();
+        eventStore.write("stream", List.of(event("first", "Happened")));
+        commands.clear();
+
+        try (CatchupReadScope scope = eventStore.openCatchupReadScope(null);
+             Stream<CloudEvent> events = scope.query(Filter.all(), 0, 10, SortBy.natural(SortBy.SortDirection.ASCENDING))) {
+            List<String> queried = idsOf(events);
+
+            assertThat(queried).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        }
+    }
+
+    private void openStoreAllowingPartialResults() {
+        ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".scope");
+        mongoClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(commands).build());
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM, DCB)
+                .queryOptions(query -> query.partial(true))
+                .build();
+        eventStore = new MongoEventStore(mongoClient, connectionString.getDatabase(), COLLECTION, config);
+    }
+
+    private void assertNoFindOfEventsAllowsPartialResults() {
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(find.document().getBoolean("allowPartialResults", BsonBoolean.FALSE).getValue())
+                        .as("allowPartialResults of %s", find).isFalse());
     }
 
     private void openStore(ReadConcern clientReadConcern) {

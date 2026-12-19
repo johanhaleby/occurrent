@@ -22,6 +22,7 @@ import com.mongodb.ReadConcern;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
+import org.bson.BsonBoolean;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
 import org.junit.jupiter.api.AfterEach;
@@ -30,6 +31,9 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.api.dcb.reactor.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReadScope;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.internal.OperationTimeLiveStart;
@@ -58,7 +62,10 @@ import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
+import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.tck.ConformanceEvents.event;
+import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEventWithId;
 
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -191,6 +198,47 @@ class ReactorMongoEventStoreCatchupReadScopeTest {
         assertThat(replayed).containsExactly("first", "second");
     }
 
+    @Test
+    void a_dcb_read_in_a_scope_does_not_allow_partial_results_when_the_store_is_configured_to_allow_them() {
+        openStore(Query::partialResults);
+        eventStore.append(List.of(taggedEventWithId("first", "Happened", "tag:1"))).block(TIMEOUT);
+        commands.clear();
+
+        DcbCatchupReadScope scope = eventStore.openDcbCatchupReadScope(null).block(TIMEOUT);
+        try {
+            List<String> replayed = scope.read(DcbCriteria.all(), DcbReadOptions.between(0, 100)).block(TIMEOUT).events().stream().map(CloudEvent::getId).toList();
+
+            assertThat(replayed).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        } finally {
+            scope.close().block(TIMEOUT);
+        }
+    }
+
+    @Test
+    void a_position_ordered_read_in_a_scope_does_not_allow_partial_results_when_the_store_is_configured_to_allow_them() {
+        openStore(Query::partialResults);
+        eventStore.write("stream", event("first", "Happened")).block(TIMEOUT);
+        commands.clear();
+
+        CatchupReadScope scope = eventStore.openCatchupReadScope(null).block(TIMEOUT);
+        try {
+            List<String> replayed = idsInPositionOrder(scope);
+
+            assertThat(replayed).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        } finally {
+            scope.close().block(TIMEOUT);
+        }
+    }
+
+    private void assertNoFindOfEventsAllowsPartialResults() {
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(find.document().getBoolean("allowPartialResults", BsonBoolean.FALSE).getValue())
+                        .as("allowPartialResults of %s", find).isFalse());
+    }
+
     private void openStore(UnaryOperator<Query> queryOptions) {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".scope");
         mongoClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(commands).build());
@@ -201,6 +249,7 @@ class ReactorMongoEventStoreCatchupReadScopeTest {
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(transactionManager)
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM, DCB)
                 .queryOptions(queryOptions)
                 .build();
         eventStore = new ReactorMongoEventStore(mongoTemplate, config);

@@ -791,8 +791,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             return template.findOne(counter, Document.class, dcbPositionCollectionName);
         }
 
+        // A partial cursor can omit an entire shard, and the replay would then move past events it never read
         private Query majority(Query query) {
-            return queryOptions.apply(query).withReadConcern(ReadConcern.MAJORITY);
+            Query configured = queryOptions.apply(query);
+            configured.getMeta().getFlags().remove(Meta.CursorOption.PARTIAL);
+            return configured.withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override
