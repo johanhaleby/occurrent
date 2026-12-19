@@ -55,6 +55,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -646,11 +647,13 @@ final class NamedCatchupSupport {
     }
 
     // In this flux, so a stop or a cancel that disposes the replay disposes a handover that waits too, and a failure of
-    // the handover fails the replay as it would have failed it right away
+    // the handover fails the replay as it would have failed it right away. A woken handover goes on on boundedElastic,
+    // so the start, pause or resume that woke it runs no live action of it and doesn't wait for one.
     private Flux<Void> handOverOnceNoStartHoldsThePause(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
         Mono<Void> startsReturned = handOver(replay, state, launched, replayStart, replaysAgain);
         return startsReturned == null ? Flux.empty()
-                : startsReturned.thenMany(Flux.defer(() -> handOverOnceNoStartHoldsThePause(replay, state, launched, replayStart, replaysAgain)));
+                : startsReturned.publishOn(Schedulers.boundedElastic())
+                .thenMany(Flux.defer(() -> handOverOnceNoStartHoldsThePause(replay, state, launched, replayStart, replaysAgain)));
     }
 
     // Announced inside the map operation that holds this id, which cancelSubscription's own remove also takes, so a
@@ -1283,16 +1286,11 @@ final class NamedCatchupSupport {
     // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
     // when the decision of one throws. The exception the wrapped start threw stays the one the start throws, with each
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
-    // an exception cannot suppress itself.
-    private void startEnded(@Nullable Throwable startFailure) {
-        if (!startEnds()) {
-            return;
-        }
-        List<Runnable> launches = new ArrayList<>();
-        Throwable failure = launchAll(launches, decideAfterStart(startFailure, launches));
-        if (startFailure == null) {
-            rethrow(failure);
-        }
+    // an exception cannot suppress itself. Adds the replays the decisions launch to launches, which the start runs once
+    // it released the pauses it held, and answers the failure as decideAfterStart does, or null when a start is still
+    // under way.
+    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> launches) {
+        return startEnds() ? decideAfterStart(startFailure, launches) : null;
     }
 
     // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
@@ -1554,12 +1552,15 @@ final class NamedCatchupSupport {
         Set<CatchupState> unpaused = Collections.newSetFromMap(new IdentityHashMap<>());
         // The handovers to wake once no start holds their pause
         List<Sinks.Empty<Void>> woken = new ArrayList<>();
+        // The takeover replays the decisions after this start launch, run once this start released every pause it held
+        List<Runnable> launches = new ArrayList<>();
         Throwable startFailure = null;
+        Throwable decisionFailure = null;
+        if (resumeSubscriptionsAutomatically) {
+            // Before the ids are read, so a proposal of an id put in after they were read waits for this start too
+            startsUnderWay.incrementAndGet();
+        }
         try {
-            if (resumeSubscriptionsAutomatically) {
-                // Before the ids are read, so a proposal of an id put in after they were read waits for this start too
-                startsUnderWay.incrementAndGet();
-            }
             try {
                 try {
                     if (resumeSubscriptionsAutomatically) {
@@ -1584,35 +1585,42 @@ final class NamedCatchupSupport {
                     throw e;
                 } finally {
                     if (resumeSubscriptionsAutomatically) {
-                        startEnded(startFailure);
+                        decisionFailure = startEnded(startFailure, launches);
                     }
                 }
             } finally {
                 // Also when the start threw, which clears none of the pauses it held
                 releaseHeldPauses(held, woken);
             }
-            if (!resumeSubscriptionsAutomatically) {
-                return true;
-            }
-            catchingUp.values().forEach(state -> {
-                Object launched;
-                synchronized (state) {
-                    launched = launch(state, true);
-                    // A takeover a pause held before its first launch, which the wrapped model then never launches since
-                    // that pause reached it first, launches here as a resume would launch it
-                    if (launched == null && unpaused.contains(state)) {
-                        launched = launch(state, false);
-                    }
-                }
-                if (launched != null) {
-                    state.launcher.accept(launched);
-                }
-            });
-            return true;
         } finally {
-            // Last, since a woken handover can run the caller's action on this thread
+            // Once every pause and proposal is decided. A woken handover goes on on boundedElastic, so it doesn't wait for
+            // a replay launched below, which can run its reader and action on this thread, and no launch waits for it.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
+            Throwable failure = launchAll(launches, decisionFailure);
+            if (startFailure == null) {
+                rethrow(failure);
+            }
         }
+        if (!resumeSubscriptionsAutomatically) {
+            return true;
+        }
+        // On this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this thread
+        // holds the launch of the next one
+        catchingUp.values().forEach(state -> {
+            Object launched;
+            synchronized (state) {
+                launched = launch(state, true);
+                // A takeover a pause held before its first launch, which the wrapped model then never launches since
+                // that pause reached it first, launches here as a resume would launch it
+                if (launched == null && unpaused.contains(state)) {
+                    launched = launch(state, false);
+                }
+            }
+            if (launched != null) {
+                state.launcher.accept(launched);
+            }
+        });
+        return true;
     }
 
     boolean isStopped() {
@@ -1772,7 +1780,7 @@ final class NamedCatchupSupport {
                 return;
             }
         }
-        // Woken once both takeovers are marked, since a woken handover runs the caller's action on this thread
+        // Woken once both takeovers are marked
         List<Sinks.Empty<Void>> woken = new ArrayList<>();
         try {
             // With no lock held, since the wrapped pause cancels the Mono of the action it runs, which runs the caller's code
@@ -1816,7 +1824,7 @@ final class NamedCatchupSupport {
         });
     }
 
-    // With no lock held, since a handover woken here runs on this thread
+    // A handover woken here goes on on boundedElastic, see handOverOnceNoStartHoldsThePause
     private static void wake(PendingPause pause) {
         Sinks.Empty<Void> wake = pause.takeWake();
         if (wake != null) {

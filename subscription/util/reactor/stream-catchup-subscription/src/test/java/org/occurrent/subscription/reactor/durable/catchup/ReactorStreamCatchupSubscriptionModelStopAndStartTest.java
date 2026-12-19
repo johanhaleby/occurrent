@@ -18,6 +18,7 @@ package org.occurrent.subscription.reactor.durable.catchup;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.Awaitility;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -356,7 +357,8 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
 
         assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("isPaused(sub) after start(true)").isFalse();
         assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("isRunning(sub) after start(true)").isTrue();
-        assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID);
+        // The start wakes the handover, which subscribes on boundedElastic
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID));
         assertThat(delivered).containsExactly("e1", "e2", "e3");
     }
 

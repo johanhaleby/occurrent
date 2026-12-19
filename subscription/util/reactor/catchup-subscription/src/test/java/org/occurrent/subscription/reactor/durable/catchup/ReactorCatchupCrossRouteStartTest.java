@@ -74,6 +74,7 @@ import java.util.function.Function;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayName("ReactorCatchupCrossRouteStart")
@@ -783,17 +784,16 @@ class ReactorCatchupCrossRouteStartTest {
         takeOver.afterPause().run();
         catchup.pauseSubscription(STREAM);
         boolean takeOverInFlight = catchup.isCatchingUp(STREAM);
-        AtomicReference<List<String>> receivedWhenTheStartThrew = new AtomicReference<>(List.of());
         wrapped.beforeTheNextStart = () -> {
             reads.tryEmitEmpty();
             wrapped.emitLive(STREAM, liveEvent("live during the start"));
-            receivedWhenTheStartThrew.set(List.copyOf(received));
             throw new IllegalStateException("start failed");
         };
 
         // When
         Throwable startFailure = catchThrowable(() -> catchup.start(true));
-        boolean takenOver = !wrapped.resumedAt.isEmpty();
+        await("the takeover replay handed over").atMost(Duration.ofSeconds(10)).until(() -> !wrapped.resumedAt.isEmpty() && !catchup.isCatchingUp(STREAM));
+        assertThat(received).as("the events the action received once the takeover replay handed over").doesNotContain("live during the start");
         boolean pausedAfterTheStart = catchup.isPaused(STREAM);
         wrapped.emitLive(STREAM, liveEvent("live while paused"));
         Throwable resume = catchThrowable(() -> catchup.resumeSubscription(STREAM));
@@ -803,8 +803,6 @@ class ReactorCatchupCrossRouteStartTest {
         assertAll(
                 () -> assertThat(takeOverInFlight).as("whether the takeover replay was in flight when the pause came").isTrue(),
                 () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
-                () -> assertThat(receivedWhenTheStartThrew.get()).as("the events the action received by the time the start threw").doesNotContain("live during the start"),
-                () -> assertThat(takenOver).as("whether the takeover replay handed over").isTrue(),
                 () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start failed").isTrue(),
                 () -> assertThat(resume).as("what the resume threw").isNull(),
                 () -> assertThat(received).as("the events the action received once resumed").contains("live after the resume").doesNotContain("live during the start", "live while paused"));
