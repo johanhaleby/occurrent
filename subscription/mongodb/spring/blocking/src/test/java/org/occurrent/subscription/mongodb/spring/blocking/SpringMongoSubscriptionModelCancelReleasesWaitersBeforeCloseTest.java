@@ -42,11 +42,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -60,7 +63,8 @@ import static org.awaitility.Awaitility.await;
  * A cancel, or a shutdown of a model that holds the subscription paused, releases the callers of {@code waitUntilStarted()}
  * of a subscription that has not started before it closes the cursor of the read of the present, since that close waits
  * for the server and the callers must not. The read is held in {@code tryNext()} and its close is held until the test lets
- * it return.
+ * it return. A shutdown does so for every subscription before it closes any, so a close that stalls, or a
+ * {@code cancelSubscription(..)} that throws, doesn't keep the callers of the subscriptions after it.
  */
 @Testcontainers
 @Timeout(60)
@@ -73,10 +77,11 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     private static final ReplicaSetReadyMongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion();
 
     private final AtomicBoolean holdTheNextReadOfThePresent = new AtomicBoolean();
-    private final CountDownLatch readingThePresent = new CountDownLatch(1);
+    private final Semaphore readingThePresent = new Semaphore(0);
     private final CountDownLatch readOfThePresentMayReturn = new CountDownLatch(1);
     private final CountDownLatch closingTheReadOfThePresent = new CountDownLatch(1);
     private final CountDownLatch closeOfTheReadMayReturn = new CountDownLatch(1);
+    private final Set<String> idsWhoseCancelThrows = ConcurrentHashMap.newKeySet();
     private final ExecutorService subscriptionExecutor = Executors.newCachedThreadPool();
     private final ExecutorService threads = Executors.newCachedThreadPool();
     private MongoClient mongoClient;
@@ -97,11 +102,20 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
                 return databaseWhoseReadOfThePresentIsHeldWhenToldTo(super.getDb());
             }
         };
-        model = new SpringMongoSubscriptionModel(mongoTemplate, SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).executor(subscriptionExecutor));
+        model = new SpringMongoSubscriptionModel(mongoTemplate, SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).executor(subscriptionExecutor)) {
+            @Override
+            public synchronized void cancelSubscription(String subscriptionId) {
+                if (idsWhoseCancelThrows.contains(subscriptionId)) {
+                    throw new IllegalStateException("cancelSubscription(" + subscriptionId + ") throws on purpose");
+                }
+                super.cancelSubscription(subscriptionId);
+            }
+        };
     }
 
     @AfterEach
     void shut_down() {
+        idsWhoseCancelThrows.clear();
         readOfThePresentMayReturn.countDown();
         closeOfTheReadMayReturn.countDown();
         model.shutdown();
@@ -160,12 +174,68 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         shutdown.get(10, TimeUnit.SECONDS);
     }
 
+    @Test
+    void shutting_down_a_model_releases_the_waiting_caller_of_a_paused_subscription_before_the_close_of_the_read_of_a_running_subscription_returns() throws Exception {
+        // Given
+        subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        Subscription paused = subscribePaused(UUID.randomUUID().toString());
+        Waiter waiter = startWaiting(paused);
+
+        // When
+        Future<?> shutdown = threads.submit(model::shutdown);
+
+        // Then
+        assertThatTheWaiterWasReleasedWhileTheCloseIsHeld(waiter, shutdown, "shutdown()");
+        closeOfTheReadMayReturn.countDown();
+        shutdown.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void shutting_down_a_model_releases_the_waiting_callers_of_every_subscription_that_has_not_started_before_the_first_close_of_a_read_of_the_present_returns() throws Exception {
+        // Given
+        Subscription first = subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        Subscription second = subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        Waiter firstWaiter = startWaiting(first);
+        Waiter secondWaiter = startWaiting(second);
+
+        // When
+        Future<?> shutdown = threads.submit(model::shutdown);
+
+        // Then
+        assertThatTheWaiterWasReleasedWhileTheCloseIsHeld(firstWaiter, shutdown, "shutdown()");
+        assertThatTheWaiterWasReleasedWhileTheCloseIsHeld(secondWaiter, shutdown, "shutdown()");
+        closeOfTheReadMayReturn.countDown();
+        shutdown.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void shutting_down_a_model_releases_the_waiting_caller_of_a_paused_subscription_although_cancelling_a_running_subscription_throws() throws Exception {
+        // Given
+        String failingSubscriptionId = UUID.randomUUID().toString();
+        model.subscribe(failingSubscriptionId, StartAt.now(), cloudEvent -> {
+        });
+        idsWhoseCancelThrows.add(failingSubscriptionId);
+        Waiter waiter = startWaiting(subscribePaused(UUID.randomUUID().toString()));
+
+        // When
+        Future<?> shutdown = threads.submit(model::shutdown);
+
+        // Then
+        assertThatTheWaiterWasReleased(waiter, "cancelSubscription() of another subscription throws during shutdown()");
+        await().atMost(10, TimeUnit.SECONDS).until(shutdown::isDone);
+    }
+
     private Subscription subscribeWhileTheModelReadsThePresent(String subscriptionId) throws InterruptedException {
         holdTheNextReadOfThePresent.set(true);
         Subscription subscribed = model.subscribe(subscriptionId, StartAt.now(), cloudEvent -> {
         });
-        assertThat(readingThePresent.await(10, TimeUnit.SECONDS)).as("model reading the present from the change stream").isTrue();
+        assertThat(readingThePresent.tryAcquire(10, TimeUnit.SECONDS)).as("model reading the present from the change stream").isTrue();
         return subscribed;
+    }
+
+    private Subscription subscribePaused(String subscriptionId) {
+        return model.subscribePaused(subscriptionId, null, StartAt.now(), cloudEvent -> {
+        });
     }
 
     private record Waiter(Thread thread, Future<Object> outcome) {
@@ -190,17 +260,21 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
 
     private void assertThatTheWaiterWasReleasedWhileTheCloseIsHeld(Waiter waiter, Future<?> closing, String whatCloses) throws InterruptedException {
         assertThat(closingTheReadOfThePresent.await(10, TimeUnit.SECONDS)).as(whatCloses + " reaching the close of the read of the present").isTrue();
+        assertThatTheWaiterWasReleased(waiter, "the close of the read of the present is held by " + whatCloses);
+        assertThat(closing.isDone()).as(whatCloses + " finished although the close of the read of the present is held, so the test did not hold the close").isFalse();
+    }
+
+    private void assertThatTheWaiterWasReleased(Waiter waiter, String whileWhat) {
         Object whatHappened;
         try {
             whatHappened = waiter.outcome().get(HOW_LONG_A_CALLER_MAY_WAIT.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            whatHappened = "still waiting in waitUntilStarted() after " + HOW_LONG_A_CALLER_MAY_WAIT.toSeconds() + " seconds, while the close of the read of the present is held by " + whatCloses;
-        } catch (java.util.concurrent.ExecutionException e) {
+            whatHappened = "still waiting in waitUntilStarted() after " + HOW_LONG_A_CALLER_MAY_WAIT.toSeconds() + " seconds, while " + whileWhat;
+        } catch (InterruptedException | java.util.concurrent.ExecutionException e) {
             throw new AssertionError(e);
         }
-        assertThat(whatHappened).as("what the caller waiting in waitUntilStarted() got before the close of the read of the present returned").isInstanceOf(IllegalStateException.class);
+        assertThat(whatHappened).as("what the caller waiting in waitUntilStarted() got while " + whileWhat).isInstanceOf(IllegalStateException.class);
         assertThat(((IllegalStateException) whatHappened).getMessage()).as("message of what the waiting caller got").contains("cancelled before it started");
-        assertThat(closing.isDone()).as(whatCloses + " finished although the close of the read of the present is held, so the test did not hold the close").isFalse();
     }
 
     private MongoDatabase databaseWhoseReadOfThePresentIsHeldWhenToldTo(MongoDatabase database) {
@@ -230,7 +304,7 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     private MongoChangeStreamCursor<?> cursorHeldInReadAndClose(MongoChangeStreamCursor<?> cursor) {
         return (MongoChangeStreamCursor<?>) Proxy.newProxyInstance(MongoChangeStreamCursor.class.getClassLoader(), new Class<?>[]{MongoChangeStreamCursor.class}, (proxy, method, args) -> {
             if (method.getName().equals("tryNext")) {
-                readingThePresent.countDown();
+                readingThePresent.release();
                 readOfThePresentMayReturn.await(30, TimeUnit.SECONDS);
             } else if (method.getName().equals("close")) {
                 closingTheReadOfThePresent.countDown();

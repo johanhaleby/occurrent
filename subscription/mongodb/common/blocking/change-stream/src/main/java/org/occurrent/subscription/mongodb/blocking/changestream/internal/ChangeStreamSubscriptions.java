@@ -1107,8 +1107,12 @@ public final class ChangeStreamSubscriptions {
      */
     public void shutdown() {
         synchronized (monitor) {
-            shutdown = true;
             running = false;
+            // Every waiter is released before the first close, since a close waits for the server, and one that stalls
+            // or throws would keep the waiters of the subscriptions after it. Before the flag too, since a Spring
+            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded
+            held.forEach((subscriptionId, current) -> current.run().publishCancel(subscriptionId));
+            shutdown = true;
             idsThatAre(false).forEach(model::cancelSubscription);
             // Cancelled too, so a question for the present still waiting for an executor thread isn't asked while the
             // executor shuts down below
@@ -2196,9 +2200,21 @@ public final class ChangeStreamSubscriptions {
 
         // Unlike a pause, a cancel or a shutdown also stops an outstanding question for the present, since nothing
         // opens after it
-        // The run is marked closed under the lock started() shares, and the cancel is published to the waiters, before
-        // any cursor is closed, since a close waits for the server and the waiters must not
+        // The waiters are released before any cursor is closed, since a close waits for the server and the waiters must
+        // not
         void cancel(String subscriptionId) {
+            publishCancel(subscriptionId);
+            try {
+                close();
+            } finally {
+                presentAtSubscribe.cancel();
+            }
+        }
+
+        // Marks the run closed under the lock started() shares, then releases the waiters no run answered. It never
+        // waits for the server, so a shutdown runs it for every subscription before it closes any. A second call changes
+        // nothing
+        void publishCancel(String subscriptionId) {
             lock.lock();
             try {
                 cancelled = true;
@@ -2207,11 +2223,6 @@ public final class ChangeStreamSubscriptions {
                 lock.unlock();
             }
             firstStart.cancelled(subscriptionId);
-            try {
-                close();
-            } finally {
-                presentAtSubscribe.cancel();
-            }
         }
 
         // Marked before closing so the change-stream error this deliberately triggers is recognized as benign
