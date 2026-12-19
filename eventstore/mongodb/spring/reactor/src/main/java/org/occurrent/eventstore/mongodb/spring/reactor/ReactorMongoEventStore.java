@@ -287,12 +287,14 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             // rather than wrapped in a Mono. Absent when there is nothing to stamp it on, so a call that persists no
             // events reports no append id (ADR 132, decision 4).
             Optional<AppendId> appendId = cachedEvents.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
-            // Reserved before the transaction reads anything, so the counter update never waits for a second connection
-            // while the transaction holds the first one, which a load-balanced client pins to the transaction
+            // Reserved before a transaction this store owns reads anything, so the counter update never waits for a
+            // second connection while the transaction holds the first one, which a load-balanced client pins to the
+            // transaction. Joined to a caller's transaction, the positions are reserved inside it after the write
+            // condition check, so a write that fails its condition reserves nothing.
             boolean reservesPositions = writesPosition() && !cachedEvents.isEmpty();
             Mono<Long> reserve = reservesPositions ? Mono.defer(() -> reservePositions(cachedEvents.size())) : Mono.just(0L);
             return joinsATransaction().flatMap(joinsATransaction -> {
-                Function<Long, Mono<StreamVersionDiff>> operation = reservedPosition -> latestEventOfStream(streamId)
+                Function<Mono<Long>, Mono<StreamVersionDiff>> operation = reservation -> latestEventOfStream(streamId)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
                         .flatMap(latestEvent -> {
@@ -303,7 +305,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                             // place. An attempt that never commits leaves a gap in the positions.
                             Long latestPosition = reservesPositions ? latestEvent.map(ReactorMongoEventStore::positionOf).orElse(null) : null;
                             return validateWriteCondition(streamId, writeCondition, latestStreamVersion)
-                                    .flatMap(currentStreamVersion -> positionsAbove(latestPosition, reservedPosition, joinsATransaction, reserve)
+                                    .flatMap(currentStreamVersion -> reservation.flatMap(reservedPosition -> positionsAbove(latestPosition, reservedPosition, joinsATransaction, reserve))
                                             .flatMap(firstReservedPosition -> {
                                                 Flux<Document> documentFlux = convertEventsToMongoDocuments(streamId, Flux.fromIterable(cachedEvents), currentStreamVersion);
                                                 Mono<StreamVersionDiff> streamVersionDiffFlux = documentFlux.collectList().flatMap(documents -> {
@@ -321,7 +323,9 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                             }));
                         });
 
-                Mono<StreamVersionDiff> transaction = reserve.flatMap(reservedPosition -> transactionalOperator.transactional(operation.apply(reservedPosition)));
+                Mono<StreamVersionDiff> transaction = joinsATransaction
+                        ? transactionalOperator.transactional(operation.apply(reserve))
+                        : reserve.flatMap(reservedPosition -> transactionalOperator.transactional(operation.apply(Mono.just(reservedPosition))));
                 transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction,
                         writeCondition.isAnyStreamVersion() ? ANY_STREAM_VERSION_CONFLICT_RETRY : RESERVED_POSITIONS_BELOW_STREAM_RETRY);
                 return transaction
