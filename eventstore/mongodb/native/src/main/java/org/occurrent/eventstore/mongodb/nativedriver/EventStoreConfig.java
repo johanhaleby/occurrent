@@ -51,8 +51,8 @@ public class EventStoreConfig {
     // A STREAM store writes position by default, sharing one sequence with DCB. Opt out with withoutStreamPosition()
     // for a STREAM-only store that wants no global position.
     private static final boolean DEFAULT_STREAM_POSITION_ENABLED = true;
-    // Default to a warning rather than a hard fail on un-backfilled history, so an operator can opt into failing once
-    // migration has run.
+    // A STREAM-only store warns rather than fails on un-backfilled history, so an operator can opt into failing once
+    // migration has run. A DCB store fails by default, which the Builder decides in build().
     private static final boolean DEFAULT_REQUIRE_BACKFILLED_POSITION = false;
     // Default to a warning rather than a hard fail on events that pre-0.34.0 updateEvent damaged, so an operator can
     // opt into failing while any are left.
@@ -184,7 +184,8 @@ public class EventStoreConfig {
         private boolean streamPositionEnabled = DEFAULT_STREAM_POSITION_ENABLED;
         private boolean streamPositionExplicitlyEnabled = false;
         private boolean streamPositionOptedOut = false;
-        private boolean requireBackfilledPosition = DEFAULT_REQUIRE_BACKFILLED_POSITION;
+        // Null until requireBackfilledPosition(boolean) is called, so build() can default it by capability.
+        private Boolean requireBackfilledPosition = null;
         private boolean requireRepairedEvents = DEFAULT_REQUIRE_REPAIRED_EVENTS;
         private boolean resumeFromMarkerVersions = DEFAULT_RESUME_FROM_MARKER_VERSIONS;
         private boolean spreadTypeMarkerWrites = DEFAULT_SPREAD_TYPE_MARKER_WRITES;
@@ -311,8 +312,15 @@ public class EventStoreConfig {
 
         /**
          * When the store writes position but the event collection already contains events without one, fail
-         * construction with an {@link IllegalStateException} instead of only logging a warning. Turn this on once the
-         * position backfill has run, so an un-backfilled collection is caught rather than silently skipped.
+         * construction with an {@link IllegalStateException} instead of only logging a warning. A store with the
+         * {@link EventStoreCapability#DCB} capability fails by default, since a position-ordered read and a replay from
+         * position 0 skip an event with no position. A STREAM-only store only warns by default, so turn this on there
+         * once the position backfill has run.
+         * <p>
+         * Passing {@code false} to a DCB store lets it start over unpositioned events, and it then skips those events
+         * on every position-ordered read and every replay, for as long as they stay unpositioned.
+         *
+         * @param requireBackfilledPosition {@code true} to fail construction, {@code false} to only log a warning
          *
          * @return The same {@code Builder} instance.
          */
@@ -420,7 +428,7 @@ public class EventStoreConfig {
 
         @NullMarked
         public EventStoreConfig build() {
-            return new EventStoreConfig(timeRepresentation, transactionOptions, queryOptions, eventStoreCapabilities, dcbStreamIdGenerator, streamPositionEnabled, streamPositionExplicitlyEnabled, streamPositionOptedOut, requireBackfilledPosition, requireRepairedEvents, resumeFromMarkerVersions, spreadTypeMarkerWrites, markerVersionsCommitTimeout);
+            return new EventStoreConfig(timeRepresentation, transactionOptions, queryOptions, eventStoreCapabilities, dcbStreamIdGenerator, streamPositionEnabled, streamPositionExplicitlyEnabled, streamPositionOptedOut, requireBackfilledPosition != null ? requireBackfilledPosition : eventStoreCapabilities.contains(EventStoreCapability.DCB), requireRepairedEvents, resumeFromMarkerVersions, spreadTypeMarkerWrites, markerVersionsCommitTimeout);
         }
     }
 }

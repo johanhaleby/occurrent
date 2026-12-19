@@ -53,7 +53,8 @@ public final class PositionBackfillValidator {
                 + " This store is configured to require backfilled positions, so it will not start."
                 + UPDATE_EVENT_CAVEAT
                 + " Run the position backfill migration described in " + RUNBOOK + ", or turn off"
-                + " requireBackfilledPosition.");
+                + " requireBackfilledPosition with requireBackfilledPosition(false), which starts the store and skips"
+                + " the events without a position on every position-ordered read and replay.");
     }
 
     /**
