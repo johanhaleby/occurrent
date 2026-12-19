@@ -145,6 +145,8 @@ class ProjectionAnnotationRegistrar {
     enum Handoff {
         // close(), after it set closing and before it drains backgroundCatchUps.
         CLOSE_BEFORE_DRAIN,
+        // A feed's register(), after it has built the registration and before it takes the lock that publishes it.
+        BEFORE_PUBLICATION,
         // registeredForCatchUp, after the feed is registered and able to buffer, before the caller starts anything.
         FEED_REGISTERED,
         // A start that queued its entry, before it reads closing or hands the entry over.
@@ -299,36 +301,59 @@ class ProjectionAnnotationRegistrar {
     // Registering puts the feed into buffering mode, so a delivery can wait in acceptAndWait from then on, and only a
     // stop of the feed releases it. The entry close() stops it with is therefore queued before register() runs, under
     // the same lock as the closing check, and the caller hands it to the start that follows, see
-    // startDomainFeedCatchUp. A stop that close() made before register() published has nothing to stop, because a
-    // feed with no registration ignores it, so the feed is stopped here too when closing is set once it is registered.
-    // Answers the queued entry, or null when the registration was refused.
+    // startDomainFeedCatchUp. A feed with no registration ignores a stop, so the key is a PublicationGate. The feed
+    // publishes the registration through it, under the lock close() sets closing under, and the gate stops the feed in
+    // that same step if closing is set. close() either sets closing first, and the registration is stopped as it is
+    // published, or after, and its stop finds the registration. The entry stops the feed only if this registration was
+    // published, since a register() that throws because the application registered a projection already must not stop
+    // that one.
+    // Answers the queued entry, or null when the context was closing before anything was queued.
     private <E> @Nullable BackgroundCatchUp registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
-        Object key = new Object();
+        PublicationGate gate = new PublicationGate();
         FutureTask<Void> notRun = new FutureTask<>(() -> null);
         notRun.cancel(false);
-        BackgroundCatchUp registration = new BackgroundCatchUp(notRun, feed::stopCatchUp);
+        BackgroundCatchUp registration = new BackgroundCatchUp(notRun, () -> {
+            if (gate.published) {
+                feed.stopCatchUp();
+            }
+        });
         synchronized (recordingLock) {
             if (closing) {
                 return null;
             }
-            domainFeedRegistrations.add(key);
+            domainFeedRegistrations.add(gate);
             backgroundCatchUps.add(registration);
         }
         boolean registered = false;
         try {
-            CatchUpWanted.registerAs(key, () -> feed.register(id, view, replayFilter));
+            CatchUpWanted.registerAs(gate, () -> feed.register(id, view, replayFilter));
             registered = true;
         } finally {
             if (!registered) {
-                domainFeedRegistrations.remove(key);
+                domainFeedRegistrations.remove(gate);
                 backgroundCatchUps.remove(registration);
             }
         }
         handoffTestHook.accept(Handoff.FEED_REGISTERED);
-        if (closing) {
-            feed.stopCatchUp();
-        }
         return registration;
+    }
+
+    // The key of one register() call on a DomainEventFeed, see registeredForCatchUp and registerLiveOnly. The feed
+    // publishes its registration through publish, which holds recordingLock, the lock close() sets closing under.
+    private final class PublicationGate implements CatchUpWanted.PublicationGuard {
+        private volatile boolean published = false;
+
+        @Override
+        public void publish(Runnable publish, Runnable stopIfClosing) {
+            handoffTestHook.accept(Handoff.BEFORE_PUBLICATION);
+            synchronized (recordingLock) {
+                publish.run();
+                published = true;
+                if (closing) {
+                    stopIfClosing.run();
+                }
+            }
+        }
     }
 
     // Stop one entry of a queue close() drains, then take it out. Stopping happens whether or not close() already took
@@ -503,7 +528,7 @@ class ProjectionAnnotationRegistrar {
 
     private <E> @Nullable LiveOnlyFeedActivation registerLiveOnly(DomainEventFeed<E> feed, String id,
                                                                    MaterializedView<E> view, Filter replayFilter) {
-        LiveOnlyFeedActivation activation = new LiveOnlyFeedActivation(liveOnlyContextOpen::get);
+        LiveOnlyFeedActivation activation = new LiveOnlyFeedActivation(liveOnlyContextOpen::get, new PublicationGate());
         synchronized (recordingLock) {
             if (closing) {
                 return null;

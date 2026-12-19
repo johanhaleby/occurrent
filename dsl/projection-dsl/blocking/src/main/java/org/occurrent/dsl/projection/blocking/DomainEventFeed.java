@@ -190,14 +190,21 @@ public final class DomainEventFeed<E> {
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
         CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
-        if (!feed.compareAndSet(null, new Registered<>(registering, registrationKey, replayFilter))) {
-            Registered<E> existing = feed.get();
-            throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
-                    "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
-        }
-        if (registrationKey instanceof LiveOnlyFeedActivation activation) {
-            activation.attach(() -> registering.goLiveWhile(activation::isWanted), registering::stopCatchUp);
-        }
+        Registered<E> registration = new Registered<>(registering, registrationKey, replayFilter);
+        // The claim and the attach of a live-only registration run together through the key, if it is a PublicationGuard.
+        // The key stops the registration in the same step if the context is closing, so the code that closes the context
+        // either finds the registration or the registration is stopped as it is published. A stop before the claim would
+        // be ignored, and it is never made for a registration that lost the claim, since that one throws.
+        CatchUpWanted.publish(registrationKey, () -> {
+            if (!feed.compareAndSet(null, registration)) {
+                Registered<E> existing = feed.get();
+                throw new IllegalArgumentException(SingleConsumerMessages.singleConsumerOnly(
+                        "DomainEventFeed", "projection", existing == null ? "<unknown>" : existing.catchupFeed().id(), id));
+            }
+            if (registrationKey instanceof LiveOnlyFeedActivation activation) {
+                activation.attach(() -> registering.goLiveWhile(activation::isWanted), registering::stopCatchUp);
+            }
+        }, registering::stopCatchUp);
     }
 
     /**

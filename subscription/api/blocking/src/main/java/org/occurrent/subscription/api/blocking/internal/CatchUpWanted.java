@@ -83,6 +83,35 @@ public final class CatchUpWanted {
     }
 
     /**
+     * A key that publishes the registration it names in the same step as it checks whether the context is closing. A
+     * feed ignores a stop made while it has no registration, so a stop that closing made before the registration was
+     * published would be lost. A {@code register(..)} whose key is one runs its publication through
+     * {@link #publish(Object, Runnable, Runnable)}, and the key stops the registration in that step if closing has
+     * begun, so closing either finds the registration or the registration is stopped as it is published.
+     */
+    public interface PublicationGuard {
+        /**
+         * @param publish       Installs the registration. It may throw, and then nothing is stopped.
+         * @param stopIfClosing Stops the registration {@code publish} installed. Run after {@code publish} if closing has begun.
+         */
+        void publish(Runnable publish, Runnable stopIfClosing);
+    }
+
+    /**
+     * Runs {@code publish} through {@code key} when it is a {@link PublicationGuard}, otherwise directly.
+     */
+    public static void publish(Object key, Runnable publish, Runnable stopIfClosing) {
+        requireNonNull(key, "key cannot be null");
+        requireNonNull(publish, "publish cannot be null");
+        requireNonNull(stopIfClosing, "stopIfClosing cannot be null");
+        if (key instanceof PublicationGuard guard) {
+            guard.publish(publish, stopIfClosing);
+        } else {
+            publish.run();
+        }
+    }
+
+    /**
      * Withdraws every catch-up of the registration that holds {@code key} that asks after this call, whenever it was
      * asked for. Calling it again does nothing.
      */

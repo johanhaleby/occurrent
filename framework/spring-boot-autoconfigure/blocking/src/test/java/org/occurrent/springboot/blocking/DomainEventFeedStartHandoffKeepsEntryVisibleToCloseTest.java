@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.annotation.Catchup;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Source;
 import org.occurrent.annotation.StartupMode;
@@ -54,6 +55,7 @@ import java.util.stream.Stream;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
@@ -217,6 +219,55 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
         closeStopsTheReplacementEntryOfAStartThatSeesClosing(WaitUntilStartedProjection.class);
     }
 
+    @Test
+    void close_before_a_catching_up_start_publishes_its_registration_stops_it_as_it_is_published() {
+        closeBeforeTheFeedPublishesTheRegistrationOfAStart(BackgroundProjection.class, true);
+    }
+
+    @Test
+    void close_before_a_live_only_start_publishes_its_registration_stops_it_as_it_is_published() {
+        closeBeforeTheFeedPublishesTheRegistrationOfAStart(LiveOnlyProjection.class, false);
+    }
+
+    private void closeBeforeTheFeedPublishesTheRegistrationOfAStart(Class<?> projectionType, boolean heldAfterPublication) {
+        run(projectionType, fixture -> {
+            // Given the start thread held right before the feed publishes its registration
+            Pause beforePublication = new Pause(Handoff.BEFORE_PUBLICATION, START_THREAD);
+            Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
+            Pauses pauses = fixture.install(beforePublication, feedRegistered);
+            try {
+                Running start = fixture.startFromTestThread();
+                beforePublication.awaitReached();
+
+                // When close() runs to completion, and the start thread is then released
+                fixture.closeOnVirtualThread().result().get(BOUND_SECONDS, SECONDS);
+                beforePublication.release();
+                await("the start thread to return or to be held after it published the registration").atMost(BOUND_SECONDS, SECONDS)
+                        .until(() -> start.result().isDone() || feedRegistered.hasReached());
+
+                // Then a delivery returns while the start thread is still held after the publication, if it is held there
+                Running delivery = fixture.deliver();
+                assertRefusedAsStopped(delivery, "while the start thread was held after the publication, or once the start returned");
+                assertThat(feedRegistered.hasReached()).as("the start thread was held after the publication").isEqualTo(heldAfterPublication);
+                if (heldAfterPublication) {
+                    assertStillHeld(start, "the start thread");
+                }
+                feedRegistered.release();
+                start.result().get(BOUND_SECONDS, SECONDS);
+
+                // And the registration is published and stopped, so the application can still go on with the feed
+                assertThat(fixture.projectionFeed().hasProjection()).as("the feed holds the published registration").isTrue();
+                assertThatCode(() -> {
+                    fixture.projectionFeed().liveFeedReady();
+                    fixture.projectionFeed().catchUpAll();
+                }).as("the application going on with the feed").doesNotThrowAnyException();
+                assertNoReads(fixture);
+            } finally {
+                pauses.releaseAll();
+            }
+        });
+    }
+
     private void closeStopsTheReplacementEntryOfAStartThatSeesClosing(Class<?> projectionType) {
         run(projectionType, fixture -> {
             // Given the start thread held before its replacement exists, and close() held before it drains
@@ -260,6 +311,14 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
         assertThatThrownBy(() -> delivery.result().get(BOUND_SECONDS, SECONDS))
                 .as("delivery waiting on the projection's feed, released with a failure %s", when)
                 .isInstanceOf(ExecutionException.class);
+    }
+
+    private static void assertRefusedAsStopped(Running delivery, String when) {
+        assertThatThrownBy(() -> delivery.result().get(BOUND_SECONDS, SECONDS))
+                .as("delivery to a stopped feed, refused %s", when)
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("was stopped before it went live");
     }
 
     private static void assertStillHeld(Running held, String what) {
@@ -325,6 +384,10 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
             return runOnVirtualThread(START_THREAD, () -> context.getBean(ManualStartPushSources.class).start(ID));
         }
 
+        Running deliver() {
+            return runOnVirtualThread("handoff-delivery", () -> projectionFeed.acceptAndWait(new TestEvent("delivered")));
+        }
+
         Running deliverWaitingOnProjection() {
             Running delivery = runOnVirtualThread("handoff-delivery", () -> projectionFeed.acceptAndWait(new TestEvent("waiting")));
             await("the delivery to wait for the projection's start").atMost(BOUND_SECONDS, SECONDS)
@@ -359,6 +422,10 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
 
         void awaitReached() {
             awaitUnchecked(reached);
+        }
+
+        boolean hasReached() {
+            return reached.getCount() == 0;
         }
 
         void release() {
@@ -471,6 +538,13 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
 
     static class BackgroundProjection {
         @Projection(id = ID, source = Source.PUSH, startupMode = StartupMode.BACKGROUND)
+        org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
+            return counting();
+        }
+    }
+
+    static class LiveOnlyProjection {
+        @Projection(id = ID, source = Source.PUSH, catchup = Catchup.NONE)
         org.occurrent.dsl.projection.Projection<Integer, TestEvent, String> projection() {
             return counting();
         }
